@@ -184,7 +184,7 @@ impl Grants {
     let rt = Runtime::builder()
       .permissions(self.permissions()?)
       .limits(Limits {
-        timeout: Duration::from_secs(self.timeout),
+        timeout: Some(Duration::from_secs(self.timeout)),
         memory: self.memory_mb * 1024 * 1024,
         ..Limits::default()
       })

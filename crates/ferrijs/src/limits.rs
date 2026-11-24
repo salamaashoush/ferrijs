@@ -46,7 +46,14 @@ pub struct Limits {
   /// Wall-clock budget for one run. The interrupt handler force-halts
   /// the interpreter past it; the backstop frees a run parked on a
   /// native await.
-  pub timeout: Duration,
+  ///
+  /// `None` arms no budget: a run lasts as long as its body does, and
+  /// nothing halts a script that never finishes. For a host whose runs
+  /// legitimately wait for minutes or longer (an interactive console);
+  /// [`RunOptions::timeout`] still bounds a single run of such a realm,
+  /// and [`Deadline::arm`] still force-halts from outside. A budget too
+  /// large to add to the current instant counts as `None`.
+  pub timeout: Option<Duration>,
   /// See [`DEFAULT_BACKSTOP_GRACE`].
   pub backstop_grace: Duration,
   /// Whether a backstop fire poisons the realm. The default is `true`,
@@ -68,7 +75,7 @@ impl Default for Limits {
       memory: DEFAULT_MEMORY_LIMIT,
       stack: DEFAULT_STACK_SIZE,
       gc_threshold: DEFAULT_GC_THRESHOLD,
-      timeout: DEFAULT_TIMEOUT,
+      timeout: Some(DEFAULT_TIMEOUT),
       backstop_grace: DEFAULT_BACKSTOP_GRACE,
       backstop_poisons: true,
     }
@@ -78,6 +85,8 @@ impl Default for Limits {
 /// Per-run overrides of the realm's [`Limits`].
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
+  /// This run's budget in place of [`Limits::timeout`], which applies
+  /// when this is `None`.
   pub timeout: Option<Duration>,
   pub memory: Option<usize>,
   pub stack: Option<usize>,

@@ -28,6 +28,11 @@ pub const MIN_SAFE_INTEGER: i64 = -MAX_SAFE_INTEGER;
 
 /// Convert a `T` into `rquickjs::Value`
 ///
+/// An integer of any width is a `number` while its magnitude is at most
+/// [`MAX_SAFE_INTEGER`] and a `BigInt` past it, so no value is rounded.
+/// Bytes (what `serialize_bytes` receives, as `serde_bytes` sends them)
+/// are a `Uint8Array`; a plain `Vec<u8>` is a sequence, so an array.
+///
 /// # Example
 ///
 /// ```
@@ -77,6 +82,10 @@ where
 }
 
 /// Interpret a `rquickjs::Value` as an instance of type `T`.
+///
+/// An integer field takes a `number` or a `BigInt`, either checked
+/// against the field's range. A bytes field takes an `ArrayBuffer` or a
+/// `Uint8Array` (a `Buffer` among them).
 ///
 /// # Example
 ///

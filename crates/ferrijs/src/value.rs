@@ -146,6 +146,9 @@ pub fn parse_timeout_number_or_bag<'js>(
 /// `ferrijs-serde` — direct `T` -> `rquickjs::Value`, no JSON string
 /// and no `serde_json::Value` middle allocation. Used for binding
 /// returns (cookies, storage state, parsed JSON bodies).
+///
+/// An integer past `Number.MAX_SAFE_INTEGER` lands as a `BigInt` and
+/// bytes as a `Uint8Array`; see [`ferrijs_serde::to_value`].
 pub fn serde_to_js<'js, T: Serialize>(ctx: &Ctx<'js>, value: &T) -> rquickjs::Result<Value<'js>> {
   ferrijs_serde::to_value(ctx.clone(), value).map_err(|e| type_error(ctx, format!("cannot convert the value: {e}")))
 }

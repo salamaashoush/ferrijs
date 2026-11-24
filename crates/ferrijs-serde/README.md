@@ -46,6 +46,26 @@ nightly-only); pedantic clippy is off for the same reason.
    `ToLength` clamping. Primitive lengths no longer panic in Rust, and
    object coercion preserves the `valueOf` receiver.
 
+6. `ser.rs`: no integer is rounded and bytes are accepted. An `i64`,
+   `u64`, `i128` or `u128` is a `number` while its magnitude is at most
+   `Number.MAX_SAFE_INTEGER` and a `BigInt` past it; upstream lowered all
+   four to `f64` (the 128-bit ones not at all). The rule is by value, not
+   by type, so a `usize` length stays a `number` and only a value a
+   `number` cannot hold changes. A `BigInt` past 64 bits is read back from
+   its decimal literal, the engine having no wider constructor.
+   `serialize_bytes` answers a `Uint8Array` where upstream refused it.
+
+7. `de.rs`: an integer target (`i8` to `i128`, `u8` to `u128`) takes a
+   primitive `BigInt` with a range check, from the engine's own decimal
+   rendering, and an out-of-range one is an error naming the type. Any
+   other value goes the untyped way, as before; `deserialize_any` still
+   renders a `BigInt` as its string, so a `serde_json::Value` reads as it
+   did. `i128` / `u128` targets also take a `number`, which upstream
+   refused. `deserialize_bytes` / `deserialize_byte_buf` take the bytes
+   of an `ArrayBuffer` or a `Uint8Array` (a `Buffer` among them), and
+   anything else, an array of numbers say, the untyped way.
+   `tests/bigint_and_bytes.rs` covers both deltas.
+
 ## Re-syncing
 
 ```
@@ -54,5 +74,5 @@ git clone --depth 1 https://github.com/rquickjs/rquickjs-serde
 
 Diff `src/` against it and reapply the deltas. Upstream 0.8.0 requires
 `rquickjs` 0.14, so the version pin no longer forces this vendor; deltas
-3 to 5 do, and 0.8.0 still panics on a primitive proxy length. Once
+3 to 7 do, and 0.8.0 still panics on a primitive proxy length. Once
 upstream carries them, this crate can be dropped for the published one.

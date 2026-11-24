@@ -82,12 +82,19 @@ impl std::fmt::Debug for ConsoleOptions {
 }
 
 /// What `process` reports about itself.
+///
+/// `process.argv` follows Node's layout: `argv[0]` names the runtime (the
+/// [`Builder::identity`] name unless `argv0` says otherwise) and the host
+/// puts the script, when there is one, first in `argv`.
 #[derive(Debug, Clone, Default)]
 pub struct ProcessOptions {
   /// What `process.cwd()` answers. Defaults to the module root.
   pub cwd: Option<String>,
   /// `process.argv[1..]`.
   pub argv: Vec<String>,
+  /// `process.argv[0]` and `process.argv0`, in place of the identity's
+  /// name: the path of the binary, say, as Node reports its own.
+  pub argv0: Option<String>,
 }
 
 /// Everything a [`Runtime`] is built from. Assembled by [`Builder`].
@@ -126,6 +133,8 @@ pub struct Config {
   /// Hears an uncaught exception that no run was there to fail. See
   /// [`crate::uncaught`].
   pub on_uncaught: Option<crate::uncaught::UncaughtHook>,
+  /// What `process.exit(code)` calls. See [`Builder::on_exit`].
+  pub on_exit: Option<ferrijs_std::node::process::ExitHook>,
 }
 
 impl std::fmt::Debug for Config {
@@ -184,6 +193,7 @@ impl Default for Builder {
         intl: Some(ferrijs_intl::IntlOptions::default()),
         extensions: Vec::new(),
         on_uncaught: None,
+        on_exit: None,
       },
       modules: None,
     }
@@ -340,6 +350,21 @@ impl Builder {
   /// first one fails the run instead. Without a hook these are logged.
   pub fn on_uncaught(mut self, hook: impl Fn(ScriptError) + Send + Sync + 'static) -> Self {
     self.config.on_uncaught = Some(Arc::new(hook));
+    self
+  }
+
+  /// Let `process.exit(code)` reach the host: `hook` is called with the
+  /// code (the argument, else `process.exitCode`, else 0), and the script
+  /// then stops with an error no `try` catches, failing the run unless
+  /// the hook never returns. A host that is the process the script was
+  /// started as ends it there; one that is not records the code and
+  /// reads the failed run as the script's exit.
+  ///
+  /// Without a hook `process.exit` throws an ordinary error saying it is
+  /// not available, since an embedded realm must not end its host.
+  #[must_use]
+  pub fn on_exit(mut self, hook: impl Fn(i32) + Send + Sync + 'static) -> Self {
+    self.config.on_exit = Some(Arc::new(hook));
     self
   }
 
@@ -519,11 +544,16 @@ pub struct Runtime {
 
 struct RunGuard<'a> {
   runtime: &'a Runtime,
+  /// The run's budget, when it has one.
   token: Option<crate::limits::ArmToken>,
+  /// Until the run settles. A guard dropped while this is set belongs to
+  /// a run whose future was dropped mid-flight.
+  pending: bool,
 }
 
 impl RunGuard<'_> {
-  fn disarm(&mut self) {
+  fn settle(&mut self) {
+    self.pending = false;
     if let Some(token) = self.token.take() {
       self.runtime.timeout.disarm(token);
     }
@@ -532,12 +562,12 @@ impl RunGuard<'_> {
 
 impl Drop for RunGuard<'_> {
   fn drop(&mut self) {
-    if self.token.is_some() {
+    if self.pending {
       // A dropped Rust future does not revoke JS continuations already
       // scheduled by the body. They must never resume an abandoned run.
       self.runtime.poisoned.store(true, Ordering::Relaxed);
       self.runtime.timeout.cancelled.store(true, Ordering::Relaxed);
-      self.disarm();
+      self.settle();
     }
   }
 }
@@ -660,6 +690,8 @@ impl Runtime {
         .clone()
         .unwrap_or_else(|| config.modules.root.to_string_lossy().into_owned()),
       argv: config.process.argv.clone(),
+      argv0: config.process.argv0.clone(),
+      exit: config.on_exit.clone(),
     };
     let fs_global = config.fs_global;
     let timers = config.timers;
@@ -850,7 +882,7 @@ impl Runtime {
     }
   }
 
-  async fn apply_run_options(&self, options: &RunOptions) -> Duration {
+  async fn apply_run_options(&self, options: &RunOptions) -> Option<Duration> {
     let limits = &self.config.limits;
     self
       .apply_limits(
@@ -859,7 +891,7 @@ impl Runtime {
         options.gc_threshold.unwrap_or(limits.gc_threshold),
       )
       .await;
-    options.timeout.unwrap_or(limits.timeout)
+    options.timeout.or(limits.timeout)
   }
 
   /// Run `body` under the run bracket: limits applied, the deadline
@@ -896,10 +928,12 @@ impl Runtime {
       Err(error) => return self.finish(Err(error), started, &console, self.config.limits.timeout),
     };
     let timeout = self.apply_run_options(&options).await;
-    let token = self.timeout.arm(started + timeout);
+    // A budget no `Instant` can hold is no budget, rather than a panic.
+    let deadline = timeout.and_then(|limit| started.checked_add(limit));
     let mut guard = RunGuard {
       runtime: self,
-      token: Some(token),
+      token: deadline.map(|deadline| self.timeout.arm(deadline)),
+      pending: true,
     };
     if !streaming {
       self.console_slot.retarget(Arc::clone(&console));
@@ -911,24 +945,35 @@ impl Runtime {
       crate::uncaught::guard(watch, body(ctx)).await
     });
 
-    let backstop = timeout.saturating_add(self.config.limits.backstop_grace);
-    let budget = Budget::starting_at(self.timeout.clock(), backstop, started);
+    let backstop = timeout
+      .map(|limit| (limit, limit.saturating_add(self.config.limits.backstop_grace)))
+      .filter(|(_, backstop)| started.checked_add(*backstop).is_some());
     crate::uncaught::begin(&self.uncaught);
-    let outcome = if let Ok(r) = budget.run_once_parked(&parked, fut).await {
-      let outcome = r.and_then(|inner| inner);
-      if crate::uncaught::end(&self.uncaught)
-        && let Some(error) = self.uncaught.take()
-      {
-        Err(error)
-      } else {
-        outcome
-      }
-    } else {
-      crate::uncaught::end(&self.uncaught);
-      guard.disarm();
-      return self.finish_backstop(started, &console, timeout);
+    let raced = match backstop {
+      Some((limit, backstop)) => Budget::starting_at(self.timeout.clock(), backstop, started)
+        .run_once_parked(&parked, fut)
+        .await
+        .map_err(|_| limit),
+      None => Ok(fut.await),
     };
-    guard.disarm();
+    let outcome = match raced {
+      Ok(r) => {
+        let outcome = r.and_then(|inner| inner);
+        if crate::uncaught::end(&self.uncaught)
+          && let Some(error) = self.uncaught.take()
+        {
+          Err(error)
+        } else {
+          outcome
+        }
+      },
+      Err(limit) => {
+        crate::uncaught::end(&self.uncaught);
+        guard.settle();
+        return self.finish_backstop(started, &console, limit);
+      },
+    };
+    guard.settle();
     self.finish(outcome, started, &console, timeout)
   }
 
@@ -938,7 +983,7 @@ impl Runtime {
     outcome: Result<T, ScriptError>,
     started: Instant,
     console: &ConsoleCapture,
-    timeout: Duration,
+    timeout: Option<Duration>,
   ) -> Run<T> {
     let duration_ms = elapsed_ms(started);
     let drained = console.drain();
@@ -954,7 +999,11 @@ impl Runtime {
         let oom = is_oom(&err);
         let poisoned = timed_out || oom;
         if timed_out {
-          err = ScriptError::timeout(duration_ms, timeout.as_millis().try_into().unwrap_or(u64::MAX));
+          // A run with no budget of its own was halted by the host's
+          // deadline, whose length is the host's to know: the run's own
+          // duration is the best account of it.
+          let limit_ms = timeout.map_or(duration_ms, |limit| limit.as_millis().try_into().unwrap_or(u64::MAX));
+          err = ScriptError::timeout(duration_ms, limit_ms);
         } else if oom {
           err.kind = ScriptErrorKind::MemoryLimit;
         }

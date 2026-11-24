@@ -1,7 +1,7 @@
 //! `node:crypto`: the vendored hashing and random functions, plus
 //! `KeyObject`, `createSign` / `createVerify`, `crypto.sign` /
-//! `crypto.verify`, key generation and `timingSafeEqual`, which upstream
-//! does not have.
+//! `crypto.verify`, key generation, `timingSafeEqual` and the BLAKE2
+//! digests, which upstream does not have.
 //!
 //! The classes are JavaScript (`crypto.js`), shaped after Node's
 //! `lib/internal/crypto/keys.js` and `sig.js`; the key material, its
@@ -20,6 +20,7 @@
 //! loading `node:stream` for one costs a realm several times its own
 //! build; the vendored `Hash` and `Hmac` are not streams either.
 
+mod blake2;
 mod der;
 mod keys;
 mod sig;
@@ -582,6 +583,30 @@ pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     )?
     .with_name("createHmac")?
     .with_length(3)?,
+  )?;
+  namespace.set(
+    "createHash",
+    Function::new(
+      ctx.clone(),
+      move |ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
+        let name = args.0.first().cloned().unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+        match blake2::create(&ctx, &name, args.0.get(1))? {
+          Some(hash) => Ok(hash.into_value()),
+          None => {
+            // Read from the realm rather than captured: a native closure
+            // holding a JS value is a cycle the collector cannot see.
+            let vendored = ctx
+              .userdata::<Vendored<'js>>()
+              .map(|vendored| vendored.0.clone())
+              .ok_or(rquickjs::Error::Unknown)?;
+            let create_hash: Function<'js> = vendored.get("createHash")?;
+            forward(&ctx, &create_hash, this.0, args.0)
+          },
+        }
+      },
+    )?
+    .with_name("createHash")?
+    .with_length(2)?,
   )?;
   let constants = Object::new(ctx.clone())?;
   for (name, value) in CONSTANTS {
