@@ -2,7 +2,8 @@ use alloc::string::{String, ToString as _};
 use alloc::vec::Vec;
 
 use rquickjs::{
-    Coerced, Exception, Filter, FromJs, Function, Null, Object, String as JSString, Value,
+    ArrayBuffer, Coerced, Exception, Filter, FromJs, Function, Null, Object, String as JSString,
+    TypedArray, Value,
     atom::PredefinedAtom,
     function::This,
     object::ObjectIter,
@@ -124,6 +125,50 @@ impl<'js> Deserializer<'js> {
         )))
     }
 
+    /// The value as a `T` when it is a primitive `BigInt`, range-checked;
+    /// `None` for any other value, which takes the untyped path.
+    fn big_int<T>(&self) -> Result<Option<T>>
+    where
+        T: TryFrom<i128> + TryFrom<u128>,
+    {
+        if !self.value.is_big_int() {
+            return Ok(None);
+        }
+        // `ToString` of a primitive `BigInt` is the engine's own decimal
+        // rendering; it does not consult `BigInt.prototype.toString`.
+        let text = Coerced::<String>::from_js(self.value.ctx(), self.value.clone())
+            .map_err(Error::new)?
+            .0;
+        let fits = match text.parse::<i128>() {
+            Ok(n) => T::try_from(n).ok(),
+            Err(_) => text.parse::<u128>().ok().and_then(|n| T::try_from(n).ok()),
+        };
+        fits.map(Some).ok_or_else(|| {
+            <Error as de::Error>::custom(alloc::format!(
+                "BigInt {text}n is out of range for {}",
+                core::any::type_name::<T>()
+            ))
+        })
+    }
+
+    /// The bytes of an `ArrayBuffer` or a `Uint8Array` (a `Buffer` among
+    /// them), copied out; `None` for any other value.
+    fn byte_view(&self) -> Result<Option<Vec<u8>>> {
+        let detached = || <Error as de::Error>::custom("the ArrayBuffer is detached");
+        if let Some(buffer) = ArrayBuffer::from_value(self.value.clone()) {
+            // SAFETY: copied out before any script can run and detach or
+            // resize the buffer.
+            let bytes = unsafe { buffer.as_bytes() }.ok_or_else(detached)?;
+            return Ok(Some(bytes.to_vec()));
+        }
+        if let Ok(view) = TypedArray::<u8>::from_value(self.value.clone()) {
+            // SAFETY: as above.
+            let bytes = unsafe { view.as_bytes() }.ok_or_else(detached)?;
+            return Ok(Some(bytes.to_vec()));
+        }
+        Ok(None)
+    }
+
     /// Pops the last visited value present in the stack.
     fn pop_visited(&mut self) -> Result<Value<'js>> {
         let v = self
@@ -147,6 +192,25 @@ impl<'js> Deserializer<'js> {
         }
         Ok(())
     }
+}
+
+/// An integer target: a primitive `BigInt` converts with a range check,
+/// anything else (a number, a string map key) takes the untyped path,
+/// whose visitor does its own checking.
+macro_rules! deserialize_integer {
+    ($($method:ident $ty:ident $visit:ident),* $(,)?) => {
+        $(
+            fn $method<V>(self, visitor: V) -> Result<V::Value>
+            where
+                V: de::Visitor<'de>,
+            {
+                match self.big_int::<$ty>()? {
+                    Some(n) => visitor.$visit(n),
+                    None => self.deserialize_any(visitor),
+                }
+            }
+        )*
+    };
 }
 
 impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
@@ -334,12 +398,43 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         }
     }
 
+    deserialize_integer! {
+        deserialize_i8 i8 visit_i8,
+        deserialize_i16 i16 visit_i16,
+        deserialize_i32 i32 visit_i32,
+        deserialize_i64 i64 visit_i64,
+        deserialize_i128 i128 visit_i128,
+        deserialize_u8 u8 visit_u8,
+        deserialize_u16 u16 visit_u16,
+        deserialize_u32 u32 visit_u32,
+        deserialize_u64 u64 visit_u64,
+        deserialize_u128 u128 visit_u128,
+    }
+
+    fn deserialize_bytes<V>(self, visitor: V) -> Result<V::Value>
+    where
+        V: de::Visitor<'de>,
+    {
+        self.deserialize_byte_buf(visitor)
+    }
+
+    fn deserialize_byte_buf<V>(self, visitor: V) -> Result<V::Value>
+    where
+        V: de::Visitor<'de>,
+    {
+        match self.byte_view()? {
+            Some(bytes) => visitor.visit_byte_buf(bytes),
+            None => self.deserialize_any(visitor),
+        }
+    }
+
     forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string
-        bytes byte_buf unit unit_struct seq tuple
+        bool f32 f64 char str string
+        unit unit_struct seq tuple
         tuple_struct map struct identifier ignored_any
     }
 }
+
 
 /// A helper struct for deserializing objects.
 struct MapAccess<'a, 'de: 'a> {

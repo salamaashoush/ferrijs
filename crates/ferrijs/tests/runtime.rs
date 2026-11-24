@@ -110,7 +110,7 @@ async fn a_syntax_error_is_classified() {
 async fn a_busy_loop_is_halted_and_poisons_the_realm() {
   let rt = Runtime::builder()
     .limits(Limits {
-      timeout: Duration::from_millis(100),
+      timeout: Some(Duration::from_millis(100)),
       backstop_grace: Duration::from_millis(500),
       ..Limits::default()
     })
@@ -131,7 +131,7 @@ async fn a_busy_loop_is_halted_and_poisons_the_realm() {
 async fn a_parked_await_is_freed_by_the_backstop() {
   let rt = Runtime::builder()
     .limits(Limits {
-      timeout: Duration::from_millis(50),
+      timeout: Some(Duration::from_millis(50)),
       backstop_grace: Duration::from_millis(100),
       ..Limits::default()
     })
@@ -153,7 +153,7 @@ async fn a_parked_await_is_freed_by_the_backstop() {
 async fn a_backstop_that_does_not_poison_leaves_the_realm_usable() {
   let rt = Runtime::builder()
     .limits(Limits {
-      timeout: Duration::from_millis(50),
+      timeout: Some(Duration::from_millis(50)),
       backstop_grace: Duration::from_millis(100),
       backstop_poisons: false,
       ..Limits::default()
@@ -171,6 +171,87 @@ async fn a_backstop_that_does_not_poison_leaves_the_realm_usable() {
 
   let after = rt.eval_script("return 41 + 1", &[], RunOptions::default()).await;
   assert_eq!(ok(&after), &serde_json::json!(42));
+}
+
+async fn unbounded() -> Runtime {
+  Runtime::builder()
+    .limits(Limits {
+      timeout: None,
+      ..Limits::default()
+    })
+    .build()
+    .await
+    .expect("runtime")
+}
+
+/// Paused time jumps to the next timer, so a ten-minute wait costs
+/// nothing: the default budget's backstop comes first and ends the run,
+/// while a realm with no budget waits the whole ten minutes out.
+#[tokio::test(start_paused = true)]
+async fn a_realm_without_a_budget_lets_a_run_outlast_the_default() {
+  let wait = "await new Promise((resolve) => setTimeout(resolve, 10 * 60 * 1000)); return 'done'";
+
+  let bounded = plain().await;
+  let run = bounded.eval_script(wait, &[], RunOptions::default()).await;
+  assert_eq!(run.err().expect("error").kind, ScriptErrorKind::Timeout);
+
+  let rt = unbounded().await;
+  let run = rt.eval_script(wait, &[], RunOptions::default()).await;
+  assert_eq!(ok(&run), &serde_json::json!("done"));
+  assert!(!rt.poisoned());
+}
+
+#[tokio::test]
+async fn a_run_of_a_realm_without_a_budget_can_still_be_bounded() {
+  let rt = unbounded().await;
+  let run = rt
+    .eval_script(
+      "while (true) {}",
+      &[],
+      RunOptions {
+        timeout: Some(Duration::from_millis(50)),
+        ..RunOptions::default()
+      },
+    )
+    .await;
+  assert_eq!(run.err().expect("error").kind, ScriptErrorKind::Timeout);
+  assert!(run.poisoned);
+}
+
+#[tokio::test]
+async fn the_host_deadline_still_halts_a_realm_without_a_budget() {
+  let rt = unbounded().await;
+  rt.deadline().arm(Duration::from_millis(50));
+  let run = rt.eval_script("while (true) {}", &[], RunOptions::default()).await;
+  let err = run.err().expect("error");
+  assert_eq!(err.kind, ScriptErrorKind::Timeout);
+  assert!(run.poisoned);
+}
+
+#[tokio::test]
+async fn a_dropped_run_of_a_realm_without_a_budget_still_poisons_it() {
+  let rt = unbounded().await;
+  let dropped = tokio::time::timeout(
+    Duration::from_millis(50),
+    rt.eval_script("await new Promise(() => {}); return 1", &[], RunOptions::default()),
+  )
+  .await;
+  assert!(dropped.is_err(), "the run never settles on its own");
+  assert!(rt.poisoned());
+}
+
+#[tokio::test]
+async fn a_budget_too_large_for_an_instant_is_no_budget() {
+  let rt = Runtime::builder()
+    .limits(Limits {
+      timeout: Some(Duration::MAX),
+      ..Limits::default()
+    })
+    .build()
+    .await
+    .expect("runtime");
+  let run = rt.eval_script("return 1 + 1", &[], RunOptions::default()).await;
+  assert_eq!(ok(&run), &serde_json::json!(2));
 }
 
 #[tokio::test]

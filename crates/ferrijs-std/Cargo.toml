@@ -115,6 +115,10 @@ spki = { version = "0.8", features = ["alloc"], default-features = false }
 shake = { version = "0.1", default-features = false }
 sponge-cursor = { version = "0.1", default-features = false }
 
+# `node:crypto`'s `blake2b512` / `blake2s256`, which the WebCrypto
+# provider does not carry. On the same `digest` release as the hashes above.
+blake2 = { version = "0.11", default-features = false }
+
 base64-simd = { version = "0.8", features = ["alloc"], default-features = false }
 hex-simd = { version = "0.8", features = ["alloc"], default-features = false }
 itoa = { version = "1", default-features = false }

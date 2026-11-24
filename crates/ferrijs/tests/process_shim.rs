@@ -169,3 +169,127 @@ async fn next_tick_runs_as_a_fifo_microtask() {
     "nextTick scheduled first runs first (FIFO microtask)"
   );
 }
+
+async fn realm_with_exit() -> (Runtime, std::sync::Arc<std::sync::Mutex<Vec<i32>>>) {
+  let codes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+  let heard = std::sync::Arc::clone(&codes);
+  let realm = Runtime::builder()
+    .on_exit(move |code| heard.lock().unwrap().push(code))
+    .build()
+    .await
+    .expect("runtime");
+  (realm, codes)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exit_reaches_the_hook_and_stops_the_script() {
+  let (realm, codes) = realm_with_exit().await;
+  let run = realm
+    .eval_script(
+      "globalThis.reached = false; process.exit(3); globalThis.reached = true; return 'after'",
+      &[],
+      RunOptions::default(),
+    )
+    .await;
+  assert_eq!(run.err().expect("the exit fails the run").message, "process.exit(3)");
+  assert!(!run.poisoned, "an exit is not a force-halt");
+  assert_eq!(*codes.lock().unwrap(), vec![3]);
+  let after = realm
+    .eval_script("return globalThis.reached", &[], RunOptions::default())
+    .await;
+  assert_eq!(val(&after), &serde_json::json!(false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_try_catches_the_exit_on_either_side_of_an_await() {
+  let (realm, codes) = realm_with_exit().await;
+  let sync = realm
+    .eval_script(
+      "try { process.exit(4); } catch { return 'caught'; } return 'fell through'",
+      &[],
+      RunOptions::default(),
+    )
+    .await;
+  assert!(sync.err().is_some());
+  let awaited = realm
+    .eval_script(
+      "const leave = async () => { await null; process.exit(5); }; \
+       try { await leave(); } catch { return 'caught'; } return 'fell through'",
+      &[],
+      RunOptions::default(),
+    )
+    .await;
+  assert!(awaited.err().is_some());
+  assert_eq!(*codes.lock().unwrap(), vec![4, 5]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_exit_code_is_nodes() {
+  let (realm, codes) = realm_with_exit().await;
+  for source in [
+    "process.exit()",
+    "process.exitCode = 7; process.exit()",
+    "process.exitCode = undefined; process.exit('9')",
+    "process.exit(-1)",
+    "process.exit(2 ** 32 + 6)",
+  ] {
+    let run = realm.eval_script(source, &[], RunOptions::default()).await;
+    assert!(run.err().is_some(), "{source}");
+  }
+  assert_eq!(*codes.lock().unwrap(), vec![0, 7, 9, -1, 6]);
+
+  let refused = realm
+    .eval_script(
+      "return [true, 1.5, 'x'].map((code) => { \
+         try { process.exit(code); return 'exited'; } catch (e) { return [e.name, e.code]; } })",
+      &[],
+      RunOptions::default(),
+    )
+    .await;
+  assert_eq!(
+    val(&refused),
+    &serde_json::json!([
+      ["TypeError", "ERR_INVALID_ARG_TYPE"],
+      ["RangeError", "ERR_OUT_OF_RANGE"],
+      ["TypeError", "ERR_INVALID_ARG_TYPE"]
+    ])
+  );
+  assert_eq!(codes.lock().unwrap().len(), 5, "a refused code never reaches the hook");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn argv_follows_nodes_layout_and_argv0_can_be_set() {
+  let script = "return { argv: process.argv, argv0: process.argv0 }";
+  let default = Runtime::builder()
+    .identity(ferrijs::Identity::new("acme", "1.0.0"))
+    .process(ferrijs::ProcessOptions {
+      argv: vec!["main.js".into(), "--flag".into()],
+      ..ferrijs::ProcessOptions::default()
+    })
+    .build()
+    .await
+    .expect("runtime")
+    .eval_script(script, &[], RunOptions::default())
+    .await;
+  assert_eq!(
+    val(&default),
+    &serde_json::json!({ "argv": ["acme", "main.js", "--flag"], "argv0": "acme" })
+  );
+
+  let set = Runtime::builder()
+    .identity(ferrijs::Identity::new("acme", "1.0.0"))
+    .process(ferrijs::ProcessOptions {
+      argv: vec!["main.js".into()],
+      argv0: Some("/usr/local/bin/acme".into()),
+      ..ferrijs::ProcessOptions::default()
+    })
+    .build()
+    .await
+    .expect("runtime")
+    .eval_script(script, &[], RunOptions::default())
+    .await;
+  assert_eq!(
+    val(&set),
+    &serde_json::json!({ "argv": ["/usr/local/bin/acme", "main.js"], "argv0": "/usr/local/bin/acme" })
+  );
+}

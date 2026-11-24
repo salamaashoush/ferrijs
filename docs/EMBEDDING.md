@@ -9,7 +9,7 @@ is public API; the examples use `acme` as the host.
 ```rust
 let realm = ferrijs::Runtime::builder()
   .permissions(ferrijs::Permissions::none())
-  .limits(ferrijs::Limits { timeout: Duration::from_secs(5), ..Default::default() })
+  .limits(ferrijs::Limits { timeout: Some(Duration::from_secs(5)), ..Default::default() })
   .extension(Acme)
   .on_uncaught(|error| tracing::warn!("uncaught: {}", error.message))
   .build()
@@ -23,11 +23,21 @@ trust levels are two realms. A realm that must start fast takes one from
 a `RealmPool`, which keeps built realms ready.
 
 Every run is bracketed: a deadline, a heap ceiling, its own console
-capture. A run fails on the first exception nothing caught, whether
+capture. `Limits::timeout` is five minutes by default; `None` arms no
+deadline, for a host whose runs wait as long as a person does (a
+console), and `RunOptions::timeout` still bounds a single run of it. A run fails on the first exception nothing caught, whether
 thrown by the body or by a timer, `queueMicrotask`, `process.nextTick`
 or `setImmediate` callback while it runs, as Node exits on one. Outside
 a run, `on_uncaught` hears them. A timeout or an allocation fault
 poisons the realm (`Runtime::poisoned`); build a new one.
+
+`process.argv` is Node's layout: `argv[0]` names the runtime (the
+`Identity` name, or `ProcessOptions::argv0`) and `ProcessOptions::argv`
+follows it, script first when there is one. `process.exit` throws by
+default, since an embedded realm must not end its host. A host that is
+the process the script runs as passes `Builder::on_exit(|code| ...)`:
+the hook hears the code, and the script then stops with an error no
+`try` catches.
 
 ## An extension
 
@@ -102,6 +112,31 @@ Never create an `async_with` against a realm, and never touch its
 context from another thread: the loop owns the scheduler's single wake
 slot, and a second poller loses every later wake.
 
+A `Callback` is not `Send`: cloning or dropping one changes the engine's
+reference count, which only the realm's thread may do. Where the
+function has to be held by something `Send + Sync` (a trait object a
+library keeps), `host::SendCallback::save(ctx, function)` is the handle.
+Its clones and drops never touch the engine off the loop. `call` and
+`restore` take a `Ctx` of its realm; `dispatch(|ctx, function| ...)`
+runs on the realm's loop from any thread.
+
+Host code that runs synchronously inside a host call and has no `Ctx`
+(a library interpreter calling a trait method from the future a binding
+drives) finds the realm's context with `host::with_current(|ctx| ...)`.
+The binding wraps that future in `host::scoped(ctx, future)`, or a
+synchronous call in `host::enter(ctx, || ...)`; the context is current
+for each poll or that call only. Calling straight in matters here:
+dispatching to the loop from inside a poll of that loop waits on
+itself.
+
+```rust
+impl Oracle for ScriptOracle {
+  fn ask(&self, n: i32) -> i32 {
+    host::with_current(|ctx| self.0.call::<_, i32>(ctx, (n,))).expect("inside a host call").unwrap_or(0)
+  }
+}
+```
+
 ## Errors
 
 A binding throws real JavaScript errors that carry their whole message:
@@ -127,7 +162,12 @@ let total = vm_try!(vm => |ctx| {
 
 - `value::serde_to_js` and `value::serde_from_js` convert any serde type
   directly, with no JSON in between; `value::parse_opt_bag` reads an
-  optional options object.
+  optional options object. An integer of any width is a `number` while
+  its magnitude is at most `Number.MAX_SAFE_INTEGER` and a `BigInt` past
+  it, so no value is rounded; a `BigInt` converts back into any integer
+  type that holds it. Bytes (`serialize_bytes`, as `serde_bytes` writes
+  them) are a `Uint8Array`, and a `Uint8Array`, `Buffer` or
+  `ArrayBuffer` reads back as bytes.
 - `value::json_to_js` and `value::value_to_json` convert
   `serde_json::Value`, and stay correct when a dependency turns on
   `serde_json/arbitrary_precision`.

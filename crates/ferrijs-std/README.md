@@ -82,10 +82,10 @@ implementation of each surface:
 | `node::deep_equal` | Structural equality for `util.isDeepStrictEqual` (and `assert.deepStrictEqual` when it lands) |
 | `node::util` | The `util` module |
 | `node::assert` | The `assert` module (upstream `llrt_assert` is a single `ok`) |
-| `node::process` | A sandbox-safe `process` — inert identity and timing, with `env` and `cwd()` supplied by the host — and its module form |
+| `node::process` | A sandbox-safe `process` — inert identity and timing, with `env`, `cwd()`, `argv` and an `exit` hook supplied by the host — and its module form |
 | `node::timers` | The module form of `web::timers`, plus `timers/promises` |
 | `node::path` | The `path` module, moved out of `ferridriver-script`'s `node_compat` |
-| `node::crypto` | `node:crypto`: the vendored hashing and random members plus `KeyObject`, `createSign` / `createVerify`, `crypto.sign` / `crypto.verify`, key generation and `timingSafeEqual`, over the WebCrypto provider |
+| `node::crypto` | `node:crypto`: the vendored hashing and random members plus `KeyObject`, `createSign` / `createVerify`, `crypto.sign` / `crypto.verify`, key generation and `timingSafeEqual`, over the WebCrypto provider, and the BLAKE2 digests `createHash` answers ahead of the vendored one |
 | `node::diagnostics_channel` | `node:diagnostics_channel`, Node 24's implementation adapted to run without Node's internals; llrt has none |
 | `node::bytes` | The one JS-value-to-`Vec<u8>` walk: `BufferSource`, `Buffer`, byte arrays, encoded strings. `crypto`, the compression streams, `Buffer.from` and `setInputFiles` all read through it — there were three separate walks before |
 
@@ -727,3 +727,17 @@ the extension that needs it.
 52. **`node/util.rs` — `util.promisify.custom`.** `promisify` honours the
     `nodejs.util.promisify.custom` symbol, which `util.promisify.custom`
     now exposes, before the older `__promisify__` property.
+
+53. **`node:crypto` — `blake2b512` and `blake2s256`.** Node serves both
+    through OpenSSL; the vendored `Hash` reads its algorithms from the
+    WebCrypto provider, which has no BLAKE2, so `createHash` failed with
+    "not available". `node/crypto/blake2.rs` (ours) answers the two names
+    in every spelling Node's `getHashes()` lists, and `node/crypto/mod.rs`
+    puts a `createHash` in front of the vendored one that hands every
+    other name on unchanged. Input and output encodings, the finalized
+    errors and `outputLength` follow Node 24, which accepts the option
+    only at the digest's own length (OpenSSL treats neither as an XOF)
+    and refuses any other with `ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH`.
+    `Cargo.toml` gains `blake2`, on the `digest` release the other hashes
+    use. `crates/ferrijs/tests/node_crypto_blake2.rs` holds every case to
+    what Node 24 logs.

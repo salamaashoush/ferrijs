@@ -290,7 +290,7 @@ fn format_str(sep: char, root: &str, dir: &str, base: &str, name: &str, ext: &st
 }
 
 /// What Node's `determineSpecificType` says a rejected argument was.
-fn received(ctx: &Ctx<'_>, value: &Value<'_>) -> String {
+pub(crate) fn received(ctx: &Ctx<'_>, value: &Value<'_>) -> String {
   if value.is_null() {
     return "null".into();
   }

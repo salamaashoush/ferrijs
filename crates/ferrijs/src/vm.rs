@@ -76,6 +76,19 @@ impl VmHandle {
     self.reserve()?.with(f).await
   }
 
+  /// Queue `job` past the admission count, for work that must not be
+  /// refused for capacity (releasing a value the loop owns). Hands the
+  /// job back when the loop is gone.
+  pub(crate) fn submit_unadmitted(&self, job: VmJob) -> Result<(), VmJob> {
+    self.tx.send(job).map_err(|error| error.0)
+  }
+
+  /// Whether the loop has ended, after which the realm's engine may be
+  /// freed at any moment.
+  pub(crate) fn is_closed(&self) -> bool {
+    self.tx.is_closed()
+  }
+
   pub(crate) fn reserve(&self) -> Result<VmReservation<'_>, ScriptError> {
     // Waiting for capacity here can deadlock a browser callback behind
     // the script that is awaiting that callback.

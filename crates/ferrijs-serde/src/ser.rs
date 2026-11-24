@@ -1,9 +1,10 @@
 use alloc::string::ToString as _;
 
-use rquickjs::{Array, Ctx, Object, String as JSString, Value, object::Property};
+use rquickjs::{Array, BigInt, Ctx, Object, String as JSString, TypedArray, Value, object::Property};
 use serde::{Serialize, ser};
 
 use crate::err::{Error, Result};
+use crate::{MAX_SAFE_INTEGER, MIN_SAFE_INTEGER};
 
 /// `Serializer` is a serializer for [Value] values, implementing the `serde::Serializer` trait.
 ///
@@ -131,7 +132,11 @@ impl<'js, 'se> ser::Serializer for &'se mut Serializer<'js> {
     }
 
     fn serialize_i64(self, v: i64) -> Result<Self::Ok> {
-        Ok(Value::new_number(self.context.clone(), v as _))
+        if (MIN_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&v) {
+            return Ok(Value::new_number(self.context.clone(), v as _));
+        }
+        let big = BigInt::from_i64(self.context.clone(), v).map_err(Error::new)?;
+        Ok(big.into_value())
     }
 
     fn serialize_u8(self, v: u8) -> Result<Self::Ok> {
@@ -148,7 +153,25 @@ impl<'js, 'se> ser::Serializer for &'se mut Serializer<'js> {
     }
 
     fn serialize_u64(self, v: u64) -> Result<Self::Ok> {
-        Ok(Value::new_number(self.context.clone(), v as _))
+        if v <= MAX_SAFE_INTEGER as u64 {
+            return Ok(Value::new_number(self.context.clone(), v as _));
+        }
+        let big = BigInt::from_u64(self.context.clone(), v).map_err(Error::new)?;
+        Ok(big.into_value())
+    }
+
+    fn serialize_i128(self, v: i128) -> Result<Self::Ok> {
+        match i64::try_from(v) {
+            Ok(v) => self.serialize_i64(v),
+            Err(_) => big_int_literal(&self.context, v),
+        }
+    }
+
+    fn serialize_u128(self, v: u128) -> Result<Self::Ok> {
+        match u64::try_from(v) {
+            Ok(v) => self.serialize_u64(v),
+            Err(_) => big_int_literal(&self.context, v),
+        }
     }
 
     fn serialize_f32(self, v: f32) -> Result<Self::Ok> {
@@ -273,9 +296,17 @@ impl<'js, 'se> ser::Serializer for &'se mut Serializer<'js> {
         Ok(obj.into())
     }
 
-    fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok> {
-        Err(Error::new("Cannot serialize bytes"))
+    fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok> {
+        let bytes = TypedArray::<u8>::new_copy(self.context.clone(), v).map_err(Error::new)?;
+        Ok(bytes.into_value())
     }
+}
+
+/// A `BigInt` past 64 bits. The engine's API builds one from an `i64` or
+/// a `u64` only, so a wider value is read back from its decimal literal,
+/// which cannot reach anything a script defined.
+fn big_int_literal<'js>(ctx: &Ctx<'js>, v: impl core::fmt::Display) -> Result<Value<'js>> {
+    ctx.eval(alloc::format!("{v}n")).map_err(Error::new)
 }
 
 impl<'se, 'js> ser::SerializeSeq for SeqSerializer<'se, 'js> {

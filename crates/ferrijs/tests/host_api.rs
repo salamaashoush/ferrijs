@@ -1,12 +1,13 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 //! The host API an extension is written with: state found by its type,
-//! script callbacks kept and called later, and a pump that delivers a
-//! host's events into the realm from another task.
+//! script callbacks kept and called later (from the realm's thread or
+//! any other), the current context for synchronous host code, and a
+//! pump that delivers a host's events into the realm from another task.
 
 use std::time::Duration;
 
-use ferrijs::host::{self, Callback, Pump};
-use ferrijs::rquickjs::{Ctx, Function};
+use ferrijs::host::{self, Callback, Pump, SendCallback};
+use ferrijs::rquickjs::{Ctx, Function, Promise};
 use ferrijs::{FnExtension, JsResultExt, RunOptions, Runtime, vm_try};
 
 #[derive(Default)]
@@ -179,4 +180,183 @@ async fn a_full_pump_says_so() {
   // The loop only drains while it is polled; a burst outruns it.
   let results: Vec<_> = (0..64).map(|n| pump.try_send(n)).collect();
   assert!(results.contains(&Err(host::SendError::Full)), "{results:?}");
+}
+
+/// A library that knows nothing of script: it asks a `Send + Sync` trait
+/// object, synchronously, from inside the future that drives it.
+trait Oracle: Send + Sync {
+  fn ask(&self, n: i32) -> i32;
+}
+
+struct ScriptOracle(SendCallback);
+
+impl Oracle for ScriptOracle {
+  fn ask(&self, n: i32) -> i32 {
+    host::with_current(|ctx| self.0.call::<_, i32>(ctx, (n,)))
+      .expect("asked from inside a host call")
+      .expect("the script answers")
+  }
+}
+
+fn sum_of_answers(oracle: &dyn Oracle, upto: i32) -> i32 {
+  (1..=upto).map(|n| oracle.ask(n)).sum()
+}
+
+// A native function rquickjs calls receives its context by value.
+#[allow(clippy::needless_pass_by_value)]
+fn consult<'js>(ctx: Ctx<'js>, answer: Function<'js>) -> ferrijs::rquickjs::Result<Promise<'js>> {
+  let oracle = ScriptOracle(SendCallback::save(&ctx, answer)?);
+  let (promise, resolve, _reject) = ctx.promise()?;
+  let work = host::scoped(&ctx, async move {
+    // Parked once, so the second poll has to find the context again.
+    tokio::task::yield_now().await;
+    let first = sum_of_answers(&oracle, 3);
+    tokio::task::yield_now().await;
+    first + sum_of_answers(&oracle, 1)
+  });
+  ctx.spawn(async move {
+    let total = work.await;
+    let _ = resolve.call::<_, ()>((total,));
+  });
+  Ok(promise)
+}
+
+#[tokio::test]
+async fn synchronous_host_code_calls_script_through_the_current_context() {
+  assert!(host::with_current(|_| ()).is_none(), "no context outside a host call");
+  let realm = Runtime::builder()
+    .extension(FnExtension::new("oracle", |ctx: &Ctx<'_>| {
+      ctx.globals().set("consult", Function::new(ctx.clone(), consult)?)
+    }))
+    .build()
+    .await
+    .expect("runtime");
+  let run = realm
+    .eval_script("return await consult((n) => n * 10)", &[], RunOptions::default())
+    .await;
+  assert_eq!(run.result.unwrap(), serde_json::json!(70));
+
+  let entered = realm
+    .handle()
+    .with(|ctx| {
+      Box::pin(async move {
+        let inside = host::enter(&ctx, || host::with_current(|ctx| ctx.eval::<i32, _>("6 * 7").unwrap()));
+        (inside, host::with_current(|_| ()).is_some())
+      })
+    })
+    .await
+    .unwrap();
+  assert_eq!(entered, (Some(42), false), "the scope ends with the call");
+}
+
+#[derive(Clone)]
+struct Kept(SendCallback);
+
+// A native function rquickjs calls receives its context by value.
+#[allow(clippy::needless_pass_by_value)]
+fn keep<'js>(ctx: Ctx<'js>, function: Function<'js>) -> ferrijs::rquickjs::Result<()> {
+  host::set(&ctx, Kept(SendCallback::save(&ctx, function)?));
+  Ok(())
+}
+
+async fn keeping_realm() -> Runtime {
+  Runtime::builder()
+    .extension(FnExtension::new("keep", |ctx: &Ctx<'_>| {
+      ctx.globals().set("keep", Function::new(ctx.clone(), keep)?)
+    }))
+    .build()
+    .await
+    .expect("runtime")
+}
+
+async fn kept(realm: &Runtime) -> SendCallback {
+  realm
+    .handle()
+    .with(|ctx| Box::pin(async move { host::get::<Kept>(&ctx).expect("kept").0 }))
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_callback_is_called_from_another_thread_on_the_realms_loop() {
+  fn send_and_sync<T: Send + Sync>() {}
+  send_and_sync::<SendCallback>();
+
+  let realm = keeping_realm().await;
+  let run = realm
+    .eval_script(
+      "globalThis.calls = 0; keep((n) => { calls++; return n + 1; })",
+      &[],
+      RunOptions::default(),
+    )
+    .await;
+  assert!(run.is_ok(), "{:?}", run.err());
+  let callback = kept(&realm).await;
+
+  let answers = std::thread::spawn(move || {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap();
+    runtime.block_on(async {
+      let mut answers = Vec::new();
+      for n in [1, 41] {
+        let clone = callback.clone();
+        let answer = clone
+          .dispatch(move |_ctx, function| function.and_then(|f| f.call::<_, i32>((n,))).unwrap())
+          .await
+          .unwrap();
+        answers.push(answer);
+      }
+      // The last handle is dropped here, off the realm's thread.
+      drop(callback);
+      answers
+    })
+  })
+  .join()
+  .unwrap();
+  assert_eq!(answers, vec![2, 42]);
+
+  host_state_cleared(&realm).await;
+  let calls = realm.eval_script("return calls", &[], RunOptions::default()).await;
+  assert_eq!(calls.result.unwrap(), serde_json::json!(2));
+}
+
+/// Drops the realm's own handle, so the one the other thread dropped was
+/// the function's last.
+async fn host_state_cleared(realm: &Runtime) {
+  realm
+    .handle()
+    .with(|ctx| {
+      Box::pin(async move {
+        drop(host::take::<Kept>(&ctx));
+      })
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_send_callback_refuses_another_realm_and_outlives_its_own_safely() {
+  let realm = keeping_realm().await;
+  let run = realm.eval_script("keep(() => 1)", &[], RunOptions::default()).await;
+  assert!(run.is_ok());
+  let callback = kept(&realm).await;
+
+  let other = Runtime::builder().build().await.expect("runtime");
+  let probe = callback.clone();
+  let refused = other
+    .handle()
+    .with(move |ctx| Box::pin(async move { probe.restore(&ctx).is_err() }))
+    .await
+    .unwrap();
+  assert!(refused, "another realm's context never reaches the function");
+
+  host_state_cleared(&realm).await;
+  drop(realm);
+  tokio::task::yield_now().await;
+  let gone = callback.dispatch(|_ctx, function| function.is_ok()).await;
+  assert!(gone.is_err(), "the realm is gone");
+  // Dropping the last handle now can only leak the function.
+  drop(callback);
 }
