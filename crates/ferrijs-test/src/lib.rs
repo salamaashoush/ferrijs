@@ -10,6 +10,7 @@
 /// Result type for fixture bodies and other test helpers.
 pub type Result<T> = std::result::Result<T, model::TestFailure>;
 
+pub mod budget;
 pub mod config;
 mod config_schema;
 pub mod dispatcher;
@@ -30,11 +31,12 @@ pub mod snapshot_path;
 pub mod snapshot_record;
 pub mod step;
 pub(crate) mod timings;
+pub mod worker;
 
 pub use config::{CliOverrides, TestConfig};
 pub use fixture::{FixtureDef, FixturePool, FixtureScope};
 pub use model::{
   HookDef, HookKind, HookOwner, HookPhase, HookRegistration, HookScope, SuiteDef, SuiteMode, TestAnnotation, TestCase,
-  TestFailure, TestFn, TestId, TestInfo, TestOutcome, TestPlan, TestPlanBuilder, TestStatus, TestStep,
+  TestFailure, TestFn, TestId, TestInfo, TestModifiers, TestOutcome, TestPlan, TestPlanBuilder, TestStatus, TestStep,
 };
 pub use reporter::{EventBus, Reporter, ReporterEvent};
