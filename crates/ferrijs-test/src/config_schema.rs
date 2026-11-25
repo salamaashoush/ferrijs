@@ -1,0 +1,813 @@
+//! Test runner configuration: the data a host deserializes from its own
+//! config file (a `[test]` table, a JSON document) and the command-line
+//! overrides layered on top.
+//!
+//! The schema is Playwright's, without what only a browser host needs. A
+//! host's own options travel in the open `use` map, which projects merge
+//! into key by key and fixtures read by name.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+pub use ferrijs_expect::config::{DEFAULT_EXPECT_TIMEOUT_MS, ExpectConfig, ToPassConfig};
+
+/// The `use` options: open, host-defined keys.
+pub type UseOptions = serde_json::Map<String, serde_json::Value>;
+
+/// Test runner configuration.
+#[expect(
+  clippy::struct_excessive_bools,
+  reason = "each bool is an independent key of the Playwright config schema; enums would change the wire format"
+)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TestConfig {
+  #[serde(deserialize_with = "one_or_many_patterns")]
+  pub test_match: Vec<String>,
+  pub test_dir: Option<String>,
+  #[serde(deserialize_with = "one_or_many_patterns")]
+  pub test_ignore: Vec<String>,
+  /// Per-test timeout, in ms.
+  pub timeout: u64,
+  pub expect: ExpectConfig,
+  /// Directory of the config file this run resolved from, which a
+  /// relative `snapshotPathTemplate` resolves against. Set by the host.
+  #[serde(skip)]
+  pub config_dir: Option<PathBuf>,
+  /// Worker count; absent means half the logical cores
+  /// ([`Self::worker_count`]).
+  #[serde(deserialize_with = "deserialize_optional_workers")]
+  pub workers: Option<u32>,
+  pub retries: u32,
+  pub retry_strategy: RetryStrategy,
+  #[serde(deserialize_with = "one_or_many_reporters")]
+  pub reporter: Vec<ReporterConfig>,
+  pub output_dir: PathBuf,
+  /// Options fixtures read, Playwright's `use`.
+  #[serde(rename = "use")]
+  pub use_options: UseOptions,
+  pub projects: Vec<ProjectConfig>,
+  /// Most projects allowed to run at once; `0` means every
+  /// dependency-ready project runs at once.
+  pub max_parallel_projects: u32,
+  pub global_setup: Vec<String>,
+  pub global_teardown: Vec<String>,
+  pub repeat_each: u32,
+  pub forbid_only: bool,
+  pub fully_parallel: bool,
+  pub max_failures: u32,
+  /// Whole-run timeout, in ms; `0` means none.
+  pub global_timeout: u64,
+  pub ignore_snapshots: bool,
+  pub pass_with_no_tests: bool,
+  pub tsconfig: Option<String>,
+  pub name: Option<String>,
+  pub fail_on_flaky_tests: bool,
+  pub snapshot_dir: Option<String>,
+  pub snapshot_path_template: Option<String>,
+  pub update_snapshots: UpdateSnapshotsMode,
+  pub preserve_output: String,
+  pub report_slow_tests: Option<ReportSlowTestsConfig>,
+  pub quiet: bool,
+  #[serde(rename = "grep")]
+  pub config_grep: Option<String>,
+  #[serde(rename = "grepInvert")]
+  pub config_grep_invert: Option<String>,
+  pub metadata: serde_json::Value,
+  /// Extra import specifiers the module loader answers, mapped onto the
+  /// module they alias, so a suite written against another runner's
+  /// import names runs unmodified.
+  pub module_aliases: BTreeMap<String, String>,
+  /// `(name, value)` pairs whose values are replaced by
+  /// `<secret>NAME</secret>` in everything the run writes. Set by the host.
+  #[serde(skip)]
+  pub secrets: Vec<(String, String)>,
+}
+
+impl Default for TestConfig {
+  fn default() -> Self {
+    Self {
+      test_match: Vec::new(),
+      test_dir: None,
+      test_ignore: Vec::new(),
+      timeout: 30_000,
+      expect: ExpectConfig::default(),
+      config_dir: None,
+      workers: None,
+      retries: 0,
+      retry_strategy: RetryStrategy::default(),
+      reporter: Vec::new(),
+      output_dir: PathBuf::from("test-results"),
+      use_options: UseOptions::new(),
+      projects: Vec::new(),
+      max_parallel_projects: 0,
+      global_setup: Vec::new(),
+      global_teardown: Vec::new(),
+      repeat_each: 1,
+      forbid_only: false,
+      fully_parallel: false,
+      max_failures: 0,
+      global_timeout: 0,
+      ignore_snapshots: false,
+      pass_with_no_tests: false,
+      tsconfig: None,
+      name: None,
+      fail_on_flaky_tests: false,
+      snapshot_dir: None,
+      snapshot_path_template: None,
+      update_snapshots: UpdateSnapshotsMode::default(),
+      preserve_output: "always".into(),
+      report_slow_tests: Some(ReportSlowTestsConfig::default()),
+      quiet: false,
+      config_grep: None,
+      config_grep_invert: None,
+      metadata: serde_json::Value::Null,
+      module_aliases: BTreeMap::new(),
+      secrets: Vec::new(),
+    }
+  }
+}
+
+impl std::fmt::Debug for TestConfig {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("TestConfig")
+      .field("test_match", &self.test_match)
+      .field("test_dir", &self.test_dir)
+      .field("timeout", &self.timeout)
+      .field("workers", &self.workers)
+      .field("retries", &self.retries)
+      .field("use_options", &self.use_options)
+      .field("projects", &self.projects)
+      .finish_non_exhaustive()
+  }
+}
+
+impl TestConfig {
+  /// Every `use` key across the config and its projects, sorted and
+  /// deduplicated. One plan serves every project, so a key only one
+  /// project sets still has to be known when the plan is built.
+  #[must_use]
+  pub fn open_use_keys(&self) -> Vec<&String> {
+    let mut keys: Vec<&String> = self.use_options.keys().collect();
+    for project in &self.projects {
+      if let Some(options) = &project.use_options {
+        keys.extend(options.keys());
+      }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+  }
+
+  /// The `expect` block a project runs with: its own, whole, when it has
+  /// one, else the config's.
+  #[must_use]
+  pub fn resolved_expect(&self, project: Option<&ProjectConfig>) -> ExpectConfig {
+    project
+      .and_then(|p| p.expect.clone())
+      .unwrap_or_else(|| self.expect.clone())
+  }
+
+  /// The run's worker budget: the configured count, else the default.
+  #[must_use]
+  pub fn worker_count(&self) -> u32 {
+    self.workers.unwrap_or_else(default_workers)
+  }
+
+  /// The config with `project`'s overrides on top. A project field wins
+  /// when present, its `use` keys win key by key, and its name is
+  /// recorded in the metadata for reporters.
+  #[must_use]
+  pub fn merge_project(&self, project: &ProjectConfig) -> Self {
+    let mut merged = self.clone();
+    merged.expect = self.resolved_expect(Some(project));
+
+    if !project.name.is_empty() {
+      // A test's identity is hashed with the name of the project running
+      // it; keeping the base config's name would let two projects collide.
+      merged.name = Some(project.name.clone());
+      if let serde_json::Value::Object(ref mut map) = merged.metadata {
+        map.insert("project".into(), serde_json::Value::String(project.name.clone()));
+      } else {
+        merged.metadata = serde_json::json!({ "project": project.name });
+      }
+    }
+    if let Some(ref patterns) = project.test_match {
+      merged.test_match.clone_from(patterns);
+    }
+    if let Some(ref patterns) = project.test_ignore {
+      merged.test_ignore.clone_from(patterns);
+    }
+    if let Some(ref dir) = project.test_dir {
+      merged.test_dir = Some(dir.clone());
+    }
+    if let Some(workers) = project.workers {
+      merged.workers = Some(merged.worker_count().min(workers));
+    }
+    if let Some(retries) = project.retries {
+      merged.retries = retries;
+    }
+    if let Some(timeout) = project.timeout {
+      merged.timeout = timeout;
+    }
+    if let Some(repeat_each) = project.repeat_each {
+      merged.repeat_each = repeat_each;
+    }
+    if let Some(fully_parallel) = project.fully_parallel {
+      merged.fully_parallel = fully_parallel;
+    }
+    if let Some(ref grep) = project.grep {
+      merged.config_grep = Some(grep.clone());
+    }
+    if let Some(ref grep_inv) = project.grep_invert {
+      merged.config_grep_invert = Some(grep_inv.clone());
+    }
+    if let Some(ref dir) = project.output_dir {
+      merged.output_dir = PathBuf::from(dir);
+    }
+    if let Some(ref dir) = project.snapshot_dir {
+      merged.snapshot_dir = Some(dir.clone());
+    }
+    if let Some(ref options) = project.use_options {
+      for (key, value) in options {
+        merged.use_options.insert(key.clone(), value.clone());
+      }
+    }
+    merged.projects = Vec::new();
+    merged
+  }
+}
+
+/// Project configuration, Playwright's `TestProject`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProjectConfig {
+  pub name: String,
+  #[serde(deserialize_with = "optional_patterns")]
+  pub test_match: Option<Vec<String>>,
+  #[serde(deserialize_with = "optional_patterns")]
+  pub test_ignore: Option<Vec<String>>,
+  pub test_dir: Option<String>,
+  #[serde(rename = "use")]
+  pub use_options: Option<UseOptions>,
+  pub output_dir: Option<String>,
+  pub snapshot_dir: Option<String>,
+  pub retries: Option<u32>,
+  pub timeout: Option<u64>,
+  pub repeat_each: Option<u32>,
+  pub fully_parallel: Option<bool>,
+  pub grep: Option<String>,
+  pub grep_invert: Option<String>,
+  pub dependencies: Vec<String>,
+  pub teardown: Option<String>,
+  /// Whether the project runs when no `--project` is given. Absent
+  /// means `true`.
+  pub default: Option<bool>,
+  /// Most workers this project's tests may use at once, within the
+  /// run's own `workers` budget.
+  #[serde(deserialize_with = "deserialize_optional_workers")]
+  pub workers: Option<u32>,
+  pub metadata: serde_json::Value,
+  pub tag: Option<Vec<String>>,
+  /// The project's `expect` block, which replaces the config's whole.
+  pub expect: Option<ExpectConfig>,
+}
+
+/// Command-line overrides, which win over the config.
+#[expect(
+  clippy::struct_excessive_bools,
+  reason = "each bool is an independent command-line flag with its own `--foo`; no two of them form one state"
+)]
+#[derive(Debug, Clone, Default)]
+pub struct CliOverrides {
+  pub workers: Option<u32>,
+  pub retries: Option<u32>,
+  pub timeout: Option<u64>,
+  pub reporter: Vec<String>,
+  /// `--add-reporter`: reporters on top of the configured ones.
+  pub add_reporter: Vec<String>,
+  pub grep: Option<String>,
+  pub grep_invert: Option<String>,
+  pub tag: Option<String>,
+  /// `--shuffle [seed]`: schedule in an order this seed decides.
+  pub shuffle: Option<String>,
+  pub shard: Option<ShardArg>,
+  /// `--test-id`: run only the tests with these stable ids.
+  pub test_ids: Vec<String>,
+  /// `file:line` positional arguments: run only the tests declared on
+  /// these lines.
+  pub locations: Vec<TestLocation>,
+  /// `--list` renders a JSON document instead of text.
+  pub list_json: bool,
+  pub output_dir: Option<String>,
+  pub test_files: Vec<String>,
+  pub test_match: Option<Vec<String>>,
+  pub list_only: bool,
+  pub watch: bool,
+  pub update_snapshots: Option<UpdateSnapshotsMode>,
+  pub forbid_only: bool,
+  pub last_failed: bool,
+  pub max_failures: Option<u32>,
+  pub repeat_each: Option<u32>,
+  pub global_timeout: Option<u64>,
+  pub ignore_snapshots: bool,
+  pub pass_with_no_tests: bool,
+  pub tsconfig: Option<String>,
+  pub fully_parallel: Option<bool>,
+  pub project_filter: Vec<String>,
+  pub no_deps: bool,
+  pub fail_on_flaky_tests: bool,
+  /// `use` keys set from the command line, over the config's and every
+  /// project's.
+  pub use_options: UseOptions,
+}
+
+/// A config value Playwright spells `string | string[]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StringOrList {
+  One(String),
+  Many(Vec<String>),
+}
+
+impl StringOrList {
+  #[must_use]
+  pub fn to_vec(&self) -> Vec<String> {
+    match self {
+      Self::One(s) => vec![s.clone()],
+      Self::Many(v) => v.clone(),
+    }
+  }
+}
+
+/// Playwright's `resolveWorkers` (`common/config.ts`): a worker count
+/// written as a number, a numeric string, or a percentage of logical
+/// cores, resolved to a count of at least one.
+///
+/// # Errors
+/// When the value is neither a number nor a percentage, or is below 1.
+pub fn parse_workers(text: &str) -> Result<u32, String> {
+  let trimmed = text.trim();
+  if let Some(percent) = trimmed.strip_suffix('%') {
+    let percent = leading_int(percent).ok_or_else(|| format!("Workers {text} must be a number or percentage."))?;
+    if percent < 1 {
+      return Err(format!("Workers must be a positive number, received {percent}."));
+    }
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let cpus = i64::try_from(cpus).unwrap_or(i64::MAX);
+    return Ok(u32::try_from((cpus.saturating_mul(percent) / 100).max(1)).unwrap_or(u32::MAX));
+  }
+  let count = leading_int(trimmed).ok_or_else(|| format!("Workers {text} must be a number or percentage."))?;
+  positive_workers(count)
+}
+
+/// Playwright's default, `'50%'`: half the logical cores, at least one.
+#[must_use]
+pub fn default_workers() -> u32 {
+  let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+  u32::try_from((cpus / 2).max(1)).unwrap_or(u32::MAX)
+}
+
+fn positive_workers(count: i64) -> Result<u32, String> {
+  if count < 1 {
+    return Err(format!("Workers must be a positive number, received {count}."));
+  }
+  Ok(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+/// `parseInt`'s reading of a decimal prefix: optional sign, then digits,
+/// anything after ignored. `None` when there are no digits (`NaN`).
+fn leading_int(text: &str) -> Option<i64> {
+  let text = text.trim_start();
+  let (sign, rest) = match text.strip_prefix('-') {
+    Some(rest) => (-1, rest),
+    None => (1, text.strip_prefix('+').unwrap_or(text)),
+  };
+  let digits = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap_or_default();
+  if digits.is_empty() {
+    return None;
+  }
+  Some(sign * digits.parse::<i64>().unwrap_or(i64::MAX))
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WorkersValue {
+  Count(i64),
+  Fraction(f64),
+  Text(String),
+}
+
+impl WorkersValue {
+  fn resolve(self) -> Result<u32, String> {
+    match self {
+      Self::Count(n) => positive_workers(n),
+      Self::Fraction(n) => Err(format!("Workers must be a whole number, received {n}.")),
+      Self::Text(text) => parse_workers(&text),
+    }
+  }
+}
+
+fn deserialize_optional_workers<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+  Option::<WorkersValue>::deserialize(deserializer)?
+    .map(WorkersValue::resolve)
+    .transpose()
+    .map_err(serde::de::Error::custom)
+}
+
+/// Playwright's `testMatch` / `testIgnore`: one glob, or a list of them.
+fn one_or_many_patterns<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+  Ok(optional_patterns(deserializer)?.unwrap_or_default())
+}
+
+fn optional_patterns<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<String>>, D::Error> {
+  #[derive(Deserialize)]
+  #[serde(untagged)]
+  enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
+  }
+  Ok(
+    Option::<OneOrMany>::deserialize(deserializer)?.map(|patterns| match patterns {
+      OneOrMany::One(pattern) => vec![pattern],
+      OneOrMany::Many(patterns) => patterns,
+    }),
+  )
+}
+
+/// Playwright's `reporter`: one reporter's name, or a list of entries.
+fn one_or_many_reporters<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<ReporterConfig>, D::Error> {
+  #[derive(Deserialize)]
+  #[serde(untagged)]
+  enum OneOrMany {
+    One(String),
+    Many(Vec<ReporterConfig>),
+  }
+  Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
+    Some(OneOrMany::One(name)) => vec![ReporterConfig {
+      name,
+      options: BTreeMap::new(),
+    }],
+    Some(OneOrMany::Many(reporters)) => reporters,
+    None => Vec::new(),
+  })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReporterConfig {
+  pub name: String,
+  #[serde(default)]
+  pub options: BTreeMap<String, serde_json::Value>,
+}
+
+/// Accepts both spellings of a reporter entry:
+///
+/// ```toml
+/// [[test.reporter]]
+/// name = "junit"
+/// outputFile = "junit.xml"        # beside the name
+///
+/// [[test.reporter]]
+/// name = "junit"
+/// [test.reporter.options]         # or in the options table
+/// outputFile = "junit.xml"
+/// ```
+///
+/// The derived form would take only the second and drop the first
+/// without a word, which reads as "the option does nothing".
+impl<'de> Deserialize<'de> for ReporterConfig {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    use serde::de::Error as _;
+
+    // A bare string is the shorthand for a reporter with no options.
+    // Playwright's `[name]` / `[name, options]` pair is the third.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+      Name(String),
+      Pair(Vec<serde_json::Value>),
+      Table(BTreeMap<String, serde_json::Value>),
+    }
+
+    let mut table = match Repr::deserialize(deserializer)? {
+      Repr::Name(name) => {
+        return Ok(ReporterConfig {
+          name,
+          options: BTreeMap::new(),
+        });
+      },
+      Repr::Pair(pair) => {
+        let mut items = pair.into_iter();
+        let name = match items.next() {
+          Some(serde_json::Value::String(name)) => name,
+          other => {
+            return Err(D::Error::custom(format!(
+              "a reporter pair starts with the reporter's name, got {other:?}"
+            )));
+          },
+        };
+        let options = match items.next() {
+          Some(serde_json::Value::Object(map)) => map.into_iter().collect(),
+          Some(serde_json::Value::Null) | None => BTreeMap::new(),
+          Some(other) => {
+            return Err(D::Error::custom(format!(
+              "a reporter's options must be an object, got {other}"
+            )));
+          },
+        };
+        if items.next().is_some() {
+          return Err(D::Error::custom(
+            "a reporter pair holds a name and its options, nothing more",
+          ));
+        }
+        return Ok(ReporterConfig { name, options });
+      },
+      Repr::Table(table) => table,
+    };
+
+    let name = match table.remove("name") {
+      Some(serde_json::Value::String(name)) => name,
+      Some(other) => {
+        return Err(D::Error::custom(format!(
+          "reporter `name` must be a string, got {other}"
+        )));
+      },
+      None => return Err(D::Error::missing_field("name")),
+    };
+
+    let mut options = match table.remove("options") {
+      Some(serde_json::Value::Object(map)) => map.into_iter().collect(),
+      Some(serde_json::Value::Null) | None => BTreeMap::new(),
+      Some(other) => {
+        return Err(D::Error::custom(format!(
+          "reporter `options` must be a table, got {other}"
+        )));
+      },
+    };
+    // Keys written beside `name` are options too; an explicit `options`
+    // table wins on a collision.
+    for (key, value) in table {
+      options.entry(key).or_insert(value);
+    }
+
+    Ok(ReporterConfig { name, options })
+  }
+}
+
+/// When a failed test is retried. Playwright: `retryStrategy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RetryStrategy {
+  /// As soon as a worker is free.
+  #[default]
+  Immediate,
+  /// After everything else has run, one at a time, so a retry shares the
+  /// machine with nothing.
+  Isolated,
+}
+
+/// Snapshot update mode. Playwright: `updateSnapshots`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateSnapshotsMode {
+  All,
+  Changed,
+  Missing,
+  None,
+  /// Missing baselines are written, but the tests that write them fail,
+  /// so a run never silently passes on a baseline it just created.
+  #[default]
+  Default,
+}
+
+impl UpdateSnapshotsMode {
+  /// The mode a CLI or protocol value names.
+  ///
+  /// # Errors
+  /// When the value is not one of Playwright's five modes.
+  pub fn parse(value: &str) -> Result<Self, String> {
+    match value {
+      "all" => Ok(Self::All),
+      "changed" => Ok(Self::Changed),
+      "missing" => Ok(Self::Missing),
+      "none" => Ok(Self::None),
+      "default" => Ok(Self::Default),
+      other => Err(format!(
+        "updateSnapshots: expected one of 'all', 'changed', 'missing', 'none', 'default', got '{other}'"
+      )),
+    }
+  }
+}
+
+/// Configuration for slow test reporting. Playwright: `reportSlowTests`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ReportSlowTestsConfig {
+  pub max: usize,
+  pub threshold: u64,
+}
+
+impl Default for ReportSlowTestsConfig {
+  fn default() -> Self {
+    Self {
+      max: 5,
+      threshold: 15_000,
+    }
+  }
+}
+
+#[derive(Debug, Clone)]
+pub struct ShardArg {
+  pub current: u32,
+  pub total: u32,
+}
+
+impl ShardArg {
+  /// Parse `"X/N"` format.
+  ///
+  /// # Errors
+  ///
+  /// Returns the reason when the input is malformed,
+  /// when either component fails to parse as `u32`, or when `current` is
+  /// outside `1..=total`.
+  pub fn parse(s: &str) -> Result<Self, String> {
+    let parts: Vec<&str> = s.split('/').collect();
+    if parts.len() != 2 {
+      return Err(format!("invalid shard format: {s:?} (expected X/N)"));
+    }
+    let current: u32 = parts[0].parse().map_err(|e| format!("invalid shard current: {e}"))?;
+    let total: u32 = parts[1].parse().map_err(|e| format!("invalid shard total: {e}"))?;
+    if current == 0 || current > total {
+      return Err(format!("shard {current}/{total}: current must be 1..={total}"));
+    }
+    Ok(Self { current, total })
+  }
+}
+
+/// A `file:line[:column]` selection. Playwright's location filter: the
+/// file is matched as a path, the line against each test's own line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestLocation {
+  pub file: String,
+  pub line: u32,
+  pub column: Option<u32>,
+}
+
+impl TestLocation {
+  /// Split `arg` into a path and a location when it ends in `:line` or
+  /// `:line:column`; `None` for a plain path or glob.
+  #[must_use]
+  pub fn parse(arg: &str) -> Option<Self> {
+    let (rest, last) = arg.rsplit_once(':')?;
+    let last: u32 = last.parse().ok()?;
+    if let Some((file, line)) = rest.rsplit_once(':')
+      && let Ok(line) = line.parse::<u32>()
+      && !file.is_empty()
+    {
+      return Some(Self {
+        file: file.to_string(),
+        line,
+        column: Some(last),
+      });
+    }
+    (!rest.is_empty()).then(|| Self {
+      file: rest.to_string(),
+      line: last,
+      column: None,
+    })
+  }
+}
+
+#[cfg(test)]
+#[cfg(test)]
+mod reporter_config_tests {
+  use std::collections::BTreeMap;
+
+  use super::ReporterConfig;
+
+  fn parse(toml_src: &str) -> Vec<ReporterConfig> {
+    #[derive(serde::Deserialize)]
+    struct Wrapper {
+      reporter: Vec<ReporterConfig>,
+    }
+    toml::from_str::<Wrapper>(toml_src).expect("parse").reporter
+  }
+
+  #[test]
+  fn options_beside_the_name_are_options() {
+    let parsed = parse(
+      r#"
+        [[reporter]]
+        name = "junit"
+        outputFile = "j.xml"
+        includeRetries = true
+      "#,
+    );
+    assert_eq!(parsed[0].name, "junit");
+    assert_eq!(parsed[0].options["outputFile"], serde_json::json!("j.xml"));
+    assert_eq!(parsed[0].options["includeRetries"], serde_json::json!(true));
+  }
+
+  #[test]
+  fn an_explicit_options_table_still_works_and_wins() {
+    let parsed = parse(
+      r#"
+        [[reporter]]
+        name = "junit"
+        outputFile = "beside.xml"
+        [reporter.options]
+        outputFile = "table.xml"
+      "#,
+    );
+    assert_eq!(parsed[0].options["outputFile"], serde_json::json!("table.xml"));
+  }
+
+  #[test]
+  fn a_bare_string_names_a_reporter_without_options() {
+    let parsed = parse(r#"reporter = ["list", "html"]"#);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].name, "list");
+    assert!(parsed[1].options.is_empty());
+  }
+
+  #[test]
+  fn playwright_pairs_name_a_reporter_and_its_options() {
+    let parsed = parse(r#"reporter = [["list"], ["junit", { outputFile = "j.xml" }]]"#);
+    assert_eq!(parsed[0].name, "list");
+    assert!(parsed[0].options.is_empty());
+    assert_eq!(parsed[1].name, "junit");
+    assert_eq!(parsed[1].options["outputFile"], serde_json::json!("j.xml"));
+  }
+
+  #[test]
+  fn a_pair_without_a_name_or_with_a_third_entry_is_an_error() {
+    #[derive(serde::Deserialize)]
+    struct Wrapper {
+      reporter: Vec<ReporterConfig>,
+    }
+    let parse = |src: &str| toml::from_str::<Wrapper>(src).map(|wrapper| wrapper.reporter);
+    assert!(parse("reporter = [[{ outputFile = \"x\" }]]\n").is_err());
+    assert!(parse("reporter = [[\"list\", {}, {}]]\n").is_err());
+  }
+
+  #[test]
+  fn a_test_section_takes_playwright_single_values() {
+    let config: super::TestConfig = serde_json::from_value(serde_json::json!({
+      "reporter": "html",
+      "testMatch": "e2e/**/*.spec.ts",
+      "testIgnore": "e2e/console/**",
+      "projects": [{ "name": "console", "testMatch": "console/*.spec.ts", "testIgnore": ["a/**", "b/**"] }],
+    }))
+    .expect("parse");
+    assert_eq!(config.reporter.len(), 1);
+    assert_eq!(config.reporter[0].name, "html");
+    assert_eq!(config.test_match, ["e2e/**/*.spec.ts"]);
+    assert_eq!(config.test_ignore, ["e2e/console/**"]);
+    assert_eq!(
+      config.projects[0].test_match.as_deref(),
+      Some(&["console/*.spec.ts".to_string()][..])
+    );
+    assert_eq!(config.projects[0].test_ignore.as_deref().map(<[String]>::len), Some(2));
+  }
+
+  #[test]
+  fn a_missing_name_is_an_error_rather_than_a_nameless_reporter() {
+    let parsed = toml::from_str::<BTreeMap<String, Vec<ReporterConfig>>>("[[reporter]]\noutputFile = \"x\"\n");
+    assert!(parsed.is_err());
+  }
+}
+
+#[cfg(test)]
+#[cfg(test)]
+mod location_tests {
+  use super::TestLocation;
+
+  #[test]
+  fn a_trailing_line_and_column_are_a_location() {
+    assert_eq!(
+      TestLocation::parse("tests/cart.spec.ts:12"),
+      Some(TestLocation {
+        file: "tests/cart.spec.ts".into(),
+        line: 12,
+        column: None,
+      })
+    );
+    assert_eq!(
+      TestLocation::parse("tests/cart.spec.ts:12:5"),
+      Some(TestLocation {
+        file: "tests/cart.spec.ts".into(),
+        line: 12,
+        column: Some(5),
+      })
+    );
+  }
+
+  #[test]
+  fn a_plain_path_or_glob_is_not() {
+    assert_eq!(TestLocation::parse("tests/**/*.spec.ts"), None);
+    assert_eq!(TestLocation::parse("tests/a:b.spec.ts"), None);
+    assert_eq!(TestLocation::parse(":12"), None);
+  }
+}
