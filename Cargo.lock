@@ -1331,7 +1331,6 @@ dependencies = [
  "ferrijs-std",
  "ferrijs-test",
  "futures",
- "glob",
  "regex",
  "rquickjs",
  "rustc-hash",

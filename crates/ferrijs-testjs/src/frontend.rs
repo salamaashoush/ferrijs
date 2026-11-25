@@ -11,6 +11,7 @@ use ferrijs::rquickjs::{Ctx, Object, Value};
 use ferrijs::{ConsoleEntry, ConsoleLevel, ConsoleOptions, ConsoleSink, Extension, ScriptError};
 use ferrijs_bundle::{Bundler, BundlerOptions, BytecodeCache, CompiledModule};
 use ferrijs_test::config::TestConfig;
+use ferrijs_test::discovery::FileMatcher;
 use ferrijs_test::model::{TestInfo, TestPlan};
 use tokio::sync::OnceCell;
 
@@ -403,32 +404,11 @@ impl JsFrontend {
     } else {
       config.test_match.clone()
     };
-    let ignore: Vec<glob::Pattern> = config
-      .test_ignore
-      .iter()
-      .filter_map(|p| glob::Pattern::new(p).ok())
-      .collect();
+    let test_match = FileMatcher::new(&patterns);
+    let test_ignore = FileMatcher::new(&config.test_ignore);
     let mut files = Vec::new();
-    for pat in &patterns {
-      let full = if Path::new(pat).is_absolute() {
-        pat.clone()
-      } else {
-        base.join(pat).to_string_lossy().into_owned()
-      };
-      let Ok(entries) = glob::glob(&full) else { continue };
-      for entry in entries.flatten() {
-        if entry.components().any(|c| c.as_os_str() == "node_modules") {
-          continue;
-        }
-        let rel = entry.strip_prefix(cwd).unwrap_or(&entry);
-        if ignore.iter().any(|ig| ig.matches_path(rel) || ig.matches_path(&entry)) {
-          continue;
-        }
-        files.push(entry);
-      }
-    }
-    files.sort();
-    files.dedup();
+    collect_files(&base, &mut files);
+    files.retain(|file| has_test_extension(file) && !test_ignore.matches(file) && test_match.matches(file));
     files
   }
 
@@ -495,6 +475,38 @@ impl JsFrontend {
     });
     let plan = translate_tests(&source, config, cwd, &pool)?;
     Ok(Some((plan, pool)))
+  }
+}
+
+/// The extensions Playwright collects a test file by.
+const TEST_EXTENSIONS: &[&str] = &[
+  "js", "ts", "mjs", "mts", "cjs", "cts", "jsx", "tsx", "mjsx", "mtsx", "cjsx", "ctsx",
+];
+
+fn has_test_extension(file: &Path) -> bool {
+  file
+    .extension()
+    .and_then(|e| e.to_str())
+    .is_some_and(|e| TEST_EXTENSIONS.contains(&e))
+}
+
+/// Every file under `dir`, in name order, as Playwright's `collectFiles`
+/// walks it: `node_modules` is never entered, so a project's
+/// dependencies cost nothing however many files they hold.
+fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) {
+  let Ok(read) = std::fs::read_dir(dir) else { return };
+  let mut entries: Vec<_> = read.flatten().collect();
+  entries.sort_by_key(std::fs::DirEntry::file_name);
+  for entry in entries {
+    let Ok(kind) = entry.file_type() else { continue };
+    let path = entry.path();
+    if kind.is_dir() {
+      if entry.file_name() != "node_modules" {
+        collect_files(&path, files);
+      }
+    } else if kind.is_file() {
+      files.push(path);
+    }
   }
 }
 
