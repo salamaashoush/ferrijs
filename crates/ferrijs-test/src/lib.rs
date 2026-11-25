@@ -10,13 +10,16 @@
 /// Result type for fixture bodies and other test helpers.
 pub type Result<T> = std::result::Result<T, model::TestFailure>;
 
+pub mod artifacts;
 pub mod budget;
 pub mod config;
 mod config_schema;
+pub mod discovery;
 pub mod dispatcher;
 pub mod exit;
 pub mod fixture;
 pub mod fixture_graph;
+pub mod git_info;
 pub mod host;
 pub mod identity;
 pub mod listing;
@@ -25,6 +28,7 @@ pub mod model;
 pub mod redact;
 pub mod reporter;
 pub mod retry;
+pub mod runner;
 pub mod shard;
 pub mod snapshot;
 pub mod snapshot_path;

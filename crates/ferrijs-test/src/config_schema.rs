@@ -64,6 +64,8 @@ pub struct TestConfig {
   pub tsconfig: Option<String>,
   pub name: Option<String>,
   pub fail_on_flaky_tests: bool,
+  /// Record the git commit and state in the run's metadata.
+  pub capture_git_info: bool,
   pub snapshot_dir: Option<String>,
   pub snapshot_path_template: Option<String>,
   pub update_snapshots: UpdateSnapshotsMode,
@@ -114,6 +116,7 @@ impl Default for TestConfig {
       tsconfig: None,
       name: None,
       fail_on_flaky_tests: false,
+      capture_git_info: false,
       snapshot_dir: None,
       snapshot_path_template: None,
       update_snapshots: UpdateSnapshotsMode::default(),
@@ -316,7 +319,15 @@ pub struct CliOverrides {
   pub tsconfig: Option<String>,
   pub fully_parallel: Option<bool>,
   pub project_filter: Vec<String>,
+  /// Select `default: false` projects too when no filter is given.
+  pub include_non_default_projects: bool,
   pub no_deps: bool,
+  /// `--teardown <project>`: run only that project's teardown.
+  pub teardown: Option<String>,
+  /// `--shard-assignment`: stable test id to 1-based shard index. A test
+  /// it names runs on that shard (its whole serial group with it); one it
+  /// does not name falls back to hash sharding.
+  pub shard_assignment: Option<rustc_hash::FxHashMap<String, u32>>,
   pub fail_on_flaky_tests: bool,
   /// `use` keys set from the command line, over the config's and every
   /// project's.

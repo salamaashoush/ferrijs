@@ -357,7 +357,7 @@ impl FixturePool {
 
   pub(crate) async fn resolve_worker_dependencies(&self, names: &[String]) -> crate::Result<()> {
     let order = crate::fixture_graph::dependency_order(&self.inner.slots, names, &|name| self.is_provided(name))
-      .map_err(|error| TestFailure::msg(error))?;
+      .map_err(TestFailure::msg)?;
     for pos in order {
       let slot = &self.inner.slots[pos];
       if slot.scope == FixtureScope::Worker {
