@@ -19,10 +19,9 @@ use tokio::sync::{Mutex, mpsc};
 use crate::budget::{BudgetStart, Timedout, run_within_updates_from};
 use crate::config::TestConfig;
 use crate::dispatcher::{SerialBatch, TestAssignment, WorkItem};
-use crate::fixture::{FixtureDef, FixturePool, FixtureScope};
+use crate::fixture::{FixturePool, FixtureScope};
 use crate::model::{
-  Attachment, AttachmentBody, ExpectedStatus, Hooks, StepCategory, TestAnnotation, TestFailure, TestInfo, TestOutcome,
-  TestStatus,
+  Attachment, ExpectedStatus, Hooks, StepCategory, TestAnnotation, TestFailure, TestInfo, TestOutcome, TestStatus,
 };
 use crate::reporter::{EventBus, ReporterEvent};
 
@@ -1409,20 +1408,6 @@ where
       })
     },
   }
-}
-
-/// Sanitize a test name for use as a filename.
-fn sanitize_filename(name: &str) -> String {
-  name
-    .chars()
-    .map(|c| {
-      if c.is_alphanumeric() || c == '-' || c == '_' {
-        c
-      } else {
-        '_'
-      }
-    })
-    .collect()
 }
 
 /// Whether a `skip` / `fixme` / `fail` / `slow` condition holds: an OS
