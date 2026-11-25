@@ -175,7 +175,7 @@ impl GithubReporter {
     }
     let summary = base::summary_message(self.screen, &self.collector);
     if !summary.trim().is_empty() {
-      self.log("notice", &summary, &[("title", "Ferridriver Run Summary".to_string())]);
+      self.log("notice", &summary, &[("title", "Test Run Summary".to_string())]);
     }
   }
 }

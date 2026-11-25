@@ -35,7 +35,7 @@ impl Timings {
   /// The durations recorded under `root`, or none when there is no
   /// readable record of this version.
   pub(crate) fn load(root: &Path) -> Self {
-    let path = root.join(".ferridriver").join(FILE);
+    let path = root.join(".ferrijs-test").join(FILE);
     let tests = std::fs::read(&path)
       .ok()
       .and_then(|bytes| serde_json::from_slice::<Stored>(&bytes).ok())
@@ -101,7 +101,7 @@ impl Timings {
     std::fs::write(&partial, bytes)?;
     std::fs::rename(&partial, &self.path).inspect_err(|_| {
       if let Err(error) = std::fs::remove_file(&partial) {
-        tracing::debug!(target: "ferridriver::runner", "leftover {}: {error}", partial.display());
+        tracing::debug!(target: "ferrijs_test::runner", "leftover {}: {error}", partial.display());
       }
     })
   }

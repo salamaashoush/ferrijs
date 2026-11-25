@@ -25,7 +25,7 @@ use crate::reporter::base;
 
 /// Milliseconds since the Unix epoch — what a JS `Date` is built from.
 ///
-/// Integer, like every other time on ferridriver's wire: serde's
+/// Integer, like every other time on the report's wire: serde's
 /// internally-tagged buffering turns a float into a map under
 /// `serde_json/arbitrary_precision` (which a transitive dependency
 /// force-enables workspace-wide), and the blob reader then cannot read

@@ -353,7 +353,7 @@ mod tests {
 
   #[test]
   fn filter_by_rerun_keeps_matching_tests() {
-    let dir = std::env::temp_dir().join("ferritest_rerun_test");
+    let dir = std::env::temp_dir().join("ferrijs_test_rerun_test");
     std::fs::create_dir_all(&dir).unwrap();
     let rerun_path = dir.join("@rerun.txt");
     std::fs::write(&rerun_path, "test.rs:10\n").unwrap();
@@ -385,7 +385,7 @@ mod tests {
 
   #[test]
   fn filter_by_rerun_empty_file_keeps_all() {
-    let dir = std::env::temp_dir().join("ferritest_rerun_empty");
+    let dir = std::env::temp_dir().join("ferrijs_test_rerun_empty");
     std::fs::create_dir_all(&dir).unwrap();
     let rerun_path = dir.join("@rerun.txt");
     std::fs::write(&rerun_path, "  \n").unwrap();
@@ -399,7 +399,7 @@ mod tests {
 
   #[test]
   fn filter_by_rerun_matches_full_name() {
-    let dir = std::env::temp_dir().join("ferritest_rerun_fullname");
+    let dir = std::env::temp_dir().join("ferrijs_test_rerun_fullname");
     std::fs::create_dir_all(&dir).unwrap();
     let rerun_path = dir.join("@rerun.txt");
     std::fs::write(&rerun_path, "test.rs > suite > focused\n").unwrap();
@@ -465,10 +465,10 @@ impl FileMatcher {
   }
 }
 
-/// The positional file arguments of `ferridriver test a.spec.ts dir/`.
+/// The positional file arguments of a test command (`test a.spec.ts dir/`).
 /// Playwright reads each as a regular expression over the absolute path
 /// (`forceRegExp`), so `console/dunning` and `dunning.spec.ts` both pick
-/// the file; ferridriver has also always taken paths and globs. An
+/// the file; paths and globs are taken as well. An
 /// argument naming a file or directory that exists picks that file or
 /// what is under it; one with glob characters picks what it matches as a
 /// glob from the working directory or as an expression.

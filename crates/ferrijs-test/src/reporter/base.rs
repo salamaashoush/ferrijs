@@ -757,12 +757,6 @@ fn attachment_lines(screen: Screen, attachments: &[Attachment]) -> Vec<String> {
           attachment.content_type
         ))));
         lines.push(screen.dim(&format!("    {}", path.display())));
-        if attachment.name == "trace" {
-          lines.push(screen.dim("    Usage:"));
-          lines.push(String::new());
-          lines.push(screen.dim(&format!("        ferridriver trace show {}", path.display())));
-          lines.push(String::new());
-        }
       },
       AttachmentBody::Bytes(bytes) if printable => {
         lines.push(String::new());
@@ -998,9 +992,9 @@ impl Out {
 /// Where a file reporter writes.
 ///
 /// Precedence mirrors Playwright's `resolveOutputFile`: the
-/// `FERRIDRIVER_<NAME>_OUTPUT_FILE` environment variable wins, then the
+/// `FERRIJS_TEST_<NAME>_OUTPUT_FILE` environment variable wins, then the
 /// reporter's own `outputFile` option, then `outputDir` +
-/// `FERRIDRIVER_<NAME>_OUTPUT_NAME` / the `fileName` option, and finally
+/// `FERRIJS_TEST_<NAME>_OUTPUT_NAME` / the `fileName` option, and finally
 /// the run's output directory with the built-in default name.
 #[must_use]
 pub fn resolve_output_file(
@@ -1010,20 +1004,20 @@ pub fn resolve_output_file(
   default_name: &str,
 ) -> PathBuf {
   let upper = reporter.to_uppercase().replace('-', "_");
-  if let Some(path) = env_path(&format!("FERRIDRIVER_{upper}_OUTPUT_FILE")) {
+  if let Some(path) = env_path(&format!("FERRIJS_TEST_{upper}_OUTPUT_FILE")) {
     return path;
   }
   if let Some(path) = str_option(options, "outputFile").or_else(|| str_option(options, "output_file")) {
     return PathBuf::from(path);
   }
-  let dir = env_path(&format!("FERRIDRIVER_{upper}_OUTPUT_DIR"))
+  let dir = env_path(&format!("FERRIJS_TEST_{upper}_OUTPUT_DIR"))
     .or_else(|| {
       str_option(options, "outputDir")
         .or_else(|| str_option(options, "output_dir"))
         .map(PathBuf::from)
     })
     .unwrap_or_else(|| output_dir.to_path_buf());
-  let name = std::env::var(format!("FERRIDRIVER_{upper}_OUTPUT_NAME"))
+  let name = std::env::var(format!("FERRIJS_TEST_{upper}_OUTPUT_NAME"))
     .ok()
     .filter(|v| !v.is_empty())
     .or_else(|| str_option(options, "fileName").or_else(|| str_option(options, "file_name")))
@@ -1043,12 +1037,12 @@ pub fn str_option(options: &std::collections::BTreeMap<String, serde_json::Value
 }
 
 /// A boolean reporter option, also readable from the environment as
-/// `FERRIDRIVER_<REPORTER>_<KEY>` so CI can flip it without editing the
+/// `FERRIJS_TEST_<REPORTER>_<KEY>` so CI can flip it without editing the
 /// config — the same escape hatch Playwright's `JUnit` options have.
 #[must_use]
 pub fn bool_option(options: &std::collections::BTreeMap<String, serde_json::Value>, reporter: &str, key: &str) -> bool {
   let env_name = format!(
-    "FERRIDRIVER_{}_{}",
+    "FERRIJS_TEST_{}_{}",
     reporter.to_uppercase().replace('-', "_"),
     to_screaming_snake(key)
   );

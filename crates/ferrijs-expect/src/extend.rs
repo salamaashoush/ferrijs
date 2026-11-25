@@ -161,7 +161,7 @@ pub fn default_failure(cx: &MatcherContext, matcher: &str, expected: &str, recei
   )
 }
 
-/// Every matcher ferridriver ships. `expect.extend` may not shadow one
+/// Every built-in matcher. `expect.extend` may not shadow one
 /// of these on the expect it was called on — only on the expect it
 /// returns (Playwright's "legacy behavior" comment,
 /// `matchers/expect.ts:288-297`).
