@@ -1293,8 +1293,8 @@ impl TestInfo {
   }
 }
 
-/// The runner is the step driver: `#[ferritest]` Rust tests reach it
-/// directly, and both JS hosts reach it through the bridge, so one set
+/// The runner is the step driver: Rust tests reach it directly, and JS
+/// hosts reach it through the bridge, so one set
 /// of rules decides every step's id, parent, location and title path.
 impl crate::step::StepDriver for TestInfo {
   fn begin_step(&self, spec: crate::step::StepSpec) -> crate::step::StepFuture<'_, crate::step::StepStarted> {

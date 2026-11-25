@@ -1318,6 +1318,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrijs-testjs"
+version = "0.10.1"
+dependencies = [
+ "anyhow",
+ "dashmap",
+ "ferrijs",
+ "ferrijs-bundle",
+ "ferrijs-expect",
+ "ferrijs-permissions",
+ "ferrijs-serde",
+ "ferrijs-std",
+ "ferrijs-test",
+ "futures",
+ "glob",
+ "regex",
+ "rquickjs",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "filetime"
 version = "0.2.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,20 +1,14 @@
 //! What a `test.step` IS: its options, where it says it happened, what
 //! its body is allowed to do, and how it ends.
 //!
-//! The rules live here rather than in a host because both JS hosts and
-//! the Rust test API open steps, and a step opened from `#[ferritest]`
-//! must time out, box its error and resolve its location exactly as one
-//! opened from a spec does. A host only marshals: it parses its own
-//! option bag into [`StepOptions`], hands [`run`] a future for the body,
-//! and re-raises whatever comes back.
+//! The rules live here rather than in a host because every host opens
+//! steps, and a step opened from Rust must time out, box its error and
+//! resolve its location exactly as one opened from a spec does. A host
+//! only marshals: it parses its own option bag into [`StepOptions`], hands
+//! [`run`] a future for the body, and re-raises whatever comes back.
 //!
-//! Divergence from Playwright, deliberate and load-bearing: a step
-//! timeout here races the parked clock ([`ferridriver::pause::run_within`]),
-//! so time spent stopped at `--debug` does not count against it.
-//! Playwright races a wall-clock `raceAgainstDeadline` outside its
-//! `TimeoutManager` (`common/testType.ts:286-298`), so upstream a paused
-//! debugger does NOT suspend a step timeout. Documented in
-//! `docs/playwright-compat.md`.
+//! A step timeout races the wall clock, as Playwright's
+//! `raceAgainstDeadline` does (`common/testType.ts:286-298`).
 
 use std::future::Future;
 use std::pin::Pin;

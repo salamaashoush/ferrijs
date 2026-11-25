@@ -1,0 +1,24 @@
+//! The TypeScript and JavaScript frontend of `ferrijs-test`.
+//!
+//! Test files are bundled once to bytecode, evaluated in a collection
+//! realm that snapshots every `test` / `describe` registration, turned
+//! into the runner's plan, and executed by index in one realm per
+//! worker. The realm comes from the host, so its own extensions and
+//! permissions are what the tests run with.
+
+pub mod bundle;
+pub(crate) mod call_site;
+pub(crate) mod convert;
+pub mod expect_api;
+pub mod frontend;
+pub mod test_api;
+pub mod translate;
+
+pub use frontend::{
+  JsFrontend, JsTestSession, RealmFactory, SessionPool, TEST_MODULE_SPECIFIERS, TestExtension, TsTestSource,
+};
+
+/// A caught JS error as a [`ferrijs::ScriptError`], with no source map applied.
+pub(crate) fn caught_to_script_error(caught: rquickjs::CaughtError<'_>, source: &str) -> ferrijs::ScriptError {
+  ferrijs::ScriptError::from_caught_unmapped(caught, source, 0)
+}

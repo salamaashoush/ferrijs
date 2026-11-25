@@ -260,10 +260,9 @@ pub const BUILTIN_NON_OPTION_FIXTURES: &[&str] = &["page", "context", "request",
 /// Every fixture name a host provides without a registration.
 ///
 /// Playwright keeps its built-ins in the base pool's `_registrations`,
-/// so `validateFunction` accepts them like any other name. ferridriver's
+/// so `validateFunction` accepts them like any other name. Here they
 /// are properties the host puts on the fixtures object, and a given
-/// world legitimately carries only some of them — a `beforeAll` world
-/// has no `page` — so the set a requested name is CHECKED against has to
+/// world legitimately carries only some of them, so the set a requested name is CHECKED against has to
 /// be stated rather than read off whichever world is in hand.
 /// [`BUILTIN_NON_OPTION_FIXTURES`] is the subset a `use` block may not
 /// override.
@@ -325,8 +324,8 @@ pub enum UseKeyVerdict {
   /// Playwright's load error, [`use_override_error`].
   NotAnOption,
   /// Names nothing the run knows about. Playwright ignores these
-  /// silently; ferridriver reports them, because before `use` became
-  /// open the config layer warned about every one of them.
+  /// silently; this reports them, so a typo in a `use` key stays
+  /// visible.
   Unrecognized,
 }
 
@@ -371,10 +370,8 @@ pub fn classify_use_key_across(key: &str, chains: &[Vec<FixtureSlot>]) -> UseKey
 /// same check in the `FixturePool` constructor, after collection.
 ///
 /// A key naming a non-option fixture is a load error. A key naming
-/// nothing is reported and ignored — Playwright ignores it silently,
-/// but before `use` accepted open keys ferridriver's config layer
-/// warned about each one, and losing that signal would make a typo
-/// invisible.
+/// nothing is reported and ignored. Playwright ignores it silently;
+/// reporting it keeps a typo visible.
 ///
 /// # Errors
 ///
@@ -392,7 +389,7 @@ pub fn validate_use_keys<'a>(
       UseKeyVerdict::Option => {},
       UseKeyVerdict::NotAnOption => return Err(use_override_error(key)),
       UseKeyVerdict::Unrecognized => tracing::warn!(
-        target: "ferridriver::test",
+        target: "ferrijs_test",
         key,
         "use.unknownKey: no fixture registered with {{ option: true }} claims this `use` key; it is ignored"
       ),

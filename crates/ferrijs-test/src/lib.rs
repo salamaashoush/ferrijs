@@ -17,6 +17,7 @@ mod config_schema;
 pub mod discovery;
 pub mod dispatcher;
 pub mod exit;
+pub mod expect;
 pub mod fixture;
 pub mod fixture_graph;
 pub mod git_info;
