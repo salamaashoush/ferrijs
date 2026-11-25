@@ -1,0 +1,27 @@
+[package]
+name = "ferrijs-expect"
+description = "Jest-compatible value and asymmetric matchers in Rust, shared by ferrijs-test's Rust and JavaScript expect"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+regex = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+similar = "3"
+tokio = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = "1"
+tokio = { workspace = true, features = ["test-util"] }
