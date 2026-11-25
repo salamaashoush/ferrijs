@@ -2360,7 +2360,10 @@ async fn run_fixture_factory<'js>(
   let use_name = name.to_string();
   let use_fn = Function::new(
     ctx.clone(),
-    move |ctx: Ctx<'js>, value: Value<'js>| -> rquickjs::Result<Promise<'js>> {
+    // `use()` with no value is a fixture that provides nothing, only
+    // setup and teardown around the test: its value is `undefined`.
+    move |ctx: Ctx<'js>, value: rquickjs::function::Opt<Value<'js>>| -> rquickjs::Result<Promise<'js>> {
+      let value = value.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
       let (gate, resolve, _reject) = Promise::new(&ctx)?;
       let resolve_saved = Persistent::save(&ctx, resolve);
       let value_saved = Persistent::save(&ctx, value.clone());

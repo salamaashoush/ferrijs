@@ -29,6 +29,21 @@ withThing("uses a fixture", ({ thing }) => {
   expect(thing + 1).toBe(42);
 });
 
+let tornDown = 0;
+const withAround = test.extend<{ around: void }>({
+  around: [
+    async ({}, use) => {
+      await use();
+      tornDown += 1;
+    },
+    { auto: true },
+  ],
+});
+
+withAround("an auto fixture may provide no value", () => {
+  expect(tornDown).toBe(0);
+});
+
 test.skip("is skipped", () => {
   throw new Error("never runs");
 });
@@ -90,7 +105,7 @@ async fn a_typescript_spec_runs_through_the_runner() {
     .await
     .expect("plan")
     .expect("tests found");
-  assert_eq!(plan.total_tests, 4);
+  assert_eq!(plan.total_tests, 5);
 
   let code = TestRunner::new(config, CliOverrides::default()).run(plan).await;
   sessions.teardown().await;
@@ -101,6 +116,7 @@ async fn a_typescript_spec_runs_through_the_runner() {
     statuses(&report),
     vec![
       ("adds".to_string(), "passed".to_string()),
+      ("an auto fixture may provide no value".to_string(), "passed".to_string()),
       ("compares objects".to_string(), "failed".to_string()),
       ("is skipped".to_string(), "skipped".to_string()),
       ("uses a fixture".to_string(), "passed".to_string()),
