@@ -275,11 +275,6 @@ declare module "ferrijs/test" {
 
   // ── Expect ───────────────────────────────────────────────────────────
 
-  export interface ExpectMatcherOptions {
-    timeout?: number;
-    signal?: AbortSignal;
-  }
-
   export interface GenericMatchers {
     toBe(expected: unknown): void;
     toEqual(expected: unknown): void;
