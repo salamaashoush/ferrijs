@@ -14,6 +14,10 @@ pub mod frontend;
 pub mod test_api;
 pub mod translate;
 
+/// Type declarations for `ferrijs/test` (and `@playwright/test`), for a host
+/// to write where a project's editor and type checker find them.
+pub const TYPES: &str = include_str!("../types/test.d.ts");
+
 pub use frontend::{
   JsFrontend, JsTestSession, RealmFactory, SessionPool, TEST_MODULE_SPECIFIERS, TestExtension, TsTestSource,
 };
