@@ -2881,12 +2881,15 @@ mod project_plan_tests {
       test_match: Some(vec![pattern.into()]),
       ..Default::default()
     };
+    let dir = tempfile::tempdir().expect("tempdir");
     let mut runner = TestRunner::new(
       TestConfig {
         projects: vec![project("long", "long-*.spec.ts"), project("short", "short.spec.ts")],
         test_match: vec!["**/*.spec.ts".into()],
         workers: Some(2),
         reporter: Vec::new(),
+        config_dir: Some(dir.path().to_path_buf()),
+        output_dir: dir.path().join("test-results"),
         ..Default::default()
       },
       crate::config::CliOverrides::default(),

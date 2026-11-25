@@ -69,6 +69,7 @@ async fn a_typescript_spec_runs_through_the_runner() {
 
   let config = TestConfig {
     test_dir: Some(dir.path().display().to_string()),
+    config_dir: Some(dir.path().to_path_buf()),
     output_dir: dir.path().join("test-results"),
     workers: Some(2),
     reporter: vec![ReporterConfig {
