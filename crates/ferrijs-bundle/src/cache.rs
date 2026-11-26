@@ -160,8 +160,13 @@ pub fn abi_tag() -> &'static str {
 /// bytecode format change without necessarily moving `JS_GetVersion()`:
 /// 0.16.2 has shipped writing both 27 and 28.
 fn bytecode_format() -> Option<u8> {
+  use rquickjs::context::intrinsic;
+
   let rt = rquickjs::Runtime::new().ok()?;
-  let ctx = rquickjs::Context::full(&rt).ok()?;
+  // Compiling an empty module only needs the base objects and parser/eval
+  // intrinsic; building `Context::full` would instantiate every JS intrinsic
+  // on startup only to discard it immediately after reading byte 0.
+  let ctx = rquickjs::Context::custom::<(intrinsic::Eval,)>(&rt).ok()?;
   ctx.with(|ctx| {
     let module = rquickjs::Module::declare(ctx, "fjbc", "").ok()?;
     let bytes = module
