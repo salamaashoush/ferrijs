@@ -176,24 +176,43 @@ pub(crate) fn supported_locales_of<'js>(
 /// (`LC_ALL`, then `LC_MESSAGES`, then `LANG`), or `en-US` when none
 /// names one the formatters have.
 pub(crate) fn host_default() -> Locale {
-  let fallback = || icu::locale::locale!("en-US");
+  use std::sync::{Mutex, OnceLock};
+
+  type CachedLocale = (Option<String>, Locale);
+  static CACHE: OnceLock<Mutex<Option<CachedLocale>>> = OnceLock::new();
+
   let posix = ["LC_ALL", "LC_MESSAGES", "LANG"]
     .iter()
     .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()));
-  let Some(posix) = posix else {
-    return fallback();
-  };
-  let tag = posix.split(['.', '@']).next().unwrap_or_default().replace('_', "-");
-  if tag == "C" || tag == "POSIX" {
-    return fallback();
+  let cache = CACHE.get_or_init(|| Mutex::new(None));
+  if let Ok(guard) = cache.lock()
+    && let Some((cached_posix, cached_locale)) = guard.as_ref()
+    && *cached_posix == posix
+  {
+    return cached_locale.clone();
   }
-  match Locale::try_from_str(&tag) {
-    Ok(mut locale) if is_available(&locale.id) => {
-      LocaleCanonicalizer::new_extended().canonicalize(&mut locale);
-      locale
+  let fallback = || icu::locale::locale!("en-US");
+  let resolved = match posix.as_deref() {
+    None => fallback(),
+    Some(raw) => {
+      let tag = raw.split(['.', '@']).next().unwrap_or_default().replace('_', "-");
+      if tag == "C" || tag == "POSIX" {
+        fallback()
+      } else {
+        match Locale::try_from_str(&tag) {
+          Ok(mut locale) if is_available(&locale.id) => {
+            LocaleCanonicalizer::new_extended().canonicalize(&mut locale);
+            locale
+          },
+          _ => fallback(),
+        }
+      }
     },
-    _ => fallback(),
+  };
+  if let Ok(mut guard) = cache.lock() {
+    *guard = Some((posix, resolved.clone()));
   }
+  resolved
 }
 
 /// A requested default, as a host configured it, or the host's own.

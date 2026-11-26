@@ -1370,6 +1370,19 @@ pub fn install(ctx: &Ctx<'_>, backend: Arc<dyn FetchBackend>) -> rquickjs::Resul
   Ok(())
 }
 
+/// Register `fetch`, `Headers`, `Request`, and `Response` behind lazy global
+/// accessors so a realm that never touches Fetch skips constructing the three
+/// class prototypes and closure at startup.
+///
+/// # Errors
+///
+/// Propagates the accessor definitions.
+pub fn install_lazy(ctx: &Ctx<'_>, backend: Arc<dyn FetchBackend>) -> rquickjs::Result<()> {
+  ferrijs_std::lazy::define(ctx, &["fetch", "Headers", "Request", "Response"], move |ctx| {
+    install(ctx, backend)
+  })
+}
+
 /// A `fetch` function over `backend`, not installed anywhere: for a
 /// host handing a caller an attenuated capability rather than the
 /// global.

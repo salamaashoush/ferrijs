@@ -159,6 +159,13 @@ impl std::fmt::Debug for Config {
   }
 }
 
+#[cfg(feature = "fetch")]
+enum FetchChoice {
+  Default,
+  Custom(Arc<dyn crate::fetch::FetchBackend>),
+  Disabled,
+}
+
 /// Builds a [`Runtime`]. Every setting has a default; the defaults
 /// grant nothing.
 pub struct Builder {
@@ -168,6 +175,10 @@ pub struct Builder {
   /// microseconds a realm, so it is not asked for a host that names its
   /// own root.
   modules: Option<ModulePolicy>,
+  /// Deferred so a host calling `.fetch(...)` or `.without_fetch()` never
+  /// allocates the default `Client` and its cookie jar only to drop it.
+  #[cfg(feature = "fetch")]
+  fetch: FetchChoice,
 }
 
 impl Default for Builder {
@@ -188,7 +199,7 @@ impl Default for Builder {
         script_cache: crate::script_cache::DEFAULT_SCRIPT_CACHE,
         vm_capacity: crate::vm::DEFAULT_VM_CAPACITY,
         #[cfg(feature = "fetch")]
-        fetch: Some(Arc::new(crate::fetch::Client::new())),
+        fetch: None,
         #[cfg(feature = "intl")]
         intl: Some(ferrijs_intl::IntlOptions::default()),
         extensions: Vec::new(),
@@ -196,6 +207,8 @@ impl Default for Builder {
         on_exit: None,
       },
       modules: None,
+      #[cfg(feature = "fetch")]
+      fetch: FetchChoice::Default,
     }
   }
 }
@@ -302,7 +315,7 @@ impl Builder {
   #[cfg(feature = "fetch")]
   #[must_use]
   pub fn fetch(mut self, backend: Arc<dyn crate::fetch::FetchBackend>) -> Self {
-    self.config.fetch = Some(backend);
+    self.fetch = FetchChoice::Custom(backend);
     self
   }
 
@@ -311,7 +324,7 @@ impl Builder {
   #[cfg(feature = "fetch")]
   #[must_use]
   pub fn without_fetch(mut self) -> Self {
-    self.config.fetch = None;
+    self.fetch = FetchChoice::Disabled;
     self
   }
 
@@ -377,6 +390,14 @@ impl Builder {
   /// or an install fails.
   pub async fn build(mut self) -> Result<Runtime, ScriptError> {
     self.config.modules = self.modules.unwrap_or_default();
+    #[cfg(feature = "fetch")]
+    {
+      self.config.fetch = match self.fetch {
+        FetchChoice::Default => Some(Arc::new(crate::fetch::Client::new())),
+        FetchChoice::Custom(backend) => Some(backend),
+        FetchChoice::Disabled => None,
+      };
+    }
     // Boxed so a host's future holds a pointer rather than the whole
     // install state machine: one allocation against a realm's worth of
     // work, and every caller's task stays small.
@@ -736,7 +757,12 @@ impl Runtime {
       crate::modules::require::install(&ctx, install_registry, require_hooks).map_err(|e| fail("require", e))?;
       #[cfg(feature = "fetch")]
       if let Some(backend) = fetch_backend {
-        crate::fetch::install(&ctx, backend).map_err(|e| fail("fetch", e))?;
+        if realm.lazy_globals {
+          crate::fetch::install_lazy(&ctx, backend)
+        } else {
+          crate::fetch::install(&ctx, backend)
+        }
+        .map_err(|e| fail("fetch", e))?;
       }
       #[cfg(feature = "intl")]
       if let Some(options) = &intl {

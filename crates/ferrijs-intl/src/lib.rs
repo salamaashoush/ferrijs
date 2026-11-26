@@ -59,6 +59,22 @@ pub struct IntlOptions {
   pub default_time_zone: Option<String>,
 }
 
+fn system_time_zone() -> String {
+  static SYSTEM_TZ: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+  if std::env::var_os("TZ").is_some() {
+    return jiff::tz::TimeZone::system()
+      .iana_name()
+      .map_or_else(|| "UTC".to_owned(), str::to_owned);
+  }
+  SYSTEM_TZ
+    .get_or_init(|| {
+      jiff::tz::TimeZone::system()
+        .iana_name()
+        .map_or_else(|| "UTC".to_owned(), str::to_owned)
+    })
+    .clone()
+}
+
 /// Install `Intl` and the locale-sensitive prototype methods on the
 /// realm `ctx` belongs to.
 ///
@@ -67,11 +83,7 @@ pub struct IntlOptions {
 /// Propagates the property definitions.
 pub fn install(ctx: &Ctx<'_>, options: &IntlOptions) -> Result<()> {
   let default_locale = locale::configured_default(options.default_locale.as_deref());
-  let default_time_zone = options.default_time_zone.clone().unwrap_or_else(|| {
-    jiff::tz::TimeZone::system()
-      .iana_name()
-      .map_or_else(|| "UTC".to_owned(), str::to_owned)
-  });
+  let default_time_zone = options.default_time_zone.clone().unwrap_or_else(system_time_zone);
   ctx
     .store_userdata(state::State::new(default_locale, default_time_zone))
     .map_err(|_| rquickjs::Exception::throw_internal(ctx, "Intl is already installed on this realm"))?;
