@@ -100,7 +100,8 @@ fn header_entry<'js>(
   parent: &Class<'js, HeadersJs>,
   index: usize,
 ) -> rquickjs::Result<Option<Value<'js>>> {
-  let Some((name, value)) = parent.borrow().list.sorted_entries().into_iter().nth(index) else {
+  let borrowed = parent.borrow();
+  let Some((name, value)) = borrowed.list.sorted_nth(index) else {
     return Ok(None);
   };
   let pair = rquickjs::Array::new(ctx.clone())?;
@@ -117,9 +118,7 @@ fn header_key<'js>(
   parent
     .borrow()
     .list
-    .sorted_entries()
-    .into_iter()
-    .nth(index)
+    .sorted_nth(index)
     .map(|(name, _)| name.into_js(ctx))
     .transpose()
 }
@@ -132,9 +131,7 @@ fn header_val<'js>(
   parent
     .borrow()
     .list
-    .sorted_entries()
-    .into_iter()
-    .nth(index)
+    .sorted_nth(index)
     .map(|(_, value)| value.into_js(ctx))
     .transpose()
 }

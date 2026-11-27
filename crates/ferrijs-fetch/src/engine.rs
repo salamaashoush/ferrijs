@@ -15,7 +15,7 @@ use rustc_hash::FxHashMap;
 
 use super::body::{ByteStream, RequestPayload};
 use super::bridge::ContextBridge;
-use super::cookie::{Cookie, CookieJar, cookie_matches_url, parse_set_cookie_headers};
+use super::cookie::{CookieJar, cookie_matches_url, parse_set_cookie_headers};
 use super::error::FetchError;
 use super::headers::Headers;
 use super::model::{Credentials, RedirectMode, RemoteAddr, Request, Response, ResponseType, Timing};
@@ -103,9 +103,12 @@ impl ClientPool {
   }
 
   fn client(&self, ignore_https: bool, guard: Option<&NetGuard>) -> Result<reqwest::Client, FetchError> {
-    let transport = self.proxy.as_ref().map(Proxy::to_transport).transpose()?;
     let dns = guard.and_then(NetGuard::dns_filter);
     if ignore_https == self.default_ignore_https && dns.is_none() {
+      if let Some(cached) = self.base.get() {
+        return Ok(cached.clone());
+      }
+      let transport = self.proxy.as_ref().map(Proxy::to_transport).transpose()?;
       return Ok(
         self
           .base
@@ -114,6 +117,10 @@ impl ClientPool {
       );
     }
     let mut cache = self.variants.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cached) = cache.get(&(ignore_https, dns)) {
+      return Ok(cached.clone());
+    }
+    let transport = self.proxy.as_ref().map(Proxy::to_transport).transpose()?;
     Ok(
       cache
         .entry((ignore_https, dns))
@@ -141,10 +148,22 @@ impl<'a> Cookies<'a> {
     }
   }
 
-  async fn read(self) -> Result<Vec<Cookie>, FetchError> {
+  async fn cookie_header(self, url: &reqwest::Url) -> Result<Option<String>, FetchError> {
     match self {
-      Self::Bridge(bridge) => bridge.cookies().await.map_err(|e| FetchError::Network(e.to_string())),
-      Self::Jar(jar) => Ok(jar.all()),
+      Self::Bridge(bridge) => {
+        let list = bridge.cookies().await.map_err(|e| FetchError::Network(e.to_string()))?;
+        let mut out = String::new();
+        for cookie in list.iter().filter(|c| cookie_matches_url(c, url)) {
+          if !out.is_empty() {
+            out.push_str("; ");
+          }
+          out.push_str(&cookie.name);
+          out.push('=');
+          out.push_str(&cookie.value);
+        }
+        Ok((!out.is_empty()).then_some(out))
+      },
+      Self::Jar(jar) => Ok(jar.cookie_header(url)),
     }
   }
 }
@@ -339,15 +358,7 @@ async fn hop_headers(
     return Ok(hop);
   }
   hop.remove("cookie");
-  let value = cookies
-    .read()
-    .await?
-    .iter()
-    .filter(|c| cookie_matches_url(c, request_url))
-    .map(|c| format!("{}={}", c.name, c.value))
-    .collect::<Vec<_>>()
-    .join("; ");
-  if !value.is_empty() {
+  if let Some(value) = cookies.cookie_header(request_url).await? {
     hop.set("cookie", value);
   }
   Ok(hop)
