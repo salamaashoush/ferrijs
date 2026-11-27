@@ -266,6 +266,28 @@ impl CookieJar {
     stored.clone()
   }
 
+  /// Format the `Cookie` header value for `url` directly under the lock
+  /// without cloning the entire jar. Returns `None` when no unexpired
+  /// cookies match (or when the jar is empty).
+  #[must_use]
+  pub fn cookie_header(&self, url: &reqwest::Url) -> Option<String> {
+    let mut stored = self.lock();
+    if stored.is_empty() {
+      return None;
+    }
+    stored.retain(|cookie| !expired(cookie));
+    let mut out = String::new();
+    for cookie in stored.iter().filter(|c| cookie_matches_url(c, url)) {
+      if !out.is_empty() {
+        out.push_str("; ");
+      }
+      out.push_str(&cookie.name);
+      out.push('=');
+      out.push_str(&cookie.value);
+    }
+    (!out.is_empty()).then_some(out)
+  }
+
   /// Drop the cookies `matches` answers true for.
   pub fn remove(&self, matches: impl Fn(&Cookie) -> bool) {
     self.lock().retain(|cookie| !matches(cookie));

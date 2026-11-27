@@ -149,10 +149,9 @@ impl Headers {
       Some(i) => {
         self.entries[i].1 = value;
         // Drop any later duplicates so `set` truly replaces all.
-        let lower = name.to_ascii_lowercase();
         let mut seen = false;
         self.entries.retain(|(k, _)| {
-          if k.eq_ignore_ascii_case(&lower) {
+          if k.eq_ignore_ascii_case(name) {
             let keep = !seen;
             seen = true;
             keep
@@ -188,7 +187,11 @@ impl Headers {
       return;
     }
     match self.position(&name_lc) {
-      Some(i) => self.entries[i].1 = format!("{}, {value}", self.entries[i].1),
+      Some(i) => {
+        self.entries[i].1.reserve(2 + value.len());
+        self.entries[i].1.push_str(", ");
+        self.entries[i].1.push_str(&value);
+      },
       None => self.entries.push((name_lc, value)),
     }
   }
@@ -211,6 +214,20 @@ impl Headers {
     let mut sorted = self.entries.clone();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     sorted
+  }
+
+  /// Borrow the `(name, value)` at `index` in the name-sorted order without
+  /// cloning every header string — avoids quadratic allocations when stepping
+  /// a live WHATWG `Headers` iterator.
+  #[must_use]
+  pub fn sorted_nth(&self, index: usize) -> Option<(&str, &str)> {
+    if index >= self.entries.len() {
+      return None;
+    }
+    let mut order: Vec<usize> = (0..self.entries.len()).collect();
+    order.sort_by(|&a, &b| self.entries[a].0.cmp(&self.entries[b].0));
+    let (name, value) = &self.entries[order[index]];
+    Some((name.as_str(), value.as_str()))
   }
 
   /// Remove every value stored under `name`.
@@ -239,14 +256,21 @@ impl Headers {
   /// `apiResponse.headers()`.
   #[must_use]
   pub fn to_object(&self) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    for (name, _) in &self.entries {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(self.entries.len());
+    let mut index: rustc_hash::FxHashMap<String, usize> =
+      rustc_hash::FxHashMap::with_capacity_and_hasher(self.entries.len(), rustc_hash::FxBuildHasher);
+    for (name, value) in &self.entries {
       let lower = name.to_ascii_lowercase();
-      if out.iter().any(|(k, _)| *k == lower) {
-        continue;
+      if let Some(&slot) = index.get(&lower) {
+        let sep = if lower == "set-cookie" { "\n" } else { ", " };
+        out[slot].1.reserve(sep.len() + value.len());
+        out[slot].1.push_str(sep);
+        out[slot].1.push_str(value);
+      } else {
+        let slot = out.len();
+        index.insert(lower.clone(), slot);
+        out.push((lower, value.clone()));
       }
-      let combined = self.get(&lower).unwrap_or_default();
-      out.push((lower, combined));
     }
     out
   }
