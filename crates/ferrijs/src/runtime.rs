@@ -28,7 +28,7 @@ use crate::extension::Extension;
 use crate::limits::{AppliedLimits, Budget, Deadline, Limits, NeverParked, PauseClock, RunOptions, TimeoutState};
 use crate::modules::{
   BoxLoader, BoxResolver, FileLoader, FileResolver, LoaderChain, ModulePolicy, ModuleRegistry, RequireHook,
-  ResolverChain,
+  ResolverChain, StagedLoader, StagedResolver,
 };
 use crate::realm::RealmOptions;
 use crate::redact::Redactor;
@@ -853,8 +853,8 @@ impl Runtime {
           .await;
         runtime
           .set_loader(
-            (native_resolver, ResolverChain(resolvers), file_resolver),
-            (native_loader, LoaderChain(loaders), file_loader),
+            (native_resolver, StagedResolver, ResolverChain(resolvers), file_resolver),
+            (native_loader, StagedLoader, LoaderChain(loaders), file_loader),
           )
           .await;
         let ctx = match AsyncContext::custom::<(
@@ -916,8 +916,8 @@ impl Runtime {
 
       runtime
         .set_loader(
-          (native_resolver, ResolverChain(resolvers), file_resolver),
-          (native_loader, LoaderChain(loaders), file_loader),
+          (native_resolver, StagedResolver, ResolverChain(resolvers), file_resolver),
+          (native_loader, StagedLoader, LoaderChain(loaders), file_loader),
         )
         .await;
 
@@ -1521,11 +1521,19 @@ impl Runtime {
   ) -> Run<serde_json::Value> {
     let bytecode = Arc::clone(&module.bytecode);
     let mapper = module.mapper();
+    let graph = module.graph.clone();
     let args = args.to_vec();
     let run = self
       .run(
         options,
-        Box::new(move |ctx| Box::pin(async move { module_body(&ctx, &bytecode, mapper, &args).await })),
+        Box::new(move |ctx| {
+          Box::pin(async move {
+            if let Some(graph) = &graph {
+              crate::modules::stage_graph(&ctx, graph);
+            }
+            module_body(&ctx, &bytecode, mapper, &args).await
+          })
+        }),
       )
       .await;
     let run = run.map_err_pos(|e| {

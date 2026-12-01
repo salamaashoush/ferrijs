@@ -9,10 +9,12 @@
 pub mod file;
 pub mod registry;
 pub mod require;
+pub mod staged;
 
 pub use file::{FileLoader, FileResolver, ModulePolicy};
 pub use registry::{DeclareFn, ModuleRegistry, NamespaceFn, NativeLoader, NativeModule, NativeResolver, ObjectModule};
 pub use require::RequireHook;
+pub use staged::{ModuleGraph, StagedLoader, StagedModule, StagedResolver, stage_graph};
 
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{Ctx, Module};
