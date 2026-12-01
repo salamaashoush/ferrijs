@@ -13,19 +13,49 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Full HTTP transport over `reqwest`. Disable default features to depend only
+# on the pure WHATWG `Headers` and `multipart/form-data` codecs with zero
+# `reqwest`/`hyper`/`rustls` compilation or feature unification.
+default = ["client"]
+client = [
+  "dep:ferrijs-permissions",
+  "dep:reqwest",
+  "dep:bytes",
+  "dep:futures",
+  "dep:tokio",
+  "dep:serde",
+  "dep:httpdate",
+  "dep:tower-layer",
+  "dep:tower-service",
+  "dep:tracing",
+]
+
 [dependencies]
-ferrijs-permissions = { workspace = true }
-reqwest = { workspace = true, features = ["socks"] }
-bytes = { workspace = true }
-futures = { workspace = true }
-tokio = { workspace = true }
+ferrijs-permissions = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["socks"], optional = true }
+bytes = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 rustc-hash = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, optional = true }
 serde_json = { workspace = true }
-httpdate = "1"
-tower-layer = "0.3"
-tower-service = "0.3"
-tracing = { workspace = true }
+httpdate = { version = "1", optional = true }
+tower-layer = { version = "0.3", optional = true }
+tower-service = { version = "0.3", optional = true }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
+
+[[test]]
+name = "hop"
+required-features = ["client"]
+
+[[test]]
+name = "jar"
+required-features = ["client"]
+
+[[test]]
+name = "proxy"
+required-features = ["client"]

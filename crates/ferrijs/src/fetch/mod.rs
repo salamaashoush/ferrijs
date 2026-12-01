@@ -1354,6 +1354,17 @@ pub fn define_classes<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
   Ok(())
 }
 
+/// Install only the WHATWG `Headers` class on `globalThis`, without installing
+/// `fetch`, `Request`, or `Response` (useful for hosts like mock servers that
+/// disable outbound `fetch` while still speaking standard `Headers`).
+///
+/// # Errors
+///
+/// Propagates the class definition.
+pub fn install_headers(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+  Class::<HeadersJs>::define(&ctx.globals())
+}
+
 /// Install `globalThis.fetch` over `backend`, with the classes it
 /// speaks. A realm's `net` grant applies to every request it sends.
 ///
