@@ -1,19 +1,16 @@
-//! Rolldown-free multi-file TypeScript + `node_modules` graph compiler over
+//! Multi-file TypeScript, JavaScript, and `node_modules` graph compiler over
 //! `oxc` and `oxc_resolver`.
 //!
-//! Instead of concatenating an entire import graph into one monolithic chunk
-//! on every build, [`OxcGraphCompiler`] walks imports from `entry_paths` with
-//! `oxc_resolver` (supporting `tsconfig.json` `paths`, `package.json`
+//! [`OxcGraphCompiler`] walks imports from `entry_paths` in parallel BFS waves
+//! using `oxc_resolver` (supporting `tsconfig.json` `paths`, `package.json`
 //! `exports`/`imports`/`main`/`module`, `node_modules`, aliases, virtual
-//! modules, and externals), transpiles each `.ts`/`.tsx`/`.js`/`.cjs`/`.json`
-//! module individually through `oxc`, caches each module's `QuickJS` bytecode
-//! separately on disk, and packages the result as a [`CompiledModule`] whose
-//! [`ModuleGraph`] `QuickJS` links natively in C with zero runtime parsing.
-//!
-//! Editing one file in a 100-file automation suite only re-transpiles and
-//! re-compiles that single file (~100 µs) while the other 99 hit the per-file
-//! bytecode cache.
+//! modules, and externals), prunes unused re-exports in pure barrel modules,
+//! skips AST transformation on plain ESM `.js`/`.mjs` files, compiles modules
+//! to `QuickJS` bytecode in parallel across CPU cores, and stores the entire
+//! graph in a compact binary [`BytecodeCache`] record (`FJSG\x02`) with
+//! per-file incremental rebuild reuse.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -46,21 +43,21 @@ use crate::cache::BytecodeCache;
 const GRAPH_MULTI_ENTRY_ID: &str = "\0ferrijs-graph-entry.js";
 /// Id prefix for host-declared virtual modules.
 const VIRTUAL_PREFIX: &str = "\0ferrijs-virtual:";
-/// Binary magic + format version for whole-graph cache blobs (`FJSG` v1).
-const GRAPH_BLOB_MAGIC: &[u8; 5] = b"FJSG\x01";
+/// Binary magic + format version for whole-graph cache blobs (`FJSG` v2).
+const GRAPH_BLOB_MAGIC: &[u8; 5] = b"FJSG\x02";
 /// Header line identifying a serialized multi-file `oxc` source graph in
-/// [`crate::BundledSource::code`] (used when `Bundler::bundle` runs without
-/// `rolldown` and feeds into `Bundler::compile_source`, e.g. across IPC).
+/// [`crate::BundledSource::code`] (for split client/host IPC via
+/// [`crate::Bundler::compile_source`]).
 pub(crate) const SOURCE_GRAPH_HEADER: &str = "// ferrijs-oxc-graph-v1\n";
 /// Placeholder entry id inside a serialized source graph before the receiver
 /// chooses the final `module_name`.
 const SERIALIZED_ENTRY_PLACEHOLDER: &str = "\0ferrijs-entry";
 
-/// Rolldown-free multi-file TypeScript + `node_modules` compiler.
+/// Multi-file TypeScript, JavaScript, and `node_modules` graph compiler.
 ///
 /// Produces a standard [`CompiledModule`] with an attached [`ModuleGraph`], so
-/// [`ferrijs::Runtime::eval_module`] and [`CompiledModule::evaluate`] link and
-/// execute it with zero API changes.
+/// [`ferrijs::Runtime::eval_module`] and [`CompiledModule::evaluate`] stage and
+/// link it natively in `QuickJS` with zero runtime parsing.
 pub struct OxcGraphCompiler {
   options: Arc<BundlerOptions>,
   registry: Arc<ModuleRegistry>,
@@ -74,40 +71,95 @@ enum NodeKind {
   SyntheticMultiEntry(String),
 }
 
+/// Which exports of a target module are needed by its importers:
+/// `Whole` means side-effect / namespace / entry / CJS import (keep everything);
+/// `Named(set)` means only those specific exported names are requested (enables
+/// pure barrel re-export pruning).
+#[derive(Debug, Clone)]
+enum RequestedExports {
+  Whole,
+  Named(FxHashSet<String>),
+}
+
+impl RequestedExports {
+  /// Merge `incoming` demand into `self`. Returns `true` if `self` widened
+  /// (so a previously pruned barrel must be re-evaluated with the wider set).
+  fn widen(&mut self, incoming: &Self) -> bool {
+    match (self, incoming) {
+      (Self::Whole, _) => false,
+      (slot @ Self::Named(_), Self::Whole) => {
+        *slot = Self::Whole;
+        true
+      },
+      (Self::Named(existing), Self::Named(more)) => {
+        let mut grew = false;
+        for name in more {
+          if existing.insert(name.clone()) {
+            grew = true;
+          }
+        }
+        grew
+      },
+    }
+  }
+}
+
+/// One resolved import edge stored inside a module node and persisted in the
+/// binary graph cache (`FJSG\x02`) so unchanged modules skip `oxc_resolver` on
+/// incremental rebuilds.
+#[derive(Debug, Clone)]
+struct ModuleImportEdge {
+  raw_spec: String,
+  target_id: String,
+  is_external: bool,
+  is_cjs: bool,
+}
+
 struct ParsedNode {
   id: String,
   kind: NodeKind,
   /// Transformed ESM JavaScript source ready for `Module::declare`, or `None`
-  /// when satisfied directly from the per-file disk bytecode cache.
+  /// when satisfied directly from the incremental graph cache.
   js_code: Option<String>,
-  /// Cached bytecode when the per-file disk cache hit.
+  /// Cached bytecode when the incremental graph cache hit.
   cached_bytecode: Option<Arc<[u8]>>,
   source_map_json: Option<String>,
-  /// Raw specifiers imported by this module -> resolved target id (or external
-  /// specifier if external).
-  imports: Vec<(String, String, bool)>,
+  /// Raw/resolved imports of this module.
+  imports: Vec<ModuleImportEdge>,
+  /// Per-raw-specifier export demand (`Whole` or `Named(set)`) propagated to
+  /// child modules for pure barrel pruning.
+  spec_demand: FxHashMap<String, RequestedExports>,
   /// Named exports declared by this module (used for `shim_missing_exports`).
   exported_names: FxHashSet<String>,
-  /// Whether this module has `export * from ...` (so missing-export shimming
-  /// defers to the star targets).
+  /// Whether this module has `export * from ...`.
   has_star_export: bool,
   /// Specific named imports `(target_id, imported_name)` requested from local
   /// graph modules (used for `shim_missing_exports`).
   named_imports: Vec<(String, String)>,
   /// Source file path for cache stamp bookkeeping.
   cache_path: Option<PathBuf>,
+  /// Pre-computed `source_stamp` for `cache_path` (avoids redundant `stat()`s).
+  cache_stamp: Option<u64>,
+  /// Whether this node was emitted as a pruned pure barrel (cannot be blindly
+  /// reused across different export demand sets).
+  is_pruned_barrel: bool,
 }
 
-/// Statistics returned alongside a compiled graph by [`OxcGraphCompiler::compile_with_stats`].
+/// Statistics returned alongside a compiled graph by
+/// [`OxcGraphCompiler::compile_with_stats`].
 #[derive(Debug, Clone, Default)]
 pub struct GraphCompileStats {
   pub total_modules: usize,
   pub cache_hits: usize,
   pub cache_misses: usize,
+  pub pruned_barrels: usize,
   pub resolve_ms: f64,
   pub transpile_ms: f64,
   pub bytecode_ms: f64,
 }
+
+/// One resolved graph edge `((importer_id, raw_specifier), target_id)`.
+type GraphEdge = ((String, String), String);
 
 impl OxcGraphCompiler {
   #[must_use]
@@ -119,11 +171,13 @@ impl OxcGraphCompiler {
     }
   }
 
+  /// Must match [`crate::Bundler::env_fingerprint`] so `Bundler::cache_key`
+  /// and `OxcGraphCompiler` share the exact same cache namespace.
   #[must_use]
   pub fn env_fingerprint(&self) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    "oxc-graph-v1".hash(&mut h);
+    "oxc-graph-v2".hash(&mut h);
     self.options.fingerprint().hash(&mut h);
     self.registry.fingerprint().hash(&mut h);
     h.finish()
@@ -142,8 +196,8 @@ impl OxcGraphCompiler {
     Ok(compiled)
   }
 
-  /// Like [`Self::compile`], also returning timing and per-file cache hit
-  /// statistics.
+  /// Like [`Self::compile`], also returning timing, barrel pruning, and
+  /// incremental cache hit statistics.
   ///
   /// # Errors
   ///
@@ -157,12 +211,14 @@ impl OxcGraphCompiler {
     if entry_paths.is_empty() {
       return Err(ScriptError::internal("no entry files".to_string()));
     }
-    let cwd = dunce::simplified(cwd).to_path_buf();
+    let cwd_simplified = dunce::simplified(cwd).to_path_buf();
+    let cwd = dunce::canonicalize(&cwd_simplified).unwrap_or(cwd_simplified);
     let entry_paths: Vec<PathBuf> = entry_paths
       .iter()
       .map(|p| {
         let abs = if p.is_absolute() { p.clone() } else { cwd.join(p) };
-        dunce::simplified(&abs).to_path_buf()
+        let simple = dunce::simplified(&abs).to_path_buf();
+        dunce::canonicalize(&simple).unwrap_or(simple)
       })
       .collect();
 
@@ -177,16 +233,21 @@ impl OxcGraphCompiler {
 
     let env_fp = self.env_fingerprint();
     let mut stats = GraphCompileStats::default();
-    let tsconfig_path: Option<PathBuf> = self.options.tsconfig.clone().or_else(|| {
-      let candidate = cwd.join("tsconfig.json");
-      candidate.is_file().then_some(candidate)
-    });
+    let tsconfig_path: Option<PathBuf> = self
+      .options
+      .tsconfig
+      .clone()
+      .or_else(|| {
+        let candidate = cwd.join("tsconfig.json");
+        candidate.is_file().then_some(candidate)
+      })
+      .map(|p| dunce::canonicalize(&p).unwrap_or(p));
 
-    // Fast warm-cache path: one single compact binary blob stores the entire
-    // compiled graph (entry + all staged modules + edges + per-file stamps).
-    // On an unchanged run, `cache.load` validates all stamps in one pass and
-    // unpacks straight from bytes (~0.3 ms even for 200+ modules).
-    let whole_graph_key = crate::cache::entry_key(&format!("oxc-graph:{module_name}"), &entry_paths, &cwd, env_fp);
+    // Fast warm-cache path: one compact binary blob (`FJSG\x02`) stores the
+    // whole compiled graph. On an unchanged run, `cache.load` validates all
+    // recorded stamps in one pass and unpacks directly (~0.17-0.29 ms even for
+    // 200+ modules).
+    let whole_graph_key = crate::cache::entry_key(&format!("bundle:{module_name}"), &entry_paths, &cwd, env_fp);
     if let Some(hit) = self.cache.load(whole_graph_key)
       && let Some(decoded) = decode_graph_blob(&hit.bytecode)
     {
@@ -218,11 +279,10 @@ impl OxcGraphCompiler {
       return Ok((compiled, stats));
     }
 
-    // Incremental reuse path: if a previous graph blob exists on disk, load it
-    // without rejecting on whole-graph stamp mismatch and check each file's
-    // individual stamp. Any unchanged file reuses its precompiled bytecode and
-    // raw import list straight from memory — zero disk re-reads, zero `oxc`,
-    // zero `QuickJS` compile!
+    // Incremental reuse path: load stale blob once, validate each file's stamp
+    // once, and keep BOTH precompiled bytecode AND pre-resolved edges for every
+    // unchanged module so 1-file edits skip `oxc`, `oxc_resolver`, and
+    // `QuickJS` on all untouched modules!
     let prev_modules: FxHashMap<String, PrevCachedNode> = if !self.options.shim_missing_exports
       && let Some(stale) = self.cache.load_stale(whole_graph_key)
       && let Some(decoded) = decode_graph_blob(&stale.bytecode)
@@ -237,7 +297,8 @@ impl OxcGraphCompiler {
       if tsconfig_ok {
         let mut map = FxHashMap::with_capacity_and_hasher(1 + decoded.staged.len(), rustc_hash::FxBuildHasher);
         for rec in std::iter::once(decoded.entry).chain(decoded.staged) {
-          if let (Some(path), Some(saved_stamp)) = (rec.path, rec.stamp)
+          if !rec.is_pruned_barrel
+            && let (Some(path), Some(saved_stamp)) = (rec.path, rec.stamp)
             && crate::cache::source_stamp(&path) == Some(saved_stamp)
           {
             map.insert(
@@ -260,155 +321,13 @@ impl OxcGraphCompiler {
       FxHashMap::default()
     };
 
-    let resolver = build_resolver(&self.options, &cwd);
-    let t_resolve_start = Instant::now();
-    let mut transpile_secs = 0.0f64;
-
-    // Determine entry node.
-    let (entry_id, entry_kind) = if entry_paths.len() == 1 {
-      (module_name.to_string(), NodeKind::File(entry_paths[0].clone()))
-    } else {
-      use std::fmt::Write as _;
-      let mut src = String::new();
-      for p in &entry_paths {
-        let _ = writeln!(
-          src,
-          "import {};",
-          serde_json::to_string(&p.to_string_lossy()).unwrap_or_else(|_| String::from("\"\""))
-        );
-      }
-      (module_name.to_string(), NodeKind::SyntheticMultiEntry(src))
-    };
-
-    let mut frontier: Vec<(String, NodeKind)> = vec![(entry_id.clone(), entry_kind)];
-    let mut visited: FxHashSet<String> = FxHashSet::default();
-    visited.insert(entry_id.clone());
-    let mut nodes: Vec<ParsedNode> = Vec::new();
-    let mut id_to_idx: FxHashMap<String, usize> = FxHashMap::default();
-    let mut edges: Vec<((String, String), String)> = Vec::new();
-    let max_threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-
-    // Parallel wave-by-wave BFS: small waves run inline with zero thread
-    // overhead; wider waves fan out file reads + `oxc` transpile + `oxc_resolver`
-    // across CPU cores, then merge deterministically in frontier order.
-    while !frontier.is_empty() {
-      let wave = std::mem::take(&mut frontier);
-      let wave_t0 = Instant::now();
-      let wave_results: Vec<WaveItemResult> = if wave.len() <= 4 || max_threads <= 1 {
-        let mut out = Vec::with_capacity(wave.len());
-        for (id, kind) in wave {
-          out.push(self.process_wave_item(&id, kind, &cwd, &resolver, &prev_modules)?);
-        }
-        out
-      } else {
-        let workers = wave.len().div_ceil(4).min(max_threads);
-        let chunk_size = wave.len().div_ceil(workers);
-        std::thread::scope(|scope| {
-          let mut handles = Vec::with_capacity(workers);
-          for chunk in wave.chunks(chunk_size) {
-            let resolver_ref = &resolver;
-            let cwd_ref = &cwd;
-            let prev_ref = &prev_modules;
-            handles.push(scope.spawn(move || {
-              let mut part = Vec::with_capacity(chunk.len());
-              for (id, kind) in chunk {
-                part.push(self.process_wave_item(id, kind.clone(), cwd_ref, resolver_ref, prev_ref)?);
-              }
-              Ok::<_, ScriptError>(part)
-            }));
-          }
-          let mut merged = Vec::with_capacity(wave.len());
-          for handle in handles {
-            let part = handle
-              .join()
-              .map_err(|_| ScriptError::internal("oxc transpile worker panicked"))??;
-            merged.extend(part);
-          }
-          Ok::<_, ScriptError>(merged)
-        })?
-      };
-      let wave_wall = wave_t0.elapsed().as_secs_f64();
-      let wave_any_miss = wave_results.iter().any(|r| !r.cache_hit);
-      if wave_any_miss {
-        transpile_secs += wave_wall;
-      }
-
-      for item in wave_results {
-        if item.cache_hit {
-          stats.cache_hits += 1;
-        } else {
-          stats.cache_misses += 1;
-        }
-        let id = item.node.id.clone();
-        for (raw_spec, target) in item.resolved_targets {
-          match target {
-            ResolvedTarget::File(path) => {
-              let target_id = path.to_string_lossy().into_owned();
-              edges.push(((id.clone(), raw_spec), target_id.clone()));
-              if visited.insert(target_id.clone()) {
-                frontier.push((target_id, NodeKind::File(path)));
-              }
-            },
-            ResolvedTarget::Virtual { specifier, source } => {
-              let target_id = format!("{VIRTUAL_PREFIX}{specifier}");
-              edges.push(((id.clone(), raw_spec), target_id.clone()));
-              if visited.insert(target_id.clone()) {
-                frontier.push((target_id, NodeKind::Virtual { specifier, source }));
-              }
-            },
-            ResolvedTarget::External(_) | ResolvedTarget::CjsBuiltin(_) => {},
-          }
-        }
-        let idx = nodes.len();
-        id_to_idx.insert(id, idx);
-        nodes.push(item.node);
-      }
-    }
-
-    let total_walk_secs = t_resolve_start.elapsed().as_secs_f64();
-    stats.resolve_ms = (total_walk_secs - transpile_secs).max(0.0) * 1000.0;
-    stats.transpile_ms = transpile_secs * 1000.0;
-    stats.total_modules = nodes.len();
-
-    // Optional `shim_missing_exports`: append `export var <name> = undefined;`
-    // for any named import referencing a binding absent from the target module
-    // (such as TypeScript `export { SomeInterface } from './types'` re-exports).
-    if self.options.shim_missing_exports {
-      let mut needed_shims: FxHashMap<usize, Vec<String>> = FxHashMap::default();
-      for node in &nodes {
-        for (target_id, name) in &node.named_imports {
-          if let Some(&target_idx) = id_to_idx.get(target_id) {
-            let target = &nodes[target_idx];
-            if !target.has_star_export && !target.exported_names.contains(name) && target.js_code.is_some() {
-              let list = needed_shims.entry(target_idx).or_default();
-              if !list.iter().any(|existing| existing == name) {
-                list.push(name.clone());
-              }
-            }
-          }
-        }
-      }
-      for (target_idx, names) in needed_shims {
-        let target = &mut nodes[target_idx];
-        if let Some(code) = &mut target.js_code {
-          for name in names {
-            if is_valid_js_ident(&name) {
-              code.push_str("\nexport var ");
-              code.push_str(&name);
-              code.push_str(" = undefined;");
-              target.exported_names.insert(name);
-            }
-          }
-        }
-      }
-    }
+    let (nodes, edges) = self.walk_graph(&entry_paths, &cwd, module_name, &prev_modules, &mut stats)?;
 
     // Compile every cache-miss module to QuickJS bytecode in parallel across
-    // cores using minimal synchronous `Context::custom::<(Eval,)>` runtimes
-    // (no async overhead, no O(N^2) single-context `loaded_modules` buildup).
+    // cores using minimal synchronous `Context::custom::<(Eval, RegExpCompiler)>`
+    // runtimes (no async overhead, no O(N^2) single-context `loaded_modules`).
     let t_bc = Instant::now();
     let mut compiled_bytecodes: Vec<Option<Arc<[u8]>>> = nodes.iter().map(|n| n.cached_bytecode.clone()).collect();
-
     let to_compile: Vec<(usize, String, String)> = nodes
       .iter()
       .enumerate()
@@ -429,16 +348,15 @@ impl OxcGraphCompiler {
         }
         for node in &nodes {
           set.insert(node.id.clone());
-          for (raw, target, _) in &node.imports {
-            set.insert(raw.clone());
-            set.insert(target.clone());
+          for imp in &node.imports {
+            set.insert(imp.raw_spec.clone());
+            set.insert(imp.target_id.clone());
           }
         }
         Arc::new(set)
       };
 
-      // Only spawn worker threads when there are enough modules to amortize
-      // thread/context creation; chunk size ~16 keeps `loaded_modules` tiny.
+      let max_threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
       let workers = if to_compile.len() <= 12 {
         1
       } else {
@@ -480,10 +398,14 @@ impl OxcGraphCompiler {
     let entry_map = LazyMap::from_json(nodes[0].source_map_json.as_deref());
 
     let mut staged_modules = Vec::with_capacity(nodes.len().saturating_sub(1));
-    let mut all_file_inputs: Vec<PathBuf> = Vec::with_capacity(nodes.len() + 1);
+    let mut stamped_inputs: Vec<(String, u64)> = Vec::with_capacity(nodes.len() + 2);
+    let mut seen_input_paths: FxHashSet<String> = FxHashSet::default();
     for idx in 0..nodes.len() {
-      if let Some(p) = &nodes[idx].cache_path {
-        all_file_inputs.push(p.clone());
+      if let (Some(p), Some(stamp)) = (&nodes[idx].cache_path, nodes[idx].cache_stamp) {
+        let s = p.to_string_lossy().into_owned();
+        if seen_input_paths.insert(s.clone()) {
+          stamped_inputs.push((s, stamp));
+        }
       }
       if idx == 0 {
         continue;
@@ -499,13 +421,17 @@ impl OxcGraphCompiler {
       });
     }
 
-    // Persist ONE single compact binary graph blob to disk when cache is enabled.
+    // Persist ONE single compact binary graph blob to disk using pre-computed
+    // stamps (zero redundant `canonicalize()` or `stat()` syscalls!).
     if self.cache.is_enabled() {
       let tsconfig_stamped = tsconfig_path
         .as_ref()
         .and_then(|p| Some((p.clone(), crate::cache::source_stamp(p)?)));
-      if let Some((p, _)) = &tsconfig_stamped {
-        all_file_inputs.push(p.clone());
+      if let Some((p, stamp)) = &tsconfig_stamped {
+        let s = p.to_string_lossy().into_owned();
+        if seen_input_paths.insert(s.clone()) {
+          stamped_inputs.push((s, *stamp));
+        }
       }
       let blob = encode_graph_blob(
         tsconfig_stamped.as_ref(),
@@ -515,18 +441,17 @@ impl OxcGraphCompiler {
         &staged_modules,
         &edges,
       );
-      let inputs = crate::cache::input_set(&entry_paths, &all_file_inputs);
-      self.cache.store(
+      self.cache.store_stamped(
         whole_graph_key,
         &blob,
         module_name,
         nodes[0].source_map_json.as_deref(),
         None,
-        &inputs,
+        &stamped_inputs,
       );
     }
 
-    let mut compiled = CompiledModule::single(entry_id, entry_bc, entry_map, Some(cwd));
+    let mut compiled = CompiledModule::single(module_name.to_string(), entry_bc, entry_map, Some(cwd));
     if !staged_modules.is_empty() || !edges.is_empty() {
       compiled = compiled.with_graph(Arc::new(ModuleGraph::new(staged_modules, edges)));
     }
@@ -550,12 +475,14 @@ impl OxcGraphCompiler {
     if entry_paths.is_empty() {
       return Err(ScriptError::internal("no entry files".to_string()));
     }
-    let cwd = dunce::simplified(cwd).to_path_buf();
+    let cwd_simplified = dunce::simplified(cwd).to_path_buf();
+    let cwd = dunce::canonicalize(&cwd_simplified).unwrap_or(cwd_simplified);
     let entry_paths: Vec<PathBuf> = entry_paths
       .iter()
       .map(|p| {
         let abs = if p.is_absolute() { p.clone() } else { cwd.join(p) };
-        dunce::simplified(&abs).to_path_buf()
+        let simple = dunce::simplified(&abs).to_path_buf();
+        dunce::canonicalize(&simple).unwrap_or(simple)
       })
       .collect();
     if let Some(ts) = &self.options.tsconfig
@@ -566,128 +493,25 @@ impl OxcGraphCompiler {
         ts.display()
       )));
     }
-    let tsconfig_path: Option<PathBuf> = self.options.tsconfig.clone().or_else(|| {
-      let candidate = cwd.join("tsconfig.json");
-      candidate.is_file().then_some(candidate)
-    });
+    let tsconfig_path: Option<PathBuf> = self
+      .options
+      .tsconfig
+      .clone()
+      .or_else(|| {
+        let candidate = cwd.join("tsconfig.json");
+        candidate.is_file().then_some(candidate)
+      })
+      .map(|p| dunce::canonicalize(&p).unwrap_or(p));
 
-    let resolver = build_resolver(&self.options, &cwd);
     let empty_prev: FxHashMap<String, PrevCachedNode> = FxHashMap::default();
-    let entry_id = SERIALIZED_ENTRY_PLACEHOLDER.to_string();
-    let entry_kind = if entry_paths.len() == 1 {
-      NodeKind::File(entry_paths[0].clone())
-    } else {
-      use std::fmt::Write as _;
-      let mut src = String::new();
-      for p in &entry_paths {
-        let _ = writeln!(
-          src,
-          "import {};",
-          serde_json::to_string(&p.to_string_lossy()).unwrap_or_else(|_| String::from("\"\""))
-        );
-      }
-      NodeKind::SyntheticMultiEntry(src)
-    };
-
-    let mut frontier: Vec<(String, NodeKind)> = vec![(entry_id.clone(), entry_kind)];
-    let mut visited: FxHashSet<String> = FxHashSet::default();
-    visited.insert(entry_id);
-    let mut nodes: Vec<ParsedNode> = Vec::new();
-    let mut id_to_idx: FxHashMap<String, usize> = FxHashMap::default();
-    let mut edges: Vec<(String, String, String)> = Vec::new();
-    let max_threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-
-    while !frontier.is_empty() {
-      let wave = std::mem::take(&mut frontier);
-      let wave_results: Vec<WaveItemResult> = if wave.len() <= 4 || max_threads <= 1 {
-        let mut out = Vec::with_capacity(wave.len());
-        for (id, kind) in wave {
-          out.push(self.process_wave_item(&id, kind, &cwd, &resolver, &empty_prev)?);
-        }
-        out
-      } else {
-        let workers = wave.len().div_ceil(4).min(max_threads);
-        let chunk_size = wave.len().div_ceil(workers);
-        std::thread::scope(|scope| {
-          let mut handles = Vec::with_capacity(workers);
-          for chunk in wave.chunks(chunk_size) {
-            let resolver_ref = &resolver;
-            let cwd_ref = &cwd;
-            let prev_ref = &empty_prev;
-            handles.push(scope.spawn(move || {
-              let mut part = Vec::with_capacity(chunk.len());
-              for (id, kind) in chunk {
-                part.push(self.process_wave_item(id, kind.clone(), cwd_ref, resolver_ref, prev_ref)?);
-              }
-              Ok::<_, ScriptError>(part)
-            }));
-          }
-          let mut merged = Vec::with_capacity(wave.len());
-          for handle in handles {
-            let part = handle
-              .join()
-              .map_err(|_| ScriptError::internal("oxc transpile worker panicked"))??;
-            merged.extend(part);
-          }
-          Ok::<_, ScriptError>(merged)
-        })?
-      };
-      for item in wave_results {
-        let id = item.node.id.clone();
-        for (raw_spec, target) in item.resolved_targets {
-          match target {
-            ResolvedTarget::File(path) => {
-              let target_id = path.to_string_lossy().into_owned();
-              edges.push((id.clone(), raw_spec, target_id.clone()));
-              if visited.insert(target_id.clone()) {
-                frontier.push((target_id, NodeKind::File(path)));
-              }
-            },
-            ResolvedTarget::Virtual { specifier, source } => {
-              let target_id = format!("{VIRTUAL_PREFIX}{specifier}");
-              edges.push((id.clone(), raw_spec, target_id.clone()));
-              if visited.insert(target_id.clone()) {
-                frontier.push((target_id, NodeKind::Virtual { specifier, source }));
-              }
-            },
-            ResolvedTarget::External(_) | ResolvedTarget::CjsBuiltin(_) => {},
-          }
-        }
-        let idx = nodes.len();
-        id_to_idx.insert(id, idx);
-        nodes.push(item.node);
-      }
-    }
-
-    if self.options.shim_missing_exports {
-      let mut needed_shims: FxHashMap<usize, Vec<String>> = FxHashMap::default();
-      for node in &nodes {
-        for (target_id, name) in &node.named_imports {
-          if let Some(&target_idx) = id_to_idx.get(target_id) {
-            let target = &nodes[target_idx];
-            if !target.has_star_export && !target.exported_names.contains(name) && target.js_code.is_some() {
-              let list = needed_shims.entry(target_idx).or_default();
-              if !list.iter().any(|existing| existing == name) {
-                list.push(name.clone());
-              }
-            }
-          }
-        }
-      }
-      for (target_idx, names) in needed_shims {
-        let target = &mut nodes[target_idx];
-        if let Some(code) = &mut target.js_code {
-          for name in names {
-            if is_valid_js_ident(&name) {
-              code.push_str("\nexport var ");
-              code.push_str(&name);
-              code.push_str(" = undefined;");
-              target.exported_names.insert(name);
-            }
-          }
-        }
-      }
-    }
+    let mut stats = GraphCompileStats::default();
+    let (nodes, edges) = self.walk_graph(
+      &entry_paths,
+      &cwd,
+      SERIALIZED_ENTRY_PLACEHOLDER,
+      &empty_prev,
+      &mut stats,
+    )?;
 
     let modules: Vec<PathBuf> = nodes.iter().filter_map(|n| n.cache_path.clone()).collect();
     let config_inputs: Vec<PathBuf> = tsconfig_path.into_iter().collect();
@@ -711,12 +535,13 @@ impl OxcGraphCompiler {
         map: n.source_map_json.clone(),
       })
       .collect();
+    let wire_edges: Vec<(String, String, String)> = edges.into_iter().map(|((b, r), t)| (b, r, t)).collect();
     let envelope = SerializedSourceGraph {
       cwd: Some(cwd.to_string_lossy().into_owned()),
       entry_js,
       entry_map: entry_map.clone(),
       staged,
-      edges,
+      edges: wire_edges,
     };
     let json = serde_json::to_string(&envelope)
       .map_err(|e| ScriptError::internal(format!("serialize oxc source graph: {e}")))?;
@@ -829,15 +654,257 @@ impl OxcGraphCompiler {
     Ok(compiled)
   }
 
+  /// Core parallel wave-by-wave BFS graph walker shared by `compile_with_stats`
+  /// and `bundle_source`.
+  ///
+  /// Handles:
+  /// - Incremental bytecode + resolved-edge reuse via `prev_modules`
+  /// - Pure barrel re-export pruning (with diamond-widening on demand)
+  /// - Optional `shim_missing_exports`
+  fn walk_graph(
+    &self,
+    entry_paths: &[PathBuf],
+    cwd: &Path,
+    entry_id: &str,
+    prev_modules: &FxHashMap<String, PrevCachedNode>,
+    stats: &mut GraphCompileStats,
+  ) -> Result<(Vec<ParsedNode>, Vec<GraphEdge>), ScriptError> {
+    let resolver = build_resolver(&self.options, cwd);
+    let t_resolve_start = Instant::now();
+    let mut transpile_secs = 0.0f64;
+
+    let entry_kind = if entry_paths.len() == 1 {
+      NodeKind::File(entry_paths[0].clone())
+    } else {
+      let mut src = String::new();
+      for p in entry_paths {
+        let _ = writeln!(
+          src,
+          "import {};",
+          serde_json::to_string(&p.to_string_lossy()).unwrap_or_else(|_| String::from("\"\""))
+        );
+      }
+      NodeKind::SyntheticMultiEntry(src)
+    };
+
+    let mut demand_by_id: FxHashMap<String, RequestedExports> = FxHashMap::default();
+    demand_by_id.insert(entry_id.to_string(), RequestedExports::Whole);
+
+    let mut frontier: Vec<(String, NodeKind)> = vec![(entry_id.to_string(), entry_kind)];
+    let mut queued: FxHashSet<String> = FxHashSet::default();
+    queued.insert(entry_id.to_string());
+
+    let mut nodes: Vec<ParsedNode> = Vec::new();
+    let mut id_to_idx: FxHashMap<String, usize> = FxHashMap::default();
+    let mut edge_set: FxHashMap<(String, String), String> = FxHashMap::default();
+    let max_threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+
+    while !frontier.is_empty() {
+      let wave: Vec<(String, NodeKind, RequestedExports)> = std::mem::take(&mut frontier)
+        .into_iter()
+        .map(|(id, kind)| {
+          let demand = demand_by_id.get(&id).cloned().unwrap_or(RequestedExports::Whole);
+          (id, kind, demand)
+        })
+        .collect();
+      let wave_t0 = Instant::now();
+      let wave_results: Vec<WaveItemResult> = if wave.len() <= 4 || max_threads <= 1 {
+        let mut out = Vec::with_capacity(wave.len());
+        for (id, kind, demand) in wave {
+          out.push(self.process_wave_item(&id, kind, &demand, cwd, &resolver, prev_modules)?);
+        }
+        out
+      } else {
+        let workers = wave.len().div_ceil(4).min(max_threads);
+        let chunk_size = wave.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+          let mut handles = Vec::with_capacity(workers);
+          for chunk in wave.chunks(chunk_size) {
+            let resolver_ref = &resolver;
+            handles.push(scope.spawn(move || {
+              let mut part = Vec::with_capacity(chunk.len());
+              for (id, kind, demand) in chunk {
+                part.push(self.process_wave_item(id, kind.clone(), demand, cwd, resolver_ref, prev_modules)?);
+              }
+              Ok::<_, ScriptError>(part)
+            }));
+          }
+          let mut merged = Vec::with_capacity(wave.len());
+          for handle in handles {
+            let part = handle
+              .join()
+              .map_err(|_| ScriptError::internal("oxc transpile worker panicked"))??;
+            merged.extend(part);
+          }
+          Ok::<_, ScriptError>(merged)
+        })?
+      };
+      let wave_wall = wave_t0.elapsed().as_secs_f64();
+      if wave_results.iter().any(|r| !r.cache_hit) {
+        transpile_secs += wave_wall;
+      }
+
+      for item in wave_results {
+        let id = item.node.id.clone();
+        queued.remove(&id);
+        let is_revisit = id_to_idx.contains_key(&id);
+        if !is_revisit {
+          if item.cache_hit {
+            stats.cache_hits += 1;
+          } else {
+            stats.cache_misses += 1;
+          }
+          if item.node.is_pruned_barrel {
+            stats.pruned_barrels += 1;
+          }
+        }
+
+        for (raw_spec, target) in item.resolved_targets {
+          let child_demand = item
+            .node
+            .spec_demand
+            .get(&raw_spec)
+            .cloned()
+            .unwrap_or(RequestedExports::Whole);
+          match target {
+            ResolvedTarget::File(path) => {
+              let target_id = path.to_string_lossy().into_owned();
+              edge_set.insert((id.clone(), raw_spec), target_id.clone());
+              enqueue_if_needed(
+                &target_id,
+                NodeKind::File(path),
+                &child_demand,
+                &nodes,
+                &id_to_idx,
+                &mut demand_by_id,
+                &mut queued,
+                &mut frontier,
+              );
+            },
+            ResolvedTarget::Virtual { specifier, source } => {
+              let target_id = format!("{VIRTUAL_PREFIX}{specifier}");
+              edge_set.insert((id.clone(), raw_spec), target_id.clone());
+              enqueue_if_needed(
+                &target_id,
+                NodeKind::Virtual { specifier, source },
+                &child_demand,
+                &nodes,
+                &id_to_idx,
+                &mut demand_by_id,
+                &mut queued,
+                &mut frontier,
+              );
+            },
+            ResolvedTarget::External(_) | ResolvedTarget::CjsBuiltin(_) => {},
+          }
+        }
+
+        if let Some(&existing_idx) = id_to_idx.get(&id) {
+          nodes[existing_idx] = item.node;
+        } else {
+          let idx = nodes.len();
+          id_to_idx.insert(id, idx);
+          nodes.push(item.node);
+        }
+      }
+    }
+
+    let total_walk_secs = t_resolve_start.elapsed().as_secs_f64();
+    stats.resolve_ms = (total_walk_secs - transpile_secs).max(0.0) * 1000.0;
+    stats.transpile_ms = transpile_secs * 1000.0;
+    stats.total_modules = nodes.len();
+
+    // Optional `shim_missing_exports`: append `export var <name> = undefined;`
+    // for any named import referencing a binding absent from the target module
+    // (such as TypeScript `export { SomeInterface } from './types'` re-exports).
+    if self.options.shim_missing_exports {
+      let mut needed_shims: FxHashMap<usize, Vec<String>> = FxHashMap::default();
+      for node in &nodes {
+        for (target_id, name) in &node.named_imports {
+          if let Some(&target_idx) = id_to_idx.get(target_id) {
+            let target = &nodes[target_idx];
+            if !target.has_star_export && !target.exported_names.contains(name) && target.js_code.is_some() {
+              let list = needed_shims.entry(target_idx).or_default();
+              if !list.iter().any(|existing| existing == name) {
+                list.push(name.clone());
+              }
+            }
+          }
+        }
+      }
+      for (target_idx, names) in needed_shims {
+        let target = &mut nodes[target_idx];
+        if let Some(code) = &mut target.js_code {
+          for name in names {
+            if is_valid_js_ident(&name) {
+              code.push_str("\nexport var ");
+              code.push_str(&name);
+              code.push_str(" = undefined;");
+              target.exported_names.insert(name);
+            }
+          }
+        }
+      }
+    }
+
+    let edges: Vec<((String, String), String)> = edge_set.into_iter().collect();
+    Ok((nodes, edges))
+  }
+
   fn process_wave_item(
     &self,
     id: &str,
     kind: NodeKind,
+    demand: &RequestedExports,
     cwd: &Path,
     resolver: &OxcResolver,
     prev_modules: &FxHashMap<String, PrevCachedNode>,
   ) -> Result<WaveItemResult, ScriptError> {
-    let (mut node, cache_hit) = parse_and_transpile_node(id.to_string(), kind, cwd, prev_modules)?;
+    // Fast incremental cache hit: if this file's stamp matched AND all its
+    // pre-resolved local edges still exist on disk (or are already in
+    // `prev_modules`), skip file read, `oxc`, `oxc_resolver`, AND `QuickJS`!
+    if let NodeKind::File(path) = &kind
+      && let Some(prev) = prev_modules.get(id)
+      && prev.path == *path
+      && prev.imports.iter().all(|imp| {
+        imp.is_external
+          || (!imp.target_id.starts_with(VIRTUAL_PREFIX)
+            && (prev_modules.contains_key(&imp.target_id) || Path::new(&imp.target_id).is_file()))
+      })
+    {
+      let mut resolved_targets = Vec::with_capacity(prev.imports.len());
+      for imp in &prev.imports {
+        if !imp.is_external {
+          resolved_targets.push((
+            imp.raw_spec.clone(),
+            ResolvedTarget::File(PathBuf::from(&imp.target_id)),
+          ));
+        }
+      }
+      let node = ParsedNode {
+        id: id.to_string(),
+        kind,
+        js_code: None,
+        cached_bytecode: Some(Arc::clone(&prev.bytecode)),
+        source_map_json: prev.source_map_json.clone(),
+        imports: prev.imports.clone(),
+        spec_demand: FxHashMap::default(),
+        exported_names: FxHashSet::default(),
+        has_star_export: true,
+        named_imports: Vec::new(),
+        cache_path: Some(prev.path.clone()),
+        cache_stamp: Some(prev.stamp),
+        is_pruned_barrel: false,
+      };
+      return Ok(WaveItemResult {
+        node,
+        resolved_targets,
+        cache_hit: true,
+      });
+    }
+
+    let (mut node, cache_hit) =
+      parse_and_transpile_node(id.to_string(), kind, demand, cwd, prev_modules, self.cache.is_enabled())?;
 
     let (importer_file, base_dir) = match &node.kind {
       NodeKind::File(p) => (Some(p.clone()), p.parent().unwrap_or(cwd).to_path_buf()),
@@ -849,27 +916,48 @@ impl OxcGraphCompiler {
     let mut resolved_targets = Vec::with_capacity(node.imports.len());
     let mut spec_to_target: FxHashMap<String, (String, bool)> = FxHashMap::default();
 
-    for (raw_spec, _, _is_cjs_req) in &node.imports {
+    for imp in &node.imports {
+      let raw_spec = &imp.raw_spec;
       if let Some((target, is_ext)) = spec_to_target.get(raw_spec) {
-        resolved_imports.push((raw_spec.clone(), target.clone(), *is_ext));
+        resolved_imports.push(ModuleImportEdge {
+          raw_spec: raw_spec.clone(),
+          target_id: target.clone(),
+          is_external: *is_ext,
+          is_cjs: imp.is_cjs,
+        });
         continue;
       }
       let target = self.resolve_specifier(resolver, importer_file.as_deref(), &base_dir, raw_spec, id)?;
       match &target {
         ResolvedTarget::External(ext_spec) | ResolvedTarget::CjsBuiltin(ext_spec) => {
           spec_to_target.insert(raw_spec.clone(), (ext_spec.clone(), true));
-          resolved_imports.push((raw_spec.clone(), ext_spec.clone(), true));
+          resolved_imports.push(ModuleImportEdge {
+            raw_spec: raw_spec.clone(),
+            target_id: ext_spec.clone(),
+            is_external: true,
+            is_cjs: imp.is_cjs,
+          });
         },
         ResolvedTarget::File(path) => {
           let target_id = path.to_string_lossy().into_owned();
           spec_to_target.insert(raw_spec.clone(), (target_id.clone(), false));
-          resolved_imports.push((raw_spec.clone(), target_id, false));
+          resolved_imports.push(ModuleImportEdge {
+            raw_spec: raw_spec.clone(),
+            target_id,
+            is_external: false,
+            is_cjs: imp.is_cjs,
+          });
           resolved_targets.push((raw_spec.clone(), target));
         },
         ResolvedTarget::Virtual { specifier, .. } => {
           let target_id = format!("{VIRTUAL_PREFIX}{specifier}");
           spec_to_target.insert(raw_spec.clone(), (target_id.clone(), false));
-          resolved_imports.push((raw_spec.clone(), target_id, false));
+          resolved_imports.push(ModuleImportEdge {
+            raw_spec: raw_spec.clone(),
+            target_id,
+            is_external: false,
+            is_cjs: imp.is_cjs,
+          });
           resolved_targets.push((raw_spec.clone(), target));
         },
       }
@@ -909,14 +997,12 @@ impl OxcGraphCompiler {
       });
     }
     if let Some((_, target)) = self.options.alias.iter().find(|(s, _)| s == specifier) {
-      let simplified = dunce::simplified(target).to_path_buf();
-      return Ok(ResolvedTarget::File(simplified));
+      let simple = dunce::simplified(target).to_path_buf();
+      let canonical = dunce::canonicalize(&simple).unwrap_or(simple);
+      return Ok(ResolvedTarget::File(canonical));
     }
     // Native addon `.node` files stay external for runtime `require()` / dlopen.
-    if Path::new(specifier)
-      .extension()
-      .is_some_and(|ext| ext.eq_ignore_ascii_case("node"))
-    {
+    if is_node_addon_specifier(specifier) {
       return Ok(ResolvedTarget::External(specifier.to_string()));
     }
     let outcome = match importer_file {
@@ -926,7 +1012,11 @@ impl OxcGraphCompiler {
     match outcome {
       Ok(resolution) => {
         let path = dunce::simplified(resolution.path()).to_path_buf();
-        if path.extension().and_then(|e| e.to_str()) == Some("node") {
+        if path
+          .extension()
+          .and_then(|e| e.to_str())
+          .is_some_and(|e| e.eq_ignore_ascii_case("node"))
+        {
           return Ok(ResolvedTarget::External(path.to_string_lossy().into_owned()));
         }
         Ok(ResolvedTarget::File(path))
@@ -943,6 +1033,37 @@ impl OxcGraphCompiler {
   }
 }
 
+#[allow(clippy::too_many_arguments)] // Internal BFS helper avoiding a throwaway context struct.
+fn enqueue_if_needed(
+  target_id: &str,
+  kind: NodeKind,
+  child_demand: &RequestedExports,
+  nodes: &[ParsedNode],
+  id_to_idx: &FxHashMap<String, usize>,
+  demand_by_id: &mut FxHashMap<String, RequestedExports>,
+  queued: &mut FxHashSet<String>,
+  frontier: &mut Vec<(String, NodeKind)>,
+) {
+  if let Some(existing_demand) = demand_by_id.get_mut(target_id) {
+    let grew = existing_demand.widen(child_demand);
+    // Only re-enqueue an already-visited node if it was a pruned barrel whose
+    // export demand widened (e.g., cross-wave diamond import requesting another
+    // export). Same-wave widenings are picked up automatically when the next
+    // wave reads `demand_by_id`.
+    if grew
+      && let Some(&idx) = id_to_idx.get(target_id)
+      && nodes[idx].is_pruned_barrel
+      && queued.insert(target_id.to_string())
+    {
+      frontier.push((target_id.to_string(), kind));
+    }
+  } else {
+    demand_by_id.insert(target_id.to_string(), child_demand.clone());
+    queued.insert(target_id.to_string());
+    frontier.push((target_id.to_string(), kind));
+  }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SerializedStagedSource {
   id: String,
@@ -953,8 +1074,10 @@ struct SerializedStagedSource {
 fn parse_and_transpile_node(
   id: String,
   kind: NodeKind,
+  demand: &RequestedExports,
   cwd: &Path,
   prev_modules: &FxHashMap<String, PrevCachedNode>,
+  compute_stamp: bool,
 ) -> Result<(ParsedNode, bool), ScriptError> {
   match kind {
     NodeKind::File(path) => {
@@ -968,19 +1091,19 @@ fn parse_and_transpile_node(
             js_code: None,
             cached_bytecode: Some(Arc::clone(&prev.bytecode)),
             source_map_json: prev.source_map_json.clone(),
-            imports: prev
-              .imports
-              .iter()
-              .map(|(raw, cjs)| (raw.clone(), String::new(), *cjs))
-              .collect(),
+            imports: prev.imports.clone(),
+            spec_demand: FxHashMap::default(),
             exported_names: FxHashSet::default(),
             has_star_export: true,
             named_imports: Vec::new(),
             cache_path: Some(path),
+            cache_stamp: Some(prev.stamp),
+            is_pruned_barrel: false,
           },
           true,
         ));
       }
+      let cache_stamp = compute_stamp.then(|| crate::cache::source_stamp(&path)).flatten();
       let raw_source = std::fs::read_to_string(&path)
         .map_err(|e| ScriptError::internal(format!("failed to read `{}`: {e}", path.display())))?;
       let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -993,10 +1116,13 @@ fn parse_and_transpile_node(
             cached_bytecode: None,
             source_map_json: None,
             imports: Vec::new(),
+            spec_demand: FxHashMap::default(),
             exported_names: FxHashSet::from_iter([String::from("default")]),
             has_star_export: false,
             named_imports: Vec::new(),
             cache_path: Some(path),
+            cache_stamp,
+            is_pruned_barrel: false,
           },
           false,
         ));
@@ -1010,10 +1136,13 @@ fn parse_and_transpile_node(
             cached_bytecode: None,
             source_map_json: None,
             imports: Vec::new(),
+            spec_demand: FxHashMap::default(),
             exported_names: FxHashSet::default(),
             has_star_export: false,
             named_imports: Vec::new(),
             cache_path: Some(path),
+            cache_stamp,
+            is_pruned_barrel: false,
           },
           false,
         ));
@@ -1028,10 +1157,13 @@ fn parse_and_transpile_node(
             cached_bytecode: None,
             source_map_json: None,
             imports: Vec::new(),
+            spec_demand: FxHashMap::default(),
             exported_names: FxHashSet::from_iter([String::from("default")]),
             has_star_export: false,
             named_imports: Vec::new(),
             cache_path: Some(path),
+            cache_stamp,
+            is_pruned_barrel: false,
           },
           false,
         ));
@@ -1045,6 +1177,8 @@ fn parse_and_transpile_node(
         &path,
         Some(map_path),
         Some(path.clone()),
+        cache_stamp,
+        demand,
       )?;
       Ok((node, false))
     },
@@ -1058,13 +1192,24 @@ fn parse_and_transpile_node(
         &fake_path,
         None,
         None,
+        None,
+        demand,
       )?;
       Ok((node, false))
     },
     NodeKind::SyntheticMultiEntry(source) => {
       let fake_path = PathBuf::from(GRAPH_MULTI_ENTRY_ID);
       let raw = source.clone();
-      let node = transpile_module_source(id, NodeKind::SyntheticMultiEntry(source), &raw, &fake_path, None, None)?;
+      let node = transpile_module_source(
+        id,
+        NodeKind::SyntheticMultiEntry(source),
+        &raw,
+        &fake_path,
+        None,
+        None,
+        None,
+        demand,
+      )?;
       Ok((node, false))
     },
   }
@@ -1087,20 +1232,20 @@ struct WaveItemResult {
 
 struct PrevCachedNode {
   path: PathBuf,
-  #[allow(dead_code)] // Retained for diagnostics and future multi-stamp verification.
   stamp: u64,
   bytecode: Arc<[u8]>,
   source_map_json: Option<String>,
-  imports: Vec<(String, bool)>,
+  imports: Vec<ModuleImportEdge>,
 }
 
 struct DecodedModuleRecord {
   id: String,
   path: Option<PathBuf>,
   stamp: Option<u64>,
+  is_pruned_barrel: bool,
   bytecode: Vec<u8>,
   source_map_json: Option<String>,
-  imports: Vec<(String, bool)>,
+  imports: Vec<ModuleImportEdge>,
 }
 
 struct DecodedGraphBlob {
@@ -1135,24 +1280,23 @@ fn put_opt_str(buf: &mut Vec<u8>, s: Option<&str>) {
 
 fn encode_module_record(buf: &mut Vec<u8>, node: &ParsedNode, bytecode: &[u8]) {
   put_str(buf, &node.id);
-  match &node.cache_path {
-    Some(p) => {
-      if let Some(stamp) = crate::cache::source_stamp(p) {
-        buf.push(1);
-        put_str(buf, &p.to_string_lossy());
-        buf.extend_from_slice(&stamp.to_le_bytes());
-      } else {
-        buf.push(0);
-      }
+  match (&node.cache_path, node.cache_stamp) {
+    (Some(p), Some(stamp)) => {
+      buf.push(1);
+      put_str(buf, &p.to_string_lossy());
+      buf.extend_from_slice(&stamp.to_le_bytes());
     },
-    None => buf.push(0),
+    _ => buf.push(0),
   }
+  buf.push(u8::from(node.is_pruned_barrel));
   put_bytes(buf, bytecode);
   put_opt_str(buf, node.source_map_json.as_deref());
   put_u32(buf, node.imports.len());
-  for (raw, _, is_cjs) in &node.imports {
-    put_str(buf, raw);
-    buf.push(u8::from(*is_cjs));
+  for imp in &node.imports {
+    put_str(buf, &imp.raw_spec);
+    put_str(buf, &imp.target_id);
+    let flags = u8::from(imp.is_external) | (u8::from(imp.is_cjs) << 1);
+    buf.push(flags);
   }
 }
 
@@ -1165,7 +1309,7 @@ fn encode_graph_blob(
   edges: &[((String, String), String)],
 ) -> Vec<u8> {
   let est =
-    entry_bc.len() + staged_modules.iter().map(|m| m.bytecode.len() + 128).sum::<usize>() + edges.len() * 64 + 256;
+    entry_bc.len() + staged_modules.iter().map(|m| m.bytecode.len() + 160).sum::<usize>() + edges.len() * 64 + 256;
   let mut buf = Vec::with_capacity(est);
   buf.extend_from_slice(GRAPH_BLOB_MAGIC);
   match tsconfig {
@@ -1242,19 +1386,27 @@ impl<'a> BlobReader<'a> {
       let s = self.u64()?;
       (Some(p), Some(s))
     };
+    let is_pruned_barrel = self.u8()? != 0;
     let bytecode = self.bytes()?.to_vec();
     let source_map_json = self.opt_string().ok()?;
     let n_imports = self.u32()?;
     let mut imports = Vec::with_capacity(n_imports);
     for _ in 0..n_imports {
-      let raw = self.string()?;
-      let is_cjs = self.u8()? != 0;
-      imports.push((raw, is_cjs));
+      let raw_spec = self.string()?;
+      let target_id = self.string()?;
+      let flags = self.u8()?;
+      imports.push(ModuleImportEdge {
+        raw_spec,
+        target_id,
+        is_external: (flags & 1) != 0,
+        is_cjs: (flags & 2) != 0,
+      });
     }
     Some(DecodedModuleRecord {
       id,
       path,
       stamp,
+      is_pruned_barrel,
       bytecode,
       source_map_json,
       imports,
@@ -1267,9 +1419,10 @@ fn decode_graph_blob(raw: &[u8]) -> Option<DecodedGraphBlob> {
   if r.take(GRAPH_BLOB_MAGIC.len())? != GRAPH_BLOB_MAGIC {
     return None;
   }
-  let tsconfig = match r.u8()? {
-    0 => None,
-    _ => Some((PathBuf::from(r.string()?), r.u64()?)),
+  let tsconfig = if r.u8()? == 0 {
+    None
+  } else {
+    Some((PathBuf::from(r.string()?), r.u64()?))
   };
   let entry = r.module_record()?;
   let n_staged = r.u32()?;
@@ -1378,6 +1531,7 @@ fn build_resolver(options: &BundlerOptions, cwd: &Path) -> OxcResolver {
   })
 }
 
+#[allow(clippy::too_many_arguments)] // Internal transpile helper keeping parameters explicit without a one-off struct.
 fn transpile_module_source(
   id: String,
   kind: NodeKind,
@@ -1385,6 +1539,8 @@ fn transpile_module_source(
   path: &Path,
   source_map_path: Option<PathBuf>,
   cache_path: Option<PathBuf>,
+  cache_stamp: Option<u64>,
+  demand: &RequestedExports,
 ) -> Result<ParsedNode, ScriptError> {
   let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("ts");
   let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
@@ -1403,44 +1559,111 @@ fn transpile_module_source(
   let has_esm = parsed.module_record.has_module_syntax;
   let mut program = parsed.program;
 
+  // Optimization #3: Pure barrel pruning. If this module consists solely of
+  // `export { ... } from '...'` statements (no local code, no `export *`) and
+  // importers only requested a subset of names, emit ONLY the requested
+  // re-exports so unused sub-modules are never read, transpiled, or compiled!
+  if let RequestedExports::Named(needed) = demand
+    && let Some(pruned) = try_prune_pure_barrel(&program, &id, &kind, needed, cache_path.as_ref(), cache_stamp)
+  {
+    return Ok(pruned);
+  }
+
+  let needs_ts_or_jsx = matches!(ext, "ts" | "tsx" | "mts" | "cts" | "jsx");
+  let is_cjs_ext = matches!(ext, "cjs" | "cts");
+  let may_need_meta_rewrite = matches!(kind, NodeKind::File(_))
+    && (source.contains("import.meta") || source.contains("__dirname") || source.contains("__filename"));
+
+  // Optimization #1: Plain ESM `.js`/`.mjs` zero-transform fast path!
+  // Skip `SemanticBuilder`, `Transformer`, `Codegen`, and source-map emission
+  // when there is no TS/JSX, no `import.meta`/`__dirname`/`__filename`, and no
+  // CommonJS wrapper needed (line numbers are already 1:1 with the source).
+  if !needs_ts_or_jsx && !is_cjs_ext && !may_need_meta_rewrite {
+    let mut cjs_scan = CjsScanner::default();
+    if !has_esm {
+      cjs_scan.visit_program(&program);
+    }
+    let is_cjs = !has_esm && (cjs_scan.uses_module_exports || !cjs_scan.requires.is_empty());
+    if !is_cjs {
+      let esm_info = collect_runtime_esm(&program);
+      let imports = esm_info
+        .specifiers
+        .into_iter()
+        .map(|raw_spec| ModuleImportEdge {
+          raw_spec,
+          target_id: String::new(),
+          is_external: false,
+          is_cjs: false,
+        })
+        .collect();
+      return Ok(ParsedNode {
+        id,
+        kind,
+        js_code: Some(source.to_string()),
+        cached_bytecode: None,
+        source_map_json: None,
+        imports,
+        spec_demand: esm_info.spec_demand,
+        exported_names: esm_info.exported_names,
+        has_star_export: esm_info.has_star_export,
+        named_imports: esm_info.named_imports,
+        cache_path,
+        cache_stamp,
+        is_pruned_barrel: false,
+      });
+    }
+    return Ok(wrap_cjs_as_esm(
+      id,
+      kind,
+      path,
+      source,
+      None,
+      cjs_scan,
+      cache_path,
+      cache_stamp,
+    ));
+  }
+
   // Rewrite `import.meta.{url,filename,dirname}` and free `__dirname`/`__filename`
-  // for real files, matching the rolldown plugin.
-  if matches!(kind, NodeKind::File(_)) {
+  // for real files.
+  if may_need_meta_rewrite {
     crate::import_meta::rewrite(&mut program, &allocator, path);
   }
 
-  let semantic = SemanticBuilder::new()
-    .with_excess_capacity(2.0)
-    .with_enum_eval(true)
-    .build(&program);
-  if !semantic.diagnostics.is_empty() {
-    let msgs: Vec<String> = semantic.diagnostics.iter().map(ToString::to_string).collect();
-    return Err(ScriptError::internal(format!(
-      "oxc semantic `{}`: {}",
-      path.display(),
-      msgs.join("; ")
-    )));
-  }
-  let scoping = semantic.semantic.into_scoping();
-  let transform_options = TransformOptions::default();
-  let transformed = Transformer::new(&allocator, path, &transform_options).build_with_scoping(scoping, &mut program);
-  if !transformed.diagnostics.is_empty() {
-    let msgs: Vec<String> = transformed.diagnostics.iter().map(ToString::to_string).collect();
-    return Err(ScriptError::internal(format!(
-      "oxc transform `{}`: {}",
-      path.display(),
-      msgs.join("; ")
-    )));
+  if needs_ts_or_jsx {
+    let semantic = SemanticBuilder::new()
+      .with_excess_capacity(2.0)
+      .with_enum_eval(true)
+      .build(&program);
+    if !semantic.diagnostics.is_empty() {
+      let msgs: Vec<String> = semantic.diagnostics.iter().map(ToString::to_string).collect();
+      return Err(ScriptError::internal(format!(
+        "oxc semantic `{}`: {}",
+        path.display(),
+        msgs.join("; ")
+      )));
+    }
+    let scoping = semantic.semantic.into_scoping();
+    let transform_options = TransformOptions::default();
+    let transformed = Transformer::new(&allocator, path, &transform_options).build_with_scoping(scoping, &mut program);
+    if !transformed.diagnostics.is_empty() {
+      let msgs: Vec<String> = transformed.diagnostics.iter().map(ToString::to_string).collect();
+      return Err(ScriptError::internal(format!(
+        "oxc transform `{}`: {}",
+        path.display(),
+        msgs.join("; ")
+      )));
+    }
   }
 
   // Inspect post-transform AST for CommonJS usage (`require(...)`, `exports`,
   // `module.exports`) and post-strip ESM imports/exports (so `import type` and
   // `export type` already erased by the TS transformer are NOT treated as
-  // runtime imports!).
+  // runtime imports).
   let mut cjs_scan = CjsScanner::default();
-  cjs_scan.visit_program(&program);
-
-  let is_cjs_ext = matches!(ext, "cjs" | "cts");
+  if is_cjs_ext || !has_esm {
+    cjs_scan.visit_program(&program);
+  }
   let is_cjs = is_cjs_ext || (!has_esm && (cjs_scan.uses_module_exports || !cjs_scan.requires.is_empty()));
 
   let codegen_options = CodegenOptions {
@@ -1448,26 +1671,34 @@ fn transpile_module_source(
     ..CodegenOptions::default()
   };
   let generated = Codegen::new().with_options(codegen_options).build(&program);
-  let source_map_json = generated.map.map(|m| m.to_json_string());
+  let source_map_json = generated.map.as_ref().map(|m| {
+    let j = m.to_json();
+    crate::transpile::compact_sourcemap_json(&j.sources, &j.names, &j.mappings).unwrap_or_else(|| m.to_json_string())
+  });
 
   if is_cjs {
     return Ok(wrap_cjs_as_esm(
       id,
       kind,
+      path,
       &generated.code,
       source_map_json,
       cjs_scan,
       cache_path,
+      cache_stamp,
     ));
   }
 
-  // Re-collect runtime ESM imports & exports from the transformed program so
-  // stripped TS `import type` / `export type` never trigger runtime loads!
   let esm_info = collect_runtime_esm(&program);
   let imports = esm_info
     .specifiers
     .into_iter()
-    .map(|spec| (spec, String::new(), false))
+    .map(|raw_spec| ModuleImportEdge {
+      raw_spec,
+      target_id: String::new(),
+      is_external: false,
+      is_cjs: false,
+    })
     .collect();
 
   Ok(ParsedNode {
@@ -1477,30 +1708,183 @@ fn transpile_module_source(
     cached_bytecode: None,
     source_map_json,
     imports,
+    spec_demand: esm_info.spec_demand,
     exported_names: esm_info.exported_names,
     has_star_export: esm_info.has_star_export,
     named_imports: esm_info.named_imports,
     cache_path,
+    cache_stamp,
+    is_pruned_barrel: false,
   })
 }
 
-/// Wrap a CommonJS module body into an ES module that statically imports all
-/// literal `require("...")` targets and exposes both `export default` and any
-/// statically detected named exports (`exports.foo = ...`).
+/// If `program` is a pure barrel (every runtime statement is an
+/// `export { ... } from '...'` declaration with zero local statements and zero
+/// `export *`), prune it to only the re-exports whose exported name is in
+/// `needed`. Returns `None` if the module is not a pure barrel or nothing
+/// would be pruned.
+fn try_prune_pure_barrel(
+  program: &oxc::ast::ast::Program<'_>,
+  id: &str,
+  kind: &NodeKind,
+  needed: &FxHashSet<String>,
+  cache_path: Option<&PathBuf>,
+  cache_stamp: Option<u64>,
+) -> Option<ParsedNode> {
+  if program.body.is_empty() || needed.is_empty() {
+    return None;
+  }
+  // Every statement must be either a TS type-only declaration (erased at
+  // runtime) or an `export { ... } from '...'` re-export declaration.
+  let mut total_specifiers = 0usize;
+  let mut kept: Vec<(String, Vec<(String, String)>)> = Vec::new();
+  let mut exported_names = FxHashSet::default();
+  let mut named_imports = Vec::new();
+  let mut spec_demand: FxHashMap<String, RequestedExports> = FxHashMap::default();
+  let mut kept_specs_count = 0usize;
+
+  for stmt in &program.body {
+    match stmt {
+      Statement::TSTypeAliasDeclaration(_) | Statement::TSInterfaceDeclaration(_) | Statement::EmptyStatement(_) => {},
+      Statement::ExportFromDeclaration(decl) => {
+        if decl.export_kind.is_type() {
+          continue;
+        }
+        let spec = decl.source.value.as_str()?;
+        let mut matched = Vec::new();
+        for item in &decl.specifiers {
+          if item.export_kind.is_type() {
+            continue;
+          }
+          total_specifiers += 1;
+          let local = export_name_str(&item.local)?;
+          let exported = export_name_str(&item.exported)?;
+          if needed.contains(&exported) {
+            kept_specs_count += 1;
+            exported_names.insert(exported.clone());
+            named_imports.push((spec.to_string(), local.clone()));
+            match spec_demand
+              .entry(spec.to_string())
+              .or_insert_with(|| RequestedExports::Named(FxHashSet::default()))
+            {
+              RequestedExports::Whole => {},
+              RequestedExports::Named(set) => {
+                set.insert(local.clone());
+              },
+            }
+            matched.push((local, exported));
+          }
+        }
+        if !matched.is_empty() {
+          kept.push((spec.to_string(), matched));
+        }
+      },
+      Statement::ExportNamedDeclaration(decl) if decl.export_kind.is_type() => {},
+      Statement::ExportAllDeclaration(decl) if decl.export_kind.is_type() => {},
+      Statement::ImportDeclaration(decl) if decl.import_kind.is_type() => {},
+      _ => return None,
+    }
+  }
+
+  // Only prune when there are at least 2 re-exports and we actually skip at
+  // least one unused re-export.
+  if total_specifiers < 2 || kept_specs_count >= total_specifiers {
+    return None;
+  }
+
+  let mut js = String::new();
+  let mut imports = Vec::new();
+  let mut seen_specs = FxHashSet::default();
+  for (spec, items) in kept {
+    let lit = serde_json::to_string(&spec).unwrap_or_else(|_| "\"\"".to_string());
+    let parts: Vec<String> = items
+      .into_iter()
+      .map(|(local, exported)| {
+        if local == exported {
+          local
+        } else {
+          format!("{local} as {exported}")
+        }
+      })
+      .collect();
+    let _ = writeln!(js, "export {{ {} }} from {lit};", parts.join(", "));
+    if seen_specs.insert(spec.clone()) {
+      imports.push(ModuleImportEdge {
+        raw_spec: spec,
+        target_id: String::new(),
+        is_external: false,
+        is_cjs: false,
+      });
+    }
+  }
+  if js.is_empty() {
+    js.push_str("export {};\n");
+  }
+
+  Some(ParsedNode {
+    id: id.to_string(),
+    kind: kind.clone(),
+    js_code: Some(js),
+    cached_bytecode: None,
+    source_map_json: None,
+    imports,
+    spec_demand,
+    exported_names,
+    has_star_export: false,
+    named_imports,
+    cache_path: cache_path.cloned(),
+    cache_stamp,
+    is_pruned_barrel: true,
+  })
+}
+
+/// Wrap a CommonJS module body into an ES module that statically imports
+/// non-`.node` literal `require("...")` targets and exposes both
+/// `export default` and statically detected named exports (`exports.foo = ...`
+/// and `module.exports = { foo, bar }`).
+///
+/// Native `.node` addon requires are NEVER hoisted to top-level ESM imports so
+/// conditional platform loaders (like `napi-rs`'s `switch (process.platform)`)
+/// only `dlopen` the matching binary at runtime.
+#[allow(clippy::too_many_arguments)] // Internal CJS wrapper helper.
 fn wrap_cjs_as_esm(
   id: String,
   kind: NodeKind,
+  path: &Path,
   body: &str,
   source_map_json: Option<String>,
   scan: CjsScanner,
   cache_path: Option<PathBuf>,
+  cache_stamp: Option<u64>,
 ) -> ParsedNode {
-  use std::fmt::Write as _;
-
-  let mut out = String::with_capacity(body.len() + 256);
+  let mut out = String::with_capacity(body.len() + 320);
   let mut imports = Vec::new();
+  let mut spec_demand = FxHashMap::default();
   let mut unique_reqs: Vec<String> = Vec::new();
+  let mut node_addon_map: Vec<(String, String)> = Vec::new();
+
   for req in scan.requires {
+    if is_node_addon_specifier(&req) {
+      if !node_addon_map.iter().any(|(k, _)| k == &req) {
+        let resolved = if (req.starts_with("./") || req.starts_with("../"))
+          && let Some(dir) = path.parent()
+        {
+          let joined = dir.join(&req);
+          if joined.is_file() {
+            dunce::canonicalize(&joined)
+              .unwrap_or(joined)
+              .to_string_lossy()
+              .into_owned()
+          } else {
+            req.clone()
+          }
+        } else {
+          req.clone()
+        };
+        node_addon_map.push((req, resolved));
+      }
+      continue;
+    }
     if !unique_reqs.contains(&req) {
       unique_reqs.push(req);
     }
@@ -1509,7 +1893,13 @@ fn wrap_cjs_as_esm(
   for (i, req) in unique_reqs.iter().enumerate() {
     let lit = serde_json::to_string(req).unwrap_or_else(|_| "\"\"".to_string());
     let _ = writeln!(out, "import * as __cjs_dep_{i} from {lit};");
-    imports.push((req.clone(), String::new(), true));
+    imports.push(ModuleImportEdge {
+      raw_spec: req.clone(),
+      target_id: String::new(),
+      is_external: false,
+      is_cjs: true,
+    });
+    spec_demand.insert(req.clone(), RequestedExports::Whole);
   }
   out.push_str("const __cjs_deps = Object.create(null);\n");
   for (i, req) in unique_reqs.iter().enumerate() {
@@ -1519,12 +1909,19 @@ fn wrap_cjs_as_esm(
       "__cjs_deps[{lit}] = ('default' in __cjs_dep_{i} && Object.keys(__cjs_dep_{i}).length === 1) ? __cjs_dep_{i}.default : __cjs_dep_{i};"
     );
   }
+  out.push_str("const __cjs_addons = Object.create(null);\n");
+  for (raw, resolved) in &node_addon_map {
+    let raw_lit = serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".to_string());
+    let res_lit = serde_json::to_string(resolved).unwrap_or_else(|_| "\"\"".to_string());
+    let _ = writeln!(out, "__cjs_addons[{raw_lit}] = {res_lit};");
+  }
   out.push_str(
     "const module = { exports: {} };\n\
      const exports = module.exports;\n\
      const require = (spec) => {\n\
        if (spec in __cjs_deps) return __cjs_deps[spec];\n\
-       if (typeof globalThis.require === 'function') return globalThis.require(spec);\n\
+       const target = (spec in __cjs_addons) ? __cjs_addons[spec] : spec;\n\
+       if (typeof globalThis.require === 'function') return globalThis.require(target);\n\
        throw new Error('Cannot find module ' + spec);\n\
      };\n\
      (function(exports, require, module) {\n",
@@ -1546,10 +1943,13 @@ fn wrap_cjs_as_esm(
     cached_bytecode: None,
     source_map_json,
     imports,
+    spec_demand,
     exported_names,
     has_star_export: false,
     named_imports: Vec::new(),
     cache_path,
+    cache_stamp,
+    is_pruned_barrel: false,
   }
 }
 
@@ -1616,6 +2016,7 @@ impl<'a> VisitJs<'a> for CjsScanner {
 
 struct RuntimeEsmInfo {
   specifiers: Vec<String>,
+  spec_demand: FxHashMap<String, RequestedExports>,
   exported_names: FxHashSet<String>,
   has_star_export: bool,
   named_imports: Vec<(String, String)>,
@@ -1629,8 +2030,21 @@ fn export_name_str(name: &oxc::ast::ast::ModuleExportName<'_>) -> Option<String>
   }
 }
 
+fn add_named_demand(map: &mut FxHashMap<String, RequestedExports>, spec: &str, name: String) {
+  match map
+    .entry(spec.to_string())
+    .or_insert_with(|| RequestedExports::Named(FxHashSet::default()))
+  {
+    RequestedExports::Whole => {},
+    RequestedExports::Named(set) => {
+      set.insert(name);
+    },
+  }
+}
+
 fn collect_runtime_esm(program: &oxc::ast::ast::Program<'_>) -> RuntimeEsmInfo {
   let mut specifiers = Vec::new();
+  let mut spec_demand: FxHashMap<String, RequestedExports> = FxHashMap::default();
   let mut exported_names = FxHashSet::default();
   let mut has_star_export = false;
   let mut named_imports = Vec::new();
@@ -1651,20 +2065,34 @@ fn collect_runtime_esm(program: &oxc::ast::ast::Program<'_>) -> RuntimeEsmInfo {
           continue;
         };
         push_spec(spec);
-        if let Some(specs) = &decl.specifiers {
-          for item in specs {
-            match item {
-              oxc::ast::ast::ImportDeclarationSpecifier::ImportSpecifier(s) if !s.import_kind.is_type() => {
-                if let Some(name) = export_name_str(&s.imported) {
-                  named_imports.push((spec.to_string(), name));
-                }
-              },
-              oxc::ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => {
-                named_imports.push((spec.to_string(), "default".to_string()));
-              },
-              _ => {},
+        match &decl.specifiers {
+          None => {
+            // Side-effect import `import './x';` demands the whole module.
+            spec_demand.insert(spec.to_string(), RequestedExports::Whole);
+          },
+          Some(specs) if specs.is_empty() => {
+            spec_demand.insert(spec.to_string(), RequestedExports::Whole);
+          },
+          Some(specs) => {
+            for item in specs {
+              match item {
+                oxc::ast::ast::ImportDeclarationSpecifier::ImportSpecifier(s) if !s.import_kind.is_type() => {
+                  if let Some(name) = export_name_str(&s.imported) {
+                    named_imports.push((spec.to_string(), name.clone()));
+                    add_named_demand(&mut spec_demand, spec, name);
+                  }
+                },
+                oxc::ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => {
+                  named_imports.push((spec.to_string(), "default".to_string()));
+                  add_named_demand(&mut spec_demand, spec, "default".to_string());
+                },
+                oxc::ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => {
+                  spec_demand.insert(spec.to_string(), RequestedExports::Whole);
+                },
+                oxc::ast::ast::ImportDeclarationSpecifier::ImportSpecifier(_) => {},
+              }
             }
-          }
+          },
         }
       },
       Statement::ExportFromDeclaration(decl) => {
@@ -1675,10 +2103,14 @@ fn collect_runtime_esm(program: &oxc::ast::ast::Program<'_>) -> RuntimeEsmInfo {
           continue;
         };
         push_spec(spec);
+        if decl.specifiers.is_empty() {
+          spec_demand.insert(spec.to_string(), RequestedExports::Whole);
+        }
         for s in &decl.specifiers {
           if !s.export_kind.is_type() {
             if let Some(local) = export_name_str(&s.local) {
-              named_imports.push((spec.to_string(), local));
+              named_imports.push((spec.to_string(), local.clone()));
+              add_named_demand(&mut spec_demand, spec, local);
             }
             if let Some(exported) = export_name_str(&s.exported) {
               exported_names.insert(exported);
@@ -1712,6 +2144,7 @@ fn collect_runtime_esm(program: &oxc::ast::ast::Program<'_>) -> RuntimeEsmInfo {
           continue;
         };
         push_spec(spec);
+        spec_demand.insert(spec.to_string(), RequestedExports::Whole);
         if let Some(exported) = &decl.exported {
           if let Some(name) = export_name_str(exported) {
             exported_names.insert(name);
@@ -1726,6 +2159,7 @@ fn collect_runtime_esm(program: &oxc::ast::ast::Program<'_>) -> RuntimeEsmInfo {
 
   RuntimeEsmInfo {
     specifiers,
+    spec_demand,
     exported_names,
     has_star_export,
     named_imports,
@@ -1776,6 +2210,12 @@ fn collect_decl_names(decl: &oxc::ast::ast::Declaration<'_>, out: &mut FxHashSet
     },
     _ => {},
   }
+}
+
+fn is_node_addon_specifier(spec: &str) -> bool {
+  Path::new(spec)
+    .extension()
+    .is_some_and(|ext| ext.eq_ignore_ascii_case("node"))
 }
 
 fn is_empty_asset_ext(ext: &str) -> bool {

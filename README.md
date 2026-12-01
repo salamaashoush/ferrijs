@@ -79,7 +79,7 @@ Java's stack-inspection model was removed) are in
 | `ferrijs-permissions` | the policy: grants, deny lists, the container, path and host rules |
 | `ferrijs-fetch`       | the WHATWG fetch model and reqwest send loop with the SSRF guard   |
 | `ferrijs-intl`        | ECMA-402 `Intl` on ICU4X, behind the runtime's `intl` feature      |
-| `ferrijs-bundle`      | rolldown to bytecode, cached on disk under an ABI tag              |
+| `ferrijs-bundle`      | `oxc` + `oxc_resolver` to bytecode, cached on disk under an ABI tag |
 | `ferrijs-cli`         | `ferrijs run file.ts --allow-net api.example.com`                  |
 
 For many scripts, `ferrijs batch a.js b.ts ...` runs each file in a realm

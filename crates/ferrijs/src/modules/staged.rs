@@ -1,5 +1,4 @@
-//! Per-context staged multi-module bytecode loader for rolldown-free module
-//! graphs (`ModuleGraph`).
+//! Per-context staged multi-module bytecode loader for `ModuleGraph`.
 //!
 //! When a multi-file TypeScript / `node_modules` graph is compiled per-file
 //! (for example by `ferrijs-bundle`'s `oxc` + `oxc_resolver` pipeline), each

@@ -232,3 +232,246 @@ async fn oxc_graph_handles_multi_entry_and_source_bundle_roundtrip() {
     .await;
   assert_eq!(seen2.result.unwrap(), serde_json::json!([1, 2]));
 }
+
+#[tokio::test]
+async fn oxc_graph_prunes_unused_exports_in_pure_barrels_and_widens_diamonds() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path();
+  std::fs::create_dir_all(root.join("pages")).unwrap();
+
+  // Build a 100-file pure barrel `pages/index.ts`.
+  let mut barrel = String::new();
+  for i in 0..100 {
+    // Deliberately put a syntax error in unused pages 2..100: if barrel pruning
+    // ever fails to skip them, compilation would error out immediately!
+    let content = if i < 2 {
+      format!("export const PAGE_{i}: number = {};\n", (i + 1) * 10)
+    } else {
+      "this is intentionally invalid syntax so loading unused barrel leaves fails!;\n".to_string()
+    };
+    std::fs::write(root.join(format!("pages/p_{i}.ts")), content).unwrap();
+    let _ = writeln!(barrel, "export {{ PAGE_{i} }} from './p_{i}';");
+  }
+  std::fs::write(root.join("pages/index.ts"), &barrel).unwrap();
+
+  // Diamond import: `a.ts` imports PAGE_0, `b.ts` imports PAGE_1, both through `pages/index.ts`.
+  std::fs::write(
+    root.join("a.ts"),
+    "import { PAGE_0 } from './pages';\nexport const fromA = PAGE_0;\n",
+  )
+  .unwrap();
+  std::fs::write(
+    root.join("b.ts"),
+    "import { PAGE_1 } from './pages';\nexport const fromB = PAGE_1;\n",
+  )
+  .unwrap();
+  let entry = root.join("entry.ts");
+  std::fs::write(
+    &entry,
+    "import { fromA } from './a';\nimport { fromB } from './b';\nexport default fromA + fromB;\n",
+  )
+  .unwrap();
+
+  let graph_compiler = OxcGraphCompiler::new(
+    BundlerOptions::default(),
+    Arc::new(ModuleRegistry::with_std()),
+    BytecodeCache::disabled(),
+  );
+  let (compiled, stats) = graph_compiler
+    .compile_with_stats(std::slice::from_ref(&entry), root, "entry.js")
+    .unwrap();
+
+  // Only entry + a + b + barrel + p_0 + p_1 = 6 modules (the other 98 are pruned!).
+  assert_eq!(stats.total_modules, 6, "expected 98 unused barrel files pruned");
+  assert_eq!(stats.pruned_barrels, 1);
+
+  let rt = Runtime::builder().minimal().build().await.unwrap();
+  let run = rt.eval_module(&compiled, &[], RunOptions::default()).await;
+  assert_eq!(run.result.unwrap(), serde_json::json!(30));
+}
+
+#[tokio::test]
+#[ignore = "manual release benchmark for OxcGraphCompiler cold/warm/incremental/barrel timings"]
+#[allow(clippy::too_many_lines)] // Self-contained manual benchmark harness.
+async fn bench_oxc_graph_perf() {
+  use std::time::Instant;
+
+  fn median_ms(mut samples: Vec<f64>) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+  }
+
+  let registry = Arc::new(ModuleRegistry::with_std());
+
+  // 1. 224-module TS + ESM/CJS node_modules suite
+  {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src/pages")).unwrap();
+    std::fs::create_dir_all(root.join("src/utils")).unwrap();
+
+    for pkg in ["pkg-a", "pkg-b"] {
+      let p = root.join("node_modules").join(pkg);
+      std::fs::create_dir_all(&p).unwrap();
+      std::fs::write(
+        p.join("package.json"),
+        format!(r#"{{"name":"{pkg}","type":"module","main":"index.mjs"}}"#),
+      )
+      .unwrap();
+      std::fs::write(
+        p.join("index.mjs"),
+        "export const tag = (s) => `[${s}]`;\nexport const inc = (n) => n + 1;\n",
+      )
+      .unwrap();
+    }
+    let cjs_p = root.join("node_modules/pkg-cjs");
+    std::fs::create_dir_all(&cjs_p).unwrap();
+    std::fs::write(cjs_p.join("package.json"), r#"{"name":"pkg-cjs","main":"index.js"}"#).unwrap();
+    std::fs::write(cjs_p.join("index.js"), "exports.mul = (a, b) => a * b;\n").unwrap();
+
+    let mut entry_src = String::new();
+    let mut sum_terms = Vec::new();
+    for p in 0..20usize {
+      let mut page_src = String::from("import { tag, inc } from 'pkg-a';\nimport cjs from 'pkg-cjs';\n");
+      let mut page_terms = Vec::new();
+      for c in 0..10usize {
+        let u = root.join(format!("src/utils/u_{p}_{c}.ts"));
+        std::fs::write(
+          &u,
+          format!(
+            "import {{ inc }} from 'pkg-b';\n\
+             export interface Cfg_{p}_{c} {{ seed: number; label: string; }}\n\
+             export function run_{p}_{c}(cfg: Cfg_{p}_{c}): number {{\n\
+               let acc: number = cfg.seed;\n\
+               for (let i = 0; i < 3; i++) acc += inc(i);\n\
+               return acc + cfg.label.length;\n\
+             }}\n"
+          ),
+        )
+        .unwrap();
+        let _ = writeln!(page_src, "import {{ run_{p}_{c} }} from '../utils/u_{p}_{c}';");
+        page_terms.push(format!("run_{p}_{c}({{ seed: {c}, label: tag('p{p}c{c}') }})"));
+      }
+      let _ = writeln!(
+        page_src,
+        "export function page_{p}(): number {{ return cjs.mul(inc(1), {}); }}",
+        page_terms.join(" + ")
+      );
+      std::fs::write(root.join(format!("src/pages/page_{p}.ts")), &page_src).unwrap();
+      let _ = writeln!(entry_src, "import {{ page_{p} }} from './pages/page_{p}';");
+      sum_terms.push(format!("page_{p}()"));
+    }
+    let _ = writeln!(entry_src, "export default {};", sum_terms.join(" + "));
+    let entry = root.join("src/entry.ts");
+    std::fs::write(&entry, &entry_src).unwrap();
+
+    let nocache = OxcGraphCompiler::new(
+      BundlerOptions::default(),
+      Arc::clone(&registry),
+      BytecodeCache::disabled(),
+    );
+    let mut cold = Vec::new();
+    let mut last_st = None;
+    for _ in 0..5 {
+      let t = Instant::now();
+      let (_, st) = nocache
+        .compile_with_stats(std::slice::from_ref(&entry), root, "entry.ts")
+        .unwrap();
+      cold.push(t.elapsed().as_secs_f64() * 1000.0);
+      last_st = Some(st);
+    }
+    let st = last_st.unwrap();
+
+    let cache_dir = root.join(".cache");
+    let cached = OxcGraphCompiler::new(
+      BundlerOptions::default(),
+      Arc::clone(&registry),
+      BytecodeCache::at(&cache_dir),
+    );
+    let _ = cached
+      .compile_with_stats(std::slice::from_ref(&entry), root, "entry.ts")
+      .unwrap();
+
+    let mut warm = Vec::new();
+    for _ in 0..7 {
+      let t = Instant::now();
+      let _ = cached
+        .compile_with_stats(std::slice::from_ref(&entry), root, "entry.ts")
+        .unwrap();
+      warm.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let leaf = root.join("src/utils/u_0_0.ts");
+    let mut inc = Vec::new();
+    let mut inc_hits = 0;
+    let mut inc_misses = 0;
+    for iter in 0..7 {
+      std::fs::write(
+        &leaf,
+        format!(
+          "import {{ inc }} from 'pkg-b';\n\
+           export interface Cfg_0_0 {{ seed: number; label: string; }}\n\
+           export function run_0_0(cfg: Cfg_0_0): number {{ return cfg.seed + inc({iter}) + cfg.label.length; }}\n"
+        ),
+      )
+      .unwrap();
+      let t = Instant::now();
+      let (_, st_inc) = cached
+        .compile_with_stats(std::slice::from_ref(&entry), root, "entry.ts")
+        .unwrap();
+      inc.push(t.elapsed().as_secs_f64() * 1000.0);
+      inc_hits = st_inc.cache_hits;
+      inc_misses = st_inc.cache_misses;
+    }
+
+    println!("\n=== Optimized OxcGraphCompiler ({} modules) ===", st.total_modules);
+    println!(
+      "  cold (no cache):   {:.2} ms  [resolve={:.2} transpile={:.2} bc={:.2}]",
+      median_ms(cold),
+      st.resolve_ms,
+      st.transpile_ms,
+      st.bytecode_ms
+    );
+    println!("  warm cache:        {:.2} ms", median_ms(warm));
+    println!(
+      "  1-file edit (inc): {:.2} ms  [hits={inc_hits} misses={inc_misses}]",
+      median_ms(inc)
+    );
+  }
+
+  // 2. 200-file pure barrel importing 1 symbol
+  {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("barrel")).unwrap();
+    let mut idx = String::new();
+    for i in 0..200usize {
+      std::fs::write(
+        root.join(format!("barrel/m_{i}.ts")),
+        format!("export const m_{i}: number = {i};\n"),
+      )
+      .unwrap();
+      let _ = writeln!(idx, "export {{ m_{i} }} from './m_{i}';");
+    }
+    std::fs::write(root.join("barrel/index.ts"), &idx).unwrap();
+    let entry = root.join("entry.ts");
+    std::fs::write(&entry, "import { m_42 } from './barrel';\nexport default m_42;\n").unwrap();
+
+    let nocache = OxcGraphCompiler::new(BundlerOptions::default(), registry, BytecodeCache::disabled());
+    let mut times = Vec::new();
+    let mut mods = 0;
+    for _ in 0..7 {
+      let t = Instant::now();
+      let (_, st) = nocache
+        .compile_with_stats(std::slice::from_ref(&entry), root, "entry.ts")
+        .unwrap();
+      times.push(t.elapsed().as_secs_f64() * 1000.0);
+      mods = st.total_modules;
+    }
+    println!("\n=== 200-file pure barrel (importing 1 symbol) ===");
+    println!(
+      "  cold compile: {:.2} ms  (compiled {mods}/202 modules!)",
+      median_ms(times)
+    );
+  }
+}

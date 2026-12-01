@@ -22,7 +22,7 @@ ferrijs              the runtime: Runtime/Builder, vm loop, limits, modules, con
 ferrijs-std          the standard library (vendored llrt + our node/web modules) and its permission checks
 ferrijs-permissions  the policy: Permissions, Allow, Deny, Container, PathRule, NetRule
 ferrijs-fetch        WHATWG fetch model + reqwest send loop + NetGuard (SSRF)
-ferrijs-bundle       rolldown -> bytecode, BytecodeCache
+ferrijs-bundle       oxc + oxc_resolver -> bytecode, BytecodeCache
 ferrijs-cli          `ferrijs run` / `ferrijs eval`
 ```
 

@@ -149,8 +149,8 @@ pub struct CompiledModule {
   /// is what its source-map paths are relative to.
   pub cwd: Option<PathBuf>,
   /// Optional multi-file dependency graph staged into the realm before
-  /// evaluating `bytecode` (populated by the rolldown-free `oxc` graph
-  /// compiler; `None` for single-chunk bundles).
+  /// evaluating `bytecode` (populated by `ferrijs-bundle`'s `oxc` graph
+  /// compiler; `None` for single-module compiles).
   pub graph: Option<Arc<crate::modules::ModuleGraph>>,
 }
 

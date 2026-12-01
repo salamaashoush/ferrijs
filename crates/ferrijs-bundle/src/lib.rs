@@ -1,7 +1,8 @@
-//! The front-end a ferrijs host runs real projects through: rolldown
-//! bundles TypeScript and `node_modules` into one ESM chunk, the chunk
-//! is compiled to `QuickJS` bytecode once, and the bytecode is cached on
-//! disk under an ABI tag so an unchanged tree skips both steps.
+//! The front-end a ferrijs host runs real projects through: `oxc` +
+//! `oxc_resolver` compiles TypeScript and `node_modules` graphs to `QuickJS`
+//! bytecode in parallel, and caches the compiled graph on disk under an ABI
+//! tag so unchanged trees skip compilation and 1-file edits only recompile
+//! the edited file.
 
 #![allow(clippy::missing_errors_doc, clippy::too_many_lines, clippy::doc_markdown)]
 
