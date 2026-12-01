@@ -344,10 +344,7 @@ fn load_json_module<'js>(ctx: &Ctx<'js>, canonical: &Path) -> rquickjs::Result<V
   };
 
   let parsed = ctx.json_parse(source.as_bytes())?;
-  let dirname = canonical
-    .parent()
-    .map(|p| p.to_string_lossy().into_owned())
-    .unwrap_or_default();
+  let dirname = canonical.parent().map_or_default(|p| p.to_string_lossy().into_owned());
   let module_obj = Object::new(ctx.clone())?;
   module_obj.set("id", key.as_ref())?;
   module_obj.set("filename", key.as_ref())?;

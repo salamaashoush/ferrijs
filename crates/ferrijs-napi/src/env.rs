@@ -24,34 +24,22 @@ const HANDLE_CHUNK_SIZE: usize = 256;
 
 #[inline]
 pub(crate) const fn js_undefined() -> qjs::JSValue {
-  qjs::JSValue {
-    u: qjs::JSValueUnion { int32: 0 },
-    tag: qjs::JS_TAG_UNDEFINED as i64,
-  }
+  qjs::JS_UNDEFINED
 }
 
 #[inline]
 pub(crate) const fn js_null() -> qjs::JSValue {
-  qjs::JSValue {
-    u: qjs::JSValueUnion { int32: 0 },
-    tag: qjs::JS_TAG_NULL as i64,
-  }
+  qjs::JS_NULL
 }
 
 #[inline]
 pub(crate) const fn js_bool(v: bool) -> qjs::JSValue {
-  qjs::JSValue {
-    u: qjs::JSValueUnion { int32: v as i32 },
-    tag: qjs::JS_TAG_BOOL as i64,
-  }
+  if v { qjs::JS_TRUE } else { qjs::JS_FALSE }
 }
 
 #[inline]
 pub(crate) const fn js_exception() -> qjs::JSValue {
-  qjs::JSValue {
-    u: qjs::JSValueUnion { int32: 0 },
-    tag: qjs::JS_TAG_EXCEPTION as i64,
-  }
+  qjs::JS_EXCEPTION
 }
 
 #[inline]
@@ -818,16 +806,16 @@ pub(crate) fn get_or_init_env(ctx: &Ctx<'_>) -> Arc<NapiEnvBox> {
       // completion (matching Node/libuv's microtask checkpoint discipline,
       // which `napi-rs` v3 thenable promises rely on so `then(resolve, reject)`
       // registers resolvers before a fast background completion settles).
-      while pump_ctx.execute_pending_job() {}
+      let _ = pump_ctx.drain_jobs();
       process_loop_event(&pump_ctx, &pump_env, first);
-      while pump_ctx.execute_pending_job() {}
+      let _ = pump_ctx.drain_jobs();
       // Batch-drain any queued events under the same runtime lock acquisition.
       while let Ok(next) = loop_rx.try_recv() {
         if pump_env.is_torn_down() {
           break;
         }
         process_loop_event(&pump_ctx, &pump_env, next);
-        while pump_ctx.execute_pending_job() {}
+        let _ = pump_ctx.drain_jobs();
       }
     }
   });

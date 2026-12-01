@@ -114,11 +114,8 @@ fn is_string(value: qjs::JSValue) -> bool {
   tag == qjs::JS_TAG_STRING || tag == qjs::JS_TAG_STRING_ROPE
 }
 
-fn null() -> qjs::JSValue {
-  qjs::JSValue {
-    u: qjs::JSValueUnion { int32: 0 },
-    tag: i64::from(qjs::JS_TAG_NULL),
-  }
+const fn null() -> qjs::JSValue {
+  qjs::JS_NULL
 }
 
 impl Walker {

@@ -237,7 +237,7 @@ pub fn dominant_fixture_set(sets: &[Vec<usize>], wanted: &[usize]) -> Result<usi
   if uniq.len() == 1 {
     return Ok(first);
   }
-  let slots = |set: usize| sets.get(set).map(Vec::as_slice).unwrap_or_default();
+  let slots = |set: usize| sets.get(set).map_or_default(Vec::as_slice);
   let widest = uniq.iter().copied().max_by_key(|&s| slots(s).len()).unwrap_or(first);
   for &other in &uniq {
     if !slots(other).iter().all(|reg| slots(widest).contains(reg)) {

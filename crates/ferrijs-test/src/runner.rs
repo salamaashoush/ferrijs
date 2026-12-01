@@ -2425,7 +2425,7 @@ fn shuffle_work(units: &mut [crate::dispatcher::WorkItem], seed: &str) {
       crate::dispatcher::WorkItem::Single(assignment) => Some(&assignment.test.id),
       crate::dispatcher::WorkItem::Serial(batch) => batch.assignments.first().map(|a| &a.test.id),
     };
-    let key = first.map(crate::model::TestId::execution_key).unwrap_or_default();
+    let key = first.map_or_default(crate::model::TestId::execution_key);
     crate::identity::sha1_hex(format!("{seed}\x1e{}\x1e{key}", first.map_or("", |id| id.file.as_str())).as_bytes())
   });
 }
@@ -2808,8 +2808,7 @@ mod project_plan_tests {
         .map(|test| {
           let name = std::path::Path::new(&test.id.file)
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|n| n.to_string_lossy().into_owned());
           (test.record.project, name)
         })
         .collect()

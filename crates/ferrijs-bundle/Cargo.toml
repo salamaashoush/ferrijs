@@ -17,7 +17,7 @@ workspace = true
 ferrijs = { path = "../ferrijs", version = "0.11.0", default-features = false }
 rquickjs = { workspace = true }
 # AST, parser, semantic analyzer, TS/JSX transformer, and codegen.
-oxc = { version = "=0.158.0", features = ["ast_visit", "semantic", "transformer", "codegen"] }
+oxc = { version = "=0.161.0", features = ["ast_visit", "semantic", "transformer", "codegen"] }
 # Full Node/TypeScript module resolver (`package.json` exports/main/module,
 # `tsconfig.json` paths, `node_modules`).
 oxc_resolver = "11.24.3"

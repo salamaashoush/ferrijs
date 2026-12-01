@@ -1243,7 +1243,7 @@ impl TestInfo {
       })
       .collect();
     let mut open = lock(&self.open_steps);
-    let parent_boxed = open.scoped.last().map(|s| s.boxed_stack.clone()).unwrap_or_default();
+    let parent_boxed = open.scoped.last().map_or_default(|s| s.boxed_stack.clone());
     let (location, boxed_stack) = crate::step::resolve_location(&spec.options, &frames, &parent_boxed);
 
     let mut title_path = self.title_path.clone();
@@ -1360,7 +1360,7 @@ impl TestInfo {
         }
       },
       title_path: self.title_path.clone(),
-      snapshot_suffix: self.snapshot_suffix.try_lock().map(|s| s.clone()).unwrap_or_default(),
+      snapshot_suffix: self.snapshot_suffix.try_lock().map_or_default(|s| s.clone()),
       screenshot_template: None,
       aria_template: None,
       config_template: self.snapshot_path_template.clone(),

@@ -260,8 +260,7 @@ unsafe impl<'js> rquickjs::JsLifetime<'js> for FetchRequestJs<'js> {
 fn init_headers(init: Option<&Object<'_>>, body: Option<&ExtractedBody<'_>>) -> CoreHeaders {
   let mut list = init
     .and_then(|o| o.get::<_, Value<'_>>("headers").ok())
-    .map(|v| header_list_from(&v))
-    .unwrap_or_default();
+    .map_or_default(|v| header_list_from(&v));
   apply_body_content_type(&mut list, body);
   list
 }

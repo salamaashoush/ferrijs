@@ -915,8 +915,7 @@ impl Worker {
     let output = test_info
       .output
       .lock()
-      .map(|mut held| std::mem::take(&mut *held))
-      .unwrap_or_default();
+      .map_or_default(|mut held| std::mem::take(&mut *held));
 
     // `errors` leads with the hard failure and then the soft assertions
     // the test collected: reporters that show every error read it, and
@@ -988,14 +987,12 @@ async fn take_recorded(test_info: &TestInfo, mut attachments: Vec<Attachment>) -
     test_info
       .snapshot_attachments
       .lock()
-      .map(|mut held| std::mem::take(&mut *held))
-      .unwrap_or_default(),
+      .map_or_default(|mut held| std::mem::take(&mut *held)),
   );
   let snapshots = test_info
     .snapshots
     .lock()
-    .map(|mut held| std::mem::take(&mut *held))
-    .unwrap_or_default();
+    .map_or_default(|mut held| std::mem::take(&mut *held));
   Recorded {
     steps,
     attachments,
@@ -1255,9 +1252,7 @@ fn raw_result(
       Some(TestFailure {
         message: format!(
           "test timed out after {timeout_dur:?}{}",
-          timed_out_while
-            .map(|phase| format!(" while {phase}"))
-            .unwrap_or_default(),
+          timed_out_while.map_or_default(|phase| format!(" while {phase}")),
         ),
         stack: None,
         diff: None,

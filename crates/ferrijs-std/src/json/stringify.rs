@@ -292,7 +292,8 @@ fn write_primitive2<'js>(
         },
         Type::String => {
             let js_string = unsafe { value.as_string().unwrap_unchecked() }.clone();
-            write_string(context.result, js_string.to_cstring()?.as_str());
+            let cstr = js_string.to_cstring()?;
+            write_string(context.result, &String::from_utf8_lossy(cstr.as_bytes()));
         },
         _ => return Ok(PrimitiveStatus::Iterate(new_value)),
     }

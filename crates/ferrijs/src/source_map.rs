@@ -66,8 +66,7 @@ impl LazyMap {
   pub fn sources(&self) -> Vec<String> {
     self
       .get()
-      .map(|sm| sm.sources().map(ToString::to_string).collect())
-      .unwrap_or_default()
+      .map_or_default(|sm| sm.sources().map(ToString::to_string).collect())
   }
 }
 

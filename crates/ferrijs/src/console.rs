@@ -196,15 +196,11 @@ impl ConsoleCapture {
     if !self.has_entries.swap(false, Ordering::AcqRel) {
       return Vec::new();
     }
-    self
-      .inner
-      .lock()
-      .map(|mut inner| {
-        inner.total_bytes = 0;
-        inner.truncated = false;
-        std::mem::take(&mut inner.entries)
-      })
-      .unwrap_or_default()
+    self.inner.lock().map_or_default(|mut inner| {
+      inner.total_bytes = 0;
+      inner.truncated = false;
+      std::mem::take(&mut inner.entries)
+    })
   }
 
   /// Milliseconds since capture was created; used for `ts_ms` in entries.

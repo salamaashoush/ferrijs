@@ -26,7 +26,7 @@ pub(crate) fn rewrite<'a>(program: &mut Program<'a>, allocator: &'a Allocator, p
     return;
   };
   let filename = path.to_string_lossy();
-  let dirname = path.parent().map(|dir| dir.to_string_lossy()).unwrap_or_default();
+  let dirname = path.parent().map_or_default(|dir| dir.to_string_lossy());
   let mut declared = Declared::default();
   declared.visit_program(program);
   let mut visitor = Rewrite {

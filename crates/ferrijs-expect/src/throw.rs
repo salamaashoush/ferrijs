@@ -127,7 +127,7 @@ impl ExpectFn {
       },
     };
     let not = if self.is_not { ".not" } else { "" };
-    let prefix = self.message.as_ref().map(|m| format!("{m}: ")).unwrap_or_default();
+    let prefix = self.message.as_ref().map_or_default(|m| format!("{m}: "));
     let title = format!("{prefix}expect(fn){not}.toThrow() failed");
     let body = format!("Expected: {expected_desc}\nReceived: {received_desc}");
     Err(AssertionFailure::new(title, Some(body)).with_location(CallerLocation::from_std(location)))

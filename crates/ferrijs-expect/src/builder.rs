@@ -162,7 +162,7 @@ where
       let now = tokio::time::Instant::now();
       if now >= deadline {
         let not = if self.is_not { ".not" } else { "" };
-        let prefix = self.message.as_deref().map(|m| format!("{m}\n\n")).unwrap_or_default();
+        let prefix = self.message.as_deref().map_or_default(|m| format!("{m}\n\n"));
         return Err(AssertionFailure::new(
           format!("{prefix}expect.poll(){not}.{method}() failed"),
           Some(format!(
