@@ -410,14 +410,24 @@ pub(super) fn unlink_sync_guarded(ctx: Ctx<'_>, path: PathLike) -> Result<()> {
     unlink_sync(ctx, path)
 }
 
-pub(super) async fn copy_file_guarded(ctx: Ctx<'_>, src: PathLike, dest: PathLike) -> Result<()> {
+pub(super) async fn copy_file_guarded(
+    ctx: Ctx<'_>,
+    src: PathLike,
+    dest: PathLike,
+    mode: Opt<u32>,
+) -> Result<()> {
     check_read(&ctx, Path::new(&src.0))?;
     check_write(&ctx, Path::new(&dest.0))?;
-    copy_file(ctx, src.0, dest.0).await
+    copy_file(ctx, src.0, dest.0, mode.0.unwrap_or(0)).await
 }
 
-pub(super) fn copy_file_sync_guarded(ctx: Ctx<'_>, src: PathLike, dest: PathLike) -> Result<()> {
+pub(super) fn copy_file_sync_guarded(
+    ctx: Ctx<'_>,
+    src: PathLike,
+    dest: PathLike,
+    mode: Opt<u32>,
+) -> Result<()> {
     check_read(&ctx, Path::new(&src.0))?;
     check_write(&ctx, Path::new(&dest.0))?;
-    copy_file_sync(ctx, src.0, dest.0)
+    copy_file_sync(ctx, src.0, dest.0, mode.0.unwrap_or(0))
 }

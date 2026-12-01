@@ -34,6 +34,9 @@ pub const CONSTANT_F_OK: u32 = 0;
 pub const CONSTANT_R_OK: u32 = 4;
 pub const CONSTANT_W_OK: u32 = 2;
 pub const CONSTANT_X_OK: u32 = 1;
+pub const CONSTANT_COPYFILE_EXCL: u32 = 1;
+pub const CONSTANT_COPYFILE_FICLONE: u32 = 2;
+pub const CONSTANT_COPYFILE_FICLONE_FORCE: u32 = 4;
 
 pub struct FsPromisesModule;
 
@@ -245,6 +248,9 @@ fn export_constants<'js>(ctx: &Ctx<'js>, exports: &Object<'js>) -> Result<()> {
     constants.set("R_OK", CONSTANT_R_OK)?;
     constants.set("W_OK", CONSTANT_W_OK)?;
     constants.set("X_OK", CONSTANT_X_OK)?;
+    constants.set("COPYFILE_EXCL", CONSTANT_COPYFILE_EXCL)?;
+    constants.set("COPYFILE_FICLONE", CONSTANT_COPYFILE_FICLONE)?;
+    constants.set("COPYFILE_FICLONE_FORCE", CONSTANT_COPYFILE_FICLONE_FORCE)?;
 
     exports.set("constants", constants)?;
 

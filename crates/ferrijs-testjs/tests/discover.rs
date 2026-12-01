@@ -1,4 +1,5 @@
 //! Which files a test run collects.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::Path;
 
@@ -22,7 +23,13 @@ fn names(root: &Path, config: &TestConfig) -> Vec<String> {
 fn the_default_patterns_find_test_and_spec_files_at_any_depth_in_name_order() {
   let dir = tempfile::tempdir().unwrap();
   let root = dir.path();
-  for file in ["b.spec.ts", "a/deep/c.test.js", "a/one.test.ts", "helpers.ts", "notes.test.md"] {
+  for file in [
+    "b.spec.ts",
+    "a/deep/c.test.js",
+    "a/one.test.ts",
+    "helpers.ts",
+    "notes.test.md",
+  ] {
     touch(root, file);
   }
   assert_eq!(
