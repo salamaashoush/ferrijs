@@ -46,6 +46,10 @@ const GRAPH_MULTI_ENTRY_ID: &str = "__ferrijs_graph_entry__.js";
 const VIRTUAL_PREFIX: &str = "ferrijs-virtual:";
 /// Binary magic + format version for whole-graph cache blobs (`FJSG` v4).
 const GRAPH_BLOB_MAGIC: &[u8; 5] = b"FJSG\x04";
+/// Version tag folded into [`crate::Bundler::env_fingerprint`] and
+/// [`OxcGraphCompiler::env_fingerprint`]. Bump whenever emitted JS/wrapper
+/// semantics change so stale disk caches are invalidated automatically.
+pub(crate) const OXC_GRAPH_CACHE_VERSION: &str = "oxc-graph-v4";
 /// Header line identifying a serialized multi-file `oxc` source graph in
 /// [`crate::BundledSource::code`] (for split client/host IPC via
 /// [`crate::Bundler::compile_source`]).
@@ -168,6 +172,11 @@ type GraphEdge = ((String, String), String);
 impl OxcGraphCompiler {
   #[must_use]
   pub fn new(options: BundlerOptions, registry: Arc<ModuleRegistry>, cache: BytecodeCache) -> Self {
+    Self::from_arc(Arc::new(options), registry, cache)
+  }
+
+  #[must_use]
+  pub(crate) fn from_arc(options: Arc<BundlerOptions>, registry: Arc<ModuleRegistry>, cache: BytecodeCache) -> Self {
     let external_exports = if options.shim_missing_exports {
       options
         .external_exports
@@ -178,7 +187,7 @@ impl OxcGraphCompiler {
       ExternalExports::default()
     };
     Self {
-      options: Arc::new(options),
+      options,
       registry,
       cache,
       external_exports,
@@ -191,7 +200,7 @@ impl OxcGraphCompiler {
   pub fn env_fingerprint(&self) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    "oxc-graph-v3".hash(&mut h);
+    OXC_GRAPH_CACHE_VERSION.hash(&mut h);
     self.options.fingerprint().hash(&mut h);
     self.registry.fingerprint().hash(&mut h);
     h.finish()
@@ -714,17 +723,29 @@ impl OxcGraphCompiler {
     let max_threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
 
     while !frontier.is_empty() {
+      let prune = self.options.prune_unused_exports;
       let wave: Vec<(String, NodeKind, RequestedExports)> = std::mem::take(&mut frontier)
         .into_iter()
         .map(|(id, kind)| {
-          let demand = demand_by_id.get(&id).cloned().unwrap_or(RequestedExports::Whole);
+          let demand = if prune {
+            demand_by_id.get(&id).cloned().unwrap_or(RequestedExports::Whole)
+          } else {
+            RequestedExports::Whole
+          };
           (id, kind, demand)
         })
         .collect();
-      let processed_demand: Vec<(String, NodeKind, RequestedExports)> = wave
-        .iter()
-        .map(|(id, kind, demand)| (id.clone(), kind.clone(), demand.clone()))
-        .collect();
+      // Only items processed under a partial (`Named`) demand can be pruned and later
+      // widened by another importer in this same wave.
+      let processed_named: Vec<(String, NodeKind, RequestedExports)> = if prune {
+        wave
+          .iter()
+          .filter(|(_, _, demand)| matches!(demand, RequestedExports::Named(_)))
+          .map(|(id, kind, demand)| (id.clone(), kind.clone(), demand.clone()))
+          .collect()
+      } else {
+        Vec::new()
+      };
       let wave_t0 = Instant::now();
       let wave_results: Vec<WaveItemResult> = if wave.len() <= 4 || max_threads <= 1 {
         let mut out = Vec::with_capacity(wave.len());
@@ -771,9 +792,6 @@ impl OxcGraphCompiler {
             stats.cache_hits += 1;
           } else {
             stats.cache_misses += 1;
-          }
-          if item.node.is_pruned_barrel {
-            stats.pruned_barrels += 1;
           }
         }
 
@@ -829,11 +847,11 @@ impl OxcGraphCompiler {
       // An importer later in this wave can widen the demand on a module this same wave
       // already pruned; `enqueue_if_needed` cannot see it yet, since the module's result
       // had not been recorded when the importer's was.
-      for (id, kind, processed) in processed_demand {
+      for (id, kind, mut processed) in processed_named {
         let (Some(current), Some(&idx)) = (demand_by_id.get(&id), id_to_idx.get(&id)) else {
           continue;
         };
-        if nodes[idx].is_pruned_barrel && processed.clone().widen(current) && queued.insert(id.clone()) {
+        if nodes[idx].is_pruned_barrel && processed.widen(current) && queued.insert(id.clone()) {
           frontier.push((id, kind));
         }
       }
@@ -843,8 +861,9 @@ impl OxcGraphCompiler {
     stats.resolve_ms = (total_walk_secs - transpile_secs).max(0.0) * 1000.0;
     stats.transpile_ms = transpile_secs * 1000.0;
     stats.total_modules = nodes.len();
+    stats.pruned_barrels = nodes.iter().filter(|n| n.is_pruned_barrel).count();
 
-    // Optional `shim_missing_exports`: append `export var <name> = undefined;`
+    // Optional `shim_missing_exports`: append synthetic `undefined` exports
     // for any named import referencing a binding absent from the target module
     // (such as TypeScript `export { SomeInterface } from './types'` re-exports).
     if self.options.shim_missing_exports {
@@ -865,13 +884,9 @@ impl OxcGraphCompiler {
       for (target_idx, names) in needed_shims {
         let target = &mut nodes[target_idx];
         if let Some(code) = &mut target.js_code {
+          append_undefined_exports(code, "__ferrijs_shim", &names);
           for name in names {
-            if is_valid_js_ident(&name) {
-              code.push_str("\nexport var ");
-              code.push_str(&name);
-              code.push_str(" = undefined;");
-              target.exported_names.insert(name);
-            }
+            target.exported_names.insert(name);
           }
         }
       }
@@ -1701,7 +1716,7 @@ fn transpile_module_source(
     if is_cjs {
       return wrap_cjs_as_esm(id, path, source, None, cjs_scan, cache_path, cache_stamp, resolve_cjs);
     }
-    if !may_need_meta_rewrite {
+    if !may_need_meta_rewrite && !has_missing_external_binding(&program, external_exports) {
       let esm_info = collect_runtime_esm(&program);
       let imports = esm_info
         .specifiers
@@ -1776,8 +1791,8 @@ fn transpile_module_source(
   // Optimization #4: Prune unreferenced pure named exports (`export function`
   // and pure `export const = (...) => ...` / literals) when importers only
   // requested a known subset of names.
-  let shimmed_imports = if is_cjs {
-    Vec::new()
+  let shimmed_externals = if is_cjs {
+    ShimmedExternals::default()
   } else {
     drop_missing_external_imports(&mut program, external_exports)
   };
@@ -1793,12 +1808,15 @@ fn transpile_module_source(
     ..CodegenOptions::default()
   };
   let mut generated = Codegen::new().with_options(codegen_options).build(&program);
-  if !shimmed_imports.is_empty() {
+  if !shimmed_externals.imports.is_empty() {
     // Appended so the source map's lines stay put; `var` hoists, so the binding reads
     // `undefined` from the module's first statement on.
     generated.code.push_str("\nvar ");
-    generated.code.push_str(&shimmed_imports.join(", "));
+    generated.code.push_str(&shimmed_externals.imports.join(", "));
     generated.code.push_str(";\n");
+  }
+  if !shimmed_externals.reexports.is_empty() {
+    append_undefined_exports(&mut generated.code, "__ferrijs_ext", &shimmed_externals.reexports);
   }
   let source_map_json = generated.map.as_ref().map(|m| {
     let j = m.to_json();
@@ -1818,7 +1836,10 @@ fn transpile_module_source(
     );
   }
 
-  let esm_info = collect_runtime_esm(&program);
+  let mut esm_info = collect_runtime_esm(&program);
+  for name in shimmed_externals.reexports {
+    esm_info.exported_names.insert(name);
+  }
   let imports = esm_info
     .specifiers
     .into_iter()
@@ -1887,66 +1908,206 @@ impl<'a> VisitJs<'a> for IdentRefCollector {
 /// [`BundlerOptions::external_exports`].
 #[must_use]
 pub fn module_export_names(path: &Path) -> Option<Vec<String>> {
+  let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+  if ext.eq_ignore_ascii_case("json") || is_text_asset_ext(ext) {
+    return path.is_file().then(|| vec!["default".to_string()]);
+  }
+  if is_empty_asset_ext(ext) {
+    return path.is_file().then(Vec::new);
+  }
+
   let source = std::fs::read_to_string(path).ok()?;
-  let node = transpile_module_source(
-    path.to_string_lossy().into_owned(),
-    true,
-    &source,
-    path,
-    None,
-    None,
-    None,
-    &RequestedExports::Whole,
-    &ExternalExports::default(),
-    &mut |_, _| Ok(CjsDepResolution::HoistImport),
-  )
-  .ok()?;
-  if node.has_star_export {
+  let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
+  let allocator = Allocator::default();
+  let parsed = Parser::new(&allocator, &source, source_type).parse();
+  if !parsed.diagnostics.is_empty() {
     return None;
   }
-  let mut names: Vec<String> = node.exported_names.into_iter().collect();
+
+  let has_esm = parsed.module_record.has_module_syntax;
+  let mut program = parsed.program;
+  let needs_ts_or_jsx = matches!(ext, "ts" | "tsx" | "mts" | "cts" | "jsx");
+  let is_cjs_ext = matches!(ext, "cjs" | "cts");
+
+  if needs_ts_or_jsx {
+    let semantic = SemanticBuilder::new()
+      .with_excess_capacity(2.0)
+      .with_enum_eval(true)
+      .build(&program);
+    if !semantic.diagnostics.is_empty() {
+      return None;
+    }
+    let scoping = semantic.semantic.into_scoping();
+    let transform_options = TransformOptions::default();
+    let transformed = Transformer::new(&allocator, path, &transform_options).build_with_scoping(scoping, &mut program);
+    if !transformed.diagnostics.is_empty() {
+      return None;
+    }
+  }
+
+  let mut cjs_scan = CjsScanner::default();
+  if is_cjs_ext || !has_esm {
+    cjs_scan.visit_program(&program);
+  }
+  let is_cjs = is_cjs_ext || (!has_esm && (cjs_scan.uses_module_exports || !cjs_scan.requires.is_empty()));
+  if is_cjs {
+    let mut exported = FxHashSet::from_iter([String::from("default"), String::from("module.exports")]);
+    for name in cjs_scan.named_cjs_exports {
+      if name != "default" && is_valid_js_ident(&name) {
+        exported.insert(name);
+      }
+    }
+    let mut names: Vec<String> = exported.into_iter().collect();
+    names.sort_unstable();
+    return Some(names);
+  }
+
+  let esm_info = collect_runtime_esm(&program);
+  if esm_info.has_star_export {
+    return None;
+  }
+  let mut names: Vec<String> = esm_info.exported_names.into_iter().collect();
   names.sort_unstable();
   Some(names)
 }
 
-/// Remove from each import of a host-served external the bindings it names that the
-/// external does not export, returning their local names.
+#[derive(Default)]
+struct ShimmedExternals {
+  imports: Vec<String>,
+  reexports: Vec<String>,
+}
+
+/// Fast read-only check used by the zero-transform `.js`/`.mjs` path so it never
+/// skips [`drop_missing_external_imports`] when a listed external is missing a name.
+fn has_missing_external_binding(program: &oxc::ast::ast::Program<'_>, external_exports: &ExternalExports) -> bool {
+  use oxc::ast::ast::ImportDeclarationSpecifier;
+
+  if external_exports.is_empty() {
+    return false;
+  }
+  for stmt in &program.body {
+    match stmt {
+      Statement::ImportDeclaration(decl) if !decl.import_kind.is_type() => {
+        let Some(exports) = decl.source.value.as_str().and_then(|spec| external_exports.get(spec)) else {
+          continue;
+        };
+        let Some(specifiers) = &decl.specifiers else {
+          continue;
+        };
+        for item in specifiers {
+          let missing = match item {
+            ImportDeclarationSpecifier::ImportSpecifier(s) if !s.import_kind.is_type() => {
+              export_name_str(&s.imported).is_some_and(|name| !exports.contains(&name))
+            },
+            ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => !exports.contains("default"),
+            ImportDeclarationSpecifier::ImportNamespaceSpecifier(_)
+            | ImportDeclarationSpecifier::ImportSpecifier(_) => false,
+          };
+          if missing {
+            return true;
+          }
+        }
+      },
+      Statement::ExportFromDeclaration(decl) if !decl.export_kind.is_type() => {
+        let Some(exports) = decl.source.value.as_str().and_then(|spec| external_exports.get(spec)) else {
+          continue;
+        };
+        for s in &decl.specifiers {
+          if !s.export_kind.is_type() && export_name_str(&s.local).is_some_and(|name| !exports.contains(&name)) {
+            return true;
+          }
+        }
+      },
+      _ => {},
+    }
+  }
+  false
+}
+
+/// Remove from each import and `export { ... } from` of a host-served external the
+/// bindings it names that the external does not export, returning the local names
+/// and re-exported names that need `undefined` shims.
 fn drop_missing_external_imports(
   program: &mut oxc::ast::ast::Program<'_>,
   external_exports: &ExternalExports,
-) -> Vec<String> {
+) -> ShimmedExternals {
   use oxc::ast::ast::ImportDeclarationSpecifier;
 
-  let mut dropped = Vec::new();
+  let mut shimmed = ShimmedExternals::default();
   if external_exports.is_empty() {
-    return dropped;
+    return shimmed;
   }
   for stmt in &mut program.body {
-    let Statement::ImportDeclaration(decl) = stmt else {
-      continue;
-    };
-    let Some(exports) = decl.source.value.as_str().and_then(|spec| external_exports.get(spec)) else {
-      continue;
-    };
-    let Some(specifiers) = decl.specifiers.as_mut() else {
-      continue;
-    };
-    specifiers.retain(|item| {
-      let (imported, local) = match item {
-        ImportDeclarationSpecifier::ImportSpecifier(s) => (export_name_str(&s.imported), s.local.name.as_str()),
-        ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => (Some("default".to_string()), s.local.name.as_str()),
-        ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => return true,
-      };
-      match imported {
-        Some(name) if !exports.contains(&name) => {
-          dropped.push(local.to_string());
-          false
-        },
-        _ => true,
-      }
-    });
+    match stmt {
+      Statement::ImportDeclaration(decl) if !decl.import_kind.is_type() => {
+        let Some(exports) = decl.source.value.as_str().and_then(|spec| external_exports.get(spec)) else {
+          continue;
+        };
+        let Some(specifiers) = decl.specifiers.as_mut() else {
+          continue;
+        };
+        specifiers.retain(|item| {
+          let (imported, local) = match item {
+            ImportDeclarationSpecifier::ImportSpecifier(s) if !s.import_kind.is_type() => {
+              (export_name_str(&s.imported), s.local.name.as_str())
+            },
+            ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+              (Some("default".to_string()), s.local.name.as_str())
+            },
+            ImportDeclarationSpecifier::ImportNamespaceSpecifier(_)
+            | ImportDeclarationSpecifier::ImportSpecifier(_) => return true,
+          };
+          match imported {
+            Some(name) if !exports.contains(&name) => {
+              shimmed.imports.push(local.to_string());
+              false
+            },
+            _ => true,
+          }
+        });
+      },
+      Statement::ExportFromDeclaration(decl) if !decl.export_kind.is_type() => {
+        let Some(exports) = decl.source.value.as_str().and_then(|spec| external_exports.get(spec)) else {
+          continue;
+        };
+        decl.specifiers.retain(|s| {
+          if s.export_kind.is_type() {
+            return true;
+          }
+          match export_name_str(&s.local) {
+            Some(name) if !exports.contains(&name) => {
+              if let Some(exported) = export_name_str(&s.exported)
+                && !shimmed.reexports.iter().any(|existing| existing == &exported)
+              {
+                shimmed.reexports.push(exported);
+              }
+              false
+            },
+            _ => true,
+          }
+        });
+      },
+      _ => {},
+    }
   }
-  dropped
+  shimmed
+}
+
+/// Append synthetic `undefined` exports using unique local bindings so they never
+/// collide with an existing local variable of the same name and never shift source
+/// map line coordinates.
+fn append_undefined_exports(code: &mut String, prefix: &str, names: &[String]) {
+  if names.is_empty() {
+    return;
+  }
+  let _ = writeln!(code, "\nconst {prefix}_u = undefined;");
+  for name in names {
+    if is_valid_js_ident(name) || name == "default" {
+      let _ = writeln!(code, "export {{ {prefix}_u as {name} }};");
+    } else if let Ok(lit) = serde_json::to_string(name) {
+      let _ = writeln!(code, "export {{ {prefix}_u as {lit} }};");
+    }
+  }
 }
 
 fn is_pure_export_init(expr: &Expression<'_>) -> bool {
@@ -2262,8 +2423,8 @@ fn wrap_cjs_as_esm(
   };
   let _ = write!(
     out,
-    "const module = {{ exports: {{}}, id: __cjs_filename, filename: __cjs_filename, path: __cjs_dirname, loaded: false }};\n\
-     const exports = module.exports;\n\
+    "const __cjs_module = {{ exports: {{}}, id: __cjs_filename, filename: __cjs_filename, path: __cjs_dirname, loaded: false }};\n\
+     const __cjs_exports = __cjs_module.exports;\n\
      let __cjs_fb;\n\
      const __cjs_get_fb = () => {{\n\
        if (__cjs_fb === undefined && typeof globalThis.require === 'function') {{\n\
@@ -2272,7 +2433,7 @@ fn wrap_cjs_as_esm(
        }}\n\
        return __cjs_fb;\n\
      }};\n\
-     const require = (spec) => {{\n\
+     const __cjs_require = (spec) => {{\n\
        if (spec in __cjs_deps) return __cjs_deps[spec];\n\
        const target = {addon_lookup};\n\
        const fb = __cjs_get_fb();\n\
@@ -2281,7 +2442,7 @@ fn wrap_cjs_as_esm(
        err.code = 'MODULE_NOT_FOUND';\n\
        throw err;\n\
      }};\n\
-     require.resolve = (spec) => {{\n\
+     __cjs_require.resolve = (spec) => {{\n\
        const fb = __cjs_get_fb();\n\
        if (typeof fb?.resolve === 'function') return fb.resolve(spec);\n\
        const err = new Error(\"Cannot find module '\" + spec + \"'\");\n\
@@ -2295,15 +2456,20 @@ fn wrap_cjs_as_esm(
   // namespace; `require` from another wrapped module reads it back, since a namespace
   // that also carries detected named exports is not what `require` returns.
   out.push_str(
-    "\n})(exports, require, module, __cjs_filename, __cjs_dirname);\nmodule.loaded = true;\nexport default module.exports;\n\
-     const __cjs_module_exports = module.exports;\n\
+    "\n})(__cjs_exports, __cjs_require, __cjs_module, __cjs_filename, __cjs_dirname);\n\
+     __cjs_module.loaded = true;\n\
+     const __cjs_module_exports = __cjs_module.exports;\n\
+     export default __cjs_module_exports;\n\
      export { __cjs_module_exports as \"module.exports\" };\n",
   );
 
   let mut exported_names = FxHashSet::from_iter([String::from("default"), String::from("module.exports")]);
-  for name in scan.named_cjs_exports {
+  for (i, name) in scan.named_cjs_exports.into_iter().enumerate() {
     if name != "default" && is_valid_js_ident(&name) && exported_names.insert(name.clone()) {
-      let _ = writeln!(out, "export const {name} = module.exports?.{name};");
+      let _ = writeln!(
+        out,
+        "const __cjs_exp_{i} = __cjs_module_exports?.{name};\nexport {{ __cjs_exp_{i} as {name} }};"
+      );
     }
   }
 

@@ -133,7 +133,17 @@ impl BundlerOptions {
     self.externals.hash(&mut h);
     self.shim_missing_exports.hash(&mut h);
     self.prune_unused_exports.hash(&mut h);
-    self.external_exports.hash(&mut h);
+    let mut sorted_externals: Vec<(&str, Vec<&str>)> = self
+      .external_exports
+      .iter()
+      .map(|(spec, names)| {
+        let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        (spec.as_str(), sorted)
+      })
+      .collect();
+    sorted_externals.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    sorted_externals.hash(&mut h);
     h.finish()
   }
 }
@@ -213,7 +223,7 @@ impl Bundler {
   pub fn env_fingerprint(&self) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    "oxc-graph-v3".hash(&mut h);
+    crate::oxc_graph::OXC_GRAPH_CACHE_VERSION.hash(&mut h);
     self.options.fingerprint().hash(&mut h);
     self.registry.fingerprint().hash(&mut h);
     h.finish()
@@ -278,8 +288,7 @@ impl Bundler {
       }
     }
 
-    let compiler =
-      crate::oxc_graph::OxcGraphCompiler::new((*env).clone(), Arc::clone(&self.registry), self.cache.clone());
+    let compiler = crate::oxc_graph::OxcGraphCompiler::from_arc(env, Arc::clone(&self.registry), self.cache.clone());
     compiler.bundle_source(entry_paths, cwd)
   }
 
@@ -297,8 +306,12 @@ impl Bundler {
     cwd: &Path,
     module_name: &str,
   ) -> Result<CompiledModule, ScriptError> {
-    crate::oxc_graph::OxcGraphCompiler::new((*self.options).clone(), Arc::clone(&self.registry), self.cache.clone())
-      .compile(entry_paths, cwd, module_name)
+    crate::oxc_graph::OxcGraphCompiler::from_arc(
+      Arc::clone(&self.options),
+      Arc::clone(&self.registry),
+      self.cache.clone(),
+    )
+    .compile(entry_paths, cwd, module_name)
   }
 
   /// Resolve, transpile, and compile `entry_paths` (TypeScript, JavaScript,
@@ -393,8 +406,8 @@ impl Bundler {
     source_map_json: Option<&str>,
   ) -> Result<CompiledModule, ScriptError> {
     if let Some(json_payload) = code.strip_prefix(crate::oxc_graph::SOURCE_GRAPH_HEADER) {
-      let compiler = crate::oxc_graph::OxcGraphCompiler::new(
-        (*self.options).clone(),
+      let compiler = crate::oxc_graph::OxcGraphCompiler::from_arc(
+        Arc::clone(&self.options),
         Arc::clone(&self.registry),
         self.cache.clone(),
       );
