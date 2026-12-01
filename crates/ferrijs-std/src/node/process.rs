@@ -106,8 +106,14 @@ pub fn process_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 ///
 /// Propagates the property writes.
 pub fn install(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
+  use crate::events::{Emitter as _, EventEmitter};
+
   let g = ctx.globals();
-  let p = Object::new(ctx.clone())?;
+  // An EventEmitter, as Node's is: libraries register `process.on('exit')`
+  // and `process.addListener(...)` when they load. Nothing here emits
+  // `exit`; an embedded realm ends without the host process exiting.
+  EventEmitter::add_event_emitter_prototype(ctx)?;
+  let p = rquickjs::Class::instance(ctx.clone(), EventEmitter::new())?.into_inner();
   let identity = crate::identity::get(ctx);
 
   // -- env: the only sensitive surface, default-deny ----------------
