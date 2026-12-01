@@ -293,3 +293,19 @@ async fn argv_follows_nodes_layout_and_argv0_can_be_set() {
     &serde_json::json!({ "argv": ["/usr/local/bin/acme", "main.js"], "argv0": "/usr/local/bin/acme" })
   );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn process_is_an_event_emitter() {
+  let o = run(
+    "let seen = []; const on = (v) => seen.push(v); \
+     process.addListener('acme', on); process.once('acme', (v) => seen.push('once:' + v)); \
+     process.emit('acme', 1); process.emit('acme', 2); process.removeListener('acme', on); process.emit('acme', 3); \
+     return { seen, count: process.listenerCount('acme'), exitListeners: (process.on('exit', () => {}), process.listenerCount('exit')) };",
+    Permissions::none(),
+  )
+  .await;
+  let v = val(&o);
+  assert_eq!(v["seen"], serde_json::json!([1, "once:1", 2]));
+  assert_eq!(v["count"], serde_json::json!(0));
+  assert_eq!(v["exitListeners"], serde_json::json!(1));
+}
