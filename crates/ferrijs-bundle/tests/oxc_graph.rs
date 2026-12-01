@@ -485,6 +485,162 @@ async fn oxc_graph_require_returns_module_exports_of_a_commonjs_dependency() {
 }
 
 #[tokio::test]
+async fn oxc_graph_shims_missing_external_reexports_and_plain_mjs_imports() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path();
+  // Re-exporting a missing name from an external alongside a real export,
+  // plus a local variable with the same name so collision-free shimming is exercised.
+  std::fs::write(
+    root.join("reexport.mjs"),
+    "const SomeType = 42;\nexport { join, SomeType, OtherType as AliasedType } from 'node:path';\nexport const localVal = SomeType;\n",
+  )
+  .unwrap();
+  // Plain `.mjs` file (zero-transform fast path) importing a missing name from an external.
+  std::fs::write(
+    root.join("plain.mjs"),
+    "import { join, MissingInMjs } from 'node:path';\nexport const out = [typeof MissingInMjs, join('x', 'y')];\n",
+  )
+  .unwrap();
+  let entry = root.join("entry.mjs");
+  std::fs::write(
+    &entry,
+    "import { join, SomeType, AliasedType, localVal } from './reexport.mjs';\n\
+     import { out } from './plain.mjs';\n\
+     export default [join('a', 'b'), typeof SomeType, typeof AliasedType, localVal, out];\n",
+  )
+  .unwrap();
+
+  let compiled = OxcGraphCompiler::new(
+    BundlerOptions {
+      shim_missing_exports: true,
+      external_exports: vec![("node:path".to_string(), vec!["join".to_string()])],
+      ..BundlerOptions::default()
+    },
+    Arc::new(ModuleRegistry::with_std()),
+    BytecodeCache::disabled(),
+  )
+  .compile(std::slice::from_ref(&entry), root, "entry.js")
+  .unwrap();
+
+  let rt = Runtime::builder().minimal().build().await.unwrap();
+  let run = rt.eval_module(&compiled, &[], RunOptions::default()).await;
+  assert_eq!(
+    run.result.unwrap(),
+    serde_json::json!(["a/b", "undefined", "undefined", 42, ["undefined", "x/y"]])
+  );
+}
+
+#[tokio::test]
+async fn oxc_graph_shim_missing_exports_does_not_collide_with_local_binding() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path();
+  // Unexported local `const Role = 7` in a module that only exported `type Role`
+  // (erased by TS transform); shimming the missing export must not redeclare `Role`.
+  std::fs::write(
+    root.join("types.ts"),
+    "const Role = 7;\nexport type Role = string;\nexport const value = Role;\n",
+  )
+  .unwrap();
+  let entry = root.join("entry.ts");
+  std::fs::write(
+    &entry,
+    "import { Role, value } from './types';\nexport default [typeof Role, value];\n",
+  )
+  .unwrap();
+
+  let compiled = OxcGraphCompiler::new(
+    BundlerOptions {
+      shim_missing_exports: true,
+      ..BundlerOptions::default()
+    },
+    Arc::new(ModuleRegistry::with_std()),
+    BytecodeCache::disabled(),
+  )
+  .compile(std::slice::from_ref(&entry), root, "entry.js")
+  .unwrap();
+
+  let rt = Runtime::builder().minimal().build().await.unwrap();
+  let run = rt.eval_module(&compiled, &[], RunOptions::default()).await;
+  assert_eq!(run.result.unwrap(), serde_json::json!(["undefined", 7]));
+}
+
+#[tokio::test]
+async fn oxc_graph_cjs_wrapper_allows_exports_named_module_exports_or_require() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path();
+  std::fs::write(
+    root.join("tricky.cjs"),
+    "exports.require = 'req-val';\nexports.module = 'mod-val';\nexports.exports = 'exp-val';\n",
+  )
+  .unwrap();
+  let entry = root.join("entry.mjs");
+  std::fs::write(
+    &entry,
+    "import { require as r, module as m, exports as e } from './tricky.cjs';\nexport default [r, m, e];\n",
+  )
+  .unwrap();
+
+  let compiled = OxcGraphCompiler::new(
+    BundlerOptions::default(),
+    Arc::new(ModuleRegistry::with_std()),
+    BytecodeCache::disabled(),
+  )
+  .compile(std::slice::from_ref(&entry), root, "entry.js")
+  .unwrap();
+
+  let rt = Runtime::builder().minimal().build().await.unwrap();
+  let run = rt.eval_module(&compiled, &[], RunOptions::default()).await;
+  assert_eq!(
+    run.result.unwrap(),
+    serde_json::json!(["req-val", "mod-val", "exp-val"])
+  );
+}
+
+#[test]
+fn bundler_options_fingerprint_is_order_independent_for_external_exports() {
+  let a = BundlerOptions {
+    shim_missing_exports: true,
+    external_exports: vec![
+      ("pkg-b".to_string(), vec!["z".to_string(), "a".to_string()]),
+      ("pkg-a".to_string(), vec!["y".to_string(), "x".to_string()]),
+    ],
+    ..BundlerOptions::default()
+  };
+  let b = BundlerOptions {
+    shim_missing_exports: true,
+    external_exports: vec![
+      ("pkg-a".to_string(), vec!["x".to_string(), "y".to_string()]),
+      ("pkg-b".to_string(), vec!["a".to_string(), "z".to_string()]),
+    ],
+    ..BundlerOptions::default()
+  };
+  assert_eq!(a.fingerprint(), b.fingerprint());
+}
+
+#[test]
+fn module_export_names_handles_json_and_cjs() {
+  let dir = tempfile::tempdir().unwrap();
+  let json_file = dir.path().join("data.json");
+  std::fs::write(&json_file, r#"{"a": 1}"#).unwrap();
+  let cjs_file = dir.path().join("mod.cjs");
+  std::fs::write(&cjs_file, "exports.alpha = 1;\nmodule.exports.beta = 2;\n").unwrap();
+
+  assert_eq!(
+    ferrijs_bundle::module_export_names(&json_file),
+    Some(vec!["default".to_string()])
+  );
+  assert_eq!(
+    ferrijs_bundle::module_export_names(&cjs_file),
+    Some(vec![
+      "alpha".to_string(),
+      "beta".to_string(),
+      "default".to_string(),
+      "module.exports".to_string(),
+    ])
+  );
+}
+
+#[tokio::test]
 #[ignore = "manual release benchmark for OxcGraphCompiler cold/warm/incremental/barrel timings"]
 #[allow(clippy::too_many_lines)] // Self-contained manual benchmark harness.
 async fn bench_oxc_graph_perf() {
