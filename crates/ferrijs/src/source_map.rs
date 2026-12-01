@@ -501,10 +501,29 @@ pub fn capture_frame(ctx: &Ctx<'_>) -> Option<(String, u32, u32)> {
 /// Every JS frame of a fresh stack trace, innermost first.
 #[must_use]
 pub fn capture_frames(ctx: &Ctx<'_>) -> Vec<(String, u32, u32)> {
-  let Ok(stack) = ctx.eval::<String, _>("new Error().stack") else {
+  let Ok(ctor) = ctx.globals().get::<_, rquickjs::function::Constructor<'_>>("Error") else {
+    return Vec::new();
+  };
+  let Ok(error) = ctor.construct::<_, rquickjs::Object<'_>>(("",)) else {
+    return Vec::new();
+  };
+  let Ok(Some(stack)) = error.get::<_, Option<String>>("stack") else {
     return Vec::new();
   };
   parse_js_frames(&stack)
+}
+
+/// First module-file `(file, line, col)` frame in a `QuickJS` stack string,
+/// stopping on the first match without allocating a `Vec`.
+#[must_use]
+pub fn first_js_frame(stack: &str) -> Option<(String, u32, u32)> {
+  stack.lines().find_map(|line| {
+    let (_, _, file, l, c) = parse_frame(line)?;
+    let is_module = Path::new(file)
+      .extension()
+      .is_some_and(|e| ["js", "mjs", "cjs", "ts"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+    is_module.then(|| (file.to_string(), l, c))
+  })
 }
 
 /// The `file:line:col` frames of a `QuickJS` stack, innermost first.

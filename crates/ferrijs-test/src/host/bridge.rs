@@ -36,6 +36,9 @@ pub struct InfoBridge {
   static_annotations: Vec<(String, Option<String>)>,
   attachment_count: AtomicUsize,
   failure_context: Mutex<Option<String>>,
+  /// Cached `(file, line, col) -> StepLocation` remappings for repeated
+  /// assertions/steps at the same call site inside a test.
+  location_cache: Mutex<std::collections::HashMap<(String, u32, u32), Option<StepLocation>>>,
 }
 
 impl InfoBridge {
@@ -59,6 +62,7 @@ impl InfoBridge {
       static_annotations,
       attachment_count: AtomicUsize::new(0),
       failure_context: Mutex::new(None),
+      location_cache: Mutex::new(std::collections::HashMap::new()),
     }
   }
 
@@ -85,14 +89,26 @@ impl InfoBridge {
     self.test_info.close_open_steps("step never completed (test aborted)");
   }
 
-  fn remap_location(&self, location: Option<(u32, u32)>) -> Option<StepLocation> {
-    let (line, col) = location?;
-    let (src, src_line, src_col) = self.source_map.remap(line, col)?;
-    Some(StepLocation {
-      file: self.relative(&src),
-      line: src_line,
-      column: src_col,
-    })
+  fn remap_location(&self, file: &str, line: u32, col: u32) -> Option<StepLocation> {
+    {
+      let cache = Self::lock(&self.location_cache);
+      if let Some(hit) = cache.iter().find(|((f, l, c), _)| *l == line && *c == col && f == file) {
+        return hit.1.clone();
+      }
+    }
+    let resolved = self
+      .source_map
+      .remap_file(file, line, col)
+      .map(|(src, src_line, src_col)| StepLocation {
+        file: self.relative(&src),
+        line: src_line,
+        column: src_col,
+      });
+    let mut cache = Self::lock(&self.location_cache);
+    if cache.len() < 256 {
+      cache.insert((file.to_string(), line, col), resolved.clone());
+    }
+    resolved
   }
 
   /// Reporters show a path relative to where the run was started, so an
@@ -115,8 +131,8 @@ impl InfoBridge {
       .frames
       .into_iter()
       .filter_map(|frame| match frame {
-        crate::step::StepFrame::Host { line, column } => self
-          .remap_location(Some((line, column)))
+        crate::step::StepFrame::Host { file, line, column } => self
+          .remap_location(&file, line, column)
           .map(crate::step::StepFrame::Source),
         source @ crate::step::StepFrame::Source(_) => Some(source),
       })
