@@ -1493,15 +1493,10 @@ fn build_resolver(options: &BundlerOptions, cwd: &Path) -> OxcResolver {
     }),
     None => TsconfigDiscovery::Auto,
   });
-  let mut condition_names = vec![
-    "import".to_string(),
-    "module".to_string(),
-    "node".to_string(),
-    "default".to_string(),
-  ];
-  for c in &options.conditions {
-    if !condition_names.contains(c) {
-      condition_names.push(c.clone());
+  let mut condition_names = options.conditions.clone();
+  for base in ["import", "module", "default"] {
+    if !condition_names.iter().any(|c| c == base) {
+      condition_names.push(base.to_string());
     }
   }
   OxcResolver::new(ResolveOptions {
