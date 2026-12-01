@@ -475,3 +475,72 @@ async fn bench_oxc_graph_perf() {
     );
   }
 }
+
+#[tokio::test]
+async fn oxc_virtual_module_evaluates_without_nul_bytes() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path();
+  let entry = root.join("entry.ts");
+  std::fs::write(
+    &entry,
+    "import { value } from 'virtual:answer';\nexport default value;\n",
+  )
+  .unwrap();
+
+  let options = BundlerOptions {
+    virtual_modules: vec![("virtual:answer".into(), "export const value = 42;\n".into())],
+    ..BundlerOptions::default()
+  };
+  let compiler = OxcGraphCompiler::new(options, Arc::new(ModuleRegistry::default()), BytecodeCache::disabled());
+  let module = compiler.compile(&[entry], root, "entry.js").unwrap();
+  let rt = Runtime::builder().build().await.unwrap();
+  let val = rt
+    .eval_module(&module, &[], RunOptions::default())
+    .await
+    .result
+    .unwrap();
+  assert_eq!(val, serde_json::json!(42));
+}
+
+#[test]
+fn oxc_plain_mjs_entry_emits_identity_source_map() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path();
+  let entry = root.join("spec.test.mjs");
+  std::fs::write(&entry, "const a = 1;\nconst b = 2;\nexport default a + b;\n").unwrap();
+
+  let compiler = OxcGraphCompiler::new(
+    BundlerOptions::default(),
+    Arc::new(ModuleRegistry::default()),
+    BytecodeCache::disabled(),
+  );
+  let module = compiler.compile(&[entry], root, "bundle.js").unwrap();
+  let (src, line, _col) = module
+    .remap(3, 1)
+    .expect("plain .mjs entry should have a 1:1 source map");
+  assert!(src.ends_with("spec.test.mjs"), "unexpected remapped source: {src}");
+  assert_eq!(line, 3);
+}
+
+#[test]
+fn oxc_prunes_unreferenced_pure_exports_when_named_imports_narrow_demand() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path();
+  std::fs::write(
+    root.join("math.ts"),
+    "export const add = (a: number, b: number): number => a + b;\n\
+     export function deadCodeUnused(): string { return 'TREE_SHAKE_ME_AWAY_MARKER'; }\n",
+  )
+  .unwrap();
+  let entry = root.join("entry.ts");
+  std::fs::write(&entry, "import { add } from './math.ts';\nexport default add(1, 2);\n").unwrap();
+
+  let compiler = OxcGraphCompiler::new(
+    BundlerOptions::default(),
+    Arc::new(ModuleRegistry::default()),
+    BytecodeCache::disabled(),
+  );
+  let bundled = compiler.bundle_source(&[entry], root).unwrap();
+  assert!(bundled.code.contains("add"));
+  assert!(!bundled.code.contains("TREE_SHAKE_ME_AWAY_MARKER"));
+}

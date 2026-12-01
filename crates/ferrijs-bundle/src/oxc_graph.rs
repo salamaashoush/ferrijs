@@ -20,8 +20,8 @@ use ferrijs::modules::{ModuleGraph, ModuleRegistry, StagedModule};
 use ferrijs::source_map::{CompiledModule, LazyMap};
 use oxc::allocator::Allocator;
 use oxc::ast::ast::{
-  Argument, AssignmentExpression, AssignmentTarget, CallExpression, Expression, MemberExpression, ObjectPropertyKind,
-  PropertyKey, Statement,
+  Argument, AssignmentExpression, AssignmentTarget, BindingPattern, CallExpression, Declaration, Expression,
+  IdentifierReference, MemberExpression, ObjectPropertyKind, PropertyKey, Statement, WithStatement,
 };
 use oxc::ast_visit::{VisitJs, walk_js};
 use oxc::codegen::{Codegen, CodegenOptions};
@@ -40,18 +40,19 @@ use crate::bundle::BundlerOptions;
 use crate::cache::BytecodeCache;
 
 /// Synthetic entry id when compiling multiple entry files into one graph.
-const GRAPH_MULTI_ENTRY_ID: &str = "\0ferrijs-graph-entry.js";
-/// Id prefix for host-declared virtual modules.
-const VIRTUAL_PREFIX: &str = "\0ferrijs-virtual:";
-/// Binary magic + format version for whole-graph cache blobs (`FJSG` v2).
-const GRAPH_BLOB_MAGIC: &[u8; 5] = b"FJSG\x02";
+/// Must not contain embedded NUL bytes (`QuickJS` takes C strings for module names).
+const GRAPH_MULTI_ENTRY_ID: &str = "__ferrijs_graph_entry__.js";
+/// Id prefix for host-declared virtual modules (NUL-free for `QuickJS`).
+const VIRTUAL_PREFIX: &str = "ferrijs-virtual:";
+/// Binary magic + format version for whole-graph cache blobs (`FJSG` v3).
+const GRAPH_BLOB_MAGIC: &[u8; 5] = b"FJSG\x03";
 /// Header line identifying a serialized multi-file `oxc` source graph in
 /// [`crate::BundledSource::code`] (for split client/host IPC via
 /// [`crate::Bundler::compile_source`]).
 pub(crate) const SOURCE_GRAPH_HEADER: &str = "// ferrijs-oxc-graph-v1\n";
 /// Placeholder entry id inside a serialized source graph before the receiver
 /// chooses the final `module_name`.
-const SERIALIZED_ENTRY_PLACEHOLDER: &str = "\0ferrijs-entry";
+const SERIALIZED_ENTRY_PLACEHOLDER: &str = "__ferrijs_entry__";
 
 /// Multi-file TypeScript, JavaScript, and `node_modules` graph compiler.
 ///
@@ -1596,12 +1597,13 @@ fn transpile_module_source(
           is_cjs: false,
         })
         .collect();
+      let source_map_json = source_map_path.as_deref().map(|p| identity_source_map_json(p, source));
       return Ok(ParsedNode {
         id,
         kind,
         js_code: Some(source.to_string()),
         cached_bytecode: None,
-        source_map_json: None,
+        source_map_json,
         imports,
         spec_demand: esm_info.spec_demand,
         exported_names: esm_info.exported_names,
@@ -1666,6 +1668,15 @@ fn transpile_module_source(
   }
   let is_cjs = is_cjs_ext || (!has_esm && (cjs_scan.uses_module_exports || !cjs_scan.requires.is_empty()));
 
+  // Optimization #4: Prune unreferenced pure named exports (`export function`
+  // and pure `export const = (...) => ...` / literals) when importers only
+  // requested a known subset of names.
+  let pruned_exports = if !is_cjs && let RequestedExports::Named(needed) = demand {
+    prune_unused_pure_exports(&mut program, needed)
+  } else {
+    false
+  };
+
   let codegen_options = CodegenOptions {
     source_map_path,
     ..CodegenOptions::default()
@@ -1714,8 +1725,128 @@ fn transpile_module_source(
     named_imports: esm_info.named_imports,
     cache_path,
     cache_stamp,
-    is_pruned_barrel: false,
+    is_pruned_barrel: pruned_exports,
   })
+}
+
+/// Emit a compact 1:1 Source Map v3 JSON for zero-transform `.js`/`.mjs`
+/// modules whose line coordinates match the authored file on disk verbatim.
+fn identity_source_map_json(path: &Path, source: &str) -> String {
+  let line_count = source.bytes().filter(|&b| b == b'\n').count() + 1;
+  let mut mappings = String::with_capacity(line_count.saturating_mul(5));
+  mappings.push_str("AAAA");
+  for _ in 1..line_count {
+    mappings.push_str(";AACA");
+  }
+  let sources = [path.to_string_lossy().into_owned()];
+  crate::transpile::compact_sourcemap_json(&sources, &[], &mappings).unwrap_or_default()
+}
+
+/// Collect identifier references (plus `eval`/`with` bail-outs) inside a statement.
+#[derive(Default)]
+struct IdentRefCollector {
+  refs: FxHashSet<String>,
+  has_dynamic_scope: bool,
+}
+
+impl<'a> VisitJs<'a> for IdentRefCollector {
+  fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+    let name = it.name.as_str();
+    if name == "eval" {
+      self.has_dynamic_scope = true;
+    }
+    self.refs.insert(name.to_string());
+  }
+
+  fn visit_with_statement(&mut self, it: &WithStatement<'a>) {
+    self.has_dynamic_scope = true;
+    walk_js::walk_with_statement(self, it);
+  }
+}
+
+fn is_pure_export_init(expr: &Expression<'_>) -> bool {
+  matches!(
+    expr,
+    Expression::ArrowFunctionExpression(_)
+      | Expression::FunctionExpression(_)
+      | Expression::BooleanLiteral(_)
+      | Expression::NullLiteral(_)
+      | Expression::NumericLiteral(_)
+      | Expression::BigIntLiteral(_)
+      | Expression::StringLiteral(_)
+      | Expression::RegExpLiteral(_)
+  )
+}
+
+/// If `stmt` is an `export function name(...) {}` or pure single-declarator
+/// `export const/let/var name = <pure>;` whose exported name is not in `needed`,
+/// return that identifier name so it can be pruned when unreferenced internally.
+fn prunable_export_name<'a>(stmt: &'a Statement<'a>, needed: &FxHashSet<String>) -> Option<&'a str> {
+  let Statement::ExportDeclaration(decl) = stmt else {
+    return None;
+  };
+  match &decl.declaration {
+    Declaration::FunctionDeclaration(f) => {
+      let name = f.id.as_ref()?.name.as_str();
+      (!needed.contains(name)).then_some(name)
+    },
+    Declaration::VariableDeclaration(v) if v.declarations.len() == 1 => {
+      let declarator = &v.declarations[0];
+      let BindingPattern::BindingIdentifier(id) = &declarator.id else {
+        return None;
+      };
+      let init = declarator.init.as_ref()?;
+      let name = id.name.as_str();
+      (!needed.contains(name) && is_pure_export_init(init)).then_some(name)
+    },
+    _ => None,
+  }
+}
+
+/// Remove unreferenced pure named exports that are not in `needed`. Returns
+/// `true` if at least one statement was dropped.
+fn prune_unused_pure_exports(program: &mut oxc::ast::ast::Program<'_>, needed: &FxHashSet<String>) -> bool {
+  let mut candidates: Vec<(usize, String)> = Vec::new();
+  for (idx, stmt) in program.body.iter().enumerate() {
+    if let Some(name) = prunable_export_name(stmt, needed) {
+      candidates.push((idx, name.to_string()));
+    }
+  }
+  if candidates.is_empty() {
+    return false;
+  }
+
+  let mut stmt_refs: Vec<FxHashSet<String>> = Vec::with_capacity(program.body.len());
+  for stmt in &program.body {
+    let mut collector = IdentRefCollector::default();
+    collector.visit_statement(stmt);
+    if collector.has_dynamic_scope {
+      return false;
+    }
+    stmt_refs.push(collector.refs);
+  }
+
+  let mut drop_indices = FxHashSet::default();
+  for (idx, name) in &candidates {
+    let used_elsewhere = stmt_refs
+      .iter()
+      .enumerate()
+      .any(|(other_idx, refs)| other_idx != *idx && refs.contains(name.as_str()));
+    if !used_elsewhere {
+      drop_indices.insert(*idx);
+    }
+  }
+  if drop_indices.is_empty() {
+    return false;
+  }
+
+  let mut i = 0usize;
+  program.body.retain(|_| {
+    let keep = !drop_indices.contains(&i);
+    i += 1;
+    keep
+  });
+  true
 }
 
 /// If `program` is a pure barrel (every runtime statement is an
