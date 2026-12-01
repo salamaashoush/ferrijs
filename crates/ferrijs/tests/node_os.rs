@@ -269,6 +269,7 @@ async fn os_serves_the_same_surface_through_require() {
     "EOL",
     "arch",
     "availableParallelism",
+    "constants",
     "cpus",
     "devNull",
     "endianness",
@@ -294,4 +295,30 @@ async fn os_serves_the_same_surface_through_require() {
       "require('os') is missing {expected}: {keys:?}"
     );
   }
+}
+
+#[tokio::test]
+async fn os_constants_carry_the_platform_numbers() {
+  let rt = runtime().await;
+  let value = run(
+    r"
+      import os from 'node:os';
+      import { constants } from 'node:os';
+      export default {
+        same: os.constants === constants,
+        enoent: os.constants.errno.ENOENT,
+        ebadf: os.constants.errno.EBADF,
+        sigterm: os.constants.signals.SIGTERM,
+        normal: os.constants.priority.PRIORITY_NORMAL,
+      };
+    ",
+    &rt,
+  )
+  .await;
+  assert_eq!(value["same"], serde_json::json!(true));
+  // The three numbers every POSIX platform and the Windows CRT share.
+  assert_eq!(value["enoent"], serde_json::json!(2));
+  assert_eq!(value["ebadf"], serde_json::json!(9));
+  assert_eq!(value["sigterm"], serde_json::json!(15));
+  assert_eq!(value["normal"], serde_json::json!(0));
 }
