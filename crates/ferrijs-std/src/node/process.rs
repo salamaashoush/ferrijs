@@ -400,9 +400,38 @@ fn hrtime_bigint(ctx: Ctx<'_>, start: Instant) -> rquickjs::Result<Value<'_>> {
 }
 
 fn freeze<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> rquickjs::Result<()> {
-  let freeze: rquickjs::Function<'js> = ctx.globals().get::<_, Object<'js>>("Object")?.get("freeze")?;
-  freeze.call::<_, Value<'js>>((obj.clone(),))?;
+  // SAFETY: `obj` is a live JS object belonging to `ctx`. Calling QuickJS's
+  // `JS_FreezeObject` directly avoids looking up and invoking JS `Object.freeze`
+  // four times on every realm startup.
+  #[allow(unsafe_code)]
+  let rc = unsafe { rquickjs::qjs::JS_FreezeObject(ctx.as_raw().as_ptr(), obj.as_raw()) };
+  if rc < 0 {
+    return Err(rquickjs::Error::Exception);
+  }
   Ok(())
+}
+
+/// Replace `process.env` with a fresh frozen object carrying all existing keys
+/// overlaid with `extra`, without touching the host OS environment or making
+/// JS `Object.freeze` round-trips.
+///
+/// # Errors
+///
+/// Propagates property reads/writes if `globalThis.process` is missing or invalid.
+pub fn set_env_overlay(ctx: &Ctx<'_>, extra: &[(&str, &str)]) -> rquickjs::Result<()> {
+  let process = process_object(ctx)?;
+  let next = Object::new(ctx.clone())?;
+  if let Ok(existing) = process.get::<_, Object<'_>>("env") {
+    for prop in existing.props::<String, String>() {
+      let (k, v) = prop?;
+      next.set(k.as_str(), v.as_str())?;
+    }
+  }
+  for &(k, v) in extra {
+    next.set(k, v)?;
+  }
+  freeze(ctx, &next)?;
+  process.set("env", next)
 }
 
 /// `process.nextTick(cb, ...args)`: `cb` called with `args` and an

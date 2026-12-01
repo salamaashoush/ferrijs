@@ -82,7 +82,7 @@ impl Default for Limits {
   }
 }
 
-/// Per-run overrides of the realm's [`Limits`].
+/// Per-run overrides of the realm's [`Limits`] and console routing.
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
   /// This run's budget in place of [`Limits::timeout`], which applies
@@ -91,6 +91,19 @@ pub struct RunOptions {
   pub memory: Option<usize>,
   pub stack: Option<usize>,
   pub gc_threshold: Option<usize>,
+  /// Stream `console.*` entries produced during this run to `sink` instead of
+  /// the realm's default capture or sink, restoring the previous routing when
+  /// the run finishes.
+  pub console_sink: Option<Arc<dyn crate::console::ConsoleSink>>,
+}
+
+impl RunOptions {
+  /// Route `console.*` entries for this run to `sink`.
+  #[must_use]
+  pub fn with_console_sink(mut self, sink: Arc<dyn crate::console::ConsoleSink>) -> Self {
+    self.console_sink = Some(sink);
+    self
+  }
 }
 
 /// Time a host held the process stopped (a debugger, a pause at a

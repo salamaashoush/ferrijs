@@ -20,6 +20,10 @@ pub struct AbortSignal<'js> {
     pub aborted: bool,
     reason: Option<Value<'js>>,
     pub sender: mc_oneshot::Sender<Value<'js>>,
+    /// Local delta: Rust-side abort notification holding NO JS values, so host
+    /// futures can await abort without attaching a JS listener that captures a
+    /// `Persistent<Object>` of the signal (which would form an uncollectable GC cycle).
+    native_tx: Option<Arc<tokio::sync::watch::Sender<bool>>>,
 }
 
 unsafe impl<'js> JsLifetime<'js> for AbortSignal<'js> {
@@ -52,7 +56,22 @@ impl<'js> AbortSignal<'js> {
             aborted: false,
             reason: None,
             sender,
+            native_tx: None,
         }
+    }
+
+    /// Local delta: subscribe to this signal from Rust (`Send + Sync + 'static`)
+    /// without retaining any JS value or creating a GC cycle. The receiver
+    /// transitions `false -> true` when the signal aborts (or starts `true` if
+    /// already aborted).
+    #[qjs(skip)]
+    pub fn subscribe(&mut self) -> tokio::sync::watch::Receiver<bool> {
+        if let Some(tx) = &self.native_tx {
+            return tx.subscribe();
+        }
+        let (tx, rx) = tokio::sync::watch::channel(self.aborted);
+        self.native_tx = Some(Arc::new(tx));
+        rx
     }
 
     #[qjs(get, rename = "onabort")]
@@ -173,6 +192,9 @@ impl<'js> AbortSignal<'js> {
         )?;
         borrow.reason = Some(reason.clone());
         borrow.sender.send(reason);
+        if let Some(tx) = &borrow.native_tx {
+            let _ = tx.send(true);
+        }
         drop(borrow);
         Self::emit_str(this.0, &ctx, "abort", vec![], false)?;
         Ok(())

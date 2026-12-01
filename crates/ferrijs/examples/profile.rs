@@ -27,7 +27,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use ferrijs::{RunOptions, Runtime};
+use ferrijs::{ConsoleOptions, RunOptions, Runtime, ShardedRuntime, VmCluster};
 
 fn usage() -> ! {
   eprintln!(
@@ -92,9 +92,28 @@ async fn run(workload: String, iters: u64) {
           black_box(r.poisoned());
         }
       },
+      "minimal_startup" => {
+        for _ in 0..iters {
+          let r = Runtime::builder().minimal().build().await.expect("realm");
+          black_box(r.poisoned());
+        }
+      },
+      "cluster_startup" => {
+        let cluster = VmCluster::new(1).expect("cluster");
+        for _ in 0..iters {
+          let r = cluster.spawn(Runtime::builder().minimal()).await.expect("realm");
+          black_box(r.poisoned());
+        }
+      },
       "dispatch" => {
         for _ in 0..iters {
           let v = realm.with(|_ctx| Box::pin(async move { 1u8 })).await;
+          black_box(v.ok());
+        }
+      },
+      "dispatch_sync" => {
+        for _ in 0..iters {
+          let v = realm.with_sync(|_ctx| 1u8).await;
           black_box(v.ok());
         }
       },
@@ -105,6 +124,118 @@ async fn run(workload: String, iters: u64) {
             .await;
           black_box(r.is_ok());
         }
+      },
+      "run_noop_nocons" => {
+        let fast = Runtime::builder()
+          .console(ConsoleOptions::disabled())
+          .without_fetch()
+          .build()
+          .await
+          .expect("realm");
+        let started = Instant::now();
+        for _ in 0..iters {
+          let r = fast
+            .run(RunOptions::default(), Box::new(|_ctx| Box::pin(async move { Ok(()) })))
+            .await;
+          black_box(r.is_ok());
+        }
+        let elapsed = started.elapsed();
+        println!(
+          "{workload}: {iters} iters in {:.3?} ({:.3} µs/iter)",
+          elapsed,
+          elapsed.as_secs_f64() * 1e6 / iters as f64
+        );
+        return;
+      },
+      "script_noop_minimal" => {
+        let fast = Runtime::builder().minimal().build().await.expect("realm");
+        let started = Instant::now();
+        for _ in 0..iters {
+          let r = fast.eval_script("return 1", &[], RunOptions::default()).await;
+          black_box(r.is_ok());
+        }
+        let elapsed = started.elapsed();
+        println!(
+          "{workload}: {iters} iters in {:.3?} ({:.3} µs/iter)",
+          elapsed,
+          elapsed.as_secs_f64() * 1e6 / iters as f64
+        );
+        return;
+      },
+      "zero_copy_64k" | "copy_64k" => {
+        let zero_copy = workload == "zero_copy_64k";
+        let payload = vec![0xABu8; 64 * 1024];
+        let started = Instant::now();
+        for _ in 0..iters {
+          if zero_copy {
+            let buf = payload.clone();
+            let len: usize = realm
+              .with_sync(move |ctx| {
+                let ta = ferrijs::value::vec_to_uint8array(ctx, buf).expect("vec_to_uint8array");
+                ta.len()
+              })
+              .await
+              .expect("ok");
+            black_box(len);
+          } else {
+            let buf = payload.clone();
+            let len: usize = realm
+              .with_sync(move |ctx| {
+                let ab = ferrijs::rquickjs::ArrayBuffer::new_copy(ctx.clone(), &buf).expect("copy");
+                ab.len()
+              })
+              .await
+              .expect("ok");
+            black_box(len);
+          }
+        }
+        let elapsed = started.elapsed();
+        println!(
+          "{workload}: {iters} iters in {:.3?} ({:.3} µs/iter)",
+          elapsed,
+          elapsed.as_secs_f64() * 1e6 / iters as f64
+        );
+        return;
+      },
+      "sharded_1" | "sharded_2" | "sharded_4" | "sharded_8" => {
+        let shards: usize = workload.strip_prefix("sharded_").unwrap().parse().unwrap();
+        let sharded = ShardedRuntime::builder(|| Runtime::builder().minimal())
+          .shards(shards)
+          .build()
+          .await
+          .expect("sharded");
+        let script = "let s = 0; for (let i = 0; i < 10000; i++) s += (i * 3) ^ (i >> 1); return s;";
+        // Warm script cache on every shard before timing.
+        let warm = (0..shards * 2).map(|_| {
+          let s = sharded.clone();
+          async move {
+            let _ = s.eval_script(script, &[], RunOptions::default()).await;
+          }
+        });
+        futures::future::join_all(warm).await;
+
+        let started = Instant::now();
+        let concurrency = shards * 4;
+        let per_worker = iters / concurrency as u64;
+        let workers = (0..concurrency).map(|_| {
+          let s = sharded.clone();
+          async move {
+            for _ in 0..per_worker {
+              let r = s.eval_script(script, &[], RunOptions::default()).await;
+              black_box(r.is_ok());
+            }
+          }
+        });
+        futures::future::join_all(workers).await;
+        let total = per_worker * concurrency as u64;
+        let elapsed = started.elapsed();
+        println!(
+          "{workload}: {total} evals across {shards} shards in {:.3?} ({:.0} evals/sec, {:.3} µs/eval)",
+          elapsed,
+          total as f64 / elapsed.as_secs_f64(),
+          elapsed.as_secs_f64() * 1e6 / total as f64
+        );
+        return;
       },
       "script_noop" => {
         for _ in 0..iters {

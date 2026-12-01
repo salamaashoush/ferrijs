@@ -15,6 +15,9 @@ use rand::RngExt as _;
 use rquickjs::{Ctx, Function, Object, Value, object::Property};
 
 /// How the realm is shaped after the extensions install.
+// Four independent boolean toggles; turning each into a two-variant enum
+// would add caller boilerplate without ruling out any invalid state.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct RealmOptions {
   /// Whether `eval`, `new Function` and the async / generator function
@@ -46,6 +49,25 @@ pub struct RealmOptions {
   /// an accessor rather than a data property, and an install that runs
   /// late sees whatever the script did to the realm by then.
   pub lazy_globals: bool,
+  /// Keep one tiny live allocation in every `QuickJS` small-block arena size
+  /// class (~128 KiB per realm) so short runs don't allocate and immediately
+  /// free whole 4 KiB arenas on every turn. Turn off for high-density
+  /// micro-realms where minimum per-realm RAM matters more than single-run
+  /// arena reuse.
+  pub pin_arenas: bool,
+}
+
+impl RealmOptions {
+  /// Minimal-footprint realm configuration (`lazy_globals: true`,
+  /// `pin_arenas: false`) for high-density micro-realms.
+  #[must_use]
+  pub fn minimal() -> Self {
+    Self {
+      lazy_globals: true,
+      pin_arenas: false,
+      ..Self::default()
+    }
+  }
 }
 
 impl Default for RealmOptions {
@@ -56,6 +78,7 @@ impl Default for RealmOptions {
       remove_globals: Vec::new(),
       clock_resolution: None,
       lazy_globals: true,
+      pin_arenas: true,
     }
   }
 }

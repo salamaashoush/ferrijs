@@ -16,7 +16,7 @@
 //! output cannot smuggle terminal control codes into the output while our
 //! own styling survives.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -54,16 +54,66 @@ impl ConsoleState {}
 /// grouping, counter and timer state a previous run may have left open.
 pub struct ConsoleSlot {
   capture: RwLock<Arc<ConsoleCapture>>,
+  enabled: AtomicBool,
+  styled_mask: AtomicU8,
   state: ConsoleState,
+}
+
+/// Restores a [`ConsoleSlot`]'s previous capture and enabled flag when a
+/// per-run sink override ends.
+pub(crate) struct ConsoleOverrideGuard {
+  slot: Arc<ConsoleSlot>,
+  previous: Arc<ConsoleCapture>,
+  was_enabled: bool,
+}
+
+impl Drop for ConsoleOverrideGuard {
+  fn drop(&mut self) {
+    self.slot.restore(Arc::clone(&self.previous), self.was_enabled);
+  }
+}
+
+fn compute_styled_mask(capture: &ConsoleCapture) -> u8 {
+  let mut mask = 0u8;
+  for (bit, level) in [
+    (0u8, ConsoleLevel::Log),
+    (1u8, ConsoleLevel::Info),
+    (2u8, ConsoleLevel::Warn),
+    (3u8, ConsoleLevel::Error),
+    (4u8, ConsoleLevel::Debug),
+  ] {
+    if capture.styled_for(level) {
+      mask |= 1 << bit;
+    }
+  }
+  mask
 }
 
 impl ConsoleSlot {
   #[must_use]
   pub fn new(capture: Arc<ConsoleCapture>) -> Self {
+    Self::with_enabled(capture, true)
+  }
+
+  #[must_use]
+  pub(crate) fn with_enabled(capture: Arc<ConsoleCapture>, enabled: bool) -> Self {
+    let styled_mask = compute_styled_mask(&capture);
     Self {
       capture: RwLock::new(capture),
+      enabled: AtomicBool::new(enabled),
+      styled_mask: AtomicU8::new(styled_mask),
       state: ConsoleState::default(),
     }
+  }
+
+  #[inline]
+  pub(crate) fn is_enabled(&self) -> bool {
+    self.enabled.load(Ordering::Relaxed)
+  }
+
+  #[inline]
+  fn is_styled_idx(&self, idx: usize) -> bool {
+    (self.styled_mask.load(Ordering::Relaxed) & (1u8 << (idx & 0x7))) != 0
   }
 
   fn reset_state(&self) {
@@ -83,10 +133,40 @@ impl ConsoleSlot {
   /// Point the console at `capture` for the run that is starting, and
   /// reset what the previous run left behind.
   pub fn retarget(&self, capture: Arc<ConsoleCapture>) {
+    self.styled_mask.store(compute_styled_mask(&capture), Ordering::Relaxed);
     if let Ok(mut slot) = self.capture.write() {
       *slot = capture;
     }
     self.reset_state();
+  }
+
+  /// Temporarily install a per-run capture (for `RunOptions::console_sink`)
+  /// and return a guard that restores the prior capture and enabled flag on
+  /// drop.
+  pub(crate) fn override_for_run(self: &Arc<Self>, capture: Arc<ConsoleCapture>) -> ConsoleOverrideGuard {
+    let was_enabled = self.enabled.swap(true, Ordering::AcqRel);
+    self.styled_mask.store(compute_styled_mask(&capture), Ordering::Relaxed);
+    let previous = if let Ok(mut slot) = self.capture.write() {
+      std::mem::replace(&mut *slot, Arc::clone(&capture))
+    } else {
+      capture
+    };
+    self.reset_state();
+    ConsoleOverrideGuard {
+      slot: Arc::clone(self),
+      previous,
+      was_enabled,
+    }
+  }
+
+  fn restore(&self, previous: Arc<ConsoleCapture>, was_enabled: bool) {
+    self
+      .styled_mask
+      .store(compute_styled_mask(&previous), Ordering::Relaxed);
+    if let Ok(mut slot) = self.capture.write() {
+      *slot = previous;
+    }
+    self.enabled.store(was_enabled, Ordering::Release);
   }
 
   /// Acquire a capture for a non-streaming run starting at `started`,
@@ -100,6 +180,7 @@ impl ConsoleSlot {
         Arc::clone(&*slot)
       } else {
         let fresh = Arc::new(make());
+        self.styled_mask.store(compute_styled_mask(&fresh), Ordering::Relaxed);
         *slot = Arc::clone(&fresh);
         fresh
       }
@@ -115,6 +196,9 @@ impl ConsoleSlot {
   }
 
   fn clear(&self) {
+    if !self.is_enabled() {
+      return;
+    }
     self.with_capture(ConsoleCapture::clear);
   }
 }
@@ -122,6 +206,9 @@ impl ConsoleSlot {
 /// Push one rendered message, indented by the current `console.group` depth
 /// (Node indents every line of a multi-line message).
 fn emit(slot: &ConsoleSlot, level: ConsoleLevel, message: String) {
+  if !slot.is_enabled() {
+    return;
+  }
   let indent = slot.state.indent.load(Ordering::Relaxed);
   if indent == 0 {
     slot.with_capture(|c| c.push(level, message));
@@ -357,17 +444,22 @@ unsafe extern "C" fn console_log_cfunc(
     return rquickjs::qjs::JS_EXCEPTION;
   };
   let ctx = unsafe { Ctx::from_raw(nn) };
-  let level = LOG_LEVELS[(magic as usize) & 0x7];
-  let styled = (magic & 0x10) != 0;
+  let Some(ud) = ctx.userdata::<ConsoleSlotUd>() else {
+    return rquickjs::qjs::JS_UNDEFINED;
+  };
+  if !ud.0.is_enabled() {
+    return rquickjs::qjs::JS_UNDEFINED;
+  }
+  let idx = (magic as usize) & 0x7;
+  let level = LOG_LEVELS[idx];
+  let styled = ud.0.is_styled_idx(idx);
   let inspector = Inspector::new(styled);
   let mut msg = String::with_capacity(64);
   let n = usize::try_from(arg_count).unwrap_or(0);
   if unsafe { inspector.args_raw(&ctx, &mut msg, args_ptr, n) }.is_err() {
     return rquickjs::qjs::JS_EXCEPTION;
   }
-  if let Some(ud) = ctx.userdata::<ConsoleSlotUd>() {
-    emit(&ud.0, level, msg);
-  }
+  emit(&ud.0, level, msg);
   rquickjs::qjs::JS_UNDEFINED
 }
 

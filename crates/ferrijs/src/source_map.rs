@@ -140,6 +140,7 @@ impl SourceMapper {
 /// A module compiled to `QuickJS` bytecode, plus the source map to
 /// translate bundled positions back to source. What a bundler produces
 /// and [`crate::Runtime::eval_module`] runs.
+#[derive(Clone)]
 pub struct CompiledModule {
   pub module_name: String,
   pub bytecode: Arc<[u8]>,

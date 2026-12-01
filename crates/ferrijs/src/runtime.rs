@@ -20,6 +20,7 @@ use ferrijs_permissions::{Container, Permissions};
 use rquickjs::context::intrinsic;
 use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Module, Value};
 
+use crate::cluster::VmCluster;
 use crate::console::{ConsoleCapture, ConsoleSink};
 use crate::console_fmt::{ConsoleSlot, install_console_slot};
 use crate::error::{ScriptError, ScriptErrorKind};
@@ -33,7 +34,7 @@ use crate::realm::RealmOptions;
 use crate::redact::Redactor;
 use crate::result::ConsoleEntry;
 use crate::source_map::{CompiledModule, SourceMapper};
-use crate::vm::{VmHandle, VmShutdown, spawn_vm_loop_with_capacity};
+use crate::vm::{VmHandle, VmShutdown, drive_vm_loop, spawn_vm_loop_with_capacity, vm_channel_pair};
 use crate::vm_with;
 
 /// Default console-capture limits.
@@ -57,6 +58,22 @@ pub struct ConsoleOptions {
   /// the realm's whole life, which is what a session's event stream
   /// wants anyway.
   pub sink: Option<Arc<dyn ConsoleSink>>,
+  /// Skip console capture and per-run console retargeting altogether.
+  /// `console.*` calls become no-ops (unless a specific run supplies
+  /// [`RunOptions::console_sink`]) and [`Run::console`] is always empty.
+  pub disabled: bool,
+}
+
+impl ConsoleOptions {
+  /// Disable console capture and per-run console retargeting for maximum
+  /// single-run throughput when log output is not needed.
+  #[must_use]
+  pub fn disabled() -> Self {
+    Self {
+      disabled: true,
+      ..Self::default()
+    }
+  }
 }
 
 impl Default for ConsoleOptions {
@@ -66,6 +83,7 @@ impl Default for ConsoleOptions {
       max_bytes: DEFAULT_MAX_CONSOLE_BYTES,
       max_entry_bytes: DEFAULT_MAX_CONSOLE_ENTRY_BYTES,
       sink: None,
+      disabled: false,
     }
   }
 }
@@ -77,6 +95,7 @@ impl std::fmt::Debug for ConsoleOptions {
       .field("max_bytes", &self.max_bytes)
       .field("max_entry_bytes", &self.max_entry_bytes)
       .field("sink", &self.sink.is_some())
+      .field("disabled", &self.disabled)
       .finish()
   }
 }
@@ -95,9 +114,15 @@ pub struct ProcessOptions {
   /// `process.argv[0]` and `process.argv0`, in place of the identity's
   /// name: the path of the binary, say, as Node reports its own.
   pub argv0: Option<String>,
+  /// Extra `process.env` entries merged on top of the realm's granted
+  /// environment snapshot (useful for host-injected variables like a base URL
+  /// without mutating the process environment).
+  pub extra_env: Vec<(String, String)>,
 }
 
 /// Everything a [`Runtime`] is built from. Assembled by [`Builder`].
+// Independent feature/global toggles built incrementally via `Builder`.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Config {
   pub limits: Limits,
   pub console: ConsoleOptions,
@@ -114,6 +139,12 @@ pub struct Config {
   /// Install the timer globals (`setTimeout` and the rest). On unless a
   /// host installs timers of its own through an extension.
   pub timers: bool,
+  /// Install the Node-compatible `process` global. Turn off for minimal
+  /// stateless realms that don't need `process.*`.
+  pub install_process: bool,
+  /// Install the CommonJS `require` global. Turn off for pure ESM or minimal
+  /// script realms.
+  pub install_require: bool,
   /// How many compiled scripts the realm keeps, so a repeated
   /// [`Runtime::eval_script`] is not re-parsed. Zero turns it off. See
   /// [`crate::script_cache`].
@@ -183,6 +214,9 @@ pub struct Builder {
   /// allocates the default `Client` and its cookie jar only to drop it.
   #[cfg(feature = "fetch")]
   fetch: FetchChoice,
+  /// Optional pinned thread-per-core cluster on which to create and drive
+  /// this realm.
+  cluster: Option<VmCluster>,
 }
 
 impl Default for Builder {
@@ -200,6 +234,8 @@ impl Default for Builder {
         pause_clock: Arc::new(NeverParked),
         fs_global: false,
         timers: true,
+        install_process: true,
+        install_require: true,
         script_cache: crate::script_cache::DEFAULT_SCRIPT_CACHE,
         vm_capacity: crate::vm::DEFAULT_VM_CAPACITY,
         #[cfg(feature = "fetch")]
@@ -215,6 +251,7 @@ impl Default for Builder {
       modules: None,
       #[cfg(feature = "fetch")]
       fetch: FetchChoice::Default,
+      cluster: None,
     }
   }
 }
@@ -293,6 +330,57 @@ impl Builder {
   #[must_use]
   pub fn timers(mut self, on: bool) -> Self {
     self.config.timers = on;
+    self
+  }
+
+  /// Omit the Node-compatible `process` global (and `process.dlopen`) for
+  /// faster realm startup and lower memory usage.
+  #[must_use]
+  pub fn without_process(mut self) -> Self {
+    self.config.install_process = false;
+    self
+  }
+
+  /// Omit the CommonJS `require` global for pure ESM or lightweight script
+  /// realms.
+  #[must_use]
+  pub fn without_require(mut self) -> Self {
+    self.config.install_require = false;
+    self
+  }
+
+  /// Pin this realm to a shard thread of `cluster`, giving it a dedicated
+  /// per-realm mimalloc heap (`MiRealmAllocator`) and zero cross-thread
+  /// migration.
+  #[must_use]
+  pub fn on_cluster(mut self, cluster: VmCluster) -> Self {
+    self.cluster = Some(cluster);
+    self
+  }
+
+  /// Minimal-footprint realm preset for high-density stateless scripting:
+  /// disables arena pins, console capture, timers, `process`, `require`,
+  /// `fetch`, `Intl`, and N-API. Individual features can still be re-enabled
+  /// after calling `.minimal()`.
+  #[must_use]
+  pub fn minimal(mut self) -> Self {
+    self.config.realm = RealmOptions::minimal();
+    self.config.console = ConsoleOptions::disabled();
+    self.config.timers = false;
+    self.config.install_process = false;
+    self.config.install_require = false;
+    #[cfg(feature = "fetch")]
+    {
+      self.fetch = FetchChoice::Disabled;
+    }
+    #[cfg(feature = "intl")]
+    {
+      self.config.intl = None;
+    }
+    #[cfg(feature = "napi")]
+    {
+      self.config.napi = false;
+    }
     self
   }
 
@@ -416,7 +504,7 @@ impl Builder {
     // Boxed so a host's future holds a pointer rather than the whole
     // install state machine: one allocation against a realm's worth of
     // work, and every caller's task stays small.
-    Box::pin(Runtime::create(self.config)).await
+    Box::pin(Runtime::create(self.config, self.cluster)).await
   }
 }
 
@@ -580,7 +668,10 @@ pub type RunBody<T> =
 
 /// One sandboxed realm.
 pub struct Runtime {
-  engine: AsyncRuntime,
+  /// Owned directly for ambient-Tokio realms; `None` for `VmCluster`-pinned
+  /// realms where the shard thread exclusively owns and drops `AsyncRuntime`
+  /// (and its per-realm `MiRealmAllocator`) on its pinned OS thread.
+  engine: Option<AsyncRuntime>,
   /// Submission handle to the realm's single VM event loop (see
   /// [`crate::vm`]): one persistent `async_with` owns the runtime's
   /// scheduler for the realm's whole life; every run and every
@@ -631,6 +722,9 @@ struct RunGuard<'a> {
   runtime: &'a Runtime,
   /// The run's budget, when it has one.
   token: Option<crate::limits::ArmToken>,
+  /// Restores the realm's previous console capture when a per-run
+  /// `RunOptions::console_sink` override ends.
+  console_override: Option<crate::console_fmt::ConsoleOverrideGuard>,
   /// Until the run settles. A guard dropped while this is set belongs to
   /// a run whose future was dropped mid-flight.
   pending: bool,
@@ -642,6 +736,7 @@ impl RunGuard<'_> {
     if let Some(token) = self.token.take() {
       self.runtime.timeout.disarm(token);
     }
+    self.console_override.take();
   }
 }
 
@@ -672,35 +767,16 @@ impl Runtime {
     Builder::default()
   }
 
-  async fn create(config: Config) -> Result<Self, ScriptError> {
+  async fn create(config: Config, cluster: Option<VmCluster>) -> Result<Self, ScriptError> {
     if config.vm_capacity == 0 {
       return Err(ScriptError::internal("VM capacity must be positive"));
     }
-    let runtime = AsyncRuntime::new_with_alloc(crate::alloc::MiAllocator)
-      .map_err(|e| ScriptError::internal(format!("rquickjs runtime init: {e}")))?;
-
-    runtime.set_memory_limit(config.limits.memory).await;
-    runtime.set_max_stack_size(config.limits.stack).await;
-    runtime.set_gc_threshold(config.limits.gc_threshold).await;
 
     // One interrupt handler for the realm's lifetime, reading the shared
     // deadline cell. Installing per run and never disarming would let a
     // stale deadline force-halt a callback entering the interpreter
     // between runs.
     let timeout = Arc::new(TimeoutState::new(Arc::clone(&config.pause_clock)));
-    {
-      let state = Arc::clone(&timeout);
-      runtime
-        .set_interrupt_handler(Some(Box::new(move || {
-          if state.expired() {
-            state.timed_out.store(true, Ordering::Relaxed);
-            true
-          } else {
-            false
-          }
-        })))
-        .await;
-    }
 
     // The module table: the standard library plus every extension's
     // modules, gathered BEFORE the loader is set, because `QuickJS`
@@ -739,40 +815,138 @@ impl Runtime {
       let loader = loader.with_napi(config.napi);
       loader
     };
-    runtime
-      .set_loader(
-        (
-          native_resolver,
-          ResolverChain(resolvers),
-          FileResolver::new(config.modules.clone()),
-        ),
-        (native_loader, LoaderChain(loaders), file_loader),
-      )
-      .await;
+    let file_resolver = FileResolver::new(config.modules.clone());
+    let memory_limit = config.limits.memory;
+    let stack_limit = config.limits.stack;
+    let gc_threshold = config.limits.gc_threshold;
+    let vm_capacity = config.vm_capacity;
 
-    // `JS_NewContext` less `atob`, `btoa` and `performance`: the standard
-    // library installs its own of all three, so the engine's were built
-    // only to be overwritten and then collected with the realm.
-    let ctx = AsyncContext::custom::<(
-      intrinsic::Date,
-      intrinsic::Eval,
-      intrinsic::RegExp,
-      intrinsic::Json,
-      intrinsic::Proxy,
-      intrinsic::MapSet,
-      intrinsic::TypedArrays,
-      intrinsic::Promise,
-      intrinsic::WeakRef,
-    )>(&runtime)
-    .await
-    .map_err(|e| ScriptError::internal(format!("rquickjs context init: {e}")))?;
+    let (engine, vm, vm_shutdown) = if let Some(cluster) = cluster {
+      let (init_tx, init_rx) = tokio::sync::oneshot::channel::<Result<(VmHandle, VmShutdown), ScriptError>>();
+      let shard_timeout = Arc::clone(&timeout);
+      cluster.submit_realm(move |shard_guard| async move {
+        let _guard = shard_guard;
+        // SAFETY: `runtime`, `ctx`, and `drive_vm_loop` live and drop
+        // exclusively on this pinned `VmCluster` shard OS thread, upholding
+        // `MiRealmAllocator`'s single-thread affinity contract.
+        #[allow(unsafe_code)]
+        let alloc = unsafe { crate::alloc::MiRealmAllocator::new_pinned() };
+        let runtime = match AsyncRuntime::new_with_alloc(alloc) {
+          Ok(rt) => rt,
+          Err(e) => {
+            let _ = init_tx.send(Err(ScriptError::internal(format!("rquickjs runtime init: {e}"))));
+            return;
+          },
+        };
+        runtime.set_memory_limit(memory_limit).await;
+        runtime.set_max_stack_size(stack_limit).await;
+        runtime.set_gc_threshold(gc_threshold).await;
+        runtime
+          .set_interrupt_handler(Some(Box::new(move || {
+            if shard_timeout.expired() {
+              shard_timeout.timed_out.store(true, Ordering::Relaxed);
+              true
+            } else {
+              false
+            }
+          })))
+          .await;
+        runtime
+          .set_loader(
+            (native_resolver, ResolverChain(resolvers), file_resolver),
+            (native_loader, LoaderChain(loaders), file_loader),
+          )
+          .await;
+        let ctx = match AsyncContext::custom::<(
+          intrinsic::Date,
+          intrinsic::Eval,
+          intrinsic::RegExp,
+          intrinsic::Json,
+          intrinsic::Proxy,
+          intrinsic::MapSet,
+          intrinsic::TypedArrays,
+          intrinsic::Promise,
+          intrinsic::WeakRef,
+        )>(&runtime)
+        .await
+        {
+          Ok(c) => c,
+          Err(e) => {
+            let _ = init_tx.send(Err(ScriptError::internal(format!("rquickjs context init: {e}"))));
+            return;
+          },
+        };
+        let (handle, shutdown, rx, shutdown_rx) = vm_channel_pair(vm_capacity);
+        if init_tx.send(Ok((handle, shutdown))).is_err() {
+          drop(ctx);
+          drop(runtime);
+          return;
+        }
+        drive_vm_loop(ctx, rx, shutdown_rx).await;
+        // Explicitly drop `runtime` here on the shard thread after `ctx` has
+        // been dropped inside `drive_vm_loop`, so `JS_FreeRuntime` and
+        // `mi_heap_delete` execute on the owning OS thread.
+        drop(runtime);
+      })?;
+      let (vm, vm_shutdown) = init_rx
+        .await
+        .map_err(|_| ScriptError::internal("VmCluster shard dropped before initializing realm"))??;
+      (None, vm, vm_shutdown)
+    } else {
+      let runtime = AsyncRuntime::new_with_alloc(crate::alloc::MiAllocator)
+        .map_err(|e| ScriptError::internal(format!("rquickjs runtime init: {e}")))?;
 
-    let (vm, vm_shutdown) = spawn_vm_loop_with_capacity(&ctx, config.vm_capacity);
+      runtime.set_memory_limit(memory_limit).await;
+      runtime.set_max_stack_size(stack_limit).await;
+      runtime.set_gc_threshold(gc_threshold).await;
+
+      {
+        let state = Arc::clone(&timeout);
+        runtime
+          .set_interrupt_handler(Some(Box::new(move || {
+            if state.expired() {
+              state.timed_out.store(true, Ordering::Relaxed);
+              true
+            } else {
+              false
+            }
+          })))
+          .await;
+      }
+
+      runtime
+        .set_loader(
+          (native_resolver, ResolverChain(resolvers), file_resolver),
+          (native_loader, LoaderChain(loaders), file_loader),
+        )
+        .await;
+
+      // `JS_NewContext` less `atob`, `btoa` and `performance`: the standard
+      // library installs its own of all three, so the engine's were built
+      // only to be overwritten and then collected with the realm.
+      let ctx = AsyncContext::custom::<(
+        intrinsic::Date,
+        intrinsic::Eval,
+        intrinsic::RegExp,
+        intrinsic::Json,
+        intrinsic::Proxy,
+        intrinsic::MapSet,
+        intrinsic::TypedArrays,
+        intrinsic::Promise,
+        intrinsic::WeakRef,
+      )>(&runtime)
+      .await
+      .map_err(|e| ScriptError::internal(format!("rquickjs context init: {e}")))?;
+
+      let (vm, vm_shutdown) = spawn_vm_loop_with_capacity(&ctx, vm_capacity);
+      (Some(runtime), vm, vm_shutdown)
+    };
 
     let base_console = Arc::new(Self::console_capture(&config, Instant::now()));
     let streaming_console = config.console.sink.is_some().then(|| Arc::clone(&base_console));
-    let install_console_capture = (!config.extensions.is_empty()).then(|| Arc::clone(&base_console));
-    let console_slot = Arc::new(ConsoleSlot::new(base_console));
+    let install_console_capture =
+      (!config.extensions.is_empty() && !config.console.disabled).then(|| Arc::clone(&base_console));
+    let console_slot = Arc::new(ConsoleSlot::with_enabled(base_console, !config.console.disabled));
     let install_slot = Arc::clone(&console_slot);
     let install_registry = Arc::clone(&registry);
     let ud_vm = vm.clone();
@@ -780,8 +954,16 @@ impl Runtime {
     let identity = config.identity.clone();
     #[cfg(feature = "napi")]
     let napi_enabled = config.napi;
+    let mut env = permissions.permissions().env_snapshot();
+    for (k, v) in &config.process.extra_env {
+      if let Some(entry) = env.iter_mut().find(|(ek, _)| ek == k) {
+        entry.1.clone_from(v);
+      } else {
+        env.push((k.clone(), v.clone()));
+      }
+    }
     let process = ferrijs_std::node::process::ProcessOptions {
-      env: permissions.permissions().env_snapshot(),
+      env,
       cwd: config
         .process
         .cwd
@@ -803,6 +985,8 @@ impl Runtime {
     };
     let fs_global = config.fs_global;
     let timers = config.timers;
+    let install_process = config.install_process;
+    let install_require = config.install_require;
     let script_cache = config.script_cache;
     #[cfg(feature = "fetch")]
     let fetch_backend = config.fetch.clone();
@@ -846,22 +1030,26 @@ impl Runtime {
       if timers {
         crate::timers::install(&ctx).map_err(|e| fail("timers", e))?;
       }
-      ferrijs_std::node::process::install(&ctx, &process).map_err(|e| fail("process", e))?;
-      #[cfg(feature = "napi")]
-      if napi_enabled {
-        install_process_dlopen(&ctx).map_err(|e| fail("process.dlopen", e))?;
+      if install_process {
+        ferrijs_std::node::process::install(&ctx, &process).map_err(|e| fail("process", e))?;
+        #[cfg(feature = "napi")]
+        if napi_enabled {
+          install_process_dlopen(&ctx).map_err(|e| fail("process.dlopen", e))?;
+        }
       }
       if fs_global {
         ferrijs_std::fs::init(&ctx).map_err(|e| fail("fs", e))?;
       }
-      crate::modules::require::install(
-        &ctx,
-        install_registry,
-        require_hooks,
-        #[cfg(feature = "napi")]
-        napi_enabled,
-      )
-      .map_err(|e| fail("require", e))?;
+      if install_require {
+        crate::modules::require::install(
+          &ctx,
+          install_registry,
+          require_hooks,
+          #[cfg(feature = "napi")]
+          napi_enabled,
+        )
+        .map_err(|e| fail("require", e))?;
+      }
       #[cfg(feature = "fetch")]
       if let Some(backend) = fetch_backend {
         if realm.lazy_globals {
@@ -887,7 +1075,9 @@ impl Runtime {
         install_console_slot(&ctx, &install_slot)
       }
       .map_err(|e| fail("console", e))?;
-      pin_arena_classes(&ctx).map_err(|e| fail("the arena pins", e))?;
+      if realm.pin_arenas {
+        pin_arena_classes(&ctx).map_err(|e| fail("the arena pins", e))?;
+      }
 
       for extension in &extensions {
         extension
@@ -924,7 +1114,7 @@ impl Runtime {
 
     let applied = AppliedLimits::new(&config.limits);
     Ok(Self {
-      engine: runtime,
+      engine,
       vm,
       _vm_shutdown: vm_shutdown,
       config,
@@ -1008,22 +1198,72 @@ impl Runtime {
     self.vm.with(f).await
   }
 
+  /// Synchronous fast path for [`Self::with`]: runs `f` inline on the VM loop
+  /// without allocating an inner `Pin<Box<dyn Future>>`.
+  ///
+  /// # Errors
+  ///
+  /// Only when the loop is gone (the realm was dropped) or at job capacity.
+  pub async fn with_sync<R, F>(&self, f: F) -> Result<R, ScriptError>
+  where
+    R: Send + 'static,
+    F: for<'js> FnOnce(&Ctx<'js>) -> R + Send + 'static,
+  {
+    self.vm.with_sync(f).await
+  }
+
   /// Push resource limits to the engine, skipping any setter whose
   /// value is unchanged since the last run.
   async fn apply_limits(&self, memory: usize, stack: usize, gc: usize) {
     // Loads first: a run almost always asks for what the last one did,
     // and a load is cheaper than the swap that records a change.
-    if self.applied.memory.load(Ordering::Relaxed) != memory {
+    let mem_changed = self.applied.memory.load(Ordering::Relaxed) != memory;
+    let stack_changed = self.applied.stack.load(Ordering::Relaxed) != stack;
+    let gc_changed = self.applied.gc.load(Ordering::Relaxed) != gc;
+    if !mem_changed && !stack_changed && !gc_changed {
+      return;
+    }
+    if mem_changed {
       self.applied.memory.store(memory, Ordering::Relaxed);
-      self.engine.set_memory_limit(memory).await;
     }
-    if self.applied.stack.load(Ordering::Relaxed) != stack {
+    if stack_changed {
       self.applied.stack.store(stack, Ordering::Relaxed);
-      self.engine.set_max_stack_size(stack).await;
     }
-    if self.applied.gc.load(Ordering::Relaxed) != gc {
+    if gc_changed {
       self.applied.gc.store(gc, Ordering::Relaxed);
-      self.engine.set_gc_threshold(gc).await;
+    }
+    if let Some(engine) = &self.engine {
+      if mem_changed {
+        engine.set_memory_limit(memory).await;
+      }
+      if stack_changed {
+        engine.set_max_stack_size(stack).await;
+      }
+      if gc_changed {
+        engine.set_gc_threshold(gc).await;
+      }
+    } else {
+      let _ = self
+        .vm
+        .with_sync(move |ctx| {
+          // SAFETY: `ctx` is live under the VM loop's lock; `JS_GetRuntime`
+          // returns its owning `JSRuntime` and the three setters mutate
+          // plain scalar fields on it.
+          #[allow(unsafe_code)]
+          unsafe {
+            let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+            if mem_changed {
+              rquickjs::qjs::JS_SetMemoryLimit(rt, memory as _);
+            }
+            if stack_changed {
+              rquickjs::qjs::JS_SetMaxStackSize(rt, stack as _);
+            }
+            if gc_changed {
+              rquickjs::qjs::JS_SetGCThreshold(rt, gc as _);
+            }
+          }
+        })
+        .await;
     }
   }
 
@@ -1070,20 +1310,39 @@ impl Runtime {
       },
     };
     let timeout = self.apply_run_options(&options).await;
-    // A streaming console retains nothing and `drain` always answers empty.
-    // A buffered run reuses the slot's existing empty capture in place when
-    // single-flight, avoiding an `Arc<ConsoleCapture>` allocation per run.
-    let console = match &self.streaming_console {
-      Some(base) => Arc::clone(base),
-      None => self
+    // Per-run sink override takes precedence, restoring the previous console
+    // capture on `RunGuard` drop. When console capture is disabled and no
+    // per-run sink is provided, skip locking or retargeting `console_slot`
+    // altogether.
+    let (console, console_override) = if let Some(sink) = options.console_sink {
+      let mut cap = ConsoleCapture::starting_at(
+        self.config.console.max_entries,
+        self.config.console.max_bytes,
+        self.config.console.max_entry_bytes,
+        started,
+      );
+      if let Some(redactor) = &self.config.redactor {
+        cap = cap.with_redactor(Arc::clone(redactor));
+      }
+      let cap = Arc::new(cap.with_sink(sink));
+      let override_guard = self.console_slot.override_for_run(Arc::clone(&cap));
+      (Some(cap), Some(override_guard))
+    } else if self.config.console.disabled {
+      (None, None)
+    } else if let Some(base) = &self.streaming_console {
+      (Some(Arc::clone(base)), None)
+    } else {
+      let cap = self
         .console_slot
-        .acquire_for_run(started, || Self::console_capture(&self.config, started)),
+        .acquire_for_run(started, || Self::console_capture(&self.config, started));
+      (Some(cap), None)
     };
     // A budget no `Instant` can hold is no budget, rather than a panic.
     let deadline = timeout.and_then(|limit| started.checked_add(limit));
     let mut guard = RunGuard {
       runtime: self,
       token: deadline.map(|deadline| self.timeout.arm(deadline)),
+      console_override,
       pending: true,
     };
 
@@ -1135,11 +1394,11 @@ impl Runtime {
       Err(limit) => {
         crate::uncaught::end(&self.uncaught);
         guard.settle();
-        return self.finish_backstop(started, &console, limit);
+        return self.finish_backstop(started, console.as_deref(), limit);
       },
     };
     guard.settle();
-    self.finish(outcome, started, &console, timeout)
+    self.finish(outcome, started, console.as_deref(), timeout)
   }
 
   /// Build the `Run` from an outcome, applying the poison rule.
@@ -1147,11 +1406,11 @@ impl Runtime {
     &self,
     outcome: Result<T, ScriptError>,
     started: Instant,
-    console: &ConsoleCapture,
+    console: Option<&ConsoleCapture>,
     timeout: Option<Duration>,
   ) -> Run<T> {
     let duration_ms = elapsed_ms(started);
-    let drained = console.drain();
+    let drained = console.map_or_else(Vec::new, ConsoleCapture::drain);
     match outcome {
       Ok(value) => Run {
         result: Ok(value),
@@ -1193,7 +1452,7 @@ impl Runtime {
   /// chance to halt it. The future was dropped mid-flight, so by default
   /// the realm is poisoned -- see [`crate::Limits::backstop_poisons`]
   /// for the host that chooses otherwise.
-  fn finish_backstop<T>(&self, started: Instant, console: &ConsoleCapture, timeout: Duration) -> Run<T> {
+  fn finish_backstop<T>(&self, started: Instant, console: Option<&ConsoleCapture>, timeout: Duration) -> Run<T> {
     let poisoned = self.config.limits.backstop_poisons;
     if poisoned {
       self.poisoned.store(true, Ordering::Relaxed);
@@ -1205,7 +1464,7 @@ impl Runtime {
         timeout.as_millis().try_into().unwrap_or(u64::MAX),
       )),
       duration_ms,
-      console: console.drain(),
+      console: console.map_or_else(Vec::new, ConsoleCapture::drain),
       poisoned,
     }
   }

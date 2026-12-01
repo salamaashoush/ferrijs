@@ -97,6 +97,7 @@ fn build_require_fn<'js>(
   fixed_base: Option<PathBuf>,
 ) -> rquickjs::Result<Function<'js>> {
   let st = state.clone();
+  #[cfg(feature = "napi")]
   let fixed_for_req = fixed_base.clone();
   let require = Function::new(
     ctx.clone(),
