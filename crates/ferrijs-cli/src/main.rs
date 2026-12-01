@@ -88,6 +88,10 @@ struct Grants {
   /// A child runs outside the sandbox with this process's authority.
   #[arg(long, num_args = 0.., value_delimiter = ',')]
   allow_run: Option<Vec<String>>,
+  /// Directories or files the program may load as native `.node` addons.
+  /// Native code runs in-process with no sandbox isolation.
+  #[arg(long, num_args = 0.., value_delimiter = ',')]
+  allow_ffi: Option<Vec<PathBuf>>,
   /// Deny a path for reading even when granted (repeatable).
   #[arg(long, value_delimiter = ',')]
   deny_read: Vec<PathBuf>,
@@ -97,6 +101,9 @@ struct Grants {
   /// Deny a host even when granted (repeatable).
   #[arg(long, value_delimiter = ',')]
   deny_net: Vec<String>,
+  /// Deny a native addon path even when granted (repeatable).
+  #[arg(long, value_delimiter = ',')]
+  deny_ffi: Vec<PathBuf>,
   /// Wall-clock budget for the run, in seconds.
   #[arg(long, default_value_t = 300)]
   timeout: u64,
@@ -163,10 +170,16 @@ impl Grants {
       Some(list) => p = p.allow_run(list.clone()),
       None => {},
     }
+    match &self.allow_ffi {
+      Some(list) if list.is_empty() => p = p.allow_all_ffi(),
+      Some(list) => p = p.allow_ffi(list),
+      None => {},
+    }
     p = p
       .deny_read(&self.deny_read)
       .deny_write(&self.deny_write)
-      .deny_net(&self.deny_net)?;
+      .deny_net(&self.deny_net)?
+      .deny_ffi(&self.deny_ffi);
     Ok(p)
   }
 

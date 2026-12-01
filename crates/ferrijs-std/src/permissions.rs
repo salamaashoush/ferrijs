@@ -134,6 +134,17 @@ pub fn check_run(ctx: &Ctx<'_>, program: &str) -> rquickjs::Result<()> {
   }
 }
 
+/// # Errors
+///
+/// A `PermissionDeniedError` when the realm's `ffi` grant does not
+/// cover `path`.
+pub fn check_ffi(ctx: &Ctx<'_>, path: &Path) -> rquickjs::Result<()> {
+  match container(ctx) {
+    Some(c) => checked(ctx, c.check_ffi(path)),
+    None => Ok(()),
+  }
+}
+
 /// Whether `kind` covers `resource` right now, for a `has()`-style
 /// query. Unrestricted when no container is installed.
 ///
@@ -177,6 +188,7 @@ pub fn drop(ctx: &Ctx<'_>, kind: &str, resource: Option<&str>) -> rquickjs::Resu
         ferrijs_permissions::Kind::Env => remaining.env = ferrijs_permissions::Allow::None,
         ferrijs_permissions::Kind::Sys => remaining.sys = ferrijs_permissions::Allow::None,
         ferrijs_permissions::Kind::Run => remaining.run = ferrijs_permissions::Allow::None,
+        ferrijs_permissions::Kind::Ffi => remaining.ffi = ferrijs_permissions::Allow::None,
       }
       c.revoke(&remaining);
       Ok(())
