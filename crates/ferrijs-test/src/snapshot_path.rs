@@ -28,7 +28,7 @@ const DEFAULT_TRIM_LENGTH: usize = 100;
 /// Playwright's `windowsFilesystemFriendlyLength` — the output copy of a
 /// name is trimmed harder than the baseline, because it is joined onto
 /// the (much longer) output directory.
-pub(crate) const WINDOWS_FRIENDLY_LENGTH: usize = 60;
+pub const WINDOWS_FRIENDLY_LENGTH: usize = 60;
 
 /// The legacy layout, unchanged since Playwright 1.x: a `-snapshots`
 /// directory beside the spec.
@@ -134,6 +134,10 @@ pub struct SnapshotPathContext {
   pub title_path: Vec<String>,
   /// `testInfo.snapshotSuffix` (`{snapshotSuffix}`).
   pub snapshot_suffix: String,
+  /// `expect.toHaveScreenshot.pathTemplate`.
+  pub screenshot_template: Option<String>,
+  /// `expect.toMatchAriaSnapshot.pathTemplate`.
+  pub aria_template: Option<String>,
   /// `snapshotPathTemplate` on the config / project.
   pub config_template: Option<String>,
 }
@@ -208,8 +212,17 @@ pub fn resolve_snapshot_paths(
   }
 
   let template = match kind {
-    SnapshotKind::Aria => cx.config_template.clone().unwrap_or_else(|| ARIA_TEMPLATE.to_string()),
-    SnapshotKind::Screenshot | SnapshotKind::Snapshot => cx
+    SnapshotKind::Screenshot => cx
+      .screenshot_template
+      .clone()
+      .or_else(|| cx.config_template.clone())
+      .unwrap_or_else(|| LEGACY_TEMPLATE.to_string()),
+    SnapshotKind::Aria => cx
+      .aria_template
+      .clone()
+      .or_else(|| cx.config_template.clone())
+      .unwrap_or_else(|| ARIA_TEMPLATE.to_string()),
+    SnapshotKind::Snapshot => cx
       .config_template
       .clone()
       .unwrap_or_else(|| LEGACY_TEMPLATE.to_string()),
@@ -437,7 +450,7 @@ fn sanitize_file_path_before_extension(file_path: &str, ext: &str) -> String {
 
 /// Playwright's `trimLongString`: keep both ends, put a short hash in
 /// the middle, so two long names that share a prefix stay distinct.
-pub(crate) fn trim_long_string(s: &str, length: usize) -> String {
+pub fn trim_long_string(s: &str, length: usize) -> String {
   if s.chars().count() <= length {
     return s.to_string();
   }
@@ -476,6 +489,8 @@ mod tests {
         "shows the form".to_string(),
       ],
       snapshot_suffix: String::new(),
+      screenshot_template: None,
+      aria_template: None,
       config_template: None,
     }
   }

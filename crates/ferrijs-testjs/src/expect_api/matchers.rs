@@ -736,7 +736,7 @@ impl ExpectJs {
     name_or_options: Opt<Value<'js>>,
     options: Opt<Value<'js>>,
   ) -> rquickjs::Result<Value<'js>> {
-    let bridge = crate::test_api::current_bridge(&ctx, "expect(...).toMatchSnapshot()")?;
+    let host = super::current_expect_host(&ctx, "expect(...).toMatchSnapshot()")?;
     let name = snapshot_name(name_or_options.0, options.0)?;
     let (is_not, is_soft) = (self.is_not, self.is_soft);
     let received = self.subject.live.clone().restore(&ctx)?;
@@ -753,7 +753,7 @@ impl ExpectJs {
           .map_err(|_| type_error(&ctx, "expect.toMatchSnapshot: the value must be a string or bytes"))?,
       ),
     };
-    bridge.match_value_snapshot(received, name, is_not).or_else(|m| {
+    host.match_value_snapshot(received, name, is_not).or_else(|m| {
       let stack = self.stack_for_failure(&ctx);
       snapshot_failure(&ctx, is_soft, m, stack.as_deref())
     })?;

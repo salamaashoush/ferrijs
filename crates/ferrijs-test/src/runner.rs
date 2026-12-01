@@ -1701,7 +1701,7 @@ impl TestRunner {
           );
         },
         Some(label) => {
-          let assignments = assign(crate::model::SuiteMode::Serial);
+          let assignments = assign(suite.mode);
           let group = (suite.file.clone(), label.to_string(), repeat_each_index);
           if let Some(&index) = serial_batches.get(&group)
             && let Some(crate::dispatcher::WorkItem::Serial(batch)) = units.get_mut(index)
@@ -2172,6 +2172,7 @@ impl WorkerSpawner {
     tokio::spawn(async move {
       // Held until the worker has torn its fixtures down.
       let lease = slots.take(&roster).await;
+      place.attach_pending_grant(lease.pending_grant());
       let mut pending = None;
       loop {
         let id = worker_ids.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

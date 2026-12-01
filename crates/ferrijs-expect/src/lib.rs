@@ -32,9 +32,10 @@ pub use extend::{
   ValueMatcher, default_failure, finalize, invalid_result_message, is_builtin_matcher, matcher, not_a_matcher_message,
   run_value_matcher, shadowed_names,
 };
+pub use pattern::{PatternError, compile_js_regex, js_regex_source, normalize_white_space};
 pub use poll::{
   DEFAULT_EXPECT_TIMEOUT, ExpectContext, MatchError, POLL_INTERVALS, current_expect_config, default_expect_timeout,
-  poll_until, set_default_expect_timeout, with_expect_config,
+  poll_until, poll_until_with, set_default_expect_timeout, with_expect_config,
 };
 pub use soft::{SoftSink, absorb, absorb_result, with_sink};
 pub use subject::{

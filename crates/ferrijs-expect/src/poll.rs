@@ -106,10 +106,47 @@ pub struct ExpectContext {
 /// Returns an [`AssertionFailure`] built from the last [`MatchError`] when `check` has not passed
 /// by `timeout` or the abort signal fired, unless `ctx.is_soft` and the running test's sink records
 /// it.
-pub async fn poll_until<F, Fut>(timeout: Duration, ctx: ExpectContext, mut check: F) -> Result<(), AssertionFailure>
+pub async fn poll_until<F, Fut>(timeout: Duration, ctx: ExpectContext, check: F) -> Result<(), AssertionFailure>
 where
   F: FnMut() -> Fut,
   Fut: Future<Output = Result<(), MatchError>>,
+{
+  let signal = crate::abort::current();
+  poll_until_with(
+    timeout,
+    ctx,
+    false,
+    check,
+    move || signal.as_ref().is_some_and(crate::abort::AbortSignal::is_aborted),
+    crate::abort::sleep,
+  )
+  .await
+}
+
+/// Extensible variant of [`poll_until`] for hosts with their own abort signal
+/// and sleep primitive (for example, a browser driver whose cancellation signal
+/// carries action metadata).
+///
+/// When `include_locator_line` is `true`, the failure message includes a
+/// `Locator:  <subject>` header line matching Playwright's web-first format.
+///
+/// # Errors
+///
+/// As [`poll_until`].
+pub async fn poll_until_with<F, Fut, A, S, SFut>(
+  timeout: Duration,
+  ctx: ExpectContext,
+  include_locator_line: bool,
+  mut check: F,
+  is_aborted: A,
+  mut sleep_fn: S,
+) -> Result<(), AssertionFailure>
+where
+  F: FnMut() -> Fut,
+  Fut: Future<Output = Result<(), MatchError>>,
+  A: Fn() -> bool,
+  S: FnMut(Duration) -> SFut,
+  SFut: Future<Output = ()>,
 {
   let deadline = tokio::time::Instant::now() + timeout;
   let mut last_error: Option<MatchError>;
@@ -117,9 +154,6 @@ where
   let mut call_log: Vec<String> = Vec::new();
   call_log.push(format!("expect.{} with timeout {}ms", ctx.method, timeout.as_millis()));
   call_log.push(format!("waiting for {}", ctx.subject));
-  // Playwright fails an assertion whose `signal` fires the way it fails
-  // one that runs out of time: with the matcher's own message.
-  let signal = crate::abort::current();
 
   loop {
     match check().await {
@@ -139,11 +173,11 @@ where
         // up early (a 400ms timeout failed at ~170ms); Playwright polls
         // until the deadline expires.
         let now = tokio::time::Instant::now();
-        if now >= deadline || signal.as_ref().is_some_and(crate::abort::AbortSignal::is_aborted) {
+        if now >= deadline || is_aborted() {
           break;
         }
         let sleep_dur = Duration::from_millis(interval_ms).min(deadline - now);
-        crate::abort::sleep(sleep_dur).await;
+        sleep_fn(sleep_dur).await;
       },
     }
   }
@@ -166,8 +200,15 @@ where
     )
   };
 
+  let locator_line = if include_locator_line {
+    format!("Locator:  {}\n", ctx.subject)
+  } else {
+    String::new()
+  };
+
   let message = format!(
     "expect({subject}){not_str}.{method}() failed\n\n\
+     {locator_line}\
      Expected: {expected}\n\
      Received: {received}\n\
      Timeout:  {timeout_ms}ms\

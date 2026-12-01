@@ -117,7 +117,8 @@ impl TestId {
 }
 
 /// The first `len` characters of a hex digest, or all of it when shorter.
-pub(crate) fn hex_prefix(digest: &str, len: usize) -> &str {
+#[must_use]
+pub fn hex_prefix(digest: &str, len: usize) -> &str {
   digest.get(..len).unwrap_or(digest)
 }
 
@@ -172,6 +173,9 @@ pub enum SuiteMode {
   /// Tests run sequentially in one worker. If one fails, rest are skipped.
   /// Maps to `test.describe.serial()`.
   Serial,
+  /// Tests run in order in one worker, and a failure does not skip the
+  /// rest: Playwright's `default` mode.
+  Ordered,
 }
 
 /// A group of tests (maps to `test.describe` / `#[cfg(test)] mod`).
@@ -199,7 +203,7 @@ impl TestSuite {
   /// when its tests schedule independently.
   #[must_use]
   pub fn serial_label(&self) -> Option<&str> {
-    (self.mode == SuiteMode::Serial).then(|| self.serial_scope.as_deref().unwrap_or(&self.name))
+    (self.mode != SuiteMode::Parallel).then(|| self.serial_scope.as_deref().unwrap_or(&self.name))
   }
 
   /// The machine-independent name of this suite's serial group under
@@ -1357,6 +1361,8 @@ impl TestInfo {
       },
       title_path: self.title_path.clone(),
       snapshot_suffix: self.snapshot_suffix.try_lock().map(|s| s.clone()).unwrap_or_default(),
+      screenshot_template: None,
+      aria_template: None,
       config_template: self.snapshot_path_template.clone(),
     }
   }
