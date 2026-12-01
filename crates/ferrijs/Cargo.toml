@@ -14,10 +14,13 @@ categories.workspace = true
 workspace = true
 
 [features]
-default = ["fetch"]
+default = ["fetch", "napi"]
 # The WHATWG `fetch` global with `Headers` / `Request` / `Response` over
 # the `ferrijs-fetch` engine, under the realm's `net` grant.
 fetch = ["dep:ferrijs-fetch", "dep:bytes"]
+# Node-API (N-API v1-v10) host engine for loading native `.node` addons
+# (including `napi-rs` v2/v3 addons), gated by the realm's `ffi` grant.
+napi = ["dep:ferrijs-napi"]
 # ECMA-402 `Intl` on ICU4X, with CLDR's data compiled in, and the
 # locale-sensitive `localeCompare` / `toLocaleString` methods over it.
 # Adds the data to the binary, so it is opt-in.
@@ -38,6 +41,7 @@ ferrijs-std = { workspace = true }
 ferrijs-permissions = { workspace = true }
 ferrijs-fetch = { workspace = true, optional = true }
 ferrijs-intl = { workspace = true, optional = true }
+ferrijs-napi = { workspace = true, optional = true }
 rquickjs = { workspace = true }
 libmimalloc-sys = { workspace = true }
 # Direct serde <-> rquickjs::Value (no serde_json::Value middle-hop).
@@ -49,6 +53,7 @@ serde_json = { workspace = true }
 schemars = { workspace = true, optional = true }
 tracing = { workspace = true }
 rustc-hash = { workspace = true }
+url = { workspace = true }
 bytes = { workspace = true, optional = true }
 sourcemap = "9"
 rand = { version = "0.10", features = ["std", "std_rng", "thread_rng"], default-features = false }

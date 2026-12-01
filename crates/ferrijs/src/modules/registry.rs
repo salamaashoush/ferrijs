@@ -223,6 +223,14 @@ impl ModuleRegistry {
     Self::default()
   }
 
+  /// The process-wide standard-library table, shared via `Arc` without
+  /// cloning its specifier maps when a realm adds no extensions and serves
+  /// all builtins.
+  pub(crate) fn std_arc() -> &'static Arc<Self> {
+    static STD: OnceLock<Arc<ModuleRegistry>> = OnceLock::new();
+    STD.get_or_init(|| Arc::new(Self::build_std()))
+  }
+
   /// The table with every Node / web module the standard library
   /// serves (`node:fs`, `node:path`, `node:buffer`, ...).
   ///
@@ -230,8 +238,7 @@ impl ModuleRegistry {
   /// building it means an allocation per name and a hash per index entry.
   #[must_use]
   pub fn with_std() -> Self {
-    static STD: OnceLock<ModuleRegistry> = OnceLock::new();
-    STD.get_or_init(Self::build_std).clone()
+    (**Self::std_arc()).clone()
   }
 
   fn build_std() -> Self {
@@ -239,6 +246,7 @@ impl ModuleRegistry {
     for module in ferrijs_std::modules::modules() {
       registry.modules.push(module.into());
     }
+    registry.modules.push(super::require::node_module_entry());
     registry.reserved_prefixes.push("node:".to_string());
     registry.reindex();
     registry

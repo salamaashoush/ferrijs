@@ -157,10 +157,14 @@ impl AppliedLimits {
 /// deadline from the previous run.
 pub(crate) struct TimeoutState {
   epoch: Instant,
-  /// The earliest armed deadline as milliseconds since `epoch`;
-  /// `DISARMED` when nothing is armed.
+  /// Lock-free single-slot fast path for the common case (one active run
+  /// on a clock that never parks). Holds the deadline in ms since `epoch`,
+  /// or `DISARMED` when unused.
+  fast_ms: AtomicU64,
+  /// The earliest armed deadline among mutex-backed budgets (overlapping
+  /// runs, host `Deadline`, or pausing clocks); `DISARMED` when empty.
   earliest_ms: AtomicU64,
-  /// Every armed budget: `(token, deadline_ms, parked_at_arm_ms)`.
+  /// Every mutex-backed armed budget: `(token, deadline_ms, parked_at_arm_ms)`.
   armed: std::sync::Mutex<Vec<(u64, u64, u64)>>,
   next_token: AtomicU64,
   /// Set by the interrupt handler when it force-halted the interpreter.
@@ -181,12 +185,16 @@ pub struct ArmToken(u64);
 /// re-arms and disarms without holding a token.
 const HOST_TOKEN: u64 = 0;
 
+/// Sentinel token for the lock-free single-slot fast path.
+const FAST_TOKEN: u64 = u64::MAX;
+
 impl TimeoutState {
   pub const DISARMED: u64 = u64::MAX;
 
   pub fn new(clock: Arc<dyn PauseClock>) -> Self {
     Self {
       epoch: Instant::now(),
+      fast_ms: AtomicU64::new(Self::DISARMED),
       earliest_ms: AtomicU64::new(Self::DISARMED),
       armed: std::sync::Mutex::new(Vec::new()),
       next_token: AtomicU64::new(1),
@@ -214,14 +222,27 @@ impl TimeoutState {
 
   /// Arm a budget ending at `deadline`; the returned token disarms it.
   pub fn arm(&self, deadline: Instant) -> ArmToken {
+    let ms = self.deadline_ms(deadline);
+    if self.never_parks
+      && self
+        .fast_ms
+        .compare_exchange(Self::DISARMED, ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+      return ArmToken(FAST_TOKEN);
+    }
     let token = self.next_token.fetch_add(1, Ordering::Relaxed);
     let mut armed = self.armed();
-    armed.push((token, self.deadline_ms(deadline), self.parked_ms()));
+    armed.push((token, ms, self.parked_ms()));
     self.recompute(&armed);
     ArmToken(token)
   }
 
   pub fn disarm(&self, token: ArmToken) {
+    if token.0 == FAST_TOKEN {
+      self.fast_ms.store(Self::DISARMED, Ordering::Relaxed);
+      return;
+    }
     let mut armed = self.armed();
     armed.retain(|(t, _, _)| *t != token.0);
     self.recompute(&armed);
@@ -253,7 +274,10 @@ impl TimeoutState {
     if self.cancelled.load(Ordering::Relaxed) {
       return true;
     }
-    let earliest = self.earliest_ms.load(Ordering::Relaxed);
+    let earliest = self
+      .fast_ms
+      .load(Ordering::Relaxed)
+      .min(self.earliest_ms.load(Ordering::Relaxed));
     if earliest == Self::DISARMED {
       return false;
     }

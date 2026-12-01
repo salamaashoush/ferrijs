@@ -227,7 +227,7 @@ async fn commonjs_module_globals_name_the_file_that_reads_them() {
   std::fs::create_dir(&nested).expect("mkdir");
   std::fs::write(
     nested.join("where.cjs"),
-    "module.exports = { dirname: __dirname, filename: __filename, kind: typeof __dirname };\n",
+    "module.exports = { dirname: __dirname, filename: __filename, shorthand: { __dirname, __filename }, kind: typeof __dirname };\n",
   )
   .expect("write");
   std::fs::write(
@@ -258,6 +258,10 @@ async fn commonjs_module_globals_name_the_file_that_reads_them() {
       "where": {
         "dirname": root.join("nested").to_string_lossy(),
         "filename": helper.to_string_lossy(),
+        "shorthand": {
+          "__dirname": root.join("nested").to_string_lossy(),
+          "__filename": helper.to_string_lossy(),
+        },
         "kind": "string",
       },
       "own": "declared here",
@@ -324,4 +328,38 @@ fn the_cache_location_comes_from_the_environment() {
     (name == "ACME_APP_NO_BYTECODE_CACHE" || name == "ACME_APP_CACHE_DIR").then(|| dir.clone())
   });
   assert!(!off.is_enabled());
+}
+
+#[tokio::test]
+async fn native_node_addons_stay_external_in_bundle() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  std::fs::write(dir.path().join("local.node"), b"not-executed").expect("write dummy .node");
+  std::fs::write(
+    dir.path().join("wrapper.cjs"),
+    r"
+    module.exports = function load(which) {
+      if (which === 'local') return require('./local.node');
+      if (which === 'missing') return require('./other-platform.node');
+      return 'ok';
+    };
+    ",
+  )
+  .expect("write wrapper");
+  std::fs::write(
+    dir.path().join("entry.ts"),
+    "import load from './wrapper.cjs';\nexport default load('none');\n",
+  )
+  .expect("write entry");
+
+  let compiled = bundler(BytecodeCache::disabled())
+    .compile(&[dir.path().join("entry.ts")], dir.path(), "entry.js")
+    .await
+    .expect("compile bundle with .node requires");
+  let rt = Runtime::builder()
+    .permissions(Permissions::none())
+    .build()
+    .await
+    .expect("runtime");
+  let run = rt.eval_module(&compiled, &[], RunOptions::default()).await;
+  assert_eq!(run.result.expect("run"), serde_json::json!("ok"));
 }

@@ -14,10 +14,12 @@
 //! the helpers the two share sit here. Every entry point validates its
 //! arguments as Node does, so a non-string throws `ERR_INVALID_ARG_TYPE`.
 
+use std::borrow::Cow;
+use std::ffi::c_char;
 use std::sync::Arc;
 
 use rquickjs::function::{Opt, Rest};
-use rquickjs::{Ctx, Function, JsLifetime, Object, Value};
+use rquickjs::{Ctx, Function, JsLifetime, Object, Value, qjs};
 
 mod posix;
 mod win32;
@@ -48,7 +50,7 @@ pub fn set_cwd(ctx: &Ctx<'_>, cwd: &str) {
 /// The realm's working directory, falling back to the JS `process.cwd()`
 /// for a realm whose host installed a `process` of its own, and to `/`
 /// for one with no `process` at all.
-fn cwd(ctx: &Ctx<'_>) -> Arc<str> {
+pub fn cwd(ctx: &Ctx<'_>) -> Arc<str> {
   if let Some(c) = ctx.userdata::<Cwd>() {
     return Arc::clone(&c.0);
   }
@@ -61,12 +63,19 @@ fn cwd(ctx: &Ctx<'_>) -> Arc<str> {
 }
 
 /// Node's `normalizeString`: resolve `.` and `..` in a path with its root
-/// removed, joining what is kept with `separator`. Lengths here are bytes
-/// where Node's are UTF-16 units; every length is only ever used to cut
-/// `res` at a separator, so the two agree.
-fn normalize_string(path: &str, allow_above_root: bool, separator: char, is_sep: fn(u8) -> bool) -> String {
+/// removed, joining what is kept with `separator`, appending into `res`.
+/// `prefix_len` is the number of leading bytes already written to `res`
+/// (e.g. `1` when an absolute `/` was prepended before normalizing), which
+/// avoids a second `format!("/{tail}")` allocation.
+fn normalize_string_into(
+  path: &str,
+  allow_above_root: bool,
+  separator: char,
+  is_sep: fn(u8) -> bool,
+  res: &mut String,
+) {
+  let base_len = res.len();
   let bytes = path.as_bytes();
-  let mut res = String::with_capacity(path.len());
   let mut last_segment_length = 0usize;
   let mut last_slash: Option<usize> = None;
   let mut dots = 0i32;
@@ -83,21 +92,23 @@ fn normalize_string(path: &str, allow_above_root: bool, separator: char, is_sep:
       if last_slash.map_or(index == 0, |slash| slash + 1 == index) || dots == 1 {
         // A doubled separator or a `.` segment adds nothing.
       } else if dots == 2 {
-        if !res.ends_with("..") || last_segment_length != 2 {
-          if res.len() > 2 {
+        let written = res.len() - base_len;
+        if !res[base_len..].ends_with("..") || last_segment_length != 2 {
+          if written > 2 {
             // The last segment is everything after the separator before it.
-            if last_segment_length >= res.len() {
-              res.clear();
+            if last_segment_length >= written {
+              res.truncate(base_len);
               last_segment_length = 0;
             } else {
               res.truncate(res.len() - last_segment_length - 1);
-              last_segment_length = res.len() - res.rfind(separator).map_or(0, |at| at + separator.len_utf8());
+              let cur = &res[base_len..];
+              last_segment_length = cur.len() - cur.rfind(separator).map_or(0, |at| at + separator.len_utf8());
             }
             last_slash = Some(index);
             dots = 0;
             continue;
-          } else if !res.is_empty() {
-            res.clear();
+          } else if written > 0 {
+            res.truncate(base_len);
             last_segment_length = 0;
             last_slash = Some(index);
             dots = 0;
@@ -105,7 +116,7 @@ fn normalize_string(path: &str, allow_above_root: bool, separator: char, is_sep:
           }
         }
         if allow_above_root {
-          if !res.is_empty() {
+          if res.len() > base_len {
             res.push(separator);
           }
           res.push_str("..");
@@ -113,7 +124,7 @@ fn normalize_string(path: &str, allow_above_root: bool, separator: char, is_sep:
         }
       } else {
         let segment = &path[last_slash.map_or(0, |slash| slash + 1)..index];
-        if !res.is_empty() {
+        if res.len() > base_len {
           res.push(separator);
         }
         res.push_str(segment);
@@ -127,6 +138,11 @@ fn normalize_string(path: &str, allow_above_root: bool, separator: char, is_sep:
       dots = -1;
     }
   }
+}
+
+fn normalize_string(path: &str, allow_above_root: bool, separator: char, is_sep: fn(u8) -> bool) -> String {
+  let mut res = String::with_capacity(path.len());
+  normalize_string_into(path, allow_above_root, separator, is_sep, &mut res);
   res
 }
 
@@ -366,6 +382,48 @@ fn invalid_arg_type(ctx: &Ctx<'_>, name: &str, expected: &str, value: &Value<'_>
   )
 }
 
+/// Borrowed UTF-8 view over a QuickJS string, freed on drop.
+/// Avoids heap-allocating a `String` for every JS path argument.
+#[allow(unsafe_code)]
+struct JsStr {
+  ctx: *mut qjs::JSContext,
+  ptr: *const c_char,
+  len: usize,
+}
+
+#[allow(unsafe_code)]
+impl JsStr {
+  fn from_value(ctx: &Ctx<'_>, value: &Value<'_>, name: impl FnOnce() -> Cow<'static, str>) -> rquickjs::Result<Self> {
+    if !value.is_string() {
+      let n = name();
+      return Err(invalid_arg_type(ctx, &n, "string", value));
+    }
+    let raw_ctx = ctx.as_raw().as_ptr();
+    let mut len: qjs::size_t = 0;
+    let ptr = unsafe { qjs::JS_ToCStringLen2(raw_ctx, &raw mut len, value.as_raw(), false) };
+    if ptr.is_null() {
+      return Err(rquickjs::Error::Exception);
+    }
+    Ok(Self {
+      ctx: raw_ctx,
+      ptr,
+      len: usize::try_from(len).unwrap_or(0),
+    })
+  }
+
+  fn as_str(&self) -> Cow<'_, str> {
+    let bytes = unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) };
+    String::from_utf8_lossy(bytes)
+  }
+}
+
+#[allow(unsafe_code)]
+impl Drop for JsStr {
+  fn drop(&mut self) {
+    unsafe { qjs::JS_FreeCString(self.ctx, self.ptr) };
+  }
+}
+
 /// Node's `validateString`; a missing argument is `undefined`.
 fn string_arg(ctx: &Ctx<'_>, value: &Option<Value<'_>>, name: &str) -> rquickjs::Result<String> {
   match value {
@@ -387,15 +445,15 @@ fn string_args(ctx: &Ctx<'_>, values: &[Value<'_>], name: impl Fn(usize) -> Stri
 
 /// What `path.posix` resolves against: on Windows, Node's `posixCwd`, the
 /// working directory with its separators turned and its drive dropped.
-fn posix_cwd(cwd: &str) -> String {
+fn posix_cwd(cwd: &str) -> Cow<'_, str> {
   if !cfg!(windows) {
-    return cwd.to_string();
+    return Cow::Borrowed(cwd);
   }
   let turned = cwd.replace('\\', "/");
   match turned.find('/') {
-    Some(at) => turned[at..].to_string(),
+    Some(at) => Cow::Owned(turned[at..].to_string()),
     // `slice(indexOf('/'))` with no `/` keeps the last character.
-    None => turned.chars().last().map(String::from).unwrap_or_default(),
+    None => Cow::Owned(turned.chars().last().map(String::from).unwrap_or_default()),
   }
 }
 
@@ -449,35 +507,216 @@ impl Flavour {
   }
 }
 
+/// Zero-alloc raw QuickJS C function for `path.posix.join`.
+/// Avoids `Rest<Value>` `Vec` allocation, `JS_DupValue`/`JS_FreeValue` per arg,
+/// and Rust heap allocations for paths up to 512 bytes.
+#[allow(unsafe_code)]
+unsafe extern "C" fn posix_join_cfunc(
+  raw_ctx: *mut qjs::JSContext,
+  _this: qjs::JSValue,
+  argc: std::ffi::c_int,
+  argv: *mut qjs::JSValue,
+) -> qjs::JSValue {
+  let Some(nn) = std::ptr::NonNull::new(raw_ctx) else {
+    return qjs::JS_EXCEPTION;
+  };
+  let n = usize::try_from(argc).unwrap_or(0);
+  if n == 0 {
+    return unsafe { qjs::JS_NewStringLen(raw_ctx, c".".as_ptr(), 1) };
+  }
+  // Stack buffer for the joined input (falls back to Vec for long paths).
+  const STACK_CAP: usize = 512;
+  let mut stack_buf = [0u8; STACK_CAP];
+  let mut stack_len = 0usize;
+  let mut heap_buf: Vec<u8> = Vec::new();
+  let mut use_heap = false;
+  let mut non_empty = false;
+
+  for i in 0..n {
+    let raw_val = unsafe { *argv.add(i) };
+    let tag = unsafe { qjs::JS_VALUE_GET_TAG(raw_val) };
+    if tag != qjs::JS_TAG_STRING && tag != qjs::JS_TAG_STRING_ROPE {
+      let ctx = unsafe { Ctx::from_raw(nn) };
+      let dup = if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(raw_val) } {
+        unsafe { qjs::JS_DupValue(raw_ctx, raw_val) }
+      } else {
+        raw_val
+      };
+      let v = unsafe { Value::from_raw(ctx.clone(), dup) };
+      let _ = invalid_arg_type(&ctx, "path", "string", &v);
+      return qjs::JS_EXCEPTION;
+    }
+    let mut slen: qjs::size_t = 0;
+    let ptr = unsafe { qjs::JS_ToCStringLen2(raw_ctx, &raw mut slen, raw_val, false) };
+    if ptr.is_null() {
+      return qjs::JS_EXCEPTION;
+    }
+    let blen = usize::try_from(slen).unwrap_or(0);
+    if blen > 0 {
+      let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), blen) };
+      let need_sep = usize::from(non_empty);
+      if !use_heap && stack_len + need_sep + blen <= STACK_CAP {
+        if non_empty {
+          stack_buf[stack_len] = b'/';
+          stack_len += 1;
+        }
+        stack_buf[stack_len..stack_len + blen].copy_from_slice(bytes);
+        stack_len += blen;
+      } else {
+        if !use_heap {
+          heap_buf.reserve(stack_len + need_sep + blen + 64);
+          heap_buf.extend_from_slice(&stack_buf[..stack_len]);
+          use_heap = true;
+        }
+        if non_empty {
+          heap_buf.push(b'/');
+        }
+        heap_buf.extend_from_slice(bytes);
+      }
+      non_empty = true;
+    }
+    unsafe { qjs::JS_FreeCString(raw_ctx, ptr) };
+  }
+
+  if !non_empty {
+    return unsafe { qjs::JS_NewStringLen(raw_ctx, c".".as_ptr(), 1) };
+  }
+  let joined_bytes = if use_heap {
+    heap_buf.as_slice()
+  } else {
+    &stack_buf[..stack_len]
+  };
+  let joined_str = String::from_utf8_lossy(joined_bytes);
+  let normalized = posix::normalize(&joined_str);
+  unsafe { qjs::JS_NewStringLen(raw_ctx, normalized.as_ptr().cast::<c_char>(), normalized.len() as _) }
+}
+
+/// Zero-alloc raw QuickJS C function for `path.posix.resolve`.
+#[allow(unsafe_code)]
+unsafe extern "C" fn posix_resolve_cfunc(
+  raw_ctx: *mut qjs::JSContext,
+  _this: qjs::JSValue,
+  argc: std::ffi::c_int,
+  argv: *mut qjs::JSValue,
+) -> qjs::JSValue {
+  let Some(nn) = std::ptr::NonNull::new(raw_ctx) else {
+    return qjs::JS_EXCEPTION;
+  };
+  let ctx = unsafe { Ctx::from_raw(nn) };
+  let n = usize::try_from(argc).unwrap_or(0);
+  // Validate every argument is a string first (matching Node's left-to-right check).
+  let mut guards: [Option<JsStr>; 8] = [const { None }; 8];
+  let mut vec_guards: Vec<JsStr> = Vec::new();
+  let use_vec = n > guards.len();
+  if use_vec {
+    vec_guards.reserve(n);
+  }
+  for i in 0..n {
+    let raw_val = unsafe { *argv.add(i) };
+    let tag = unsafe { qjs::JS_VALUE_GET_TAG(raw_val) };
+    if tag != qjs::JS_TAG_STRING && tag != qjs::JS_TAG_STRING_ROPE {
+      let dup = if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(raw_val) } {
+        unsafe { qjs::JS_DupValue(raw_ctx, raw_val) }
+      } else {
+        raw_val
+      };
+      let v = unsafe { Value::from_raw(ctx.clone(), dup) };
+      let _ = invalid_arg_type(&ctx, &format!("paths[{i}]"), "string", &v);
+      return qjs::JS_EXCEPTION;
+    }
+    let mut slen: qjs::size_t = 0;
+    let ptr = unsafe { qjs::JS_ToCStringLen2(raw_ctx, &raw mut slen, raw_val, false) };
+    if ptr.is_null() {
+      return qjs::JS_EXCEPTION;
+    }
+    let guard = JsStr {
+      ctx: raw_ctx,
+      ptr,
+      len: usize::try_from(slen).unwrap_or(0),
+    };
+    if use_vec {
+      vec_guards.push(guard);
+    } else if let Some(slot) = guards.get_mut(i) {
+      *slot = Some(guard);
+    }
+  }
+  let cwd = cwd(&ctx);
+  let pcwd = posix_cwd(&cwd);
+  let resolved = if !use_vec {
+    let mut cows: [Cow<'_, str>; 8] = [const { Cow::Borrowed("") }; 8];
+    let mut slices = [""; 8];
+    for i in 0..n {
+      if let Some(g) = &guards[i] {
+        cows[i] = g.as_str();
+      }
+    }
+    for i in 0..n {
+      slices[i] = cows[i].as_ref();
+    }
+    posix::resolve_slices(&pcwd, &slices[..n])
+  } else {
+    let cows: Vec<Cow<'_, str>> = vec_guards.iter().map(JsStr::as_str).collect();
+    let slices: Vec<&str> = cows.iter().map(Cow::as_ref).collect();
+    posix::resolve_slices(&pcwd, &slices)
+  };
+  unsafe { qjs::JS_NewStringLen(raw_ctx, resolved.as_ptr().cast::<c_char>(), resolved.len() as _) }
+}
+
 /// One flavour's functions on a fresh object.
+#[allow(unsafe_code)]
 fn flavour_object<'js>(ctx: &Ctx<'js>, flavour: Flavour) -> rquickjs::Result<Object<'js>> {
   let o = Object::new(ctx.clone())?;
   o.set("sep", flavour.sep().to_string())?;
   o.set("delimiter", if flavour == Flavour::Win32 { ";" } else { ":" })?;
 
-  o.set(
-    "join",
-    Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<String> {
-      let args = string_args(&ctx, &args.0, |_| "path".to_string())?;
-      Ok(match flavour {
-        Flavour::Posix => posix::join(&args),
-        Flavour::Win32 => win32::join(&args),
-      })
-    })?
-    .with_name("join")?,
-  )?;
-  o.set(
-    "resolve",
-    Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<String> {
-      let args = string_args(&ctx, &args.0, |index| format!("paths[{index}]"))?;
-      Ok(flavour.resolve(&ctx, &args))
-    })?
-    .with_name("resolve")?,
-  )?;
+  if flavour == Flavour::Posix {
+    let raw_ctx = ctx.as_raw().as_ptr();
+    let join_raw = unsafe {
+      qjs::JS_NewCFunction2(
+        raw_ctx,
+        Some(posix_join_cfunc),
+        c"join".as_ptr(),
+        0,
+        qjs::JSCFunctionEnum_JS_CFUNC_generic,
+        0,
+      )
+    };
+    o.set("join", unsafe { Value::from_raw(ctx.clone(), join_raw) })?;
+    let resolve_raw = unsafe {
+      qjs::JS_NewCFunction2(
+        raw_ctx,
+        Some(posix_resolve_cfunc),
+        c"resolve".as_ptr(),
+        0,
+        qjs::JSCFunctionEnum_JS_CFUNC_generic,
+        0,
+      )
+    };
+    o.set("resolve", unsafe { Value::from_raw(ctx.clone(), resolve_raw) })?;
+  } else {
+    o.set(
+      "join",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<String> {
+        let args = string_args(&ctx, &args.0, |_| "path".to_string())?;
+        Ok(win32::join(&args))
+      })?
+      .with_name("join")?,
+    )?;
+    o.set(
+      "resolve",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<String> {
+        let args = string_args(&ctx, &args.0, |index| format!("paths[{index}]"))?;
+        Ok(flavour.resolve(&ctx, &args))
+      })?
+      .with_name("resolve")?,
+    )?;
+  }
   o.set(
     "normalize",
     Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: Opt<Value<'js>>| -> rquickjs::Result<String> {
-      let path = string_arg(&ctx, &path.0, "path")?;
+      let val = path.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+      let js_str = JsStr::from_value(&ctx, &val, || Cow::Borrowed("path"))?;
+      let path = js_str.as_str();
       Ok(match flavour {
         Flavour::Posix => posix::normalize(&path),
         Flavour::Win32 => win32::normalize(&path),
@@ -488,7 +727,9 @@ fn flavour_object<'js>(ctx: &Ctx<'js>, flavour: Flavour) -> rquickjs::Result<Obj
   o.set(
     "isAbsolute",
     Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: Opt<Value<'js>>| -> rquickjs::Result<bool> {
-      let path = string_arg(&ctx, &path.0, "path")?;
+      let val = path.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+      let js_str = JsStr::from_value(&ctx, &val, || Cow::Borrowed("path"))?;
+      let path = js_str.as_str();
       Ok(match flavour {
         Flavour::Posix => posix::is_absolute(&path),
         Flavour::Win32 => win32::is_absolute(&path),
