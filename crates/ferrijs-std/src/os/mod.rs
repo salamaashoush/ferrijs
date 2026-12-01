@@ -22,6 +22,8 @@ use self::unix::{
     get_priority, get_release, get_type, get_user_info, get_version, set_priority, DEV_NULL, EOL,
 };
 
+mod constants;
+
 #[cfg(unix)]
 mod unix;
 
@@ -96,6 +98,7 @@ impl ModuleDef for OsModule {
     fn declare(declare: &Declarations) -> Result<()> {
         declare.declare("arch")?;
         declare.declare("availableParallelism")?;
+        declare.declare("constants")?;
         declare.declare("devNull")?;
         declare.declare("endianness")?;
         declare.declare("EOL")?;
@@ -160,6 +163,7 @@ pub fn fill(target: &Object<'_>) -> Result<()> {
         "availableParallelism",
         Func::from(get_available_parallelism),
     )?;
+    target.set("constants", constants::constants(target.ctx())?)?;
     target.set("devNull", DEV_NULL)?;
     target.set("endianness", Func::from(get_endianness))?;
     target.set("EOL", EOL)?;

@@ -136,6 +136,7 @@ pub struct OsModule;
 const OS_MEMBERS: &[&str] = &[
   "arch",
   "availableParallelism",
+  "constants",
   "cpus",
   "devNull",
   "endianness",
