@@ -16,7 +16,7 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
-ferrijs-expect = { path = "../ferrijs-expect", version = "0.11.0" }
+ferrijs-expect = { path = "../ferrijs-expect", version = "0.12.0" }
 async-channel = "2"
 async-trait = "0.1"
 base64 = { workspace = true }
