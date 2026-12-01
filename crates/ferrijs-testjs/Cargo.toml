@@ -21,8 +21,8 @@ ferrijs-bundle = { workspace = true }
 ferrijs-permissions = { workspace = true }
 ferrijs-serde = { workspace = true }
 ferrijs-std = { workspace = true }
-ferrijs-expect = { path = "../ferrijs-expect", version = "0.10.1" }
-ferrijs-test = { path = "../ferrijs-test", version = "0.10.1" }
+ferrijs-expect = { path = "../ferrijs-expect", version = "0.11.0" }
+ferrijs-test = { path = "../ferrijs-test", version = "0.11.0" }
 anyhow = "1"
 dashmap = "6"
 futures = { workspace = true }
