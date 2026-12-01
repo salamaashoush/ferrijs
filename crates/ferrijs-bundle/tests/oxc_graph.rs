@@ -291,6 +291,200 @@ async fn oxc_graph_prunes_unused_exports_in_pure_barrels_and_widens_diamonds() {
 }
 
 #[tokio::test]
+async fn oxc_graph_keeps_an_export_a_later_importer_in_the_same_wave_asks_for() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path();
+  // `lib.ts` is reached in one wave from two importers: `gate.ts` wants `gate`, and
+  // `commands.ts`, whose result is recorded before `lib.ts`'s, wants `normalize`.
+  std::fs::write(
+    root.join("lib.ts"),
+    "export function gate(): string { return 'gate'; }\nexport function normalize(): string { return 'normalize'; }\n",
+  )
+  .unwrap();
+  std::fs::write(
+    root.join("gate.ts"),
+    "import { gate } from './lib';\nexport const viaGate = (): string => gate();\n",
+  )
+  .unwrap();
+  std::fs::write(
+    root.join("commands.ts"),
+    "import { normalize } from './lib';\nexport const viaCommands = (): string => normalize();\n",
+  )
+  .unwrap();
+  std::fs::write(root.join("q.ts"), "export { viaCommands } from './commands';\n").unwrap();
+  let entry = root.join("entry.ts");
+  std::fs::write(
+    &entry,
+    "import { viaCommands } from './q';\nimport { viaGate } from './gate';\nexport default `${viaGate()} ${viaCommands()}`;\n",
+  )
+  .unwrap();
+
+  let graph_compiler = OxcGraphCompiler::new(
+    BundlerOptions::default(),
+    Arc::new(ModuleRegistry::with_std()),
+    BytecodeCache::disabled(),
+  );
+  let compiled = graph_compiler
+    .compile(std::slice::from_ref(&entry), root, "entry.js")
+    .unwrap();
+
+  let rt = Runtime::builder().minimal().build().await.unwrap();
+  let run = rt.eval_module(&compiled, &[], RunOptions::default()).await;
+  assert_eq!(run.result.unwrap(), serde_json::json!("gate normalize"));
+}
+
+#[tokio::test]
+async fn oxc_graph_compiles_every_export_when_pruning_is_off() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path();
+  std::fs::write(
+    root.join("lib.ts"),
+    "export function gate(): string { return 'gate'; }\nexport function normalize(): string { return 'normalize'; }\n",
+  )
+  .unwrap();
+  let entry = root.join("entry.ts");
+  std::fs::write(&entry, "import { gate } from './lib';\nexport default gate();\n").unwrap();
+  let compile = |prune_unused_exports| {
+    OxcGraphCompiler::new(
+      BundlerOptions {
+        prune_unused_exports,
+        ..BundlerOptions::default()
+      },
+      Arc::new(ModuleRegistry::with_std()),
+      BytecodeCache::disabled(),
+    )
+    .compile_with_stats(std::slice::from_ref(&entry), root, "entry.js")
+    .unwrap()
+  };
+
+  let (_, pruned) = compile(true);
+  let (compiled, whole) = compile(false);
+
+  assert_eq!(
+    pruned.pruned_barrels, 1,
+    "`normalize` is unused, so the default drops it"
+  );
+  assert_eq!(whole.pruned_barrels, 0);
+  let rt = Runtime::builder().minimal().build().await.unwrap();
+  let run = rt.eval_module(&compiled, &[], RunOptions::default()).await;
+  assert_eq!(run.result.unwrap(), serde_json::json!("gate"));
+}
+
+#[tokio::test]
+async fn oxc_graph_binds_a_name_an_external_does_not_export_to_undefined() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path();
+  // A TypeScript re-export of a type from a host module, as a suite written for a
+  // per-file transpiler does: under Node it reads `undefined`.
+  std::fs::write(
+    root.join("sdk.ts"),
+    "import { join, SomeType } from 'node:path';\nexport { SomeType };\nexport const joined = join('a', 'b');\n",
+  )
+  .unwrap();
+  let entry = root.join("entry.ts");
+  std::fs::write(
+    &entry,
+    "import { SomeType, joined } from './sdk';\nexport default [typeof SomeType, joined];\n",
+  )
+  .unwrap();
+  let compile = |external_exports: Vec<(String, Vec<String>)>| {
+    OxcGraphCompiler::new(
+      BundlerOptions {
+        shim_missing_exports: true,
+        external_exports,
+        ..BundlerOptions::default()
+      },
+      Arc::new(ModuleRegistry::with_std()),
+      BytecodeCache::disabled(),
+    )
+    .compile(std::slice::from_ref(&entry), root, "entry.js")
+    .unwrap()
+  };
+  // One runtime each: a realm links a module by name, so the second would reuse the first's.
+  let unlisted = compile(Vec::new());
+  let rt = Runtime::builder().minimal().build().await.unwrap();
+  let run = rt.eval_module(&unlisted, &[], RunOptions::default()).await;
+  assert!(run.result.is_err(), "an external with unknown exports links as written");
+
+  let listed = compile(vec![("node:path".to_string(), vec!["join".to_string()])]);
+  let rt = Runtime::builder().minimal().build().await.unwrap();
+  let run = rt.eval_module(&listed, &[], RunOptions::default()).await;
+  assert_eq!(run.result.unwrap(), serde_json::json!(["undefined", "a/b"]));
+}
+
+#[test]
+fn module_export_names_lists_runtime_exports_only() {
+  let dir = tempfile::tempdir().unwrap();
+  let typed = dir.path().join("typed.ts");
+  std::fs::write(
+    &typed,
+    "export type Role = 'editor';\nexport interface User { id: string }\nexport const role = 'editor';\nexport function user(): void {}\nexport default 1;\n",
+  )
+  .unwrap();
+  let star = dir.path().join("star.ts");
+  std::fs::write(&star, "export * from './typed';\nexport const own = 1;\n").unwrap();
+
+  assert_eq!(
+    ferrijs_bundle::module_export_names(&typed),
+    Some(vec!["default".to_string(), "role".to_string(), "user".to_string()])
+  );
+  assert_eq!(ferrijs_bundle::module_export_names(&star), None);
+  assert_eq!(
+    ferrijs_bundle::module_export_names(&dir.path().join("missing.ts")),
+    None
+  );
+}
+
+#[tokio::test]
+async fn oxc_graph_require_returns_module_exports_of_a_commonjs_dependency() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path();
+  // The shape of `debug`: the entry picks an implementation with a conditional
+  // `module.exports = require(...)`, and that implementation sets named exports and
+  // then replaces `module.exports` with a function carrying them.
+  let pkg = root.join("node_modules/logger");
+  std::fs::create_dir_all(pkg.join("src")).unwrap();
+  std::fs::write(
+    pkg.join("package.json"),
+    r#"{ "name": "logger", "main": "./src/index.js" }"#,
+  )
+  .unwrap();
+  std::fs::write(
+    pkg.join("src/index.js"),
+    "if (typeof window !== 'undefined') { module.exports = require('./browser.js'); } else { module.exports = require('./node.js'); }\n",
+  )
+  .unwrap();
+  std::fs::write(
+    pkg.join("src/browser.js"),
+    "module.exports = function browser() { return 'browser'; };\n",
+  )
+  .unwrap();
+  std::fs::write(
+    pkg.join("src/node.js"),
+    "exports.init = function init() {};\nexports.colors = [6, 2];\nfunction create(name) { return 'log:' + name; }\ncreate.colors = exports.colors;\nmodule.exports = create;\n",
+  )
+  .unwrap();
+  let entry = root.join("entry.ts");
+  std::fs::write(
+    &entry,
+    "import logger from 'logger';\nexport default [typeof logger, logger('a'), logger.colors.length];\n",
+  )
+  .unwrap();
+
+  let compiled = OxcGraphCompiler::new(
+    BundlerOptions::default(),
+    Arc::new(ModuleRegistry::with_std()),
+    BytecodeCache::disabled(),
+  )
+  .compile(std::slice::from_ref(&entry), root, "entry.js")
+  .unwrap();
+
+  let rt = Runtime::builder().minimal().build().await.unwrap();
+  let run = rt.eval_module(&compiled, &[], RunOptions::default()).await;
+  assert_eq!(run.result.unwrap(), serde_json::json!(["function", "log:a", 2]));
+}
+
+#[tokio::test]
 #[ignore = "manual release benchmark for OxcGraphCompiler cold/warm/incremental/barrel timings"]
 #[allow(clippy::too_many_lines)] // Self-contained manual benchmark harness.
 async fn bench_oxc_graph_perf() {
