@@ -60,6 +60,10 @@ pub enum Kind {
   /// realm's sandbox with the host process's own authority, so granting
   /// a program is granting whatever that program can do.
   Run,
+  /// Loading a native dynamic library (Node-API `.node` addon) in-process.
+  /// Native code runs inside the host process with no sandbox isolation,
+  /// so granting a path trusts the library unconditionally.
+  Ffi,
 }
 
 impl Kind {
@@ -72,6 +76,7 @@ impl Kind {
       Self::Env => "env",
       Self::Sys => "sys",
       Self::Run => "run",
+      Self::Ffi => "ffi",
     }
   }
 }
@@ -208,7 +213,8 @@ impl PathRule {
   }
 
   fn covers(&self, candidate: &CheckedPath) -> bool {
-    candidate.lexical.starts_with(&self.lexical) && candidate.resolved.starts_with(&self.resolved)
+    (candidate.lexical.starts_with(&self.lexical) || candidate.lexical == candidate.resolved)
+      && candidate.resolved.starts_with(&self.resolved)
   }
 }
 
@@ -497,6 +503,7 @@ pub struct Deny {
   pub env: Vec<String>,
   pub sys: Vec<SysInfo>,
   pub run: Vec<String>,
+  pub ffi: Vec<PathRule>,
 }
 
 impl Deny {
@@ -508,6 +515,7 @@ impl Deny {
       && self.env.is_empty()
       && self.sys.is_empty()
       && self.run.is_empty()
+      && self.ffi.is_empty()
   }
 
   fn merged(&self, other: &Self) -> Self {
@@ -527,6 +535,7 @@ impl Deny {
       env: union(&self.env, &other.env),
       sys: union(&self.sys, &other.sys),
       run: union(&self.run, &other.run),
+      ffi: union(&self.ffi, &other.ffi),
     }
   }
 }
@@ -546,6 +555,8 @@ pub struct Permissions {
   pub sys: Allow<SysInfo>,
   /// Programs a script may start, by name (looked up on `PATH`) or path.
   pub run: Allow<String>,
+  /// Native libraries (Node-API `.node` addons) a script may load.
+  pub ffi: Allow<PathRule>,
   #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Deny::is_empty"))]
   pub deny: Deny,
 }
@@ -567,6 +578,7 @@ impl Permissions {
       env: Allow::All,
       sys: Allow::All,
       run: Allow::All,
+      ffi: Allow::All,
       deny: Deny::default(),
     }
   }
@@ -641,6 +653,17 @@ impl Permissions {
     self
   }
 
+  /// Grant loading native libraries (`.node` addons) under these paths.
+  #[must_use]
+  pub fn allow_ffi<I, P>(mut self, roots: I) -> Self
+  where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+  {
+    self.ffi = Allow::Only(roots.into_iter().map(PathRule::new).collect());
+    self
+  }
+
   #[must_use]
   pub fn allow_all_read(mut self) -> Self {
     self.read = Allow::All;
@@ -674,6 +697,12 @@ impl Permissions {
   #[must_use]
   pub fn allow_all_run(mut self) -> Self {
     self.run = Allow::All;
+    self
+  }
+
+  #[must_use]
+  pub fn allow_all_ffi(mut self) -> Self {
+    self.ffi = Allow::All;
     self
   }
 
@@ -740,6 +769,16 @@ impl Permissions {
     self
   }
 
+  #[must_use]
+  pub fn deny_ffi<I, P>(mut self, roots: I) -> Self
+  where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+  {
+    self.deny.ffi.extend(roots.into_iter().map(PathRule::new));
+    self
+  }
+
   /// The grant for one kind, as an untyped view for reporting.
   #[must_use]
   pub fn describe(&self, kind: Kind) -> String {
@@ -757,6 +796,7 @@ impl Permissions {
       Kind::Env => render(&self.env),
       Kind::Sys => render(&self.sys),
       Kind::Run => render(&self.run),
+      Kind::Ffi => render(&self.ffi.clone().map(|r| r.lexical.display().to_string())),
     }
   }
 
@@ -772,6 +812,7 @@ impl Permissions {
       env: self.env.intersect_with(&other.env, |a, b| a == b),
       sys: self.sys.intersect_with(&other.sys, |a, b| a == b),
       run: self.run.intersect_with(&other.run, |a, b| same_program(a, b)),
+      ffi: self.ffi.intersect_with(&other.ffi, path_subsumes),
       deny: self.deny.merged(&other.deny),
     }
   }
@@ -788,6 +829,13 @@ impl Permissions {
   /// [`Denied`] naming the path.
   pub fn check_write(&self, path: &Path) -> Result<(), Denied> {
     check_path(Kind::Write, &self.write, &self.deny.write, path)
+  }
+
+  /// # Errors
+  ///
+  /// [`Denied`] naming the native library path.
+  pub fn check_ffi(&self, path: &Path) -> Result<(), Denied> {
+    check_path(Kind::Ffi, &self.ffi, &self.deny.ffi, path)
   }
 
   /// `port` is the port the connection will use, so a caller passes the
@@ -989,6 +1037,7 @@ impl fmt::Display for Denied {
       Kind::Env => "access to environment variable",
       Kind::Sys => "access to host information",
       Kind::Run => "permission to run",
+      Kind::Ffi => "native library access to",
     };
     write!(
       f,
@@ -1119,6 +1168,7 @@ impl Container {
       Kind::Env => next.deny.env.push(resource.to_string()),
       Kind::Sys => next.deny.sys.push(sys_info_from_str(resource)?),
       Kind::Run => next.deny.run.push(resource.to_string()),
+      Kind::Ffi => next.deny.ffi.push(PathRule::new(resource)),
     }
     *guard = Arc::new(next);
     Ok(())
@@ -1194,6 +1244,14 @@ impl Container {
     self.decide(Kind::Run, program, result)
   }
 
+  /// # Errors
+  ///
+  /// [`Denied`] when neither the policy nor the hook grants it.
+  pub fn check_ffi(&self, path: &Path) -> Result<(), Denied> {
+    let result = self.permissions().check_ffi(path);
+    self.decide(Kind::Ffi, &path.to_string_lossy(), result)
+  }
+
   /// Whether `kind` covers `resource` right now, without consulting the
   /// hook or the audit: what a `has()`-style query answers. `None`
   /// asks about the kind as a whole (granted in full).
@@ -1210,6 +1268,7 @@ impl Container {
       (Kind::Env, None) => policy.env.is_all() && policy.deny.env.is_empty(),
       (Kind::Sys, None) => policy.sys.is_all() && policy.deny.sys.is_empty(),
       (Kind::Run, None) => policy.run.is_all() && policy.deny.run.is_empty(),
+      (Kind::Ffi, None) => policy.ffi.is_all() && policy.deny.ffi.is_empty(),
       (Kind::Read, Some(r)) => policy.check_read(Path::new(r)).is_ok(),
       (Kind::Write, Some(r)) => policy.check_write(Path::new(r)).is_ok(),
       (Kind::Net, Some(r)) => {
@@ -1219,6 +1278,7 @@ impl Container {
       (Kind::Env, Some(r)) => policy.check_env(r).is_ok(),
       (Kind::Sys, Some(r)) => policy.check_sys(sys_info_from_str(r)?).is_ok(),
       (Kind::Run, Some(r)) => policy.check_run(r).is_ok(),
+      (Kind::Ffi, Some(r)) => policy.check_ffi(Path::new(r)).is_ok(),
     })
   }
 }
@@ -1254,8 +1314,9 @@ impl std::str::FromStr for Kind {
       "env" => Ok(Self::Env),
       "sys" => Ok(Self::Sys),
       "run" => Ok(Self::Run),
+      "ffi" => Ok(Self::Ffi),
       other => Err(format!(
-        "`{other}` is not a permission kind (read, write, net, env, sys, run)"
+        "`{other}` is not a permission kind (read, write, net, env, sys, run, ffi)"
       )),
     }
   }
@@ -1597,5 +1658,31 @@ mod tests {
     assert!(container.check_run("ls").is_ok());
     assert_eq!("run".parse::<Kind>(), Ok(Kind::Run));
     assert_eq!(Kind::Run.to_string(), "run");
+  }
+
+  #[test]
+  fn ffi_grant_scopes_paths_and_denies_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let addons = dir.path().join("addons");
+    std::fs::create_dir_all(&addons).unwrap();
+    assert!(Permissions::none().check_ffi(&addons.join("a.node")).is_err());
+    assert!(Permissions::all().check_ffi(&addons.join("a.node")).is_ok());
+
+    let p = Permissions::none()
+      .allow_ffi([&addons])
+      .deny_ffi([addons.join("blocked.node")]);
+    assert!(p.check_ffi(&addons.join("ok.node")).is_ok());
+    assert!(p.check_ffi(&addons.join("blocked.node")).is_err());
+    assert!(p.check_ffi(&dir.path().join("other.node")).is_err());
+
+    let container = Container::new(Permissions::all());
+    assert_eq!(container.has(Kind::Ffi, None), Ok(true));
+    container
+      .deny(Kind::Ffi, &addons.join("blocked.node").to_string_lossy())
+      .unwrap();
+    assert!(container.check_ffi(&addons.join("blocked.node")).is_err());
+    assert!(container.check_ffi(&addons.join("ok.node")).is_ok());
+    assert_eq!("ffi".parse::<Kind>(), Ok(Kind::Ffi));
+    assert_eq!(Kind::Ffi.to_string(), "ffi");
   }
 }
