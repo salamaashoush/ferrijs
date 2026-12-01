@@ -312,7 +312,7 @@ pub struct VmShutdown {
 /// runtime alive) and is the only future that ever polls the runtime's
 /// schedular.
 pub fn spawn_vm_loop(ctx: &AsyncContext) -> (VmHandle, VmShutdown) {
-  spawn_vm_loop_with_capacity(ctx, DEFAULT_VM_CAPACITY)
+  spawn_vm_loop_with_capacity(ctx, DEFAULT_VM_CAPACITY, false)
 }
 
 pub(crate) fn vm_channel_pair(
@@ -381,10 +381,29 @@ pub(crate) async fn drive_vm_loop(
     .await;
 }
 
-pub(crate) fn spawn_vm_loop_with_capacity(ctx: &AsyncContext, capacity: usize) -> (VmHandle, VmShutdown) {
+pub(crate) fn spawn_vm_loop_with_capacity(
+  ctx: &AsyncContext,
+  capacity: usize,
+  pin_thread: bool,
+) -> (VmHandle, VmShutdown) {
   let (handle, shutdown, rx, shutdown_rx) = vm_channel_pair(capacity);
   let loop_ctx = ctx.clone();
-  tokio::spawn(drive_vm_loop(loop_ctx, rx, shutdown_rx));
+  // Node-API guarantees a realm's `napi_env` stays on one OS thread for its
+  // entire lifetime (`napi-rs` v3 keeps promise slots in `thread_local!` and
+  // checks `ThreadId` on deferred drops). On a multi-thread Tokio runtime,
+  // pin FFI-capable realms via `spawn_blocking` + `Handle::block_on` so the
+  // VM loop never migrates across worker threads while still using the
+  // caller's Tokio runtime for timers and I/O.
+  if pin_thread
+    && let Ok(rt_handle) = tokio::runtime::Handle::try_current()
+    && rt_handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+  {
+    tokio::task::spawn_blocking(move || {
+      rt_handle.block_on(drive_vm_loop(loop_ctx, rx, shutdown_rx));
+    });
+  } else {
+    tokio::spawn(drive_vm_loop(loop_ctx, rx, shutdown_rx));
+  }
   (handle, shutdown)
 }
 

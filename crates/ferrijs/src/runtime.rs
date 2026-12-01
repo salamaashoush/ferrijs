@@ -938,7 +938,11 @@ impl Runtime {
       .await
       .map_err(|e| ScriptError::internal(format!("rquickjs context init: {e}")))?;
 
-      let (vm, vm_shutdown) = spawn_vm_loop_with_capacity(&ctx, vm_capacity);
+      #[cfg(feature = "napi")]
+      let pin_thread = config.napi && !matches!(config.permissions.permissions().ffi, ferrijs_permissions::Allow::None);
+      #[cfg(not(feature = "napi"))]
+      let pin_thread = false;
+      let (vm, vm_shutdown) = spawn_vm_loop_with_capacity(&ctx, vm_capacity, pin_thread);
       (Some(runtime), vm, vm_shutdown)
     };
 
