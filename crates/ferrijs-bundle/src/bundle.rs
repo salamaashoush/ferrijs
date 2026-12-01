@@ -53,6 +53,16 @@ pub struct BundlerOptions {
   /// `undefined` instead of failing linking. A TypeScript file that
   /// re-exports a type with plain `export { T } from` relies on this.
   pub shim_missing_exports: bool,
+  /// Compile each module with only the exports its importers in this graph name,
+  /// skipping the rest of a pure barrel. Turn it off when several graphs share one
+  /// realm: `QuickJS` links a module by name, so the first copy loaded serves every
+  /// graph, including one that needed an export it dropped.
+  pub prune_unused_exports: bool,
+  /// The runtime exports of host-served externals, by specifier. Under
+  /// `shim_missing_exports`, an import of a name its external does not export binds
+  /// `undefined` instead of failing to link, as it does for a module in the graph.
+  /// An external left out here is linked as written.
+  pub external_exports: Vec<(String, Vec<String>)>,
 }
 
 impl Default for BundlerOptions {
@@ -66,6 +76,8 @@ impl Default for BundlerOptions {
       tsconfig: None,
       externals: Vec::new(),
       shim_missing_exports: false,
+      prune_unused_exports: true,
+      external_exports: Vec::new(),
     }
   }
 }
@@ -120,6 +132,8 @@ impl BundlerOptions {
     self.tsconfig.hash(&mut h);
     self.externals.hash(&mut h);
     self.shim_missing_exports.hash(&mut h);
+    self.prune_unused_exports.hash(&mut h);
+    self.external_exports.hash(&mut h);
     h.finish()
   }
 }

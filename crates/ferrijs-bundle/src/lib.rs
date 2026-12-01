@@ -15,5 +15,5 @@ pub mod transpile;
 pub use bundle::{BundledSource, Bundler, BundlerOptions, CompileJob, is_typescript_path, source_is_es_module};
 pub use cache::{BytecodeCache, CacheEntry, abi_tag, entry_key, input_set, inputs_fingerprint, source_stamp};
 pub use ferrijs::source_map::{CompiledModule, LazyMap, SourceMapper};
-pub use oxc_graph::{GraphCompileStats, OxcGraphCompiler};
+pub use oxc_graph::{GraphCompileStats, OxcGraphCompiler, module_export_names};
 pub use transpile::{TranspiledSource, transpile_ts, transpile_ts_with_sourcemap};
