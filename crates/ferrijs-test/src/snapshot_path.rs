@@ -450,6 +450,7 @@ fn sanitize_file_path_before_extension(file_path: &str, ext: &str) -> String {
 
 /// Playwright's `trimLongString`: keep both ends, put a short hash in
 /// the middle, so two long names that share a prefix stay distinct.
+#[must_use]
 pub fn trim_long_string(s: &str, length: usize) -> String {
   if s.chars().count() <= length {
     return s.to_string();
