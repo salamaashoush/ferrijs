@@ -28,3 +28,5 @@ writeable = "writeable"
 # 4217's Jordanian dinar, `beng` CLDR's Bengali digits.
 JOD = "JOD"
 beng = "beng"
+# `.drectve` is the PE/COFF linker directive section name on Windows MSVC.
+drectve = "drectve"

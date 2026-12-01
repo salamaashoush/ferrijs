@@ -339,185 +339,223 @@ pub fn declare_addon_module<'js>(ctx: &Ctx<'js>, name: &str, path: &Path) -> rqu
   result
 }
 
-/// Table referencing every exported `napi_*` / `node_api_*` / `uv_*` symbol so
-/// LTO and dead-stripping never remove symbols that `.node` addons resolve dynamically
-/// via `dlopen` (`-undefined dynamic_lookup` / `-rdynamic` / `GetProcAddress`).
-#[inline(never)]
-pub fn ensure_symbols_exported() {
-  use crate::async_work::*;
-  use crate::buffer::*;
-  use crate::error::*;
-  use crate::function::*;
-  use crate::object::*;
-  use crate::value::*;
-  use crate::wrap::*;
+macro_rules! define_napi_exports {
+  ($($sym:ident),* $(,)?) => {
+    /// Table referencing every exported `napi_*` / `node_api_*` / `uv_*` symbol so
+    /// LTO and dead-stripping never remove symbols that `.node` addons resolve dynamically
+    /// via `dlopen` (`-undefined dynamic_lookup` / `-Wl,--export-dynamic` / `GetProcAddress`).
+    #[inline(never)]
+    pub fn ensure_symbols_exported() {
+      use crate::async_work::*;
+      use crate::buffer::*;
+      use crate::error::*;
+      use crate::function::*;
+      use crate::object::*;
+      use crate::value::*;
+      use crate::wrap::*;
 
-  let symbols: &[*const ()] = &[
-    // Error & exception
-    napi_get_last_error_info as *const (),
-    napi_create_error as *const (),
-    napi_create_type_error as *const (),
-    napi_create_range_error as *const (),
-    node_api_create_syntax_error as *const (),
-    napi_throw as *const (),
-    napi_throw_error as *const (),
-    napi_throw_type_error as *const (),
-    napi_throw_range_error as *const (),
-    node_api_throw_syntax_error as *const (),
-    napi_is_error as *const (),
-    napi_is_exception_pending as *const (),
-    napi_get_and_clear_last_exception as *const (),
-    napi_fatal_error as *const (),
-    napi_fatal_exception as *const (),
-    // Primitives, strings, symbols, dates, bigints, coercions
-    napi_get_undefined as *const (),
-    napi_get_null as *const (),
-    napi_get_global as *const (),
-    napi_get_boolean as *const (),
-    napi_create_double as *const (),
-    napi_create_int32 as *const (),
-    napi_create_uint32 as *const (),
-    napi_create_int64 as *const (),
-    napi_create_string_latin1 as *const (),
-    napi_create_string_utf8 as *const (),
-    napi_create_string_utf16 as *const (),
-    node_api_create_external_string_latin1 as *const (),
-    node_api_create_external_string_utf16 as *const (),
-    node_api_create_property_key_utf8 as *const (),
-    node_api_create_property_key_latin1 as *const (),
-    node_api_create_property_key_utf16 as *const (),
-    napi_create_symbol as *const (),
-    node_api_symbol_for as *const (),
-    napi_typeof as *const (),
-    napi_get_value_double as *const (),
-    napi_get_value_int32 as *const (),
-    napi_get_value_uint32 as *const (),
-    napi_get_value_int64 as *const (),
-    napi_get_value_bool as *const (),
-    napi_get_value_string_latin1 as *const (),
-    napi_get_value_string_utf8 as *const (),
-    napi_get_value_string_utf16 as *const (),
-    napi_coerce_to_bool as *const (),
-    napi_coerce_to_number as *const (),
-    napi_coerce_to_object as *const (),
-    napi_coerce_to_string as *const (),
-    napi_strict_equals as *const (),
-    napi_instanceof as *const (),
-    napi_create_date as *const (),
-    napi_is_date as *const (),
-    napi_get_date_value as *const (),
-    napi_create_bigint_int64 as *const (),
-    napi_create_bigint_uint64 as *const (),
-    napi_create_bigint_words as *const (),
-    napi_get_value_bigint_int64 as *const (),
-    napi_get_value_bigint_uint64 as *const (),
-    napi_get_value_bigint_words as *const (),
-    napi_run_script as *const (),
-    // Objects, arrays, properties, freeze/seal, type tags
-    napi_create_object as *const (),
-    node_api_create_object_with_properties as *const (),
-    napi_create_array as *const (),
-    napi_create_array_with_length as *const (),
-    napi_is_array as *const (),
-    napi_get_array_length as *const (),
-    napi_get_prototype as *const (),
-    napi_get_property_names as *const (),
-    napi_get_all_property_names as *const (),
-    napi_set_property as *const (),
-    napi_has_property as *const (),
-    napi_get_property as *const (),
-    napi_delete_property as *const (),
-    napi_has_own_property as *const (),
-    napi_set_named_property as *const (),
-    napi_has_named_property as *const (),
-    napi_get_named_property as *const (),
-    napi_set_element as *const (),
-    napi_has_element as *const (),
-    napi_get_element as *const (),
-    napi_delete_element as *const (),
-    napi_define_properties as *const (),
-    napi_object_freeze as *const (),
-    napi_object_seal as *const (),
-    napi_type_tag_object as *const (),
-    napi_check_object_type_tag as *const (),
-    // Functions, classes, callbacks
-    napi_create_function as *const (),
-    napi_define_class as *const (),
-    napi_get_cb_info as *const (),
-    napi_get_new_target as *const (),
-    napi_call_function as *const (),
-    napi_new_instance as *const (),
-    napi_async_init as *const (),
-    napi_async_destroy as *const (),
-    napi_make_callback as *const (),
-    napi_open_callback_scope as *const (),
-    napi_close_callback_scope as *const (),
-    // Wrap, external, references, handle scopes, finalizers
-    napi_wrap as *const (),
-    napi_unwrap as *const (),
-    napi_remove_wrap as *const (),
-    napi_add_finalizer as *const (),
-    node_api_post_finalizer as *const (),
-    napi_create_external as *const (),
-    napi_get_value_external as *const (),
-    napi_create_reference as *const (),
-    napi_delete_reference as *const (),
-    napi_reference_ref as *const (),
-    napi_reference_unref as *const (),
-    napi_get_reference_value as *const (),
-    napi_open_handle_scope as *const (),
-    napi_close_handle_scope as *const (),
-    napi_open_escapable_handle_scope as *const (),
-    napi_close_escapable_handle_scope as *const (),
-    napi_escape_handle as *const (),
-    // Buffers, ArrayBuffers, TypedArrays, DataViews
-    napi_is_arraybuffer as *const (),
-    napi_create_arraybuffer as *const (),
-    napi_create_external_arraybuffer as *const (),
-    napi_get_arraybuffer_info as *const (),
-    napi_detach_arraybuffer as *const (),
-    napi_is_detached_arraybuffer as *const (),
-    napi_create_buffer as *const (),
-    napi_create_buffer_copy as *const (),
-    napi_create_external_buffer as *const (),
-    node_api_create_buffer_from_arraybuffer as *const (),
-    napi_is_buffer as *const (),
-    napi_get_buffer_info as *const (),
-    napi_is_typedarray as *const (),
-    napi_create_typedarray as *const (),
-    napi_get_typedarray_info as *const (),
-    napi_is_dataview as *const (),
-    napi_create_dataview as *const (),
-    napi_get_dataview_info as *const (),
-    // Promises, AsyncWork, ThreadsafeFunction, lifecycle, version
-    napi_create_promise as *const (),
-    napi_resolve_deferred as *const (),
-    napi_reject_deferred as *const (),
-    napi_is_promise as *const (),
-    napi_create_async_work as *const (),
-    napi_delete_async_work as *const (),
-    napi_queue_async_work as *const (),
-    napi_cancel_async_work as *const (),
-    napi_create_threadsafe_function as *const (),
-    napi_get_threadsafe_function_context as *const (),
-    napi_call_threadsafe_function as *const (),
-    napi_acquire_threadsafe_function as *const (),
-    napi_release_threadsafe_function as *const (),
-    napi_ref_threadsafe_function as *const (),
-    napi_unref_threadsafe_function as *const (),
-    napi_add_env_cleanup_hook as *const (),
-    napi_remove_env_cleanup_hook as *const (),
-    napi_add_async_cleanup_hook as *const (),
-    napi_remove_async_cleanup_hook as *const (),
-    napi_set_instance_data as *const (),
-    napi_get_instance_data as *const (),
-    napi_adjust_external_memory as *const (),
-    napi_get_version as *const (),
-    napi_get_node_version as *const (),
-    node_api_get_module_file_name as *const (),
-    napi_get_uv_event_loop as *const (),
-    uv_run as *const (),
-    napi_module_register as *const (),
-  ];
-  std::hint::black_box(symbols);
+      let symbols: &[*const ()] = &[
+        $($sym as *const (),)*
+      ];
+      std::hint::black_box(symbols);
+    }
+
+    // On Windows MSVC, executables do not export `#[no_mangle]` C functions in
+    // their PE export table by default. Embedding `/EXPORT:<sym>` directives in
+    // the COFF `.drectve` section ensures any `.exe` linking `ferrijs-napi`
+    // exports every Node-API symbol for `GetProcAddress(GetModuleHandleW(NULL), ...)`
+    // (which `napi-rs` delay-load hooks use), without failing links that do not
+    // pull in `ferrijs-napi`.
+    #[cfg(all(
+      target_os = "windows",
+      target_env = "msvc",
+      any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    const NAPI_MSVC_DRECTVE_BYTES: &[u8] = concat!($( " /EXPORT:", stringify!($sym), )* " ").as_bytes();
+
+    #[cfg(all(
+      target_os = "windows",
+      target_env = "msvc",
+      any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[used]
+    #[unsafe(link_section = ".drectve")]
+    static NAPI_MSVC_EXPORTS: [u8; NAPI_MSVC_DRECTVE_BYTES.len()] = {
+      let mut buf = [0u8; NAPI_MSVC_DRECTVE_BYTES.len()];
+      let mut i = 0;
+      while i < NAPI_MSVC_DRECTVE_BYTES.len() {
+        buf[i] = NAPI_MSVC_DRECTVE_BYTES[i];
+        i += 1;
+      }
+      buf
+    };
+  };
 }
+
+define_napi_exports!(
+  // Error & exception
+  napi_get_last_error_info,
+  napi_create_error,
+  napi_create_type_error,
+  napi_create_range_error,
+  node_api_create_syntax_error,
+  napi_throw,
+  napi_throw_error,
+  napi_throw_type_error,
+  napi_throw_range_error,
+  node_api_throw_syntax_error,
+  napi_is_error,
+  napi_is_exception_pending,
+  napi_get_and_clear_last_exception,
+  napi_fatal_error,
+  napi_fatal_exception,
+  // Primitives, strings, symbols, dates, bigints, coercions
+  napi_get_undefined,
+  napi_get_null,
+  napi_get_global,
+  napi_get_boolean,
+  napi_create_double,
+  napi_create_int32,
+  napi_create_uint32,
+  napi_create_int64,
+  napi_create_string_latin1,
+  napi_create_string_utf8,
+  napi_create_string_utf16,
+  node_api_create_external_string_latin1,
+  node_api_create_external_string_utf16,
+  node_api_create_property_key_utf8,
+  node_api_create_property_key_latin1,
+  node_api_create_property_key_utf16,
+  napi_create_symbol,
+  node_api_symbol_for,
+  napi_typeof,
+  napi_get_value_double,
+  napi_get_value_int32,
+  napi_get_value_uint32,
+  napi_get_value_int64,
+  napi_get_value_bool,
+  napi_get_value_string_latin1,
+  napi_get_value_string_utf8,
+  napi_get_value_string_utf16,
+  napi_coerce_to_bool,
+  napi_coerce_to_number,
+  napi_coerce_to_object,
+  napi_coerce_to_string,
+  napi_strict_equals,
+  napi_instanceof,
+  napi_create_date,
+  napi_is_date,
+  napi_get_date_value,
+  napi_create_bigint_int64,
+  napi_create_bigint_uint64,
+  napi_create_bigint_words,
+  napi_get_value_bigint_int64,
+  napi_get_value_bigint_uint64,
+  napi_get_value_bigint_words,
+  napi_run_script,
+  // Objects, arrays, properties, freeze/seal, type tags
+  napi_create_object,
+  node_api_create_object_with_properties,
+  napi_create_array,
+  napi_create_array_with_length,
+  napi_is_array,
+  napi_get_array_length,
+  napi_get_prototype,
+  napi_get_property_names,
+  napi_get_all_property_names,
+  napi_set_property,
+  napi_has_property,
+  napi_get_property,
+  napi_delete_property,
+  napi_has_own_property,
+  napi_set_named_property,
+  napi_has_named_property,
+  napi_get_named_property,
+  napi_set_element,
+  napi_has_element,
+  napi_get_element,
+  napi_delete_element,
+  napi_define_properties,
+  napi_object_freeze,
+  napi_object_seal,
+  napi_type_tag_object,
+  napi_check_object_type_tag,
+  // Functions, classes, callbacks
+  napi_create_function,
+  napi_define_class,
+  napi_get_cb_info,
+  napi_get_new_target,
+  napi_call_function,
+  napi_new_instance,
+  napi_async_init,
+  napi_async_destroy,
+  napi_make_callback,
+  napi_open_callback_scope,
+  napi_close_callback_scope,
+  // Wrap, external, references, handle scopes, finalizers
+  napi_wrap,
+  napi_unwrap,
+  napi_remove_wrap,
+  napi_add_finalizer,
+  node_api_post_finalizer,
+  napi_create_external,
+  napi_get_value_external,
+  napi_create_reference,
+  napi_delete_reference,
+  napi_reference_ref,
+  napi_reference_unref,
+  napi_get_reference_value,
+  napi_open_handle_scope,
+  napi_close_handle_scope,
+  napi_open_escapable_handle_scope,
+  napi_close_escapable_handle_scope,
+  napi_escape_handle,
+  // Buffers, ArrayBuffers, TypedArrays, DataViews
+  napi_is_arraybuffer,
+  napi_create_arraybuffer,
+  napi_create_external_arraybuffer,
+  napi_get_arraybuffer_info,
+  napi_detach_arraybuffer,
+  napi_is_detached_arraybuffer,
+  napi_create_buffer,
+  napi_create_buffer_copy,
+  napi_create_external_buffer,
+  node_api_create_buffer_from_arraybuffer,
+  napi_is_buffer,
+  napi_get_buffer_info,
+  napi_is_typedarray,
+  napi_create_typedarray,
+  napi_get_typedarray_info,
+  napi_is_dataview,
+  napi_create_dataview,
+  napi_get_dataview_info,
+  // Promises, AsyncWork, ThreadsafeFunction, lifecycle, version
+  napi_create_promise,
+  napi_resolve_deferred,
+  napi_reject_deferred,
+  napi_is_promise,
+  napi_create_async_work,
+  napi_delete_async_work,
+  napi_queue_async_work,
+  napi_cancel_async_work,
+  napi_create_threadsafe_function,
+  napi_get_threadsafe_function_context,
+  napi_call_threadsafe_function,
+  napi_acquire_threadsafe_function,
+  napi_release_threadsafe_function,
+  napi_ref_threadsafe_function,
+  napi_unref_threadsafe_function,
+  napi_add_env_cleanup_hook,
+  napi_remove_env_cleanup_hook,
+  napi_add_async_cleanup_hook,
+  napi_remove_async_cleanup_hook,
+  napi_set_instance_data,
+  napi_get_instance_data,
+  napi_adjust_external_memory,
+  napi_get_version,
+  napi_get_node_version,
+  node_api_get_module_file_name,
+  napi_get_uv_event_loop,
+  uv_run,
+  napi_module_register,
+);
