@@ -1,7 +1,7 @@
 fn main() {
-  // On Linux ELF binaries, export dynamic symbols so `dlopen`d `.node` addons
-  // resolve `napi_*` / `node_api_*` symbols from the `ferrijs` executable.
+  println!("cargo:rerun-if-changed=build.rs");
   if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
-    println!("cargo:rustc-link-arg=-rdynamic");
+    println!("cargo:rustc-link-arg-bins=-Wl,--export-dynamic");
+    println!("cargo:rustc-link-arg-tests=-Wl,--export-dynamic");
   }
 }

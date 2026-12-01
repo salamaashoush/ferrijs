@@ -24,6 +24,8 @@ napi-derive = "3"
 
 [build-dependencies]
 napi-build = "2"
+
+[workspace]
 "#;
 
 const ADDON_BUILD_RS: &str = r"fn main() {
@@ -259,6 +261,10 @@ fn compiled_napi_rs_addon() -> &'static Path {
     let src_dir = build_root.join("src");
     std::fs::create_dir_all(&src_dir).expect("create fixture dir");
 
+    // Serialize fixture source writes + `cargo build` across parallel `cargo nextest`
+    // processes so they never race on `Cargo.lock` or build artifacts on Windows.
+    let _build_lock = acquire_build_lock(&build_root.join(".build-lock"));
+
     write_if_changed(&build_root.join("Cargo.toml"), ADDON_CARGO_TOML);
     write_if_changed(&build_root.join("build.rs"), ADDON_BUILD_RS);
     write_if_changed(&src_dir.join("lib.rs"), ADDON_LIB_RS);
@@ -294,11 +300,51 @@ fn compiled_napi_rs_addon() -> &'static Path {
     let built = target_dir
       .join("release")
       .join(format!("{prefix}ferrijs_napi_rs_fixture.{ext}"));
-    let node_path = build_root.join("ferrijs_napi_rs_fixture.node");
+    // Per-PID directory so parallel `cargo nextest` test processes never race
+    // or hit Windows sharing violations when copying the shared library, while
+    // keeping the filename `ferrijs_napi_rs_fixture.node`.
+    let out_dir = build_root.join(format!("out-{}", std::process::id()));
+    std::fs::create_dir_all(&out_dir).expect("create per-pid addon output dir");
+    let node_path = out_dir.join("ferrijs_napi_rs_fixture.node");
     std::fs::copy(&built, &node_path)
       .unwrap_or_else(|e| panic!("copy {} -> {} failed: {e}", built.display(), node_path.display()));
     node_path
   })
+}
+
+struct BuildLockGuard(PathBuf);
+
+impl Drop for BuildLockGuard {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir(&self.0);
+  }
+}
+
+fn acquire_build_lock(lock_dir: &Path) -> BuildLockGuard {
+  let start = std::time::Instant::now();
+  loop {
+    match std::fs::create_dir(lock_dir) {
+      Ok(()) => return BuildLockGuard(lock_dir.to_path_buf()),
+      Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+        if let Ok(meta) = std::fs::metadata(lock_dir)
+          && let Ok(modified) = meta.modified()
+          && modified
+            .elapsed()
+            .is_ok_and(|age| age > std::time::Duration::from_secs(300))
+        {
+          let _ = std::fs::remove_dir(lock_dir);
+          continue;
+        }
+        assert!(
+          start.elapsed() < std::time::Duration::from_secs(300),
+          "timed out waiting for napi-rs fixture build lock at {}",
+          lock_dir.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+      },
+      Err(err) => panic!("failed to acquire build lock {}: {err}", lock_dir.display()),
+    }
+  }
 }
 
 fn write_if_changed(path: &Path, content: &str) {
@@ -307,7 +353,14 @@ fn write_if_changed(path: &Path, content: &str) {
   {
     return;
   }
-  std::fs::write(path, content).expect("write fixture file");
+  let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+  std::fs::write(&tmp, content).expect("write temp fixture file");
+  if std::fs::rename(&tmp, path).is_err() {
+    let _ = std::fs::remove_file(&tmp);
+    if std::fs::read_to_string(path).ok().as_deref() != Some(content) {
+      std::fs::write(path, content).expect("write fixture file");
+    }
+  }
 }
 
 const EXERCISE_SCRIPT: &str = r"
