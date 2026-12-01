@@ -682,11 +682,10 @@ async fn resolve_one_fixture<'js>(
       Ok(())
     },
     (Plan::Factory { factory, worker_scoped }, None) => {
-      setup
-        .around(ctx, &name, || {
-          run_fixture_factory(ctx, world_obj, reg_idx, &name, factory, worker_scoped, source_label)
-        })
-        .await
+      Box::pin(setup.around(ctx, &name, || {
+        run_fixture_factory(ctx, world_obj, reg_idx, &name, factory, worker_scoped, source_label)
+      }))
+      .await
     },
   }
 }
