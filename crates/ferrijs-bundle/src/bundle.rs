@@ -126,6 +126,12 @@ pub struct BundlerOptions {
   /// already evaluated under a specifier) names them here so the chunk
   /// keeps the bare import instead of inlining a second copy.
   pub externals: Vec<String>,
+  /// Bind an import of a name the target module does not export to
+  /// `undefined` instead of failing the bundle. A TypeScript file that
+  /// re-exports a type with plain `export { T } from` relies on exactly
+  /// that: every per-file transpiler (tsc, swc, babel) leaves the
+  /// re-export in, and CommonJS reads it as `undefined` at run time.
+  pub shim_missing_exports: bool,
 }
 
 impl Default for BundlerOptions {
@@ -138,6 +144,7 @@ impl Default for BundlerOptions {
       alias_fields: Vec::new(),
       tsconfig: None,
       externals: Vec::new(),
+      shim_missing_exports: false,
     }
   }
 }
@@ -196,6 +203,7 @@ impl BundlerOptions {
     self.alias_fields.hash(&mut h);
     self.tsconfig.hash(&mut h);
     self.externals.hash(&mut h);
+    self.shim_missing_exports.hash(&mut h);
     h.finish()
   }
 }
@@ -472,6 +480,7 @@ impl Bundler {
       // Unset leaves rolldown's per-module upward discovery (its default).
       tsconfig: env.tsconfig.clone().map(TsConfig::Manual),
       module_types: Some(asset_module_types()),
+      shim_missing_exports: Some(env.shim_missing_exports),
       ..Default::default()
     };
 
