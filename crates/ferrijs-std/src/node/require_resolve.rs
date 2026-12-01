@@ -32,13 +32,35 @@ const EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "ts", "mts", "cts", "tsx", "js
 /// Index files tried when a specifier names a directory.
 const INDEX_STEMS: &[&str] = &["index"];
 
-/// Resolve `specifier` as written in a file inside `base_dir`.
+/// Resolve `specifier` as written in a file inside `base_dir` (ESM-first condition order).
 ///
 /// # Errors
 ///
 /// Returns an error naming the specifier when nothing resolves, the way
 /// Node's `MODULE_NOT_FOUND` does.
 pub fn resolve(base_dir: &Path, specifier: &str) -> Result<PathBuf, String> {
+  resolve_with_mode(base_dir, specifier, ResolveMode::EsmFirst)
+}
+
+/// Resolve `specifier` as written in a CommonJS `require()` call inside `base_dir`,
+/// preferring `"require"` / `"node"` / `"default"` export conditions and `"main"`
+/// ahead of `"module"`.
+///
+/// # Errors
+///
+/// Returns an error naming the specifier when nothing resolves, the way
+/// Node's `MODULE_NOT_FOUND` does.
+pub fn resolve_cjs(base_dir: &Path, specifier: &str) -> Result<PathBuf, String> {
+  resolve_with_mode(base_dir, specifier, ResolveMode::CjsFirst)
+}
+
+#[derive(Clone, Copy)]
+enum ResolveMode {
+  EsmFirst,
+  CjsFirst,
+}
+
+fn resolve_with_mode(base_dir: &Path, specifier: &str, mode: ResolveMode) -> Result<PathBuf, String> {
   if specifier.is_empty() {
     return Err(not_found(specifier, base_dir));
   }
@@ -49,24 +71,25 @@ pub fn resolve(base_dir: &Path, specifier: &str) -> Result<PathBuf, String> {
     } else {
       base_dir.join(specifier)
     };
-    return as_file_or_directory(&joined).ok_or_else(|| not_found(specifier, base_dir));
+    return as_file_or_directory(&joined, mode).ok_or_else(|| not_found(specifier, base_dir));
   }
 
-  from_node_modules(base_dir, specifier).ok_or_else(|| not_found(specifier, base_dir))
+  from_node_modules(base_dir, specifier, mode).ok_or_else(|| not_found(specifier, base_dir))
 }
 
-/// `./x`, `../x`, `/x`, `.` and `..` — everything else is a package name.
+/// `./x`, `../x`, `/x`, `.`, `..`, or a Windows drive-rooted path — everything else is a package name.
 fn is_path_specifier(specifier: &str) -> bool {
   specifier.starts_with("./")
     || specifier.starts_with("../")
     || specifier.starts_with('/')
     || specifier == "."
     || specifier == ".."
+    || Path::new(specifier).is_absolute()
 }
 
 /// Node's LOAD_AS_FILE then LOAD_AS_DIRECTORY.
-fn as_file_or_directory(path: &Path) -> Option<PathBuf> {
-  as_file(path).or_else(|| as_directory(path))
+fn as_file_or_directory(path: &Path, mode: ResolveMode) -> Option<PathBuf> {
+  as_file(path).or_else(|| as_directory(path, mode))
 }
 
 /// The path itself, then the path with each extension appended.
@@ -91,12 +114,12 @@ fn as_file(path: &Path) -> Option<PathBuf> {
 }
 
 /// A directory resolves through its `package.json` entry, then `index.*`.
-fn as_directory(path: &Path) -> Option<PathBuf> {
+fn as_directory(path: &Path, mode: ResolveMode) -> Option<PathBuf> {
   if !path.is_dir() {
     return None;
   }
-  if let Some(entry) = manifest_entry(path) {
-    if let Some(found) = as_file_or_directory(&path.join(entry)) {
+  if let Some(entry) = manifest_entry(path, None, mode) {
+    if let Some(found) = as_file_or_directory(&path.join(entry), mode) {
       return Some(found);
     }
   }
@@ -108,22 +131,26 @@ fn as_directory(path: &Path) -> Option<PathBuf> {
   None
 }
 
-/// The file a package's `package.json` points at.
+/// The file a package's `package.json` points at (root or `./subpath`).
 ///
-/// `exports` first (its `require` / `import` / `default` condition, or a
-/// bare string), then `module`, then `main` — the order a bundler reads
-/// them in, and the same precedence [`crate::discover`] uses for an
-/// package.
-fn manifest_entry(pkg_dir: &Path) -> Option<String> {
+/// `exports` first, then `module`/`main` (order depends on `mode`).
+fn manifest_entry(pkg_dir: &Path, subpath: Option<&str>, mode: ResolveMode) -> Option<String> {
   let text = std::fs::read_to_string(pkg_dir.join("package.json")).ok()?;
   let mut bytes = text.into_bytes();
   let json = simd_json::to_owned_value(&mut bytes).ok()?;
   if let Some(exports) = json.get("exports") {
-    if let Some(entry) = export_target(exports) {
+    if let Some(entry) = export_target(exports, subpath, mode) {
       return Some(entry);
     }
   }
-  for field in ["module", "main"] {
+  if subpath.is_some() {
+    return None;
+  }
+  let fields = match mode {
+    ResolveMode::EsmFirst => ["module", "main"],
+    ResolveMode::CjsFirst => ["main", "module"],
+  };
+  for field in fields {
     if let Some(value) = json.get(field).and_then(|v| v.as_str()) {
       return Some(value.to_string());
     }
@@ -131,23 +158,40 @@ fn manifest_entry(pkg_dir: &Path) -> Option<String> {
   None
 }
 
-/// The root target of an `exports` field: a bare string, or the `"."`
-/// entry, resolved through the conditions this runtime presents.
-fn export_target(exports: &simd_json::OwnedValue) -> Option<String> {
-  if let Some(direct) = exports.as_str() {
+/// The target of an `exports` field for `"."` or `"./<subpath>"`, resolved
+/// through the conditions this runtime presents.
+fn export_target(exports: &simd_json::OwnedValue, subpath: Option<&str>, mode: ResolveMode) -> Option<String> {
+  let conditions = match mode {
+    ResolveMode::EsmFirst => ["import", "require", "default", "node"],
+    ResolveMode::CjsFirst => ["require", "node", "default", "import"],
+  };
+  if subpath.is_none() {
+    if let Some(direct) = exports.as_str() {
+      return Some(direct.to_string());
+    }
+  }
+  let key = match subpath {
+    Some(sub) => format!("./{sub}"),
+    None => ".".to_string(),
+  };
+  let root = match exports.get(key.as_str()) {
+    Some(v) => v,
+    None if subpath.is_none() => exports,
+    None => return None,
+  };
+  select_condition(root, &conditions)
+}
+
+fn select_condition(node: &simd_json::OwnedValue, conditions: &[&str]) -> Option<String> {
+  if let Some(direct) = node.as_str() {
     return Some(direct.to_string());
   }
-  let root = exports.get(".").unwrap_or(exports);
-  if let Some(direct) = root.as_str() {
-    return Some(direct.to_string());
-  }
-  for condition in ["import", "require", "default"] {
-    if let Some(value) = root.get(condition) {
+  for &condition in conditions {
+    if let Some(value) = node.get(condition) {
       if let Some(direct) = value.as_str() {
         return Some(direct.to_string());
       }
-      // A nested condition map (`{ import: { default: "./x.js" } }`).
-      if let Some(nested) = export_target(value) {
+      if let Some(nested) = select_condition(value, conditions) {
         return Some(nested);
       }
     }
@@ -156,7 +200,7 @@ fn export_target(exports: &simd_json::OwnedValue) -> Option<String> {
 }
 
 /// Walk `node_modules` upward from `base_dir`, as Node does.
-fn from_node_modules(base_dir: &Path, specifier: &str) -> Option<PathBuf> {
+fn from_node_modules(base_dir: &Path, specifier: &str, mode: ResolveMode) -> Option<PathBuf> {
   let (package, subpath) = split_package(specifier);
   for dir in base_dir.ancestors() {
     // `node_modules/node_modules` is not a thing; skip a directory that
@@ -166,8 +210,14 @@ fn from_node_modules(base_dir: &Path, specifier: &str) -> Option<PathBuf> {
       continue;
     }
     let found = match subpath {
-      Some(sub) => as_file_or_directory(&candidate.join(sub)),
-      None => as_directory(&candidate),
+      Some(sub) => {
+        if let Some(mapped) = manifest_entry(&candidate, Some(sub), mode) {
+          as_file_or_directory(&candidate.join(mapped), mode)
+        } else {
+          as_file_or_directory(&candidate.join(sub), mode)
+        }
+      },
+      None => as_directory(&candidate, mode),
     };
     if found.is_some() {
       return found;
@@ -293,5 +343,48 @@ mod tests {
 
     let found = resolve(tmp.path(), "conditional").expect("resolve");
     assert_eq!(found.file_name().expect("name"), "esm.js");
+
+    let cjs_found = resolve_cjs(tmp.path(), "conditional").expect("resolve_cjs");
+    assert_eq!(cjs_found.file_name().expect("name"), "cjs.js");
+  }
+
+  #[test]
+  fn resolve_cjs_handles_subpath_exports_and_main_before_module() {
+    let tmp = tree();
+    let pkg = tmp.path().join("node_modules/@acme/dual");
+    std::fs::create_dir_all(pkg.join("dist")).expect("mkdir");
+    std::fs::write(
+      pkg.join("package.json"),
+      br#"{
+        "main": "./dist/index.cjs",
+        "module": "./dist/index.mjs",
+        "exports": {
+          ".": { "import": "./dist/index.mjs", "require": "./dist/index.cjs" },
+          "./sub": { "require": "./dist/sub.cjs", "default": "./dist/sub.mjs" },
+          "./package.json": "./package.json"
+        }
+      }"#,
+    )
+    .expect("write");
+    std::fs::write(pkg.join("dist/index.cjs"), b"").expect("write");
+    std::fs::write(pkg.join("dist/index.mjs"), b"").expect("write");
+    std::fs::write(pkg.join("dist/sub.cjs"), b"").expect("write");
+    std::fs::write(pkg.join("dist/sub.mjs"), b"").expect("write");
+
+    assert_eq!(
+      resolve_cjs(tmp.path(), "@acme/dual").expect("root").file_name().expect("name"),
+      "index.cjs"
+    );
+    assert_eq!(
+      resolve_cjs(tmp.path(), "@acme/dual/sub").expect("sub").file_name().expect("name"),
+      "sub.cjs"
+    );
+    assert_eq!(
+      resolve_cjs(tmp.path(), "@acme/dual/package.json")
+        .expect("pkg.json")
+        .file_name()
+        .expect("name"),
+      "package.json"
+    );
   }
 }

@@ -991,6 +991,7 @@ impl Runtime {
     let timers = config.timers;
     let install_process = config.install_process;
     let install_require = config.install_require;
+    let require_policy = config.modules.clone();
     let script_cache = config.script_cache;
     #[cfg(feature = "fetch")]
     let fetch_backend = config.fetch.clone();
@@ -1045,10 +1046,11 @@ impl Runtime {
         ferrijs_std::fs::init(&ctx).map_err(|e| fail("fs", e))?;
       }
       if install_require {
-        crate::modules::require::install(
+        crate::modules::require::install_with_policy(
           &ctx,
           install_registry,
           require_hooks,
+          &require_policy,
           #[cfg(feature = "napi")]
           napi_enabled,
         )
