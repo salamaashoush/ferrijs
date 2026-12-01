@@ -1150,6 +1150,7 @@ dependencies = [
  "ferrijs",
  "futures",
  "oxc",
+ "oxc_resolver",
  "rolldown",
  "rolldown_common",
  "rolldown_error",

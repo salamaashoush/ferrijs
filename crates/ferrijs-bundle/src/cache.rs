@@ -237,10 +237,11 @@ pub fn entry_key(kind: &str, entry_paths: &[PathBuf], cwd: &Path, salt: u64) -> 
 /// then answered "unchanged" for a changed tree.
 #[must_use]
 pub fn input_set(entry_paths: &[PathBuf], modules: &[PathBuf]) -> Vec<PathBuf> {
-  let mut out: Vec<PathBuf> = Vec::new();
+  let mut seen = rustc_hash::FxHashSet::default();
+  let mut out: Vec<PathBuf> = Vec::with_capacity(entry_paths.len() + modules.len());
   let mut push = |p: &Path| {
     let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    if !out.contains(&c) {
+    if seen.insert(c.clone()) {
       out.push(c);
     }
   };
@@ -278,6 +279,20 @@ impl BytecodeCache {
   /// error (the caller then compiles and [`Self::store`]s).
   #[must_use]
   pub fn load(&self, key: u64) -> Option<CacheEntry> {
+    self.load_inner(key, true)
+  }
+
+  /// Load a cached compile for `key` WITHOUT rejecting on top-level input
+  /// stamp mismatch. Used internally by [`crate::OxcGraphCompiler`] so an
+  /// incremental rebuild after editing 1 file out of 200 can inspect
+  /// per-module stamps embedded in the cached graph blob and reuse the 199
+  /// untouched modules' bytecode in memory.
+  #[must_use]
+  pub(crate) fn load_stale(&self, key: u64) -> Option<CacheEntry> {
+    self.load_inner(key, false)
+  }
+
+  fn load_inner(&self, key: u64, validate_stamps: bool) -> Option<CacheEntry> {
     let (bin_path, _) = self.paths(key)?;
     let raw = std::fs::read(bin_path).ok()?;
     let mut r = Reader::new(&raw);
@@ -291,7 +306,7 @@ impl BytecodeCache {
       let path = PathBuf::from(std::str::from_utf8(r.slice()?).ok()?);
       // Freshness is a stat, not a read: proving 50 files are unchanged by
       // hashing their contents costs exactly the IO the cache exists to avoid.
-      if source_stamp(&path)? != stamp {
+      if validate_stamps && source_stamp(&path)? != stamp {
         return None;
       }
       inputs.push(path);

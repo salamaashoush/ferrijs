@@ -148,9 +148,88 @@ pub struct CompiledModule {
   /// The root the bundler resolved this module's imports against, which
   /// is what its source-map paths are relative to.
   pub cwd: Option<PathBuf>,
+  /// Optional multi-file dependency graph staged into the realm before
+  /// evaluating `bytecode` (populated by the rolldown-free `oxc` graph
+  /// compiler; `None` for single-chunk bundles).
+  pub graph: Option<Arc<crate::modules::ModuleGraph>>,
 }
 
 impl CompiledModule {
+  /// Construct a single-chunk compiled module with no staged dependency graph.
+  #[must_use]
+  pub fn single(module_name: String, bytecode: Arc<[u8]>, source_map: LazyMap, cwd: Option<PathBuf>) -> Self {
+    Self {
+      module_name,
+      bytecode,
+      source_map,
+      cwd,
+      graph: None,
+    }
+  }
+
+  /// Attach a multi-file dependency graph to be staged before evaluation.
+  #[must_use]
+  pub fn with_graph(mut self, graph: Arc<crate::modules::ModuleGraph>) -> Self {
+    self.graph = Some(graph);
+    self
+  }
+
+  /// Serialize `bytecode` plus any attached [`crate::modules::ModuleGraph`]
+  /// into a single byte buffer for external byte caches (such as an extension
+  /// disk cache). Single-chunk modules with `graph == None` return raw
+  /// `QuickJS` bytecode unchanged.
+  #[must_use]
+  pub fn encode_payload(&self) -> Vec<u8> {
+    const MAGIC: &[u8; 5] = b"FJMG\x01";
+    let Some(graph) = &self.graph else {
+      return self.bytecode.to_vec();
+    };
+    let est = 16
+      + self.bytecode.len()
+      + graph
+        .modules
+        .iter()
+        .map(|m| m.bytecode.len() + m.id.len() + 32)
+        .sum::<usize>()
+      + graph.edge_count() * 64;
+    let mut buf = Vec::with_capacity(est);
+    buf.extend_from_slice(MAGIC);
+    put_bytes(&mut buf, &self.bytecode);
+    put_u32(&mut buf, graph.modules.len());
+    for m in &graph.modules {
+      put_bytes(&mut buf, m.id.as_bytes());
+      put_bytes(&mut buf, &m.bytecode);
+      match m.source_map.json() {
+        Some(j) => {
+          buf.push(1);
+          put_bytes(&mut buf, j.as_bytes());
+        },
+        None => buf.push(0),
+      }
+    }
+    put_u32(&mut buf, graph.edge_count());
+    for (base, raw, target) in graph.iter_edges() {
+      put_bytes(&mut buf, base.as_bytes());
+      put_bytes(&mut buf, raw.as_bytes());
+      put_bytes(&mut buf, target.as_bytes());
+    }
+    buf
+  }
+
+  /// Inverse of [`Self::encode_payload`]. Unpacks both raw single-chunk
+  /// `QuickJS` bytecode and multi-file [`crate::modules::ModuleGraph`] blobs.
+  #[must_use]
+  pub fn decode_payload(raw: &[u8], module_name: String, source_map: LazyMap, cwd: Option<PathBuf>) -> Self {
+    const MAGIC: &[u8; 5] = b"FJMG\x01";
+    if let Some(rest) = raw.strip_prefix(MAGIC)
+      && let Some((entry_bc, graph)) = decode_graph_payload(rest, cwd.as_deref())
+    {
+      return Self::single(module_name, Arc::from(entry_bc.into_boxed_slice()), source_map, cwd)
+        .with_graph(Arc::new(graph));
+    }
+    Self::single(module_name, Arc::from(raw.to_vec().into_boxed_slice()), source_map, cwd)
+  }
+
   #[must_use]
   pub fn mapper(&self) -> SourceMapper {
     let mapper = SourceMapper::new(self.module_name.clone(), self.source_map.clone());
@@ -166,10 +245,10 @@ impl CompiledModule {
     self.mapper().remap(line, col)
   }
 
-  /// Register this module's source map on the realm and evaluate it, for
-  /// a host body that does more in the same run (drain what the module
-  /// registered, read its exports). [`crate::Runtime::eval_module`] is
-  /// the whole run.
+  /// Register this module's source map (and any staged dependency graph) on
+  /// the realm and evaluate it, for a host body that does more in the same
+  /// run (drain what the module registered, read its exports).
+  /// [`crate::Runtime::eval_module`] is the whole run.
   ///
   /// # Errors
   ///
@@ -178,6 +257,9 @@ impl CompiledModule {
     &self,
     ctx: &Ctx<'js>,
   ) -> Result<rquickjs::Module<'js, rquickjs::module::Evaluated>, crate::ScriptError> {
+    if let Some(graph) = &self.graph {
+      crate::modules::stage_graph(ctx, graph);
+    }
     register_bundle(ctx, self.mapper());
     crate::runtime::eval_bytecode(ctx, &self.bytecode, &self.module_name).await
   }
@@ -204,6 +286,7 @@ impl std::fmt::Debug for CompiledModule {
       .field("bytecode_len", &self.bytecode.len())
       .field("mapped", &self.source_map.is_some())
       .field("cwd", &self.cwd)
+      .field("graph", &self.graph)
       .finish()
   }
 }
@@ -293,13 +376,8 @@ pub fn register_bundle(ctx: &Ctx<'_>, mapper: SourceMapper) {
 /// are left exactly as `QuickJS` wrote them.
 #[must_use]
 pub fn remap_stack(ctx: &Ctx<'_>, stack: &str) -> String {
-  let Some(maps) = ctx.userdata::<SourceMapsUd>() else {
-    return stack.to_string();
-  };
-  let maps = maps.0.borrow();
-  if maps.is_empty() {
-    return stack.to_string();
-  }
+  let maps_ud = ctx.userdata::<SourceMapsUd>();
+  let maps_guard = maps_ud.as_ref().map(|ud| ud.0.borrow());
   let mut out = String::with_capacity(stack.len());
   for (i, line) in stack.split('\n').enumerate() {
     if i > 0 {
@@ -307,15 +385,24 @@ pub fn remap_stack(ctx: &Ctx<'_>, stack: &str) -> String {
     }
     match parse_frame(line) {
       Some((start, end, file, l, c)) => {
-        let hit = maps
-          .iter()
-          .find(|m| m.module_name == file)
-          .and_then(|m| m.remap(l, c).map(|r| (m, r)));
+        let hit = maps_guard
+          .as_deref()
+          .and_then(|maps| {
+            maps
+              .iter()
+              .find(|m| m.module_name == file)
+              .and_then(|m| m.remap(l, c).map(|(src, sl, sc)| (m.absolute(&src), sl, sc)))
+          })
+          .or_else(|| {
+            let m = crate::modules::staged::find_staged_mapper(ctx, file)?;
+            let (src, sl, sc) = m.remap(l, c)?;
+            Some((m.absolute(&src), sl, sc))
+          });
         match hit {
-          Some((mapper, (src, sl, sc))) => {
+          Some((abs_src, sl, sc)) => {
             use std::fmt::Write as _;
             out.push_str(&line[..start]);
-            let _ = write!(out, "{}:{sl}:{sc}", mapper.absolute(&src));
+            let _ = write!(out, "{abs_src}:{sl}:{sc}");
             out.push_str(&line[end..]);
           },
           None => out.push_str(line),
@@ -340,17 +427,27 @@ pub struct Position {
 /// the map of the bundle the frame names.
 #[must_use]
 pub fn remap(ctx: &Ctx<'_>, file: &str, line: u32, column: u32) -> Option<Position> {
-  let maps = ctx.userdata::<SourceMapsUd>()?;
-  let maps = maps.0.borrow();
-  // With one bundle in the realm the frame's label is that bundle's by
-  // construction, and a plain run labels its module after the entry
-  // file. With more than one the label is the only thing that says
-  // which map a frame belongs to, and guessing maps one bundle's line
-  // numbers through another's.
-  let mapper = match maps.as_slice() {
-    [only] if only.module_name == file || file.is_empty() => Some(only),
-    many => many.iter().find(|m| m.module_name == file),
-  }?;
+  if let Some(maps) = ctx.userdata::<SourceMapsUd>() {
+    let maps = maps.0.borrow();
+    // With one bundle in the realm the frame's label is that bundle's by
+    // construction, and a plain run labels its module after the entry
+    // file. With more than one the label is the only thing that says
+    // which map a frame belongs to, and guessing maps one bundle's line
+    // numbers through another's.
+    let mapper = match maps.as_slice() {
+      [only] if only.module_name == file || file.is_empty() => Some(only),
+      many => many.iter().find(|m| m.module_name == file),
+    };
+    if let Some(mapper) = mapper {
+      let (src, src_line, src_col) = mapper.remap(line, column)?;
+      return Some(Position {
+        file: mapper.absolute(&src),
+        line: src_line,
+        column: src_col,
+      });
+    }
+  }
+  let mapper = crate::modules::staged::find_staged_mapper(ctx, file)?;
   let (src, src_line, src_col) = mapper.remap(line, column)?;
   Some(Position {
     file: mapper.absolute(&src),
@@ -463,6 +560,64 @@ fn parse_frame(line: &str) -> Option<(usize, usize, &str, u32, u32)> {
 
 fn c_len(s: &str, i: usize) -> usize {
   s[i..].chars().next().map_or(1, char::len_utf8)
+}
+
+fn put_u32(buf: &mut Vec<u8>, v: usize) {
+  buf.extend_from_slice(&u32::try_from(v).unwrap_or(u32::MAX).to_le_bytes());
+}
+
+fn put_bytes(buf: &mut Vec<u8>, data: &[u8]) {
+  put_u32(buf, data.len());
+  buf.extend_from_slice(data);
+}
+
+fn decode_graph_payload(raw: &[u8], cwd: Option<&Path>) -> Option<(Vec<u8>, crate::modules::ModuleGraph)> {
+  let mut at = 0usize;
+  let take = |at: &mut usize, n: usize| -> Option<&[u8]> {
+    let end = at.checked_add(n)?;
+    let out = raw.get(*at..end)?;
+    *at = end;
+    Some(out)
+  };
+  let read_u32 = |at: &mut usize| -> Option<usize> {
+    let b: [u8; 4] = take(at, 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(b) as usize)
+  };
+  let read_bytes = |at: &mut usize| -> Option<&[u8]> {
+    let len = read_u32(at)?;
+    take(at, len)
+  };
+  let read_str = |at: &mut usize| -> Option<String> { Some(std::str::from_utf8(read_bytes(at)?).ok()?.to_string()) };
+
+  let entry_bc = read_bytes(&mut at)?.to_vec();
+  let n_mods = read_u32(&mut at)?;
+  let mut modules = Vec::with_capacity(n_mods);
+  for _ in 0..n_mods {
+    let id = read_str(&mut at)?;
+    let bytecode = Arc::from(read_bytes(&mut at)?.to_vec().into_boxed_slice());
+    let has_map = take(&mut at, 1)?[0] != 0;
+    let source_map = if has_map {
+      let json = std::str::from_utf8(read_bytes(&mut at)?).ok()?;
+      LazyMap::from_json(Some(json))
+    } else {
+      LazyMap::default()
+    };
+    modules.push(crate::modules::StagedModule {
+      id,
+      bytecode,
+      source_map,
+      cwd: cwd.map(Path::to_path_buf),
+    });
+  }
+  let n_edges = read_u32(&mut at)?;
+  let mut edges = Vec::with_capacity(n_edges);
+  for _ in 0..n_edges {
+    let base = read_str(&mut at)?;
+    let raw_spec = read_str(&mut at)?;
+    let target = read_str(&mut at)?;
+    edges.push(((base, raw_spec), target));
+  }
+  Some((entry_bc, crate::modules::ModuleGraph::new(modules, edges)))
 }
 
 #[cfg(test)]

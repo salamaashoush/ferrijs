@@ -14,6 +14,7 @@
 //! specifiers those are from the same [`ModuleRegistry`] the runtime
 //! was built with, so the two cannot disagree.
 
+#[cfg(feature = "rolldown")]
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,10 +23,13 @@ use std::time::Instant;
 use ferrijs::ScriptError;
 use ferrijs::modules::ModuleRegistry;
 use ferrijs::source_map::{CompiledModule, LazyMap};
+#[cfg(feature = "rolldown")]
 use rolldown::{
   Bundler as Rolldown, BundlerOptions as RolldownOptions, InputItem, OutputFormat, Platform, SourceMapType,
 };
+#[cfg(feature = "rolldown")]
 use rolldown_common::{CodeSplittingMode, ModuleType, Output, ResolveOptions, TsConfig};
+#[cfg(feature = "rolldown")]
 use rolldown_plugin::{
   HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
   HookTransformAstArgs, HookTransformAstReturn, HookUsage, Plugin, PluginContext, Pluginable, SharedLoadPluginContext,
@@ -35,6 +39,7 @@ use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Module, WriteOptions,
 use crate::cache::BytecodeCache;
 
 /// Id prefix for host-declared virtual modules.
+#[cfg(feature = "rolldown")]
 const VIRTUAL_USER_PREFIX: &str = "\0ferrijs-virtual:";
 
 /// A bundle failure, rendered with the file and line it points at.
@@ -46,6 +51,7 @@ const VIRTUAL_USER_PREFIX: &str = "\0ferrijs-virtual:";
 /// by hand to find which of several hundred modules rolldown could not
 /// parse. `to_diagnostic()` resolves the labels against the source it
 /// read, so the file and line come back.
+#[cfg(feature = "rolldown")]
 fn render_bundle_diagnostics(err: &rolldown_error::BatchedBuildDiagnostic) -> String {
   let rendered: Vec<String> = err
     .iter()
@@ -79,6 +85,7 @@ fn render_bundle_diagnostics(err: &rolldown_error::BatchedBuildDiagnostic) -> St
 ///
 /// Images and fonts get `Empty` for the same reason; JSON and the text
 /// formats keep a real value, because code that imports one reads it.
+#[cfg(feature = "rolldown")]
 fn asset_module_types() -> rustc_hash::FxHashMap<String, ModuleType> {
   let mut m = rustc_hash::FxHashMap::default();
   for ext in ["css", "scss", "sass", "less", "styl", "stylus"] {
@@ -233,8 +240,10 @@ impl CompileJob {
 /// [`bundle_source`] can only return one — every other file's
 /// registrations would be silently dropped. The synthetic entry
 /// side-effect-imports each file instead, so one chunk carries them all.
+#[cfg(feature = "rolldown")]
 const MULTI_ENTRY_ID: &str = "\0ferrijs-multi-entry.js";
 
+#[cfg(feature = "rolldown")]
 #[derive(Debug)]
 struct RuntimePlugin {
   env: Arc<BundlerOptions>,
@@ -244,6 +253,7 @@ struct RuntimePlugin {
   multi_entry: Option<String>,
 }
 
+#[cfg(feature = "rolldown")]
 impl Plugin for RuntimePlugin {
   fn name(&self) -> Cow<'static, str> {
     "ferrijs-runtime".into()
@@ -450,6 +460,12 @@ impl Bundler {
   /// # Errors
   ///
   /// A bundle failure, rendered with the file and line it points at.
+  // Keeps the public `async fn bundle` signature stable when `rolldown` is
+  // disabled (the `oxc` graph backend runs synchronously).
+  #[cfg_attr(
+    not(feature = "rolldown"),
+    allow(unknown_lints, clippy::unused_async, clippy::unused_async_trait_impl)
+  )]
   pub async fn bundle(&self, entry_paths: &[PathBuf], cwd: &Path) -> Result<BundledSource, ScriptError> {
     if entry_paths.is_empty() {
       return Err(ScriptError::internal("no entry files".to_string()));
@@ -498,133 +514,161 @@ impl Bundler {
       }
     }
 
-    // ONE rolldown input, always. Each input produces its own entry
-    // chunk and only one chunk's code can be returned, so multiple entry
-    // files must be fanned out from a single synthetic entry module that
-    // side-effect-imports each of them (top-level `Given`/`defineTool`
-    // registrations are side effects, so nothing tree-shakes away).
-    let multi_entry = (entry_paths.len() > 1).then(|| {
-      use std::fmt::Write as _;
-      entry_paths.iter().fold(String::new(), |mut acc, p| {
-        let _ = writeln!(
-          acc,
-          "import {};",
-          serde_json::to_string(&p.to_string_lossy()).unwrap_or_else(|_| String::from("\"\""))
-        );
-        acc
-      })
-    });
-    let input: Vec<InputItem> = vec![InputItem {
-      name: None,
-      import: if multi_entry.is_some() {
-        MULTI_ENTRY_ID.to_string()
-      } else {
-        entry_paths[0].to_string_lossy().into_owned()
-      },
-    }];
-
-    let options = RolldownOptions {
-      input: Some(input),
-      cwd: Some(cwd.to_path_buf()),
-      // Neutral: no Node builtins are injected (QuickJS has none); pure
-      // ESM/CJS node_modules still resolve and bundle.
-      platform: Some(Platform::Neutral),
-      format: Some(OutputFormat::Esm),
-      // Hidden: emit the map but no `//# sourceMappingURL` trailer in the
-      // code we feed to QuickJS.
-      sourcemap: Some(SourceMapType::Hidden),
-      // Only `sources` paths and mappings are ever read back (`remap`);
-      // `sourcesContent` would inline every spec's full text, tripling the
-      // map and the cache blob it is stored in.
-      sourcemap_exclude_sources: Some(true),
-      // One chunk, always. Only the entry chunk is returned and compiled,
-      // so a split chunk would be a reference to code nobody wrote — and
-      // its modules would be missing from the cache's input set, making an
-      // edit to them invalidate nothing. Legal because there is exactly
-      // one input (MULTI_ENTRY fans the rest out).
-      code_splitting: Some(CodeSplittingMode::Bool(false)),
-      resolve: Some(ResolveOptions {
-        // `None` and an empty list are NOT the same to rolldown for main
-        // fields: `None` means "platform default", which is empty for
-        // Platform::Neutral. Always pass ours.
-        main_fields: Some(env.main_fields.clone()),
-        condition_names: (!env.conditions.is_empty()).then(|| env.conditions.clone()),
-        alias_fields: (!env.alias_fields.is_empty()).then(|| env.alias_fields.clone()),
-        ..Default::default()
-      }),
-      // Unset leaves rolldown's per-module upward discovery (its default).
-      tsconfig: env.tsconfig.clone().map(TsConfig::Manual),
-      module_types: Some(asset_module_types()),
-      shim_missing_exports: Some(env.shim_missing_exports),
-      ..Default::default()
-    };
-
-    let build_started = Instant::now();
-    let mut bundler = Rolldown::with_plugins(
-      options,
-      vec![Pluginable::new_shared(RuntimePlugin {
-        env: Arc::clone(&env),
-        registry: Arc::clone(&self.registry),
-        multi_entry,
-      })],
-    )
-    .map_err(|e| ScriptError::internal(format!("rolldown init: {e:?}")))?;
-    // rolldown's generate future is large; box it so it doesn't bloat the
-    // enclosing future.
-    let ctor_ms = build_started.elapsed().as_secs_f64() * 1000.0;
-    let gen_started = Instant::now();
-    let out = Box::pin(bundler.generate())
-      .await
-      .map_err(|e| ScriptError::internal(render_bundle_diagnostics(&e)))?;
-    tracing::debug!(
-      target: "ferrijs::bundle",
-      entries = entry_paths.len(),
-      ctor_ms,
-      generate_ms = gen_started.elapsed().as_secs_f64() * 1000.0,
-      "rolldown build"
-    );
-
-    // Every tsconfig the resolver consulted, whether pinned or discovered
-    // per module. rolldown reports them alongside the modules it read.
-    let config_inputs: Vec<PathBuf> = bundler
-      .watch_files()
-      .iter()
-      .map(|f| PathBuf::from(f.as_str()))
-      .filter(|p| {
-        let named_tsconfig = p
-          .file_name()
-          .and_then(|n| n.to_str())
-          .is_some_and(|n| n.starts_with("tsconfig"));
-        named_tsconfig && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"))
-      })
-      .collect();
-
-    for asset in &out.assets {
-      if let Output::Chunk(chunk) = asset
-        && chunk.is_entry
-      {
-        let modules = chunk
-          .module_ids
-          .iter()
-          .map(|id| PathBuf::from(id.to_string()))
-          .filter(|p| p.is_file())
-          .collect();
-        // Assigned imperatively rather than through `Option::map`: the
-        // map's type lives in a transitive crate this one does not depend on
-        // directly, so it cannot be named for a method-path closure.
-        let mut source_map_json = None;
-        if let Some(m) = chunk.map.as_ref() {
-          source_map_json = Some(m.to_json_string());
-        }
-        return Ok(BundledSource {
-          code: chunk.code.clone(),
-          source_map_json,
-          modules,
-          config_inputs,
-        });
-      }
+    #[cfg(not(feature = "rolldown"))]
+    {
+      let compiler =
+        crate::oxc_graph::OxcGraphCompiler::new((*env).clone(), Arc::clone(&self.registry), self.cache.clone());
+      compiler.bundle_source(entry_paths, cwd)
     }
-    Err(ScriptError::internal("rolldown produced no entry chunk".to_string()))
+
+    #[cfg(feature = "rolldown")]
+    {
+      // ONE rolldown input, always. Each input produces its own entry
+      // chunk and only one chunk's code can be returned, so multiple entry
+      // files must be fanned out from a single synthetic entry module that
+      // side-effect-imports each of them (top-level `Given`/`defineTool`
+      // registrations are side effects, so nothing tree-shakes away).
+      let multi_entry = (entry_paths.len() > 1).then(|| {
+        use std::fmt::Write as _;
+        entry_paths.iter().fold(String::new(), |mut acc, p| {
+          let _ = writeln!(
+            acc,
+            "import {};",
+            serde_json::to_string(&p.to_string_lossy()).unwrap_or_else(|_| String::from("\"\""))
+          );
+          acc
+        })
+      });
+      let input: Vec<InputItem> = vec![InputItem {
+        name: None,
+        import: if multi_entry.is_some() {
+          MULTI_ENTRY_ID.to_string()
+        } else {
+          entry_paths[0].to_string_lossy().into_owned()
+        },
+      }];
+
+      let options = RolldownOptions {
+        input: Some(input),
+        cwd: Some(cwd.to_path_buf()),
+        // Neutral: no Node builtins are injected (QuickJS has none); pure
+        // ESM/CJS node_modules still resolve and bundle.
+        platform: Some(Platform::Neutral),
+        format: Some(OutputFormat::Esm),
+        // Hidden: emit the map but no `//# sourceMappingURL` trailer in the
+        // code we feed to QuickJS.
+        sourcemap: Some(SourceMapType::Hidden),
+        // Only `sources` paths and mappings are ever read back (`remap`);
+        // `sourcesContent` would inline every spec's full text, tripling the
+        // map and the cache blob it is stored in.
+        sourcemap_exclude_sources: Some(true),
+        // One chunk, always. Only the entry chunk is returned and compiled,
+        // so a split chunk would be a reference to code nobody wrote — and
+        // its modules would be missing from the cache's input set, making an
+        // edit to them invalidate nothing. Legal because there is exactly
+        // one input (MULTI_ENTRY fans the rest out).
+        code_splitting: Some(CodeSplittingMode::Bool(false)),
+        resolve: Some(ResolveOptions {
+          // `None` and an empty list are NOT the same to rolldown for main
+          // fields: `None` means "platform default", which is empty for
+          // Platform::Neutral. Always pass ours.
+          main_fields: Some(env.main_fields.clone()),
+          condition_names: (!env.conditions.is_empty()).then(|| env.conditions.clone()),
+          alias_fields: (!env.alias_fields.is_empty()).then(|| env.alias_fields.clone()),
+          ..Default::default()
+        }),
+        // Unset leaves rolldown's per-module upward discovery (its default).
+        tsconfig: env.tsconfig.clone().map(TsConfig::Manual),
+        module_types: Some(asset_module_types()),
+        shim_missing_exports: Some(env.shim_missing_exports),
+        ..Default::default()
+      };
+
+      let build_started = Instant::now();
+      let mut bundler = Rolldown::with_plugins(
+        options,
+        vec![Pluginable::new_shared(RuntimePlugin {
+          env: Arc::clone(&env),
+          registry: Arc::clone(&self.registry),
+          multi_entry,
+        })],
+      )
+      .map_err(|e| ScriptError::internal(format!("rolldown init: {e:?}")))?;
+      // rolldown's generate future is large; box it so it doesn't bloat the
+      // enclosing future.
+      let ctor_ms = build_started.elapsed().as_secs_f64() * 1000.0;
+      let gen_started = Instant::now();
+      let out = Box::pin(bundler.generate())
+        .await
+        .map_err(|e| ScriptError::internal(render_bundle_diagnostics(&e)))?;
+      tracing::debug!(
+        target: "ferrijs::bundle",
+        entries = entry_paths.len(),
+        ctor_ms,
+        generate_ms = gen_started.elapsed().as_secs_f64() * 1000.0,
+        "rolldown build"
+      );
+
+      // Every tsconfig the resolver consulted, whether pinned or discovered
+      // per module. rolldown reports them alongside the modules it read.
+      let config_inputs: Vec<PathBuf> = bundler
+        .watch_files()
+        .iter()
+        .map(|f| PathBuf::from(f.as_str()))
+        .filter(|p| {
+          let named_tsconfig = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("tsconfig"));
+          named_tsconfig && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        })
+        .collect();
+
+      for asset in &out.assets {
+        if let Output::Chunk(chunk) = asset
+          && chunk.is_entry
+        {
+          let modules = chunk
+            .module_ids
+            .iter()
+            .map(|id| PathBuf::from(id.to_string()))
+            .filter(|p| p.is_file())
+            .collect();
+          // Assigned imperatively rather than through `Option::map`: the
+          // map's type lives in a transitive crate this one does not depend on
+          // directly, so it cannot be named for a method-path closure.
+          let mut source_map_json = None;
+          if let Some(m) = chunk.map.as_ref() {
+            source_map_json = Some(m.to_json_string());
+          }
+          return Ok(BundledSource {
+            code: chunk.code.clone(),
+            source_map_json,
+            modules,
+            config_inputs,
+          });
+        }
+      }
+      Err(ScriptError::internal("rolldown produced no entry chunk".to_string()))
+    }
+  }
+
+  /// Compile `entry_paths` through the rolldown-free `oxc` + `oxc_resolver`
+  /// multi-file graph compiler, caching each module's bytecode individually on
+  /// disk.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`ScriptError`] on resolution, syntax, transform, or declaration
+  /// failure.
+  pub fn compile_oxc_graph(
+    &self,
+    entry_paths: &[PathBuf],
+    cwd: &Path,
+    module_name: &str,
+  ) -> Result<CompiledModule, ScriptError> {
+    crate::oxc_graph::OxcGraphCompiler::new((*self.options).clone(), Arc::clone(&self.registry), self.cache.clone())
+      .compile(entry_paths, cwd, module_name)
   }
 
   /// Bundle the entry files (TypeScript ok; `node_modules` and shared
@@ -633,83 +677,100 @@ impl Bundler {
   /// stack frames are labelled with. Done once; every realm links the
   /// result.
   ///
+  /// When the `rolldown` feature is disabled, delegates to
+  /// [`Self::compile_oxc_graph`].
+  ///
   /// # Errors
   ///
   /// A bundle failure, or a module that fails to declare.
+  // Keeps the public `async fn compile` signature stable when `rolldown` is
+  // disabled (the `oxc` graph backend runs synchronously).
+  #[cfg_attr(
+    not(feature = "rolldown"),
+    allow(unknown_lints, clippy::unused_async, clippy::unused_async_trait_impl)
+  )]
   pub async fn compile(
     &self,
     entry_paths: &[PathBuf],
     cwd: &Path,
     module_name: &str,
   ) -> Result<CompiledModule, ScriptError> {
-    let module_name = module_name.to_string();
+    #[cfg(not(feature = "rolldown"))]
+    {
+      self.compile_oxc_graph(entry_paths, cwd, module_name)
+    }
 
-    // Disk cache: an unchanged source tree skips rolldown AND the QuickJS
-    // compile. Validated against every transitive input's stamp. The
-    // module name participates in the key: it is baked into the written
-    // bytecode (QuickJS stores the module name), so two hosts bundling
-    // the same files under different labels must not share an entry.
-    let cache_key = self.cache_key(&format!("bundle:{module_name}"), entry_paths, cwd);
-    let probe_started = Instant::now();
-    let hit = self.cache.load(cache_key);
-    let probe_elapsed = probe_started.elapsed();
-    if let Some(hit) = hit {
-      let map_bytes = hit.source_map_json.as_ref().map_or(0, String::len);
-      let source_map = LazyMap::from_json(hit.source_map_json.as_deref());
+    #[cfg(feature = "rolldown")]
+    {
+      let module_name = module_name.to_string();
+
+      // Disk cache: an unchanged source tree skips rolldown AND the QuickJS
+      // compile. Validated against every transitive input's stamp. The
+      // module name participates in the key: it is baked into the written
+      // bytecode (QuickJS stores the module name), so two hosts bundling
+      // the same files under different labels must not share an entry.
+      let cache_key = self.cache_key(&format!("bundle:{module_name}"), entry_paths, cwd);
+      let probe_started = Instant::now();
+      let hit = self.cache.load(cache_key);
+      let probe_elapsed = probe_started.elapsed();
+      if let Some(hit) = hit {
+        let map_bytes = hit.source_map_json.as_ref().map_or(0, String::len);
+        let source_map = LazyMap::from_json(hit.source_map_json.as_deref());
+        tracing::debug!(
+          target: "ferrijs::bundle",
+          module = %module_name,
+          entries = entry_paths.len(),
+          map_bytes,
+          probe_ms = probe_elapsed.as_secs_f64() * 1000.0,
+          "bundle warm path"
+        );
+        return Ok(CompiledModule::single(
+          module_name,
+          Arc::from(hit.bytecode.into_boxed_slice()),
+          source_map,
+          Some(cwd.to_path_buf()),
+        ));
+      }
+
+      let bundle_started = Instant::now();
+      let bundled = Box::pin(self.bundle(entry_paths, cwd)).await?;
+      let bundle_elapsed = bundle_started.elapsed();
+      let (code, map_json, mut modules) = (bundled.code, bundled.source_map_json, bundled.modules);
+      modules.extend(bundled.config_inputs);
+
+      let compile_started = Instant::now();
+      let compiled = self.compile_source(&code, &module_name, map_json.as_deref()).await?;
+      let compile_elapsed = compile_started.elapsed();
+
+      let store_started = Instant::now();
+      let inputs = crate::cache::input_set(entry_paths, &modules);
+      self.cache.store(
+        cache_key,
+        &compiled.bytecode,
+        &module_name,
+        map_json.as_deref(),
+        None,
+        &inputs,
+      );
+      let store_elapsed = store_started.elapsed();
+
       tracing::debug!(
         target: "ferrijs::bundle",
         module = %module_name,
         entries = entry_paths.len(),
-        map_bytes,
+        modules = modules.len(),
+        code_bytes = code.len(),
+        map_bytes = map_json.as_ref().map_or(0, String::len),
+        bytecode_bytes = compiled.bytecode.len(),
         probe_ms = probe_elapsed.as_secs_f64() * 1000.0,
-        "bundle warm path"
+        bundle_ms = bundle_elapsed.as_secs_f64() * 1000.0,
+        compile_ms = compile_elapsed.as_secs_f64() * 1000.0,
+        store_ms = store_elapsed.as_secs_f64() * 1000.0,
+        "bundle cold path"
       );
-      return Ok(CompiledModule {
-        module_name,
-        bytecode: Arc::from(hit.bytecode.into_boxed_slice()),
-        source_map,
-        cwd: Some(cwd.to_path_buf()),
-      });
+
+      Ok(compiled)
     }
-
-    let bundle_started = Instant::now();
-    let bundled = Box::pin(self.bundle(entry_paths, cwd)).await?;
-    let bundle_elapsed = bundle_started.elapsed();
-    let (code, map_json, mut modules) = (bundled.code, bundled.source_map_json, bundled.modules);
-    modules.extend(bundled.config_inputs);
-
-    let compile_started = Instant::now();
-    let compiled = self.compile_source(&code, &module_name, map_json.as_deref()).await?;
-    let compile_elapsed = compile_started.elapsed();
-
-    let store_started = Instant::now();
-    let inputs = crate::cache::input_set(entry_paths, &modules);
-    self.cache.store(
-      cache_key,
-      &compiled.bytecode,
-      &module_name,
-      map_json.as_deref(),
-      None,
-      &inputs,
-    );
-    let store_elapsed = store_started.elapsed();
-
-    tracing::debug!(
-      target: "ferrijs::bundle",
-      module = %module_name,
-      entries = entry_paths.len(),
-      modules = modules.len(),
-      code_bytes = code.len(),
-      map_bytes = map_json.as_ref().map_or(0, String::len),
-      bytecode_bytes = compiled.bytecode.len(),
-      probe_ms = probe_elapsed.as_secs_f64() * 1000.0,
-      bundle_ms = bundle_elapsed.as_secs_f64() * 1000.0,
-      compile_ms = compile_elapsed.as_secs_f64() * 1000.0,
-      store_ms = store_elapsed.as_secs_f64() * 1000.0,
-      "bundle cold path"
-    );
-
-    Ok(compiled)
   }
 
   /// Compile many entry groups concurrently (up to `concurrency` in flight,
@@ -774,6 +835,14 @@ impl Bundler {
     module_name: &str,
     source_map_json: Option<&str>,
   ) -> Result<CompiledModule, ScriptError> {
+    if let Some(json_payload) = code.strip_prefix(crate::oxc_graph::SOURCE_GRAPH_HEADER) {
+      let compiler = crate::oxc_graph::OxcGraphCompiler::new(
+        (*self.options).clone(),
+        Arc::clone(&self.registry),
+        self.cache.clone(),
+      );
+      return compiler.compile_serialized_graph(json_payload, module_name, source_map_json);
+    }
     let name = module_name.to_string();
     let code = code.to_string();
     let rt_started = Instant::now();
@@ -822,15 +891,15 @@ impl Bundler {
       })
       .await?;
 
-    Ok(CompiledModule {
-      module_name: module_name.to_string(),
-      bytecode: Arc::from(bytecode.into_boxed_slice()),
-      source_map: LazyMap::from_json(source_map_json),
+    Ok(CompiledModule::single(
+      module_name.to_string(),
+      Arc::from(bytecode.into_boxed_slice()),
+      LazyMap::from_json(source_map_json),
       // This path is handed code that was already bundled elsewhere, so
       // only the caller knows what its map's paths are relative to; it
       // sets `cwd` if the answer is not the process's.
-      cwd: None,
-    })
+      None,
+    ))
   }
 }
 
