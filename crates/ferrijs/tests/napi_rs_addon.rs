@@ -874,11 +874,25 @@ async fn create_require_loads_napi_rs_package_via_generated_index_js_and_enforce
     denied.message
   );
 
-  // Layout 2: remove the sibling `.node` and install the platform optional
-  // dependency `node_modules/@acme/addon-<triple>` (whose `main` is `*.node`
-  // plus `package.json` version check).
-  std::fs::remove_file(&sibling_node).expect("remove sibling .node");
-  let plat_dir = root.join(format!("node_modules/@acme/addon-{triple}"));
+  // Layout 2: use a fresh workspace with NO sibling `.node` and install the
+  // platform optional dependency `node_modules/@acme/addon-<triple>` (whose
+  // `main` is `*.node` plus `package.json` version check). A fresh directory
+  // avoids trying to unlink a loaded DLL on Windows.
+  let tmp_plat = tempfile::tempdir().expect("tempdir plat");
+  let root_plat = std::fs::canonicalize(tmp_plat.path()).expect("canonical root plat");
+  let pkg_plat_dir = root_plat.join("node_modules/@acme/addon");
+  std::fs::create_dir_all(&pkg_plat_dir).expect("mkdir @acme/addon plat");
+  std::fs::write(
+    pkg_plat_dir.join("package.json"),
+    r#"{"name":"@acme/addon","version":"0.1.0","main":"index.js"}"#,
+  )
+  .expect("write pkg.json plat");
+  std::fs::write(
+    pkg_plat_dir.join("index.js"),
+    napi_rs_generated_loader("@acme/addon", "addon", "0.1.0"),
+  )
+  .expect("write index.js plat");
+  let plat_dir = root_plat.join(format!("node_modules/@acme/addon-{triple}"));
   std::fs::create_dir_all(&plat_dir).expect("mkdir platform pkg");
   std::fs::write(
     plat_dir.join("package.json"),
@@ -886,17 +900,19 @@ async fn create_require_loads_napi_rs_package_via_generated_index_js_and_enforce
   )
   .expect("write plat pkg.json");
   std::fs::copy(addon, plat_dir.join(format!("addon.{triple}.node"))).expect("copy plat .node");
+  let entry_plat_url = url::Url::from_file_path(root_plat.join("entry.mjs")).expect("file url plat");
+  let script_plat = script.replace(entry_url.as_str(), entry_plat_url.as_str());
 
   // Also exercises the process-wide CJS bytecode cache across multiple fresh realms.
   for _ in 0..3 {
     let rt_plat = Runtime::builder()
-      .permissions(Permissions::none().allow_ffi([&root]))
-      .modules(ModulePolicy::new(&root))
+      .permissions(Permissions::none().allow_ffi([&root_plat]))
+      .modules(ModulePolicy::new(&root_plat))
       .build()
       .await
       .expect("build runtime for platform pkg");
     let res = rt_plat
-      .eval_module_source("entry.mjs", &script, &[], RunOptions::default())
+      .eval_module_source("entry.mjs", &script_plat, &[], RunOptions::default())
       .await
       .result
       .unwrap_or_else(|e| panic!("platform package loader run failed: {e}"));
