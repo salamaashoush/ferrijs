@@ -1,5 +1,5 @@
 //! Fast single-file TypeScript/TSX -> JavaScript transpilation via `oxc`
-//! without spinning up a full rolldown bundle graph.
+//! without spinning up a full multi-file graph walk.
 //!
 //! Ideal for standalone TypeScript scripts, inline configs, or single-file
 //! mock handlers that do not need multi-file bundling or `node_modules`
@@ -104,9 +104,8 @@ fn transpile_inner(source: &str, filename: &str, with_sourcemap: bool) -> Result
 /// file directly via `oxc` when it has no local/npm imports, no CommonJS
 /// syntax, and no `import.meta`/`__dirname`/`__filename` rewriting needs.
 ///
-/// Returns `Ok(Some(transpiled))` when the fast path applies, or `Ok(None)`
-/// to fall back cleanly to rolldown (including on parse diagnostics, so
-/// rolldown renders its full diagnostic message).
+/// Returns `Some(transpiled)` when the fast path applies, or `None` to fall
+/// back cleanly to [`crate::OxcGraphCompiler`].
 pub(crate) fn try_transpile_standalone(
   source: &str,
   entry_path: &Path,
@@ -119,8 +118,8 @@ pub(crate) fn try_transpile_standalone(
     "js" | "mjs" => false,
     _ => return None,
   };
-  // Bail out to rolldown for CommonJS, `import.meta` / `__dirname` rewriting,
-  // or TypeScript decorators (which may depend on `tsconfig.json`).
+  // Fall back to the full graph pipeline for CommonJS, `import.meta` /
+  // `__dirname` rewriting, or TypeScript decorators.
   if source.contains("import.meta")
     || source.contains("__dirname")
     || source.contains("__filename")
@@ -150,6 +149,13 @@ pub(crate) fn try_transpile_standalone(
     return None;
   }
 
+  if !is_ts {
+    return Some(TranspiledSource {
+      code: source.to_string(),
+      source_map_json: None,
+    });
+  }
+
   let mut program = parsed.program;
   let semantic = SemanticBuilder::new()
     .with_excess_capacity(2.0)
@@ -170,12 +176,35 @@ pub(crate) fn try_transpile_standalone(
     ..CodegenOptions::default()
   };
   let generated = Codegen::new().with_options(codegen_options).build(&program);
-  let source_map_json = generated.map.map(|m| m.to_json_string());
+  let source_map_json = generated.map.as_ref().map(|m| {
+    let j = m.to_json();
+    compact_sourcemap_json(&j.sources, &j.names, &j.mappings).unwrap_or_else(|| m.to_json_string())
+  });
 
   Some(TranspiledSource {
     code: generated.code,
     source_map_json,
   })
+}
+
+/// Serialize source-map `sources`, `names`, and `mappings` WITHOUT
+/// `sourcesContent`, avoiding tripling cached bytecode blobs with full source
+/// text (only `sources` and `mappings` are consulted by `ferrijs::source_map`).
+pub(crate) fn compact_sourcemap_json(sources: &[String], names: &[String], mappings: &str) -> Option<String> {
+  #[derive(serde::Serialize)]
+  struct CompactMap<'a> {
+    version: u8,
+    sources: &'a [String],
+    names: &'a [String],
+    mappings: &'a str,
+  }
+  serde_json::to_string(&CompactMap {
+    version: 3,
+    sources,
+    names,
+    mappings,
+  })
+  .ok()
 }
 
 #[cfg(test)]

@@ -78,8 +78,12 @@ async fn the_cache_answers_the_second_compile_and_notices_an_edit() {
     .expect("compile");
   let key = bundler.cache_key("bundle:entry.js", std::slice::from_ref(&entry), dir.path());
   let hit = cache.load(key).expect("cache hit");
-  assert_eq!(&*first.bytecode, hit.bytecode.as_slice());
   assert_eq!(hit.module_name, "entry.js");
+  let warm = bundler
+    .compile(std::slice::from_ref(&entry), dir.path(), "entry.js")
+    .await
+    .expect("warm compile");
+  assert_eq!(&*first.bytecode, &*warm.bytecode);
   // The helper is a transitive input: editing it must miss.
   std::thread::sleep(std::time::Duration::from_millis(20));
   std::fs::write(

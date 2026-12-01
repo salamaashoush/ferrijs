@@ -1,11 +1,8 @@
 //! `import.meta.url`, `import.meta.filename` and `import.meta.dirname`, as
 //! the module that reads them sees them.
 //!
-//! A bundle is one ES module, so every source file folded into it would
-//! read the CHUNK's `import.meta`, whose `url` names no file of the
-//! user's. rolldown polyfills these only for CommonJS on Node; for ESM it
-//! keeps them as written. Each source file is therefore given its own
-//! values before linking, as Node gives each module its own: a file that
+//! Each source file is given its own `import.meta.{url,filename,dirname}`
+//! values at compile time, as Node gives each module its own: a file that
 //! resolves `new URL('./data.json', import.meta.url)` finds the file next
 //! to it.
 //!

@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// One cached compile: the bytecode plus the auxiliary data each caller
-/// needs to reconstruct its result without re-running rolldown.
+/// needs to reconstruct its result without re-running the bundler.
 pub struct CacheEntry {
   pub bytecode: Vec<u8>,
   /// The module name baked into `bytecode`. A caller that registers a
@@ -132,9 +132,8 @@ impl BytecodeCache {
 ///
 /// Beyond the raw bytecode ABI (`QuickJS` version, bytecode format, arch,
 /// endianness, pointer width) the tag folds in this crate's version, as a proxy for
-/// the pinned rolldown/oxc bundler (a bundler upgrade alters
-/// transpilation/tree-shaking output while every input stamp still
-/// matches).
+/// the pinned `oxc` compiler (an upgrade alters transpilation output while every
+/// input stamp still matches).
 #[must_use]
 pub fn abi_tag() -> &'static str {
   static TAG: OnceLock<String> = OnceLock::new();
@@ -227,8 +226,7 @@ pub fn entry_key(kind: &str, entry_paths: &[PathBuf], cwd: &Path, salt: u64) -> 
 }
 
 /// The transitive input set for a bundle: the entry files plus every
-/// module rolldown reported in the chunk's graph, canonicalized and
-/// deduped.
+/// module discovered in the graph, canonicalized and deduped.
 ///
 /// The module graph — not the source map — is the authority. A helper
 /// module whose bindings are all inlined leaves no mapping tokens and so
@@ -340,18 +338,32 @@ impl BytecodeCache {
     aux: Option<&str>,
     inputs: &[PathBuf],
   ) {
-    let Some((bin_path, _)) = self.paths(key) else {
-      return;
-    };
     let stamped: Vec<(String, u64)> = inputs
       .iter()
       .filter_map(|p| Some((p.to_string_lossy().into_owned(), source_stamp(p)?)))
       .collect();
+    self.store_stamped(key, bytecode, module_name, source_map_json, aux, &stamped);
+  }
 
-    let mut buf = Vec::with_capacity(bytecode.len() + source_map_json.map_or(0, str::len) + 4096);
+  /// Like [`Self::store`], reusing pre-computed `(path_str, stamp)` pairs to
+  /// avoid redundant `stat()` and `canonicalize()` syscalls on large graphs.
+  pub(crate) fn store_stamped(
+    &self,
+    key: u64,
+    bytecode: &[u8],
+    module_name: &str,
+    source_map_json: Option<&str>,
+    aux: Option<&str>,
+    stamped: &[(String, u64)],
+  ) {
+    let Some((bin_path, _)) = self.paths(key) else {
+      return;
+    };
+
+    let mut buf = Vec::with_capacity(bytecode.len() + source_map_json.map_or(0, str::len) + stamped.len() * 72 + 512);
     buf.extend_from_slice(BUNDLE_MAGIC);
     buf.extend_from_slice(&u32::try_from(stamped.len()).unwrap_or(0).to_le_bytes());
-    for (path, stamp) in &stamped {
+    for (path, stamp) in stamped {
       buf.extend_from_slice(&stamp.to_le_bytes());
       put_slice(&mut buf, path.as_bytes());
     }
