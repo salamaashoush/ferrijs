@@ -410,10 +410,20 @@ export default {
     err.message
   );
 
-  // Layout 2: remove sibling `.node` and install optional platform package
-  // `node_modules/@acme/addon-<triple>` with `"main": "addon.<triple>.node"`.
-  std::fs::remove_file(&sibling).expect("remove sibling .node");
-  let plat = root.join(format!("node_modules/@acme/addon-{triple}"));
+  // Layout 2: use a fresh workspace with NO sibling `.node` and install the
+  // optional platform package `node_modules/@acme/addon-<triple>` with
+  // `"main": "addon.<triple>.node"` (avoids unlinking a loaded DLL on Windows).
+  let tmp_plat = tempfile::tempdir().expect("tempdir plat");
+  let root_plat = std::fs::canonicalize(tmp_plat.path()).expect("canonical root plat");
+  let pkg_plat = root_plat.join("node_modules/@acme/addon");
+  std::fs::create_dir_all(&pkg_plat).expect("mkdir pkg plat");
+  std::fs::write(
+    pkg_plat.join("package.json"),
+    r#"{"name":"@acme/addon","version":"0.1.0","main":"index.js"}"#,
+  )
+  .expect("write pkg.json plat");
+  std::fs::write(pkg_plat.join("index.js"), generated_index_js()).expect("write index.js plat");
+  let plat = root_plat.join(format!("node_modules/@acme/addon-{triple}"));
   std::fs::create_dir_all(&plat).expect("mkdir plat");
   std::fs::write(
     plat.join("package.json"),
@@ -421,14 +431,16 @@ export default {
   )
   .expect("write plat pkg.json");
   std::fs::copy(addon, plat.join(format!("addon.{triple}.node"))).expect("copy plat .node");
+  let entry_plat = root_plat.join("entry.ts");
+  std::fs::copy(&entry, &entry_plat).expect("copy entry.ts");
 
   let compiled_plat = bundler
-    .compile(std::slice::from_ref(&entry), &root, "entry.js")
+    .compile(std::slice::from_ref(&entry_plat), &root_plat, "entry.js")
     .await
     .expect("bundle entry with platform optional package");
   let rt_plat = Runtime::builder()
-    .permissions(Permissions::none().allow_ffi([&root]))
-    .modules(ModulePolicy::new(&root))
+    .permissions(Permissions::none().allow_ffi([&root_plat]))
+    .modules(ModulePolicy::new(&root_plat))
     .build()
     .await
     .expect("build runtime for plat");

@@ -260,6 +260,21 @@ fn absolute(path: &Path) -> PathBuf {
   }
 }
 
+/// Strip Windows' verbatim disk prefix (`\\?\C:\...` -> `C:\...`) so a path
+/// from `std::fs::canonicalize` matches the same path written without `\\?\`.
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+  #[cfg(windows)]
+  {
+    if let Some(s) = path.to_str()
+      && let Some(rest) = s.strip_prefix(r"\\?\")
+      && rest.as_bytes().get(1) == Some(&b':')
+    {
+      return PathBuf::from(rest);
+    }
+  }
+  path
+}
+
 /// Collapse `.` and `..` without touching the filesystem. A `..` that
 /// would climb above the root stays at the root, which is what the OS
 /// does too.
@@ -279,7 +294,7 @@ fn normalize(path: &Path) -> PathBuf {
       other => out.push(other.as_os_str()),
     }
   }
-  out
+  strip_verbatim(out)
 }
 
 /// Canonicalise the longest prefix that exists and re-append the rest,
@@ -290,7 +305,7 @@ fn resolve_existing(path: &Path) -> PathBuf {
   let mut rest: Vec<std::ffi::OsString> = Vec::new();
   loop {
     if let Ok(canonical) = std::fs::canonicalize(&existing) {
-      let mut out = canonical;
+      let mut out = strip_verbatim(canonical);
       for part in rest.iter().rev() {
         out.push(part);
       }
@@ -306,7 +321,7 @@ fn resolve_existing(path: &Path) -> PathBuf {
       None => break,
     }
   }
-  path.to_path_buf()
+  strip_verbatim(path.to_path_buf())
 }
 
 /// A host (and optionally a port) a `net` grant covers.
