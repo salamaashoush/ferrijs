@@ -43,10 +43,20 @@ pub const DEFAULT_VM_CAPACITY: usize = 1024;
 /// its future is `ctx.spawn`ed so it interleaves with other jobs.
 pub type VmJob = Box<dyn for<'js> FnOnce(Ctx<'js>) -> Pin<Box<dyn Future<Output = ()> + Send + 'js>> + Send>;
 
+type InlineJob = Box<
+  dyn for<'js> FnOnce(Ctx<'js>, &mut std::task::Context<'_>) -> Option<Pin<Box<dyn Future<Output = ()> + Send + 'js>>>
+    + Send,
+>;
+
+enum VmMessage {
+  Inline(InlineJob),
+  Spawn(VmJob),
+}
+
 /// Cloneable submission handle to a session's VM event loop.
 #[derive(Clone)]
 pub struct VmHandle {
-  tx: tokio::sync::mpsc::UnboundedSender<VmJob>,
+  tx: tokio::sync::mpsc::UnboundedSender<VmMessage>,
   admission: Arc<AtomicUsize>,
 }
 
@@ -80,7 +90,10 @@ impl VmHandle {
   /// refused for capacity (releasing a value the loop owns). Hands the
   /// job back when the loop is gone.
   pub(crate) fn submit_unadmitted(&self, job: VmJob) -> Result<(), VmJob> {
-    self.tx.send(job).map_err(|error| error.0)
+    self.tx.send(VmMessage::Spawn(job)).map_err(|error| match error.0 {
+      VmMessage::Spawn(job) => job,
+      VmMessage::Inline(_) => unreachable!(),
+    })
   }
 
   /// Whether the loop has ended, after which the realm's engine may be
@@ -138,6 +151,12 @@ impl Parked {
     self.waker.register(cx.waker());
     self.parked.load(Ordering::Acquire)
   }
+
+  /// Reset for reuse on a subsequent single-flight run.
+  pub(crate) fn reset(&self) {
+    self.parked.store(false, Ordering::Relaxed);
+    let _ = self.waker.take();
+  }
 }
 
 impl VmReservation<'_> {
@@ -160,13 +179,38 @@ impl VmReservation<'_> {
     let permit = self.permit;
     let (mut tx, rx) = tokio::sync::oneshot::channel::<R>();
     let span = tracing::Span::current();
-    let job: VmJob = Box::new(move |ctx| {
-      let run = async move {
+    // Poll synchronously once on arrival in the VM loop. The common case
+    // (synchronous evaluation, host calls, JSON conversion) finishes on that
+    // first poll without allocating an outer wrapper future or touching
+    // QuickJS's async schedular queue.
+    let job: InlineJob = Box::new(move |ctx, cx| {
+      if tx.is_closed() {
+        drop(permit);
+        return None;
+      }
+      let span_disabled = span.is_disabled();
+      let mut future = if span_disabled {
+        f(ctx)
+      } else {
+        let _entered = span.enter();
+        f(ctx)
+      };
+      let first_poll = if span_disabled {
+        future.as_mut().poll(cx)
+      } else {
+        let _entered = span.enter();
+        future.as_mut().poll(cx)
+      };
+      if let Poll::Ready(result) = first_poll {
+        drop(future);
+        // A reply may immediately submit another job on another thread.
+        drop(permit);
+        let _ = tx.send(result);
+        return None;
+      }
+      parked.raise();
+      let cont = async move {
         let permit = permit;
-        if tx.is_closed() {
-          return;
-        }
-        let mut future = f(ctx);
         let result = std::future::poll_fn(|cx| {
           if tx.is_closed() {
             return Poll::Ready(None);
@@ -174,31 +218,25 @@ impl VmReservation<'_> {
           if let Poll::Ready(result) = future.as_mut().poll(cx) {
             return Poll::Ready(Some(result));
           }
-          parked.raise();
-          // Only parked jobs need a cancellation waker; synchronous
-          // dispatch avoids registering and removing one per call.
           tx.poll_closed(cx).map(|()| None)
         })
         .await;
         drop(future);
-        // A reply may immediately submit another job on another thread.
         drop(permit);
         if let Some(result) = result {
           let _ = tx.send(result);
         }
       };
-      // A job carries the caller's span into the VM loop, but entering
-      // and leaving a disabled one on every poll is pure cost.
-      if span.is_disabled() {
-        Box::pin(run)
+      Some(if span_disabled {
+        Box::pin(cont)
       } else {
-        Box::pin(run.instrument(span))
-      }
+        Box::pin(cont.instrument(span))
+      })
     });
     self
       .handle
       .tx
-      .send(job)
+      .send(VmMessage::Inline(job))
       .map_err(|_| ScriptError::internal("session VM loop is gone".to_string()))?;
     rx.await
       .map_err(|_| ScriptError::internal("session VM loop dropped the job".to_string()))
@@ -225,7 +263,7 @@ pub fn spawn_vm_loop(ctx: &AsyncContext) -> (VmHandle, VmShutdown) {
 }
 
 pub(crate) fn spawn_vm_loop_with_capacity(ctx: &AsyncContext, capacity: usize) -> (VmHandle, VmShutdown) {
-  let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<VmJob>();
+  let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<VmMessage>();
   let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
   let loop_ctx = ctx.clone();
   tokio::spawn(async move {
@@ -238,13 +276,33 @@ pub(crate) fn spawn_vm_loop_with_capacity(ctx: &AsyncContext, capacity: usize) -
             // once, and the random start costs a thread-local RNG draw on
             // every job.
             biased;
-            job = rx.recv() => match job {
-              Some(job) => ctx.spawn(job(ctx.clone())),
+            msg = rx.recv() => match msg {
+              Some(first) => {
+                let mut cur = Some(first);
+                while let Some(msg) = cur {
+                  match msg {
+                    VmMessage::Inline(f) => {
+                      let mut f = Some(f);
+                      let cont = std::future::poll_fn(|cx| {
+                        Poll::Ready(f.take().and_then(|job| job(ctx.clone(), cx)))
+                      })
+                      .await;
+                      if let Some(fut) = cont {
+                        ctx.spawn(fut);
+                      }
+                    },
+                    VmMessage::Spawn(job) => ctx.spawn(job(ctx.clone())),
+                  }
+                  cur = rx.try_recv().ok();
+                }
+              },
               None => break,
             },
             _ = &mut shutdown_rx => break,
           }
         }
+        #[cfg(feature = "napi")]
+        ferrijs_napi::teardown_env(&ctx);
       })
       .await;
   });

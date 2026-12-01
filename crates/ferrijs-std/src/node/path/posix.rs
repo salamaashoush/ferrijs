@@ -2,21 +2,21 @@
 //! function. Only `/` separates, so the algorithms walk bytes and slice at
 //! `/` or at the ends of a common prefix, both character boundaries.
 
-use super::{basename_with, last_component, normalize_string, Parsed};
+use super::{basename_with, last_component, normalize_string_into, Parsed};
 
 fn is_sep(byte: u8) -> bool {
   byte == b'/'
 }
 
-/// `path.posix.resolve`.
-pub fn resolve(cwd: &str, args: &[String]) -> String {
+/// `path.posix.resolve` over borrowed slices (avoids per-argument `String` allocations).
+pub fn resolve_slices(cwd: &str, args: &[&str]) -> String {
   if (args.is_empty() || (args.len() == 1 && (args[0].is_empty() || args[0] == "."))) && cwd.starts_with('/') {
     return cwd.to_string();
   }
   // Right to left until one is absolute, as Node prepends `${path}/`.
-  let mut kept: Vec<&str> = Vec::new();
+  let mut kept: Vec<&str> = Vec::with_capacity(args.len() + 1);
   let mut absolute = false;
-  for arg in args.iter().rev() {
+  for &arg in args.iter().rev() {
     if arg.is_empty() {
       continue;
     }
@@ -30,19 +30,27 @@ pub fn resolve(cwd: &str, args: &[String]) -> String {
     kept.push(cwd);
     absolute = cwd.starts_with('/');
   }
-  let mut joined = String::with_capacity(kept.iter().map(|part| part.len() + 1).sum());
+  let cap: usize = kept.iter().map(|part| part.len() + 1).sum();
+  let mut joined = String::with_capacity(cap);
   for part in kept.iter().rev() {
     joined.push_str(part);
     joined.push('/');
   }
-  let tail = normalize_string(&joined, !absolute, '/', is_sep);
+  let mut out = String::with_capacity(joined.len() + 1);
   if absolute {
-    format!("/{tail}")
-  } else if tail.is_empty() {
-    ".".to_string()
-  } else {
-    tail
+    out.push('/');
   }
+  normalize_string_into(&joined, !absolute, '/', is_sep, &mut out);
+  if !absolute && out.is_empty() {
+    out.push('.');
+  }
+  out
+}
+
+/// `path.posix.resolve`.
+pub fn resolve(cwd: &str, args: &[String]) -> String {
+  let slices: Vec<&str> = args.iter().map(String::as_str).collect();
+  resolve_slices(cwd, &slices)
 }
 
 /// `path.posix.normalize`.
@@ -52,25 +60,27 @@ pub fn normalize(path: &str) -> String {
   }
   let absolute = path.starts_with('/');
   let trailing = path.ends_with('/');
-  let mut tail = normalize_string(path, !absolute, '/', is_sep);
-  if tail.is_empty() {
-    return if absolute {
-      "/"
-    } else if trailing {
-      "./"
-    } else {
-      "."
+  let mut out = String::with_capacity(path.len() + 2);
+  if absolute {
+    out.push('/');
+  }
+  let base = out.len();
+  normalize_string_into(path, !absolute, '/', is_sep, &mut out);
+  if out.len() == base {
+    if absolute {
+      return out;
     }
-    .to_string();
+    if trailing {
+      out.push_str("./");
+    } else {
+      out.push('.');
+    }
+    return out;
   }
   if trailing {
-    tail.push('/');
+    out.push('/');
   }
-  if absolute {
-    format!("/{tail}")
-  } else {
-    tail
-  }
+  out
 }
 
 /// `path.posix.isAbsolute`.
@@ -78,7 +88,8 @@ pub fn is_absolute(path: &str) -> bool {
   path.starts_with('/')
 }
 
-/// `path.posix.join`.
+/// `path.posix.join` (kept for unit tests; JS calls go through `posix_join_cfunc`).
+#[cfg(test)]
 pub fn join(args: &[String]) -> String {
   let parts: Vec<&str> = args.iter().map(String::as_str).filter(|arg| !arg.is_empty()).collect();
   if parts.is_empty() {

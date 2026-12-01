@@ -74,6 +74,9 @@ pub struct ProcessOptions {
   /// to an `i32` as an exit status would be, which keeps the low eight
   /// bits a parent process sees.
   pub exit: Option<ExitHook>,
+  /// Node-API version reported as `process.versions.napi`, when the host
+  /// installs N-API addon support.
+  pub napi_version: Option<&'static str>,
 }
 
 impl std::fmt::Debug for ProcessOptions {
@@ -139,6 +142,9 @@ pub fn install(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> 
   versions.set(identity.name.as_str(), identity.version.as_str())?;
   versions.set("ferrijs", env!("CARGO_PKG_VERSION"))?;
   versions.set("quickjs", crate::identity::quickjs_version())?;
+  if let Some(napi) = options.napi_version {
+    versions.set("napi", napi)?;
+  }
   freeze(ctx, &versions)?;
   p.set("versions", versions)?;
   let release = Object::new(ctx.clone())?;

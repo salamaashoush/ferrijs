@@ -252,6 +252,35 @@ impl Plugin for RuntimePlugin {
         ..Default::default()
       }));
     }
+    // Native `.node` addons (including platform-specific `napi-rs` binaries in
+    // `switch (process.platform)` loaders) cannot be parsed as JS; keep them
+    // external so `require()` / `import` loads the matching binary at runtime.
+    if std::path::Path::new(args.specifier)
+      .extension()
+      .is_some_and(|ext| ext.eq_ignore_ascii_case("node"))
+    {
+      let id = if (args.specifier.starts_with("./") || args.specifier.starts_with("../"))
+        && let Some(importer) = args.importer
+        && let Some(dir) = Path::new(importer).parent()
+      {
+        let joined = dir.join(args.specifier);
+        if joined.is_file() {
+          std::fs::canonicalize(&joined)
+            .unwrap_or(joined)
+            .to_string_lossy()
+            .into_owned()
+        } else {
+          args.specifier.to_string()
+        }
+      } else {
+        args.specifier.to_string()
+      };
+      return Ok(Some(HookResolveIdOutput {
+        id: id.into(),
+        external: Some(rolldown_common::ResolvedExternal::Bool(true)),
+        ..Default::default()
+      }));
+    }
     if self.env.virtual_modules.iter().any(|(spec, _)| spec == args.specifier) {
       return Ok(Some(HookResolveIdOutput::from_id(format!(
         "{VIRTUAL_USER_PREFIX}{}",

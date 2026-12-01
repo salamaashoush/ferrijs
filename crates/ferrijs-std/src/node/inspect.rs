@@ -11,8 +11,9 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
+use rquickjs::atom::PredefinedAtom;
 use rquickjs::function::This;
-use rquickjs::{Function, Object, Value};
+use rquickjs::{Function, Object, Value, qjs};
 
 /// Strip ANSI escape sequences from a string.
 ///
@@ -201,14 +202,198 @@ impl Inspector {
     Ok(consumed + 1)
   }
 
+  /// Write an already-safe (ASCII digits, keywords, etc.) text with optional
+  /// ANSI colour, skipping `strip_ansi` since it cannot contain ESC bytes.
+  #[inline]
+  fn paint_clean(self, out: &mut String, code: &str, text: &str) {
+    if self.styled && !code.is_empty() {
+      out.push_str(code);
+      out.push_str(text);
+      out.push_str(RESET);
+    } else {
+      out.push_str(text);
+    }
+  }
+
+  /// Write a JS string directly from QuickJS's UTF-8 buffer without an
+  /// intermediate Rust `String` allocation.
+  #[allow(unsafe_code)]
+  fn paint_js_string(self, out: &mut String, code: &str, value: &Value<'_>, quoted: bool) -> rquickjs::Result<()> {
+    let raw_ctx = value.ctx().as_raw().as_ptr();
+    let mut len: qjs::size_t = 0;
+    let ptr = unsafe { qjs::JS_ToCStringLen2(raw_ctx, &raw mut len, value.as_raw(), false) };
+    if ptr.is_null() {
+      return Err(rquickjs::Error::Exception);
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), usize::try_from(len).unwrap_or(0)) };
+    let text = String::from_utf8_lossy(bytes);
+    if quoted {
+      self.paint(out, code, &quote_js_string(&text));
+    } else {
+      self.paint(out, code, &text);
+    }
+    unsafe { qjs::JS_FreeCString(raw_ctx, ptr) };
+    Ok(())
+  }
+
+  /// Render raw QuickJS `argv[0..argc]` directly without boxing each argument
+  /// into a `Vec<Value<'_>>` or duping/freeing primitive values.
+  ///
+  /// # Safety
+  ///
+  /// When `argc > 0`, `argv` must point to `argc` live `JSValue`s belonging to `ctx`.
+  #[allow(unsafe_code)]
+  pub unsafe fn args_raw(
+    self,
+    ctx: &rquickjs::Ctx<'_>,
+    out: &mut String,
+    argv: *const qjs::JSValue,
+    argc: usize,
+  ) -> rquickjs::Result<()> {
+    if argc == 0 || argv.is_null() {
+      return Ok(());
+    }
+    let raw_ctx = ctx.as_raw().as_ptr();
+    let mut start = 0usize;
+    let first_raw = unsafe { *argv };
+    let first_tag = unsafe { qjs::JS_VALUE_GET_TAG(first_raw) };
+    if first_tag == qjs::JS_TAG_STRING || first_tag == qjs::JS_TAG_STRING_ROPE {
+      let mut len: qjs::size_t = 0;
+      let ptr = unsafe { qjs::JS_ToCStringLen2(raw_ctx, &raw mut len, first_raw, false) };
+      if ptr.is_null() {
+        return Err(rquickjs::Error::Exception);
+      }
+      let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), usize::try_from(len).unwrap_or(0)) };
+      if bytes.contains(&b'%') {
+        let fmt = String::from_utf8_lossy(bytes).into_owned();
+        unsafe { qjs::JS_FreeCString(raw_ctx, ptr) };
+        let mut rest = Vec::with_capacity(argc.saturating_sub(1));
+        for i in 1..argc {
+          let rv = unsafe { *argv.add(i) };
+          let dup = if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(rv) } {
+            unsafe { qjs::JS_DupValue(raw_ctx, rv) }
+          } else {
+            rv
+          };
+          rest.push(unsafe { Value::from_raw(ctx.clone(), dup) });
+        }
+        start = self.printf(out, &fmt, &rest)?;
+        for (i, v) in rest.iter().enumerate().skip(start.saturating_sub(1)) {
+          if i > 0 || start > 0 {
+            out.push(' ');
+          }
+          self.value(out, v, 0)?;
+        }
+        return Ok(());
+      }
+      let text = String::from_utf8_lossy(bytes);
+      if self.bare_top_string {
+        self.paint(out, "", &text);
+      } else {
+        self.paint(out, STRING, &quote_js_string(&text));
+      }
+      unsafe { qjs::JS_FreeCString(raw_ctx, ptr) };
+      start = 1;
+    }
+    for i in start..argc {
+      if i > 0 {
+        out.push(' ');
+      }
+      let rv = unsafe { *argv.add(i) };
+      let tag = unsafe { qjs::JS_VALUE_GET_NORM_TAG(rv) };
+      match tag {
+        qjs::JS_TAG_INT => {
+          let n = unsafe { qjs::JS_VALUE_GET_INT(rv) };
+          if self.styled {
+            out.push_str(NUMBER);
+            let _ = write!(out, "{n}");
+            out.push_str(RESET);
+          } else {
+            let _ = write!(out, "{n}");
+          }
+        },
+        qjs::JS_TAG_BOOL => {
+          let s = if unsafe { qjs::JS_VALUE_GET_BOOL(rv) } {
+            "true"
+          } else {
+            "false"
+          };
+          self.paint_clean(out, BOOLEAN, s);
+        },
+        qjs::JS_TAG_FLOAT64 => {
+          let f = unsafe { qjs::JS_VALUE_GET_FLOAT64(rv) };
+          if self.styled {
+            out.push_str(NUMBER);
+            let _ = write!(out, "{f}");
+            out.push_str(RESET);
+          } else {
+            let _ = write!(out, "{f}");
+          }
+        },
+        qjs::JS_TAG_NULL => self.paint_clean(out, NULL, "null"),
+        qjs::JS_TAG_UNDEFINED | qjs::JS_TAG_UNINITIALIZED => {
+          self.paint_clean(out, UNDEFINED, "undefined");
+        },
+        qjs::JS_TAG_STRING | qjs::JS_TAG_STRING_ROPE => {
+          let mut len: qjs::size_t = 0;
+          let ptr = unsafe { qjs::JS_ToCStringLen2(raw_ctx, &raw mut len, rv, false) };
+          if ptr.is_null() {
+            return Err(rquickjs::Error::Exception);
+          }
+          let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), usize::try_from(len).unwrap_or(0)) };
+          let text = String::from_utf8_lossy(bytes);
+          if self.bare_top_string {
+            self.paint(out, "", &text);
+          } else {
+            self.paint(out, STRING, &quote_js_string(&text));
+          }
+          unsafe { qjs::JS_FreeCString(raw_ctx, ptr) };
+        },
+        _ => {
+          let dup = if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(rv) } {
+            unsafe { qjs::JS_DupValue(raw_ctx, rv) }
+          } else {
+            rv
+          };
+          let val = unsafe { Value::from_raw(ctx.clone(), dup) };
+          self.value(out, &val, 0)?;
+        },
+      }
+    }
+    Ok(())
+  }
+
   /// Render a whole `console.*` argument list: a leading format string
   /// consumes what it needs, the rest is appended space-separated.
+  #[allow(unsafe_code)]
   pub fn args(self, out: &mut String, args: &[Value<'_>]) -> rquickjs::Result<()> {
     let mut start = 0usize;
-    if let Some(fmt) = args.first().and_then(rquickjs::Value::as_string) {
-      let fmt = fmt.to_string()?;
-      if fmt.contains('%') {
-        start = self.printf(out, &fmt, &args[1..])?;
+    if let Some(first) = args.first() {
+      if first.is_string() {
+        let raw_ctx = first.ctx().as_raw().as_ptr();
+        let mut len: qjs::size_t = 0;
+        let ptr = unsafe { qjs::JS_ToCStringLen2(raw_ctx, &raw mut len, first.as_raw(), false) };
+        if ptr.is_null() {
+          return Err(rquickjs::Error::Exception);
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), usize::try_from(len).unwrap_or(0)) };
+        let has_pct = bytes.contains(&b'%');
+        if has_pct {
+          let fmt = String::from_utf8_lossy(bytes).into_owned();
+          unsafe { qjs::JS_FreeCString(raw_ctx, ptr) };
+          start = self.printf(out, &fmt, &args[1..])?;
+        } else {
+          // Common case: plain string first arg with no `%` format specifiers.
+          // Render directly from QuickJS's buffer without decoding it a second time.
+          let text = String::from_utf8_lossy(bytes);
+          if self.bare_top_string {
+            self.paint(out, "", &text);
+          } else {
+            self.paint(out, STRING, &quote_js_string(&text));
+          }
+          unsafe { qjs::JS_FreeCString(raw_ctx, ptr) };
+          start = 1;
+        }
       }
     }
     for (i, v) in args.iter().enumerate().skip(start) {
@@ -227,35 +412,64 @@ impl Inspector {
   /// `[Function: name]`, `Symbol(desc)`, `123n` bigints, `name: message`
   /// (+ stack) for Error values, and `[Array]` / `[Object]` past
   /// `max_depth` nesting.
-  #[allow(clippy::too_many_lines)]
+  #[allow(clippy::too_many_lines, unsafe_code)]
   pub fn value(self, out: &mut String, value: &Value<'_>, depth: usize) -> rquickjs::Result<()> {
     use rquickjs::Type;
 
     match value.type_of() {
       Type::String => {
-        if let Some(s) = value.as_string() {
-          let s = s.to_string()?;
-          if depth == 0 && self.bare_top_string {
-            self.paint(out, "", &s);
-          } else {
-            // Inside containers Node quotes strings, escaping control
-            // characters and picking a quote the body does not contain.
-            self.paint(out, STRING, &quote_js_string(&s));
-          }
+        if depth == 0 && self.bare_top_string {
+          self.paint_js_string(out, "", value, false)?;
+        } else {
+          // Inside containers Node quotes strings, escaping control
+          // characters and picking a quote the body does not contain.
+          self.paint_js_string(out, STRING, value, true)?;
         }
       },
-      Type::Int => self.paint(out, NUMBER, &value.as_int().unwrap_or_default().to_string()),
-      Type::Bool => self.paint(out, BOOLEAN, &value.as_bool().unwrap_or_default().to_string()),
-      Type::Float => self.paint(out, NUMBER, &value.as_float().unwrap_or_default().to_string()),
+      Type::Int => {
+        let n = value.as_int().unwrap_or_default();
+        if self.styled {
+          out.push_str(NUMBER);
+          let _ = write!(out, "{n}");
+          out.push_str(RESET);
+        } else {
+          let _ = write!(out, "{n}");
+        }
+      },
+      Type::Bool => {
+        let s = if value.as_bool().unwrap_or_default() {
+          "true"
+        } else {
+          "false"
+        };
+        self.paint_clean(out, BOOLEAN, s);
+      },
+      Type::Float => {
+        let f = value.as_float().unwrap_or_default();
+        if self.styled {
+          out.push_str(NUMBER);
+          let _ = write!(out, "{f}");
+          out.push_str(RESET);
+        } else {
+          let _ = write!(out, "{f}");
+        }
+      },
       Type::BigInt => {
         if let Some(b) = value.clone().into_big_int() {
-          self.paint(out, NUMBER, &format!("{}n", b.clone().to_i64()?));
+          let n = b.to_i64()?;
+          if self.styled {
+            out.push_str(NUMBER);
+            let _ = write!(out, "{n}n");
+            out.push_str(RESET);
+          } else {
+            let _ = write!(out, "{n}n");
+          }
         }
       },
       Type::Array => {
         let Some(array) = value.as_array() else { return Ok(()) };
         if depth > self.max_depth {
-          self.paint(out, SPECIAL, "[Array]");
+          self.paint_clean(out, SPECIAL, "[Array]");
           return Ok(());
         }
         if array.is_empty() {
@@ -274,7 +488,7 @@ impl Inspector {
         if len > MAX_ARRAY_LENGTH {
           let more = len - MAX_ARRAY_LENGTH;
           let plural = if more == 1 { "item" } else { "items" };
-          Self::punct(out, &format!(", ... {more} more {plural}"));
+          let _ = write!(out, ", ... {more} more {plural}");
         }
         Self::punct(out, " ]");
       },
@@ -299,41 +513,109 @@ impl Inspector {
       },
       Type::Object => {
         if depth > self.max_depth {
-          self.paint(out, SPECIAL, "[Object]");
+          self.paint_clean(out, SPECIAL, "[Object]");
           return Ok(());
         }
         let Some(object) = value.as_object() else { return Ok(()) };
-        if self.special_object(out, object, depth)? {
-          return Ok(());
+        let ctor = object_constructor_info(object);
+        if let Some(ref name) = ctor {
+          if name != "Object" && self.special_object_named(out, object, depth, name)? {
+            return Ok(());
+          }
         }
         // `Foo { a: 1 }` for a class instance, `[Object: null prototype] {}`
         // for one made with `Object.create(null)` — both are how Node warns
         // that this is not a plain object literal.
-        match constructor_name(object) {
+        match ctor {
           Some(name) if name != "Object" => {
             self.paint(out, "", &name);
             Self::punct(out, " ");
           },
           None => {
-            self.paint(out, SPECIAL, "[Object: null prototype]");
+            self.paint_clean(out, SPECIAL, "[Object: null prototype]");
             Self::punct(out, " ");
           },
           Some(_) => {},
         }
-        let mut wrote_any = false;
-        for (i, prop) in object.props::<String, Value<'_>>().enumerate() {
-          let (key, val) = prop?;
-          if i == 0 {
-            Self::punct(out, "{ ");
-            wrote_any = true;
-          } else {
-            Self::punct(out, ", ");
-          }
-          self.paint(out, "", &key);
-          Self::punct(out, ": ");
-          self.value(out, &val, depth + 1)?;
+        let raw_ctx = object.ctx().as_raw().as_ptr();
+        let raw_obj = object.as_raw();
+        let mut tab: *mut qjs::JSPropertyEnum = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        let flags = (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY).cast_signed();
+        if unsafe { qjs::JS_GetOwnPropertyNames(raw_ctx, &raw mut tab, &raw mut count, raw_obj, flags) } < 0 {
+          return Err(rquickjs::Error::Exception);
         }
-        Self::punct(out, if wrote_any { " }" } else { "{}" });
+        if count == 0 {
+          if !tab.is_null() {
+            unsafe { qjs::JS_FreePropertyEnum(raw_ctx, tab, count) };
+          }
+          Self::punct(out, "{}");
+          return Ok(());
+        }
+        Self::punct(out, "{ ");
+        let res = (|| -> rquickjs::Result<()> {
+          for i in 0..count as usize {
+            if i > 0 {
+              Self::punct(out, ", ");
+            }
+            let atom = unsafe { (*tab.add(i)).atom };
+            let mut klen: qjs::size_t = 0;
+            let kptr = unsafe { qjs::JS_AtomToCStringLen(raw_ctx, &raw mut klen, atom) };
+            if kptr.is_null() {
+              return Err(rquickjs::Error::Exception);
+            }
+            let kbytes = unsafe { std::slice::from_raw_parts(kptr.cast::<u8>(), usize::try_from(klen).unwrap_or(0)) };
+            let key = String::from_utf8_lossy(kbytes);
+            self.paint(out, "", &key);
+            unsafe { qjs::JS_FreeCString(raw_ctx, kptr) };
+            Self::punct(out, ": ");
+            let raw_val = unsafe { qjs::JS_GetProperty(raw_ctx, raw_obj, atom) };
+            let vtag = unsafe { qjs::JS_VALUE_GET_NORM_TAG(raw_val) };
+            match vtag {
+              qjs::JS_TAG_EXCEPTION => return Err(rquickjs::Error::Exception),
+              qjs::JS_TAG_INT => {
+                let n = unsafe { qjs::JS_VALUE_GET_INT(raw_val) };
+                if self.styled {
+                  out.push_str(NUMBER);
+                  let _ = write!(out, "{n}");
+                  out.push_str(RESET);
+                } else {
+                  let _ = write!(out, "{n}");
+                }
+              },
+              qjs::JS_TAG_BOOL => {
+                let s = if unsafe { qjs::JS_VALUE_GET_BOOL(raw_val) } {
+                  "true"
+                } else {
+                  "false"
+                };
+                self.paint_clean(out, BOOLEAN, s);
+              },
+              qjs::JS_TAG_FLOAT64 => {
+                let f = unsafe { qjs::JS_VALUE_GET_FLOAT64(raw_val) };
+                if self.styled {
+                  out.push_str(NUMBER);
+                  let _ = write!(out, "{f}");
+                  out.push_str(RESET);
+                } else {
+                  let _ = write!(out, "{f}");
+                }
+              },
+              qjs::JS_TAG_NULL => self.paint_clean(out, NULL, "null"),
+              qjs::JS_TAG_UNDEFINED | qjs::JS_TAG_UNINITIALIZED => {
+                self.paint_clean(out, UNDEFINED, "undefined");
+              },
+              _ => {
+                let val = unsafe { Value::from_raw(object.ctx().clone(), raw_val) };
+                self.value(out, &val, depth + 1)?;
+              },
+            }
+          }
+          Ok(())
+        })();
+        unsafe { qjs::JS_FreePropertyEnum(raw_ctx, tab, count) };
+        res?;
+        Self::punct(out, " }");
       },
       Type::Symbol => {
         if let Some(symbol) = value.as_symbol() {
@@ -399,10 +681,20 @@ impl Inspector {
   /// the real globals.
   pub fn special_object(self, out: &mut String, object: &Object<'_>, depth: usize) -> rquickjs::Result<bool> {
     let ctor_name: String = object
-      .get::<_, Object<'_>>("constructor")
-      .and_then(|c| c.get::<_, String>("name"))
+      .get::<_, Object<'_>>(PredefinedAtom::Constructor)
+      .and_then(|c| c.get::<_, String>(PredefinedAtom::Name))
       .unwrap_or_default();
-    match ctor_name.as_str() {
+    self.special_object_named(out, object, depth, &ctor_name)
+  }
+
+  fn special_object_named(
+    self,
+    out: &mut String,
+    object: &Object<'_>,
+    depth: usize,
+    ctor_name: &str,
+  ) -> rquickjs::Result<bool> {
+    match ctor_name {
       "Date" => {
         // toISOString throws on Invalid Date — match Node's rendering.
         let iso = object
@@ -505,18 +797,53 @@ impl Inspector {
 }
 
 /// The object's constructor name, or `None` for a null-prototype object.
-/// Reading `constructor` off a null-prototype object yields nothing, which is
-/// exactly the case Node marks as `[Object: null prototype]`.
-fn constructor_name(object: &Object<'_>) -> Option<String> {
-  let prototype = object.get::<_, Value<'_>>("__proto__").ok()?;
-  if prototype.is_null() || prototype.is_undefined() {
+///
+/// Uses `JS_GetPrototype` directly and checks `PredefinedAtom::Constructor` /
+/// `PredefinedAtom::Name` once, avoiding repeated `"__proto__"` / `"constructor"`
+/// atom interning and skipping the string allocation for plain `{}` objects
+/// whose constructor is the intrinsic `Object`.
+#[allow(unsafe_code)]
+fn object_constructor_info(object: &Object<'_>) -> Option<Cow<'static, str>> {
+  let raw_ctx = object.ctx().as_raw().as_ptr();
+  let raw_obj = object.as_raw();
+  let proto = unsafe { qjs::JS_GetPrototype(raw_ctx, raw_obj) };
+  let proto_tag = unsafe { qjs::JS_VALUE_GET_NORM_TAG(proto) };
+  if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(proto) } {
+    unsafe { qjs::JS_FreeValue(raw_ctx, proto) };
+  }
+  if proto_tag == qjs::JS_TAG_NULL || proto_tag == qjs::JS_TAG_UNDEFINED || proto_tag == qjs::JS_TAG_EXCEPTION {
     return None;
   }
-  object
-    .get::<_, Object<'_>>("constructor")
-    .and_then(|c| c.get::<_, String>("name"))
-    .ok()
-    .filter(|n| !n.is_empty())
+  let ctor = unsafe { qjs::JS_GetProperty(raw_ctx, raw_obj, PredefinedAtom::Constructor as qjs::JSAtom) };
+  if unsafe { qjs::JS_VALUE_GET_NORM_TAG(ctor) } != qjs::JS_TAG_OBJECT {
+    if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(ctor) } {
+      unsafe { qjs::JS_FreeValue(raw_ctx, ctor) };
+    }
+    return Some(Cow::Borrowed("Object"));
+  }
+  let name = unsafe { qjs::JS_GetProperty(raw_ctx, ctor, PredefinedAtom::Name as qjs::JSAtom) };
+  unsafe { qjs::JS_FreeValue(raw_ctx, ctor) };
+  let name_tag = unsafe { qjs::JS_VALUE_GET_TAG(name) };
+  if name_tag != qjs::JS_TAG_STRING && name_tag != qjs::JS_TAG_STRING_ROPE {
+    if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(name) } {
+      unsafe { qjs::JS_FreeValue(raw_ctx, name) };
+    }
+    return Some(Cow::Borrowed("Object"));
+  }
+  let mut len: qjs::size_t = 0;
+  let ptr = unsafe { qjs::JS_ToCStringLen2(raw_ctx, &raw mut len, name, false) };
+  unsafe { qjs::JS_FreeValue(raw_ctx, name) };
+  if ptr.is_null() {
+    return Some(Cow::Borrowed("Object"));
+  }
+  let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), usize::try_from(len).unwrap_or(0)) };
+  let res = if bytes.is_empty() || bytes == b"Object" {
+    Cow::Borrowed("Object")
+  } else {
+    Cow::Owned(String::from_utf8_lossy(bytes).into_owned())
+  };
+  unsafe { qjs::JS_FreeCString(raw_ctx, ptr) };
+  Some(res)
 }
 
 /// Quote a string the way `util.inspect` does: prefer single quotes, fall back

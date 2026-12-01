@@ -77,6 +77,77 @@ impl<'js> AsProperty<'js, ()> for Pair<'js> {
 /// # Errors
 ///
 /// Propagates the property definitions.
+const MAGIC_SLOT_BITS: u32 = 6;
+const MAGIC_SLOT_MASK: usize = (1 << MAGIC_SLOT_BITS) - 1;
+
+#[allow(unsafe_code)]
+unsafe extern "C" fn lazy_getter(
+  raw_ctx: *mut qjs::JSContext,
+  _this: qjs::JSValue,
+  _argc: std::ffi::c_int,
+  _argv: *mut qjs::JSValue,
+  magic: std::ffi::c_int,
+  _func_data: *mut qjs::JSValue,
+) -> qjs::JSValue {
+  let Some(nn) = std::ptr::NonNull::new(raw_ctx) else {
+    return qjs::JS_EXCEPTION;
+  };
+  let ctx = unsafe { Ctx::from_raw(nn) };
+  let m = magic as usize;
+  let index = m >> MAGIC_SLOT_BITS;
+  let slot = m & MAGIC_SLOT_MASK;
+  if install_group(&ctx, index).is_err() {
+    return qjs::JS_EXCEPTION;
+  }
+  let name = match lazy(&ctx) {
+    Ok(l) => l.groups.borrow()[index].names[slot].clone(),
+    Err(_) => return qjs::JS_EXCEPTION,
+  };
+  match ctx.globals().get::<_, Value<'_>>(&*name) {
+    Ok(val) => {
+      let val = std::mem::ManuallyDrop::new(val);
+      val.as_raw()
+    },
+    Err(_) => qjs::JS_EXCEPTION,
+  }
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" fn lazy_setter(
+  raw_ctx: *mut qjs::JSContext,
+  _this: qjs::JSValue,
+  argc: std::ffi::c_int,
+  argv: *mut qjs::JSValue,
+  magic: std::ffi::c_int,
+  _func_data: *mut qjs::JSValue,
+) -> qjs::JSValue {
+  let Some(nn) = std::ptr::NonNull::new(raw_ctx) else {
+    return qjs::JS_EXCEPTION;
+  };
+  let ctx = unsafe { Ctx::from_raw(nn) };
+  let m = magic as usize;
+  let index = m >> MAGIC_SLOT_BITS;
+  let slot = m & MAGIC_SLOT_MASK;
+  let value = if argc > 0 && !argv.is_null() {
+    let raw = unsafe { qjs::JS_DupValue(raw_ctx, *argv) };
+    unsafe { Value::from_raw(ctx.clone(), raw) }
+  } else {
+    Value::new_undefined(ctx.clone())
+  };
+  let name = match lazy(&ctx) {
+    Ok(l) => l.groups.borrow()[index].names[slot].clone(),
+    Err(_) => return qjs::JS_EXCEPTION,
+  };
+  match ctx
+    .globals()
+    .prop(&*name, Property::from(value).writable().enumerable().configurable())
+  {
+    Ok(()) => qjs::JS_UNDEFINED,
+    Err(_) => qjs::JS_EXCEPTION,
+  }
+}
+
+#[allow(unsafe_code)]
 pub fn define<'js, F>(ctx: &Ctx<'js>, names: &[&str], install: F) -> Result<()>
 where
   F: for<'a> FnOnce(&Ctx<'a>) -> Result<()> + 'static,
@@ -86,19 +157,51 @@ where
   }
   let globals = ctx.globals();
   let index = lazy(ctx)?.groups.borrow().len();
+  let raw_ctx = ctx.as_raw().as_ptr();
   let mut getters = Vec::with_capacity(names.len());
+  // Use QuickJS `JS_NewCFunctionData` with a packed integer `magic` for up to
+  // 64 names per group and 512 groups: zero Rust closure allocations per lazy
+  // global at realm startup.
+  let can_use_magic = names.len() <= MAGIC_SLOT_MASK + 1 && index < 512;
   for (slot, name) in names.iter().enumerate() {
-    let get = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>> {
-      install_group(&ctx, index)?;
-      let name = lazy(&ctx)?.groups.borrow()[index].names[slot].clone();
-      ctx.globals().get(&*name)
-    })?;
-    let set = Function::new(ctx.clone(), move |ctx: Ctx<'js>, value: Value<'js>| -> Result<()> {
-      let name = lazy(&ctx)?.groups.borrow()[index].names[slot].clone();
-      ctx
-        .globals()
-        .prop(&*name, Property::from(value).writable().enumerable().configurable())
-    })?;
+    let (get, set) = if can_use_magic {
+      let magic = ((index << MAGIC_SLOT_BITS) | slot) as std::ffi::c_int;
+      let raw_get = unsafe {
+        qjs::JS_NewCFunctionData(raw_ctx, Some(lazy_getter), 0, magic, 0, std::ptr::null_mut())
+      };
+      if unsafe { qjs::JS_VALUE_GET_NORM_TAG(raw_get) } == qjs::JS_TAG_EXCEPTION {
+        return Err(rquickjs::Error::Exception);
+      }
+      let raw_set = unsafe {
+        qjs::JS_NewCFunctionData(raw_ctx, Some(lazy_setter), 1, magic, 0, std::ptr::null_mut())
+      };
+      if unsafe { qjs::JS_VALUE_GET_NORM_TAG(raw_set) } == qjs::JS_TAG_EXCEPTION {
+        unsafe { qjs::JS_FreeValue(raw_ctx, raw_get) };
+        return Err(rquickjs::Error::Exception);
+      }
+      let get_val = unsafe { Value::from_raw(ctx.clone(), raw_get) };
+      let set_val = unsafe { Value::from_raw(ctx.clone(), raw_set) };
+      let get = get_val
+        .into_function()
+        .ok_or(rquickjs::Error::Exception)?;
+      let set = set_val
+        .into_function()
+        .ok_or(rquickjs::Error::Exception)?;
+      (get, set)
+    } else {
+      let get = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>> {
+        install_group(&ctx, index)?;
+        let name = lazy(&ctx)?.groups.borrow()[index].names[slot].clone();
+        ctx.globals().get(&*name)
+      })?;
+      let set = Function::new(ctx.clone(), move |ctx: Ctx<'js>, value: Value<'js>| -> Result<()> {
+        let name = lazy(&ctx)?.groups.borrow()[index].names[slot].clone();
+        ctx
+          .globals()
+          .prop(&*name, Property::from(value).writable().enumerable().configurable())
+      })?;
+      (get, set)
+    };
     globals.prop(*name, Pair { get: get.clone(), set })?;
     getters.push(get);
   }

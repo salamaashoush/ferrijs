@@ -29,6 +29,25 @@ pub(crate) fn convert<'js>(ctx: &Ctx<'js>, json: &serde_json::Value) -> rquickjs
   }
 }
 
+/// Build a JS array directly from a slice of `serde_json::Value`, sharing one
+/// atom cache across all elements and allocating the fast array in one shot.
+pub(crate) fn convert_slice(ctx: &Ctx<'_>, items: &[serde_json::Value]) -> rquickjs::Result<qjs::JSValue> {
+  if items.is_empty() {
+    let arr = unsafe { qjs::JS_NewArray(ctx.as_raw().as_ptr()) };
+    return if exception(arr) {
+      Err(rquickjs::Error::Exception)
+    } else {
+      Ok(arr)
+    };
+  }
+  let mut builder = Builder {
+    ctx: ctx.as_raw().as_ptr(),
+    atoms: FxHashMap::default(),
+    objects: 0,
+  };
+  unsafe { builder.array(items) }.ok_or(rquickjs::Error::Exception)
+}
+
 struct Builder<'a> {
   ctx: *mut qjs::JSContext,
   /// Each key interned once per conversion; freed with the builder.
@@ -53,6 +72,49 @@ fn exception(value: qjs::JSValue) -> bool {
 }
 
 impl<'a> Builder<'a> {
+  unsafe fn array(&mut self, items: &'a [serde_json::Value]) -> Option<qjs::JSValue> {
+    const STACK_CAP: usize = 32;
+    let len = items.len();
+    if len == 0 {
+      let arr = unsafe { qjs::JS_NewArray(self.ctx) };
+      return (!exception(arr)).then_some(arr);
+    }
+    let Ok(count) = std::ffi::c_int::try_from(len) else {
+      return None;
+    };
+    if len <= STACK_CAP {
+      let mut buf = [qjs::JS_UNDEFINED; STACK_CAP];
+      for (i, item) in items.iter().enumerate() {
+        let Some(el) = (unsafe { self.value(item) }) else {
+          for v in &buf[..i] {
+            if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(*v) } {
+              unsafe { qjs::JS_FreeValue(self.ctx, *v) };
+            }
+          }
+          return None;
+        };
+        buf[i] = el;
+      }
+      // `JS_NewArrayFrom` takes ownership of all `count` values (freeing them on OOM).
+      let arr = unsafe { qjs::JS_NewArrayFrom(self.ctx, count, buf.as_ptr()) };
+      return (!exception(arr)).then_some(arr);
+    }
+    let mut buf = Vec::with_capacity(len);
+    for item in items {
+      let Some(el) = (unsafe { self.value(item) }) else {
+        for v in buf {
+          if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(v) } {
+            unsafe { qjs::JS_FreeValue(self.ctx, v) };
+          }
+        }
+        return None;
+      };
+      buf.push(el);
+    }
+    let arr = unsafe { qjs::JS_NewArrayFrom(self.ctx, count, buf.as_ptr()) };
+    (!exception(arr)).then_some(arr)
+  }
+
   /// A new reference to the value for `json`; `None` with an exception
   /// pending when the engine could not allocate.
   unsafe fn value(&mut self, json: &'a serde_json::Value) -> Option<qjs::JSValue> {
@@ -60,33 +122,22 @@ impl<'a> Builder<'a> {
       serde_json::Value::Null => qjs::JS_MKVAL(qjs::JS_TAG_NULL, 0),
       serde_json::Value::Bool(b) => qjs::JS_MKVAL(qjs::JS_TAG_BOOL, i32::from(*b)),
       serde_json::Value::Number(n) => {
-        let f = n.as_f64().unwrap_or(f64::NAN);
-        match crate::value::f64_as_exact_i32(f) {
-          Some(i) => qjs::JS_MKVAL(qjs::JS_TAG_INT, i),
-          None => qjs::JS_NewFloat64(f),
+        if let Some(i) = n.as_i64()
+          && let Ok(i) = i32::try_from(i)
+        {
+          qjs::JS_MKVAL(qjs::JS_TAG_INT, i)
+        } else {
+          let f = n.as_f64().unwrap_or(f64::NAN);
+          match crate::value::f64_as_exact_i32(f) {
+            Some(i) => qjs::JS_MKVAL(qjs::JS_TAG_INT, i),
+            None => qjs::JS_NewFloat64(f),
+          }
         }
       },
       serde_json::Value::String(s) => unsafe {
         qjs::JS_NewStringLen(self.ctx, s.as_ptr().cast::<c_char>(), s.len() as _)
       },
-      serde_json::Value::Array(items) => {
-        let array = unsafe { qjs::JS_NewArray(self.ctx) };
-        if exception(array) {
-          return None;
-        }
-        for (index, item) in items.iter().enumerate() {
-          let Some(element) = (unsafe { self.value(item) }) else {
-            unsafe { qjs::JS_FreeValue(self.ctx, array) };
-            return None;
-          };
-          #[allow(clippy::cast_possible_truncation)]
-          if unsafe { qjs::JS_SetPropertyUint32(self.ctx, array, index as u32, element) } < 0 {
-            unsafe { qjs::JS_FreeValue(self.ctx, array) };
-            return None;
-          }
-        }
-        array
-      },
+      serde_json::Value::Array(items) => return unsafe { self.array(items) },
       serde_json::Value::Object(map) => {
         let object = unsafe { qjs::JS_NewObject(self.ctx) };
         if exception(object) {

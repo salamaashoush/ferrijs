@@ -227,6 +227,8 @@ impl Resolver for FileResolver {
 #[derive(Debug, Clone)]
 pub struct FileLoader {
   extensions: Vec<String>,
+  #[cfg(feature = "napi")]
+  napi_enabled: bool,
 }
 
 impl FileLoader {
@@ -234,7 +236,16 @@ impl FileLoader {
   pub fn new(policy: &ModulePolicy) -> Self {
     Self {
       extensions: policy.extensions.clone(),
+      #[cfg(feature = "napi")]
+      napi_enabled: true,
     }
+  }
+
+  #[cfg(feature = "napi")]
+  #[must_use]
+  pub fn with_napi(mut self, enabled: bool) -> Self {
+    self.napi_enabled = enabled;
+    self
   }
 }
 
@@ -246,6 +257,10 @@ impl Loader for FileLoader {
     _attributes: Option<rquickjs::loader::ImportAttributes<'js>>,
   ) -> Result<Module<'js, Declared>> {
     let path = Path::new(name);
+    #[cfg(feature = "napi")]
+    if self.napi_enabled && path.extension().and_then(|e| e.to_str()) == Some("node") {
+      return ferrijs_napi::declare_addon_module(ctx, name, path);
+    }
     let allowed = path
       .extension()
       .and_then(|e| e.to_str())

@@ -129,6 +129,10 @@ pub struct Config {
   /// `localeCompare` and `toLocaleString`, which know no locale.
   #[cfg(feature = "intl")]
   pub intl: Option<ferrijs_intl::IntlOptions>,
+  /// Whether native Node-API `.node` addons (and `process.dlopen`) are enabled
+  /// for this realm. Actual loading is still gated by the realm's `ffi` grant.
+  #[cfg(feature = "napi")]
+  pub napi: bool,
   pub extensions: Vec<Arc<dyn Extension>>,
   /// Hears an uncaught exception that no run was there to fail. See
   /// [`crate::uncaught`].
@@ -202,6 +206,8 @@ impl Default for Builder {
         fetch: None,
         #[cfg(feature = "intl")]
         intl: Some(ferrijs_intl::IntlOptions::default()),
+        #[cfg(feature = "napi")]
+        napi: true,
         extensions: Vec::new(),
         on_uncaught: None,
         on_exit: None,
@@ -346,6 +352,15 @@ impl Builder {
     self
   }
 
+  /// Disable Node-API `.node` addon loading and omit `process.dlopen` /
+  /// `process.versions.napi`, regardless of the realm's `ffi` grant.
+  #[cfg(feature = "napi")]
+  #[must_use]
+  pub fn without_napi(mut self) -> Self {
+    self.config.napi = false;
+    self
+  }
+
   #[must_use]
   pub fn extension(mut self, extension: impl Extension + 'static) -> Self {
     self.config.extensions.push(Arc::new(extension));
@@ -424,7 +439,7 @@ const ARENA_BLOCK_SIZES: [usize; 31] = [
 /// bytes into one engine block of exactly its length, so a buffer of the
 /// class size less the header keeps that class's arena alive. About
 /// 10 KiB a realm, plus an arena for any class nothing else was using.
-struct ArenaPins<'js>(#[allow(dead_code)] Vec<rquickjs::ArrayBuffer<'js>>);
+struct ArenaPins<'js>(#[allow(dead_code)] [Value<'js>; 31]);
 
 // SAFETY: the buffers belong to the context the userdata is stored on;
 // `Changed` only renames that lifetime.
@@ -433,15 +448,46 @@ unsafe impl<'js> rquickjs::JsLifetime<'js> for ArenaPins<'js> {
   type Changed<'to> = ArenaPins<'to>;
 }
 
+#[allow(unsafe_code)]
 fn pin_arena_classes(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   const HEADER: usize = 8;
   let zeros = [0u8; 512];
-  let pins = ARENA_BLOCK_SIZES
-    .iter()
-    .map(|size| rquickjs::ArrayBuffer::new_copy(ctx.clone(), &zeros[..size - HEADER]))
-    .collect::<rquickjs::Result<Vec<_>>>()?;
-  let _ = ctx.store_userdata(ArenaPins(pins));
+  let raw_ctx = ctx.as_raw().as_ptr();
+  let mut i = 0usize;
+  let mut pins: [std::mem::MaybeUninit<Value<'_>>; 31] = [const { std::mem::MaybeUninit::uninit() }; 31];
+  while i < ARENA_BLOCK_SIZES.len() {
+    let len = ARENA_BLOCK_SIZES[i] - HEADER;
+    let raw = unsafe { rquickjs::qjs::JS_NewArrayBufferCopy(raw_ctx, zeros.as_ptr(), len as _) };
+    if unsafe { rquickjs::qjs::JS_VALUE_GET_NORM_TAG(raw) } == rquickjs::qjs::JS_TAG_EXCEPTION {
+      for slot in &mut pins[..i] {
+        unsafe { slot.assume_init_drop() };
+      }
+      return Err(rquickjs::Error::Exception);
+    }
+    pins[i].write(unsafe { Value::from_raw(ctx.clone(), raw) });
+    i += 1;
+  }
+  // SAFETY: every slot 0..31 was written above.
+  let initialized = unsafe { pins.map(|slot| slot.assume_init()) };
+  let _ = ctx.store_userdata(ArenaPins(initialized));
   Ok(())
+}
+
+#[cfg(feature = "napi")]
+fn process_dlopen<'js>(
+  ctx: Ctx<'js>,
+  module: rquickjs::Object<'js>,
+  filename: String,
+  flags: rquickjs::function::Opt<i32>,
+) -> rquickjs::Result<()> {
+  ferrijs_napi::dlopen(&ctx, &module, std::path::Path::new(&filename), flags.0.unwrap_or(0))
+}
+
+#[cfg(feature = "napi")]
+fn install_process_dlopen(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+  let process: rquickjs::Object<'_> = ctx.globals().get("process")?;
+  let dlopen = rquickjs::Function::new(ctx.clone(), process_dlopen)?.with_name("dlopen")?;
+  process.set("dlopen", dlopen)
 }
 
 /// The realm's event-loop handle, stashed as context userdata so a
@@ -551,16 +597,34 @@ pub struct Runtime {
   applied: AppliedLimits,
   timeout: Arc<TimeoutState>,
   poisoned: AtomicBool,
-  /// The capture installed when the realm was built. Kept because a
-  /// streaming console needs no per-run one: with a sink, `push`
-  /// forwards and retains nothing, so a fresh capture per run would be
-  /// a second object with the same sink behind it. See [`Self::run`].
-  base_console: Arc<ConsoleCapture>,
+  /// Streaming-only capture installed when the realm was built (`None` when
+  /// buffered, so `console_slot` holds the sole reference between runs and
+  /// single-flight runs reuse it in place without allocating a new `Arc`).
+  streaming_console: Option<Arc<ConsoleCapture>>,
   /// The realm's one `console`, built once. A run points it at its own
   /// capture rather than rebuilding two dozen native closures.
   console_slot: Arc<ConsoleSlot>,
+  /// Reusable `Parked` signal for single-flight runs (avoids `Arc::new` per
+  /// `Runtime::run`). Overlapping runs allocate their own.
+  parked_slot: Arc<crate::vm::Parked>,
+  parked_busy: AtomicBool,
   /// Where the realm's uncaught exceptions find the run in progress.
   uncaught: Arc<crate::uncaught::Watch>,
+}
+
+struct ParkedLease<'a> {
+  parked: Arc<crate::vm::Parked>,
+  busy: Option<&'a AtomicBool>,
+}
+
+impl Drop for ParkedLease<'_> {
+  fn drop(&mut self) {
+    if let Some(busy) = self.busy
+      && Arc::strong_count(&self.parked) == 2
+    {
+      busy.store(false, Ordering::Release);
+    }
+  }
 }
 
 struct RunGuard<'a> {
@@ -645,25 +709,36 @@ impl Runtime {
     // withholds. A module that is not served is absent -- `require` and
     // `import` fail to resolve it -- rather than present and refusing,
     // which is the difference between a capability and a check.
-    let mut registry = ModuleRegistry::with_std();
-    registry.retain(|specifier| config.modules.serves_builtin(specifier));
     let mut resolvers: Vec<BoxResolver> = Vec::new();
     let mut loaders: Vec<BoxLoader> = Vec::new();
     let mut require_hooks: Vec<Arc<dyn RequireHook>> = Vec::new();
-    for extension in &config.extensions {
-      extension
-        .modules(&mut registry)
-        .map_err(|e| ScriptError::internal(format!("extension `{}`: {e}", extension.name())))?;
-      for (resolver, loader) in extension.loaders() {
-        resolvers.push(resolver);
-        loaders.push(loader);
+    let registry = if config.extensions.is_empty() && matches!(config.modules.builtins, ferrijs_permissions::Allow::All)
+    {
+      Arc::clone(ModuleRegistry::std_arc())
+    } else {
+      let mut registry = ModuleRegistry::with_std();
+      registry.retain(|specifier| config.modules.serves_builtin(specifier));
+      for extension in &config.extensions {
+        extension
+          .modules(&mut registry)
+          .map_err(|e| ScriptError::internal(format!("extension `{}`: {e}", extension.name())))?;
+        for (resolver, loader) in extension.loaders() {
+          resolvers.push(resolver);
+          loaders.push(loader);
+        }
+        if let Some(hook) = extension.require_hook() {
+          require_hooks.push(hook);
+        }
       }
-      if let Some(hook) = extension.require_hook() {
-        require_hooks.push(hook);
-      }
-    }
-    let registry = Arc::new(registry);
+      Arc::new(registry)
+    };
     let (native_resolver, native_loader) = registry.loader();
+    let file_loader = {
+      let loader = FileLoader::new(&config.modules);
+      #[cfg(feature = "napi")]
+      let loader = loader.with_napi(config.napi);
+      loader
+    };
     runtime
       .set_loader(
         (
@@ -671,7 +746,7 @@ impl Runtime {
           ResolverChain(resolvers),
           FileResolver::new(config.modules.clone()),
         ),
-        (native_loader, LoaderChain(loaders), FileLoader::new(&config.modules)),
+        (native_loader, LoaderChain(loaders), file_loader),
       )
       .await;
 
@@ -695,14 +770,16 @@ impl Runtime {
     let (vm, vm_shutdown) = spawn_vm_loop_with_capacity(&ctx, config.vm_capacity);
 
     let base_console = Arc::new(Self::console_capture(&config, Instant::now()));
-    let install_console_capture = Arc::clone(&base_console);
-    let kept_console = Arc::clone(&base_console);
-    let console_slot = Arc::new(ConsoleSlot::new(Arc::clone(&base_console)));
+    let streaming_console = config.console.sink.is_some().then(|| Arc::clone(&base_console));
+    let install_console_capture = (!config.extensions.is_empty()).then(|| Arc::clone(&base_console));
+    let console_slot = Arc::new(ConsoleSlot::new(base_console));
     let install_slot = Arc::clone(&console_slot);
     let install_registry = Arc::clone(&registry);
     let ud_vm = vm.clone();
     let permissions = Arc::clone(&config.permissions);
     let identity = config.identity.clone();
+    #[cfg(feature = "napi")]
+    let napi_enabled = config.napi;
     let process = ferrijs_std::node::process::ProcessOptions {
       env: permissions.permissions().env_snapshot(),
       cwd: config
@@ -713,6 +790,16 @@ impl Runtime {
       argv: config.process.argv.clone(),
       argv0: config.process.argv0.clone(),
       exit: config.on_exit.clone(),
+      napi_version: {
+        #[cfg(feature = "napi")]
+        {
+          napi_enabled.then_some("10")
+        }
+        #[cfg(not(feature = "napi"))]
+        {
+          None
+        }
+      },
     };
     let fs_global = config.fs_global;
     let timers = config.timers;
@@ -732,6 +819,15 @@ impl Runtime {
     let installed: Result<Result<(), ScriptError>, ScriptError> = vm_with!(vm => |ctx| {
       let _ = ctx.store_userdata(VmHandleUd(ud_vm));
       let _ = ctx.store_userdata(RegistryUd(Arc::clone(&install_registry)));
+      #[allow(unsafe_code)]
+      {
+        let raw_ctx = ctx.as_raw().as_ptr();
+        let atom = unsafe { rquickjs::qjs::JS_NewAtomLen(raw_ctx, c"args".as_ptr(), 4) };
+        if atom != rquickjs::qjs::JS_ATOM_NULL {
+          let rt = unsafe { rquickjs::qjs::JS_GetRuntime(raw_ctx) };
+          let _ = ctx.store_userdata(ArgsAtomUd { rt, atom });
+        }
+      }
       ferrijs_std::permissions::install(&ctx, permissions);
       ferrijs_std::identity::set(&ctx, identity);
       crate::script_cache::install(&ctx, script_cache);
@@ -751,10 +847,21 @@ impl Runtime {
         crate::timers::install(&ctx).map_err(|e| fail("timers", e))?;
       }
       ferrijs_std::node::process::install(&ctx, &process).map_err(|e| fail("process", e))?;
+      #[cfg(feature = "napi")]
+      if napi_enabled {
+        install_process_dlopen(&ctx).map_err(|e| fail("process.dlopen", e))?;
+      }
       if fs_global {
         ferrijs_std::fs::init(&ctx).map_err(|e| fail("fs", e))?;
       }
-      crate::modules::require::install(&ctx, install_registry, require_hooks).map_err(|e| fail("require", e))?;
+      crate::modules::require::install(
+        &ctx,
+        install_registry,
+        require_hooks,
+        #[cfg(feature = "napi")]
+        napi_enabled,
+      )
+      .map_err(|e| fail("require", e))?;
       #[cfg(feature = "fetch")]
       if let Some(backend) = fetch_backend {
         if realm.lazy_globals {
@@ -770,8 +877,16 @@ impl Runtime {
       }
       // A console from the start, so an extension's top-level
       // `console.log` has somewhere to go; each run retargets it at its
-      // own capture.
-      install_console_slot(&ctx, &install_slot).map_err(|e| fail("console", e))?;
+      // own capture. When lazy globals are enabled, defer building its ~22
+      // native closures until the first read of `console`.
+      if realm.lazy_globals {
+        ferrijs_std::lazy::define(&ctx, &["console"], move |ctx| {
+          install_console_slot(ctx, &install_slot)
+        })
+      } else {
+        install_console_slot(&ctx, &install_slot)
+      }
+      .map_err(|e| fail("console", e))?;
       pin_arena_classes(&ctx).map_err(|e| fail("the arena pins", e))?;
 
       for extension in &extensions {
@@ -789,8 +904,10 @@ impl Runtime {
       // What an extension logged at its top level, when no sink is
       // taking it live: forwarded to tracing rather than left in a
       // buffer nothing drains.
-      for entry in install_console_capture.drain() {
-        tracing::info!(target: "ferrijs::extensions", "{}", entry.message);
+      if let Some(capture) = install_console_capture {
+        for entry in capture.drain() {
+          tracing::info!(target: "ferrijs::extensions", "{}", entry.message);
+        }
       }
 
       // An eager realm is eager for an extension's lazy groups too, so
@@ -815,8 +932,10 @@ impl Runtime {
       applied,
       timeout,
       poisoned: AtomicBool::new(false),
-      base_console: kept_console,
+      streaming_console,
       console_slot,
+      parked_slot: Arc::new(crate::vm::Parked::default()),
+      parked_busy: AtomicBool::new(false),
       uncaught,
     })
   }
@@ -929,16 +1048,6 @@ impl Runtime {
   /// value and failure are redacted before they are handed back.
   pub async fn run<T: Send + 'static>(&self, options: RunOptions, body: RunBody<T>) -> Run<T> {
     let started = Instant::now();
-    // A streaming console retains nothing and `drain` always answers
-    // empty, so a per-run capture would only be a second object with the
-    // same sink behind it -- and installing it costs nineteen closures
-    // on every call. The realm's own capture already forwards there.
-    let streaming = self.config.console.sink.is_some();
-    let console = if streaming {
-      Arc::clone(&self.base_console)
-    } else {
-      Arc::new(Self::console_capture(&self.config, started))
-    };
     if self.poisoned() {
       return Run {
         result: Err(ScriptError::internal(
@@ -951,9 +1060,25 @@ impl Runtime {
     }
     let reservation = match self.vm.reserve() {
       Ok(reservation) => reservation,
-      Err(error) => return self.finish(Err(error), started, &console, self.config.limits.timeout),
+      Err(error) => {
+        return Run {
+          result: Err(error),
+          duration_ms: elapsed_ms(started),
+          console: Vec::new(),
+          poisoned: false,
+        };
+      },
     };
     let timeout = self.apply_run_options(&options).await;
+    // A streaming console retains nothing and `drain` always answers empty.
+    // A buffered run reuses the slot's existing empty capture in place when
+    // single-flight, avoiding an `Arc<ConsoleCapture>` allocation per run.
+    let console = match &self.streaming_console {
+      Some(base) => Arc::clone(base),
+      None => self
+        .console_slot
+        .acquire_for_run(started, || Self::console_capture(&self.config, started)),
+    };
     // A budget no `Instant` can hold is no budget, rather than a panic.
     let deadline = timeout.and_then(|limit| started.checked_add(limit));
     let mut guard = RunGuard {
@@ -961,13 +1086,26 @@ impl Runtime {
       token: deadline.map(|deadline| self.timeout.arm(deadline)),
       pending: true,
     };
-    if !streaming {
-      self.console_slot.retarget(Arc::clone(&console));
-    }
 
-    let parked = Arc::new(crate::vm::Parked::default());
+    let parked_lease = if self
+      .parked_busy
+      .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+      .is_ok()
+    {
+      self.parked_slot.reset();
+      ParkedLease {
+        parked: Arc::clone(&self.parked_slot),
+        busy: Some(&self.parked_busy),
+      }
+    } else {
+      ParkedLease {
+        parked: Arc::new(crate::vm::Parked::default()),
+        busy: None,
+      }
+    };
+    let parked = &parked_lease.parked;
     let watch = Arc::clone(&self.uncaught);
-    let fut = crate::vm::vm_with_parked!(reservation, Arc::clone(&parked) => |ctx| {
+    let fut = crate::vm::vm_with_parked!(reservation, Arc::clone(parked) => |ctx| {
       crate::uncaught::guard(watch, body(ctx)).await
     });
 
@@ -977,11 +1115,12 @@ impl Runtime {
     crate::uncaught::begin(&self.uncaught);
     let raced = match backstop {
       Some((limit, backstop)) => Budget::starting_at(self.timeout.clock(), backstop, started)
-        .run_once_parked(&parked, fut)
+        .run_once_parked(parked, fut)
         .await
         .map_err(|_| limit),
       None => Ok(fut.await),
     };
+    drop(parked_lease);
     let outcome = match raced {
       Ok(r) => {
         let outcome = r.and_then(|inner| inner);
@@ -1223,6 +1362,7 @@ impl Runtime {
 /// # Errors
 ///
 /// The script's own failure, positioned in the user's source.
+#[allow(unsafe_code)]
 pub async fn script_body(
   ctx: &Ctx<'_>,
   source: &str,
@@ -1249,10 +1389,45 @@ pub async fn script_body(
     crate::script_cache::put(ctx, source, &f);
     f
   };
-  let returned: Value<'_> = body.call(()).map_err(caught)?;
-  let value = match pending(ctx, returned).map_err(caught)? {
-    Ok(value) => value,
-    Err(promise) => promise.into_future::<Value<'_>>().await.map_err(caught)?,
+  // Call the zero-argument wrapper directly via `JS_Call` so synchronous
+  // primitive returns bypass `rquickjs::Args`, `Value` wrapping, promise
+  // probing, and the full JSON walker.
+  let raw_ctx = ctx.as_raw().as_ptr();
+  let raw_ret = unsafe {
+    rquickjs::qjs::JS_Call(
+      raw_ctx,
+      body.as_raw(),
+      rquickjs::qjs::JS_UNDEFINED,
+      0,
+      std::ptr::null_mut(),
+    )
+  };
+  let tag = unsafe { rquickjs::qjs::JS_VALUE_GET_NORM_TAG(raw_ret) };
+  match tag {
+    rquickjs::qjs::JS_TAG_EXCEPTION => return Err(caught(rquickjs::Error::Exception)),
+    rquickjs::qjs::JS_TAG_INT => {
+      return Ok(serde_json::Value::from(i64::from(unsafe {
+        rquickjs::qjs::JS_VALUE_GET_INT(raw_ret)
+      })));
+    },
+    rquickjs::qjs::JS_TAG_BOOL => {
+      return Ok(serde_json::Value::Bool(unsafe {
+        rquickjs::qjs::JS_VALUE_GET_BOOL(raw_ret)
+      }));
+    },
+    rquickjs::qjs::JS_TAG_NULL | rquickjs::qjs::JS_TAG_UNDEFINED => {
+      return Ok(serde_json::Value::Null);
+    },
+    _ => {},
+  }
+  let returned = unsafe { Value::from_raw(ctx.clone(), raw_ret) };
+  let value = if tag == rquickjs::qjs::JS_TAG_OBJECT {
+    match pending(ctx, returned).map_err(caught)? {
+      Ok(value) => value,
+      Err(promise) => promise.into_future::<Value<'_>>().await.map_err(caught)?,
+    }
+  } else {
+    returned
   };
   Ok(crate::value::value_to_json(ctx, value).unwrap_or(serde_json::Value::Null))
 }
@@ -1348,18 +1523,42 @@ impl<T> Run<T> {
 /// # Errors
 ///
 /// Propagates the conversion.
-pub fn install_args(ctx: &Ctx<'_>, args: &[serde_json::Value]) -> Result<(), ScriptError> {
-  let array = rquickjs::Array::new(ctx.clone()).map_err(|e| ScriptError::internal(format!("args: {e}")))?;
-  for (i, a) in args.iter().enumerate() {
-    let v = crate::value::json_to_js(ctx, a).map_err(|e| ScriptError::internal(format!("args[{i}]: {e}")))?;
-    array
-      .set(i, v)
-      .map_err(|e| ScriptError::internal(format!("args[{i}]: {e}")))?;
+/// Cached `"args"` atom per realm so `install_args` writes `globalThis.args`
+/// without re-interning `"args"` on every `eval_script` call.
+struct ArgsAtomUd {
+  rt: *mut rquickjs::qjs::JSRuntime,
+  atom: rquickjs::qjs::JSAtom,
+}
+
+#[allow(unsafe_code)]
+impl Drop for ArgsAtomUd {
+  fn drop(&mut self) {
+    unsafe { rquickjs::qjs::JS_FreeAtomRT(self.rt, self.atom) };
   }
-  ctx
-    .globals()
-    .set("args", array)
-    .map_err(|e| ScriptError::internal(format!("args: {e}")))
+}
+
+#[allow(unsafe_code)]
+unsafe impl rquickjs::JsLifetime<'_> for ArgsAtomUd {
+  type Changed<'to> = ArgsAtomUd;
+}
+
+pub fn install_args(ctx: &Ctx<'_>, args: &[serde_json::Value]) -> Result<(), ScriptError> {
+  #[allow(unsafe_code)]
+  unsafe {
+    let raw_ctx = ctx.as_raw().as_ptr();
+    let arr = crate::from_json::convert_slice(ctx, args).map_err(|e| ScriptError::internal(format!("args: {e}")))?;
+    let global = rquickjs::qjs::JS_GetGlobalObject(raw_ctx);
+    let rc = if let Some(ud) = ctx.userdata::<ArgsAtomUd>() {
+      rquickjs::qjs::JS_SetProperty(raw_ctx, global, ud.atom, arr)
+    } else {
+      rquickjs::qjs::JS_SetPropertyStr(raw_ctx, global, c"args".as_ptr(), arr)
+    };
+    rquickjs::qjs::JS_FreeValue(raw_ctx, global);
+    if rc < 0 {
+      return Err(ScriptError::internal("args: failed to set globalThis.args"));
+    }
+  }
+  Ok(())
 }
 
 /// `QuickJS` raises an `out of memory` error when an allocation fails

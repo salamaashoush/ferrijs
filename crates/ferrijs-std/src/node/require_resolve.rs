@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 /// Node's own list is `.js`, `.json`, `.node`; the TypeScript ones are
 /// here because this runtime serves them as source and a suite written in
 /// TypeScript resolves its own siblings.
-const EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "ts", "mts", "cts", "tsx", "jsx", "json"];
+const EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "ts", "mts", "cts", "tsx", "jsx", "json", "node"];
 
 /// Index files tried when a specifier names a directory.
 const INDEX_STEMS: &[&str] = &["index"];

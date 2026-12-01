@@ -44,6 +44,7 @@ pub(crate) fn convert(ctx: &Ctx<'_>, value: &Value<'_>) -> Option<serde_json::Va
     ctx: ctx.as_raw().as_ptr(),
     stack: Vec::new(),
     keys: FxHashMap::default(),
+    prim_to_json: None,
   };
   // SAFETY: `value` is a live value of `ctx`, borrowed for the walk, and
   // the walk runs on the thread holding `ctx`.
@@ -57,9 +58,14 @@ struct Owned {
 }
 
 impl Drop for Owned {
+  #[inline]
   fn drop(&mut self) {
     // SAFETY: `value` is a reference this walk took and has not freed.
-    unsafe { qjs::JS_FreeValue(self.ctx, self.value) }
+    // Non-refcounted values (int, float64, bool, null, undefined) have no
+    // heap backing; skipping the C call avoids FFI on every primitive.
+    if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(self.value) } {
+      unsafe { qjs::JS_FreeValue(self.ctx, self.value) }
+    }
   }
 }
 
@@ -72,6 +78,12 @@ struct Walker {
   /// keys. The walker holds a reference on every atom here, so none is
   /// freed and its number reused for a different name mid-walk.
   keys: FxHashMap<qjs::JSAtom, String>,
+  /// Whether `Number.prototype`, `String.prototype`, `Boolean.prototype`
+  /// (or `Object.prototype` behind them) defines a `toJSON` property.
+  /// Probed lazily once per walk (and invalidated if JS code runs via
+  /// `self.call`), so primitive object properties and array elements skip
+  /// per-element `JS_GetProperty(..., toJSON)` prototype-chain walks.
+  prim_to_json: Option<bool>,
 }
 
 impl Drop for Walker {
@@ -119,10 +131,38 @@ impl Walker {
   }
 
   unsafe fn dup(&self, value: qjs::JSValue) -> Owned {
+    let dup = if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(value) } {
+      unsafe { qjs::JS_DupValue(self.ctx, value) }
+    } else {
+      value
+    };
     Owned {
       ctx: self.ctx,
-      value: unsafe { qjs::JS_DupValue(self.ctx, value) },
+      value: dup,
     }
+  }
+
+  /// Lazily checks whether any primitive prototype carries a `toJSON` property
+  /// (using `JS_HasProperty`, which inspects the prototype chain including
+  /// `Object.prototype` without invoking getters).
+  unsafe fn prim_has_to_json(&mut self) -> bool {
+    if let Some(has) = self.prim_to_json {
+      return has;
+    }
+    let to_json = PredefinedAtom::ToJSON as qjs::JSAtom;
+    let mut has = false;
+    for class in [CLASS_NUMBER, CLASS_STRING, CLASS_BOOL] {
+      let proto = unsafe { qjs::JS_GetClassProto(self.ctx, class) };
+      if unsafe { qjs::JS_HasProperty(self.ctx, proto, to_json) } != 0 {
+        has = true;
+      }
+      unsafe { qjs::JS_FreeValue(self.ctx, proto) };
+      if has {
+        break;
+      }
+    }
+    self.prim_to_json = Some(has);
+    has
   }
 
   unsafe fn throw_type(&self, message: &'static std::ffi::CStr) -> Failed {
@@ -149,7 +189,9 @@ impl Walker {
     unsafe { qjs::JS_IsFunction(self.ctx, found.value) }.then_some(found)
   }
 
-  unsafe fn call(&self, function: &Owned, this: qjs::JSValue, args: &mut [qjs::JSValue]) -> Walked<Owned> {
+  unsafe fn call(&mut self, function: &Owned, this: qjs::JSValue, args: &mut [qjs::JSValue]) -> Walked<Owned> {
+    // Arbitrary JS code can mutate `Number/String/Boolean/Object.prototype.toJSON`.
+    self.prim_to_json = None;
     let count = i32::try_from(args.len()).unwrap_or(i32::MAX);
     self.own(unsafe { qjs::JS_Call(self.ctx, function.value, this, count, args.as_mut_ptr()) })
   }
@@ -157,26 +199,46 @@ impl Walker {
   /// `ensure_supported`: `Ok(false)` for what JSON drops, a throw for a
   /// boxed `BigInt`.
   unsafe fn supported(&self, value: qjs::JSValue) -> Walked<bool> {
-    let class = unsafe { qjs::JS_GetClassID(value) };
-    if class == CLASS_BOOL || class == CLASS_NUMBER {
-      return Ok(true);
+    let t = tag(value);
+    if t == qjs::JS_TAG_OBJECT {
+      let class = unsafe { qjs::JS_GetClassID(value) };
+      if class == CLASS_BOOL || class == CLASS_NUMBER {
+        return Ok(true);
+      }
+      if class == CLASS_BIG_INT {
+        return Err(unsafe { self.throw_type(c"BigInt not supported") });
+      }
+      return Ok(!unsafe { qjs::JS_IsFunction(self.ctx, value) });
     }
-    if class == CLASS_BIG_INT {
-      return Err(unsafe { self.throw_type(c"BigInt not supported") });
-    }
-    let dropped = match tag(value) {
-      qjs::JS_TAG_UNDEFINED | qjs::JS_TAG_SYMBOL | qjs::JS_TAG_UNINITIALIZED => true,
-      qjs::JS_TAG_OBJECT => unsafe { qjs::JS_IsFunction(self.ctx, value) },
-      _ => false,
-    };
-    Ok(!dropped)
+    Ok(!matches!(
+      t,
+      qjs::JS_TAG_UNDEFINED | qjs::JS_TAG_SYMBOL | qjs::JS_TAG_UNINITIALIZED
+    ))
   }
 
   unsafe fn check_cycles(&self, value: qjs::JSValue) -> Walked<()> {
-    if self.stack.iter().rev().any(|seen| same(*seen, value)) {
+    if tag(value) == qjs::JS_TAG_OBJECT && self.stack.iter().rev().any(|seen| same(*seen, value)) {
       return Err(unsafe { self.throw_type(c"circular dependency") });
     }
     Ok(())
+  }
+
+  #[inline]
+  fn float64(n: f64) -> serde_json::Value {
+    // `trunc` lowers to a single hardware round-toward-zero instruction,
+    // avoiding a libm `fmod` call on every float; exact equality is the
+    // definition of an integer-valued IEEE-754 float.
+    #[allow(clippy::float_cmp)]
+    let whole = n.trunc() == n;
+    if whole && n.is_sign_positive() && n <= f64::from(u32::MAX) {
+      #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+      return serde_json::Value::from(u64::from(n as u32));
+    }
+    if whole && (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n) {
+      #[allow(clippy::cast_possible_truncation)]
+      return serde_json::Value::from(n as i64);
+    }
+    serde_json::Number::from_f64(n).map_or(serde_json::Value::Null, serde_json::Value::Number)
   }
 
   unsafe fn number(&self, value: qjs::JSValue) -> Walked<serde_json::Value> {
@@ -186,17 +248,7 @@ impl Walker {
       })));
     }
     if tag(value) == qjs::JS_TAG_FLOAT64 {
-      let n = unsafe { qjs::JS_VALUE_GET_FLOAT64(value) };
-      let whole = (n % 1.0) == 0.0;
-      if whole && n.is_sign_positive() && n <= f64::from(u32::MAX) {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        return Ok(serde_json::Value::from(u64::from(n as u32)));
-      }
-      if whole && (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n) {
-        #[allow(clippy::cast_possible_truncation)]
-        return Ok(serde_json::Value::from(n as i64));
-      }
-      return Ok(serde_json::Number::from_f64(n).map_or(serde_json::Value::Null, serde_json::Value::Number));
+      return Ok(Self::float64(unsafe { qjs::JS_VALUE_GET_FLOAT64(value) }));
     }
     Err(unsafe { self.throw_type(c"Unsupported number type") })
   }
@@ -242,59 +294,73 @@ impl Walker {
   /// `deserialize_any`, for a value borrowed from the caller.
   unsafe fn any(&mut self, value: qjs::JSValue) -> Walked<serde_json::Value> {
     let t = tag(value);
-    if t == qjs::JS_TAG_INT || t == qjs::JS_TAG_FLOAT64 {
-      return unsafe { self.number(value) };
+    match t {
+      qjs::JS_TAG_INT => Ok(serde_json::Value::from(i64::from(unsafe {
+        qjs::JS_VALUE_GET_INT(value)
+      }))),
+      qjs::JS_TAG_FLOAT64 => Ok(Self::float64(unsafe { qjs::JS_VALUE_GET_FLOAT64(value) })),
+      qjs::JS_TAG_BOOL => Ok(serde_json::Value::Bool(unsafe { qjs::JS_VALUE_GET_BOOL(value) })),
+      qjs::JS_TAG_NULL | qjs::JS_TAG_UNDEFINED => Ok(serde_json::Value::Null),
+      qjs::JS_TAG_STRING | qjs::JS_TAG_STRING_ROPE => unsafe { self.string(value) }.map(serde_json::Value::String),
+      qjs::JS_TAG_OBJECT => {
+        let class = unsafe { qjs::JS_GetClassID(value) };
+        if class == CLASS_NUMBER
+          && let Some(value_of) = unsafe { self.method(value, PredefinedAtom::ValueOf) }
+        {
+          let unboxed = unsafe { self.call(&value_of, value, &mut []) }?;
+          return unsafe { self.number(unboxed.value) };
+        }
+        if class == CLASS_BOOL
+          && let Some(value_of) = unsafe { self.method(value, PredefinedAtom::ValueOf) }
+        {
+          let unboxed = unsafe { self.call(&value_of, value, &mut []) }?;
+          if unsafe { qjs::JS_VALUE_GET_TAG(unboxed.value) } != qjs::JS_TAG_BOOL {
+            return Err(Failed);
+          }
+          return Ok(serde_json::Value::Bool(unsafe {
+            qjs::JS_VALUE_GET_BOOL(unboxed.value)
+          }));
+        }
+        if class == CLASS_STRING
+          && let Some(to_string) = unsafe { self.method(value, PredefinedAtom::ToString) }
+        {
+          let current = unsafe { self.call(&to_string, value, &mut []) }?;
+          let v = current.value;
+          if is_string(v) {
+            return unsafe { self.string(v) }.map(serde_json::Value::String);
+          }
+          if tag(v) == qjs::JS_TAG_OBJECT {
+            if unsafe { self.array_like(v) } {
+              return unsafe { self.seq(v) };
+            }
+            unsafe { self.supported(v) }?;
+            if let Some(to_json) = unsafe { self.method(v, PredefinedAtom::ToJSON) } {
+              let replaced = unsafe { self.call(&to_json, v, &mut []) }?;
+              return unsafe { self.any(replaced.value) };
+            }
+            return unsafe { self.map(v) };
+          }
+          return unsafe { self.bigint_or_unsupported(v) };
+        }
+        if unsafe { self.array_like(value) } {
+          return unsafe { self.seq(value) };
+        }
+        if class == CLASS_BIG_INT {
+          return Err(unsafe { self.throw_type(c"BigInt not supported") });
+        }
+        if let Some(to_json) = unsafe { self.method(value, PredefinedAtom::ToJSON) } {
+          let replaced = unsafe { self.call(&to_json, value, &mut []) }?;
+          return unsafe { self.any(replaced.value) };
+        }
+        unsafe { self.map(value) }
+      },
+      _ => unsafe { self.bigint_or_unsupported(value) },
     }
-    let class = unsafe { qjs::JS_GetClassID(value) };
-    if class == CLASS_NUMBER
-      && let Some(value_of) = unsafe { self.method(value, PredefinedAtom::ValueOf) }
-    {
-      let unboxed = unsafe { self.call(&value_of, value, &mut []) }?;
-      return unsafe { self.number(unboxed.value) };
-    }
-    if unsafe { qjs::JS_VALUE_GET_TAG(value) } == qjs::JS_TAG_BOOL {
-      return Ok(serde_json::Value::Bool(unsafe { qjs::JS_VALUE_GET_BOOL(value) }));
-    }
-    if class == CLASS_BOOL
-      && let Some(value_of) = unsafe { self.method(value, PredefinedAtom::ValueOf) }
-    {
-      let unboxed = unsafe { self.call(&value_of, value, &mut []) }?;
-      if unsafe { qjs::JS_VALUE_GET_TAG(unboxed.value) } != qjs::JS_TAG_BOOL {
-        return Err(Failed);
-      }
-      return Ok(serde_json::Value::Bool(unsafe {
-        qjs::JS_VALUE_GET_BOOL(unboxed.value)
-      }));
-    }
-    if t == qjs::JS_TAG_NULL || t == qjs::JS_TAG_UNDEFINED {
-      return Ok(serde_json::Value::Null);
-    }
+  }
 
-    let mut current = unsafe { self.dup(value) };
-    if class == CLASS_STRING
-      && let Some(to_string) = unsafe { self.method(value, PredefinedAtom::ToString) }
-    {
-      current = unsafe { self.call(&to_string, value, &mut []) }?;
-    }
-    let value = current.value;
-
-    if is_string(value) {
-      return unsafe { self.string(value) }.map(serde_json::Value::String);
-    }
-    if tag(value) == qjs::JS_TAG_OBJECT && unsafe { self.array_like(value) } {
-      return unsafe { self.seq(value) };
-    }
-    if tag(value) == qjs::JS_TAG_OBJECT {
-      unsafe { self.supported(value) }?;
-      if let Some(to_json) = unsafe { self.method(value, PredefinedAtom::ToJSON) } {
-        let replaced = unsafe { self.call(&to_json, value, &mut []) }?;
-        return unsafe { self.any(replaced.value) };
-      }
-      return unsafe { self.map(value) };
-    }
-    let class = unsafe { qjs::JS_GetClassID(value) };
+  unsafe fn bigint_or_unsupported(&mut self, value: qjs::JSValue) -> Walked<serde_json::Value> {
     let t = tag(value);
-    if class == CLASS_BIG_INT || t == qjs::JS_TAG_BIG_INT || t == qjs::JS_TAG_SHORT_BIG_INT {
+    if t == qjs::JS_TAG_BIG_INT || t == qjs::JS_TAG_SHORT_BIG_INT {
       if let Some(to_json) = unsafe { self.method(value, PredefinedAtom::ToJSON) } {
         let replaced = unsafe { self.call(&to_json, value, &mut []) }?;
         return unsafe { self.any(replaced.value) };
@@ -354,6 +420,24 @@ impl Walker {
     for index in 0..length {
       #[allow(clippy::cast_possible_truncation)]
       let element = self.own(unsafe { qjs::JS_GetPropertyUint32(self.ctx, array, index as u32) })?;
+      let elem_tag = tag(element.value);
+      if elem_tag != qjs::JS_TAG_OBJECT
+        && elem_tag != qjs::JS_TAG_BIG_INT
+        && elem_tag != qjs::JS_TAG_SHORT_BIG_INT
+        && !unsafe { self.prim_has_to_json() }
+      {
+        let converted = match elem_tag {
+          qjs::JS_TAG_INT => serde_json::Value::from(i64::from(unsafe { qjs::JS_VALUE_GET_INT(element.value) })),
+          qjs::JS_TAG_FLOAT64 => Self::float64(unsafe { qjs::JS_VALUE_GET_FLOAT64(element.value) }),
+          qjs::JS_TAG_BOOL => serde_json::Value::Bool(unsafe { qjs::JS_VALUE_GET_BOOL(element.value) }),
+          qjs::JS_TAG_STRING | qjs::JS_TAG_STRING_ROPE => {
+            serde_json::Value::String(unsafe { self.string(element.value) }?)
+          },
+          _ => serde_json::Value::Null,
+        };
+        items.push(converted);
+        continue;
+      }
       let item = if let Some(to_json) = unsafe { self.method(element.value, PredefinedAtom::ToJSON) } {
         let key = index.to_string();
         let key = self.own(unsafe { qjs::JS_NewStringLen(self.ctx, key.as_ptr().cast::<c_char>(), key.len() as _) })?;
@@ -392,9 +476,30 @@ impl Walker {
       table,
       count,
     };
-    let mut entries = Vec::with_capacity(count as usize);
+    let mut entries = serde_json::Map::new();
     for name in names.atoms() {
       let value = self.own(unsafe { qjs::JS_GetProperty(self.ctx, object, name) })?;
+      let vtag = tag(value.value);
+      if vtag != qjs::JS_TAG_OBJECT
+        && vtag != qjs::JS_TAG_BIG_INT
+        && vtag != qjs::JS_TAG_SHORT_BIG_INT
+        && !unsafe { self.prim_has_to_json() }
+      {
+        let converted = match vtag {
+          qjs::JS_TAG_INT => serde_json::Value::from(i64::from(unsafe { qjs::JS_VALUE_GET_INT(value.value) })),
+          qjs::JS_TAG_FLOAT64 => Self::float64(unsafe { qjs::JS_VALUE_GET_FLOAT64(value.value) }),
+          qjs::JS_TAG_BOOL => serde_json::Value::Bool(unsafe { qjs::JS_VALUE_GET_BOOL(value.value) }),
+          qjs::JS_TAG_NULL => serde_json::Value::Null,
+          qjs::JS_TAG_STRING | qjs::JS_TAG_STRING_ROPE => {
+            serde_json::Value::String(unsafe { self.string(value.value) }?)
+          },
+          // Undefined, Symbol, Uninitialized are omitted from JSON objects.
+          _ => continue,
+        };
+        let key = unsafe { self.key(name) }?;
+        entries.insert(key, converted);
+        continue;
+      }
       let value = if let Some(to_json) = unsafe { self.method(value.value, PredefinedAtom::ToJSON) } {
         // The key's JS string only exists to be `toJSON`'s argument.
         let key = self.own(unsafe { qjs::JS_AtomToValue(self.ctx, name) })?;
@@ -408,21 +513,25 @@ impl Walker {
       if !unsafe { self.supported(value.value) }? {
         continue;
       }
-      let class = unsafe { qjs::JS_GetClassID(value.value) };
-      let unboxer = match class {
-        CLASS_BOOL | CLASS_NUMBER => unsafe { self.method(value.value, PredefinedAtom::ValueOf) },
-        CLASS_STRING => unsafe { self.method(value.value, PredefinedAtom::ToString) },
-        _ => None,
-      };
-      let value = match unboxer {
-        Some(unbox) => unsafe { self.call(&unbox, value.value, &mut []) }?,
-        None => value,
+      let value = if tag(value.value) == qjs::JS_TAG_OBJECT {
+        let class = unsafe { qjs::JS_GetClassID(value.value) };
+        let unboxer = match class {
+          CLASS_BOOL | CLASS_NUMBER => unsafe { self.method(value.value, PredefinedAtom::ValueOf) },
+          CLASS_STRING => unsafe { self.method(value.value, PredefinedAtom::ToString) },
+          _ => None,
+        };
+        match unboxer {
+          Some(unbox) => unsafe { self.call(&unbox, value.value, &mut []) }?,
+          None => value,
+        }
+      } else {
+        value
       };
       let key = unsafe { self.key(name) }?;
       unsafe { self.check_cycles(value.value) }?;
-      entries.push((key, unsafe { self.any(value.value) }?));
+      entries.insert(key, unsafe { self.any(value.value) }?);
     }
-    Ok(serde_json::Value::Object(entries.into_iter().collect()))
+    Ok(serde_json::Value::Object(entries))
   }
 }
 

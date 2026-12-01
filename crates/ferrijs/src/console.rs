@@ -17,6 +17,7 @@
 //! single result document) would only mangle the output.
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -53,7 +54,9 @@ pub struct ConsoleCapture {
   max_entries: usize,
   max_total_bytes: usize,
   max_entry_bytes: usize,
-  started: Instant,
+  epoch: Instant,
+  started_offset_ms: AtomicU64,
+  has_entries: AtomicBool,
   sink: Option<Arc<dyn ConsoleSink>>,
   redactor: Option<Arc<dyn Redactor>>,
   inner: Mutex<ConsoleInner>,
@@ -79,7 +82,9 @@ impl ConsoleCapture {
       max_entries,
       max_total_bytes,
       max_entry_bytes,
-      started,
+      epoch: started,
+      started_offset_ms: AtomicU64::new(0),
+      has_entries: AtomicBool::new(false),
       sink: None,
       redactor: None,
       inner: Mutex::new(ConsoleInner {
@@ -88,6 +93,18 @@ impl ConsoleCapture {
         truncated: false,
       }),
     }
+  }
+
+  /// Whether any buffered entries have been pushed since the last drain.
+  #[inline]
+  pub(crate) fn has_entries(&self) -> bool {
+    self.has_entries.load(Ordering::Acquire)
+  }
+
+  /// Reuse an empty capture for a new run starting at `started`.
+  pub(crate) fn reset_for_run(&self, started: Instant) {
+    let offset = u64::try_from(started.saturating_duration_since(self.epoch).as_millis()).unwrap_or(u64::MAX);
+    self.started_offset_ms.store(offset, Ordering::Relaxed);
   }
 
   /// Stream entries to `sink` as they happen instead of buffering them.
@@ -129,7 +146,7 @@ impl ConsoleCapture {
       sink.emit(&ConsoleEntry {
         level,
         message,
-        ts_ms: self.started.elapsed().as_millis() as u64,
+        ts_ms: self.elapsed_ms(),
       });
       return;
     }
@@ -154,9 +171,10 @@ impl ConsoleCapture {
       inner.entries.push(ConsoleEntry {
         level: ConsoleLevel::System,
         message: "console capture truncated: limits exceeded".to_string(),
-        ts_ms: self.started.elapsed().as_millis() as u64,
+        ts_ms: self.elapsed_ms(),
       });
       inner.truncated = true;
+      self.has_entries.store(true, Ordering::Release);
       return;
     }
 
@@ -164,8 +182,9 @@ impl ConsoleCapture {
     inner.entries.push(ConsoleEntry {
       level,
       message,
-      ts_ms: self.started.elapsed().as_millis() as u64,
+      ts_ms: self.elapsed_ms(),
     });
+    self.has_entries.store(true, Ordering::Release);
   }
 
   /// Drain the captured entries.
@@ -174,17 +193,25 @@ impl ConsoleCapture {
   /// loss over panicking because the engine has no recovery path.
   #[must_use]
   pub fn drain(&self) -> Vec<ConsoleEntry> {
+    if !self.has_entries.swap(false, Ordering::AcqRel) {
+      return Vec::new();
+    }
     self
       .inner
       .lock()
-      .map(|mut inner| std::mem::take(&mut inner.entries))
+      .map(|mut inner| {
+        inner.total_bytes = 0;
+        inner.truncated = false;
+        std::mem::take(&mut inner.entries)
+      })
       .unwrap_or_default()
   }
 
   /// Milliseconds since capture was created; used for `ts_ms` in entries.
   #[must_use]
   pub fn elapsed_ms(&self) -> u64 {
-    self.started.elapsed().as_millis() as u64
+    let since_epoch = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+    since_epoch.saturating_sub(self.started_offset_ms.load(Ordering::Relaxed))
   }
 
   /// Whether the installed sink renders ANSI styling for `level` — see
