@@ -100,6 +100,84 @@ fn transpile_inner(source: &str, filename: &str, with_sourcemap: bool) -> Result
   })
 }
 
+/// Attempt to transpile a single standalone `.js`/`.mjs`/`.ts`/`.mts` source
+/// file directly via `oxc` when it has no local/npm imports, no CommonJS
+/// syntax, and no `import.meta`/`__dirname`/`__filename` rewriting needs.
+///
+/// Returns `Ok(Some(transpiled))` when the fast path applies, or `Ok(None)`
+/// to fall back cleanly to rolldown (including on parse diagnostics, so
+/// rolldown renders its full diagnostic message).
+pub(crate) fn try_transpile_standalone(
+  source: &str,
+  entry_path: &Path,
+  source_map_path: PathBuf,
+  is_external: impl Fn(&str) -> bool,
+) -> Option<TranspiledSource> {
+  let ext = entry_path.extension()?.to_str()?;
+  let is_ts = match ext {
+    "ts" | "mts" => true,
+    "js" | "mjs" => false,
+    _ => return None,
+  };
+  // Bail out to rolldown for CommonJS, `import.meta` / `__dirname` rewriting,
+  // or TypeScript decorators (which may depend on `tsconfig.json`).
+  if source.contains("import.meta")
+    || source.contains("__dirname")
+    || source.contains("__filename")
+    || source.contains("module.exports")
+    || source.contains("exports.")
+    || source.contains("require(")
+    || (is_ts && source.contains('@'))
+  {
+    return None;
+  }
+
+  let source_type = SourceType::from_path(entry_path).ok()?;
+  let allocator = Allocator::default();
+  let parsed = Parser::new(&allocator, source, source_type).parse();
+  if !parsed.diagnostics.is_empty() {
+    return None;
+  }
+  if !parsed.module_record.dynamic_imports.is_empty() {
+    return None;
+  }
+  if !parsed
+    .module_record
+    .requested_modules
+    .keys()
+    .all(|spec| is_external(spec.as_str()))
+  {
+    return None;
+  }
+
+  let mut program = parsed.program;
+  let semantic = SemanticBuilder::new()
+    .with_excess_capacity(2.0)
+    .with_enum_eval(true)
+    .build(&program);
+  if !semantic.diagnostics.is_empty() {
+    return None;
+  }
+  let scoping = semantic.semantic.into_scoping();
+  let options = TransformOptions::default();
+  let transformed = Transformer::new(&allocator, entry_path, &options).build_with_scoping(scoping, &mut program);
+  if !transformed.diagnostics.is_empty() {
+    return None;
+  }
+
+  let codegen_options = CodegenOptions {
+    source_map_path: Some(source_map_path),
+    ..CodegenOptions::default()
+  };
+  let generated = Codegen::new().with_options(codegen_options).build(&program);
+  let source_map_json = generated.map.map(|m| m.to_json_string());
+
+  Some(TranspiledSource {
+    code: generated.code,
+    source_map_json,
+  })
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
