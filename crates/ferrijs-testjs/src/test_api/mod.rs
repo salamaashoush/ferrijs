@@ -1,0 +1,56 @@
+//! Playwright-shaped test registration surface
+//! (`import { test, describe, expect } from 'ferrijs/test'`).
+//!
+//! `test`/`describe` and every modifier (`skip`/`fixme`/`fail`/`slow`/
+//! `only`/`each`/`use`/`extend`/hooks) are native Rust functions — no JS
+//! glue. Registrations land in a Rust `TestRegistry` held as context
+//! userdata (single-threaded VM, `RefCell`). Test bodies are kept as
+//! `Persistent` functions; the test-runner glue crate snapshots the
+//! registry after the bundled test module evaluates ([`collect_tests`])
+//! and invokes bodies by registration index.
+//!
+//! No business logic here: filtering, retries, worker scheduling and
+//! reporting all stay in the `ferrijs-test` core.
+
+use std::cell::RefCell;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use rquickjs::function::Rest;
+use rquickjs::prelude::Async;
+use rquickjs::promise::MaybePromise;
+use rquickjs::{CatchResultExt, Ctx, Function, JsLifetime, Object, Persistent, Promise, Value};
+use rustc_hash::FxHashMap;
+
+use ferrijs_test::fixture::FixtureScope;
+use ferrijs_test::fixture_graph::{self, FixtureSlot};
+use ferrijs_test::host::{RunTestSpec, TestHostBridge, TestInfoData, TestWorldData};
+use ferrijs_test::model::StepLocation;
+use ferrijs_test::step::{StepBodyError, StepExpectation, StepFrame, StepOptions, StepSpec};
+
+use crate::call_site;
+use crate::caught_to_script_error;
+use crate::convert::throw_named;
+use crate::convert::{as_function, serde_from_js, throw_script_error};
+use ferrijs::ScriptError;
+
+/// Prefix of the sentinel error a runtime `test.skip()` throws to abort
+/// the body; the `ferrijs-test` worker recognizes it and marks the
+/// test Skipped instead of Failed.
+pub const TEST_SKIP_SENTINEL: &str = ferrijs_test::worker::RUNTIME_SKIP_MARKER;
+
+mod builders;
+mod collect;
+mod registry;
+mod runner;
+
+pub use builders::{base_is_sealed, install_test, namespace, seal_base_fixtures};
+pub(crate) use builders::{current_bridge, optional_bridge};
+pub use collect::{
+  CollectedFileAnnotation, CollectedFileConfigure, CollectedFileUse, CollectedFixture, CollectedModifier,
+  CollectedSuite, CollectedTest, CollectedTestHook, CollectedTests, collect_tests,
+};
+pub use registry::{CollectedAnnotation, CollectedSuiteMode};
+
+pub use runner::{run_script_test, run_standalone_hook, run_test, teardown_worker_fixtures};

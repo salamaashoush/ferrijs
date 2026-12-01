@@ -178,13 +178,18 @@ async fn build_realm(
   builder.build().await
 }
 
-/// Evaluate `bundle` in the realm `vm` drives, registering its source map
-/// first so every error it throws names the authored file.
+/// Evaluate `bundle` in the realm `vm` drives, staging any multi-file
+/// `ModuleGraph` and registering its source map first so every import links
+/// natively and every error names the authored file.
 async fn eval_bundle(vm: &ferrijs::VmHandle, bundle: &CompiledModule) -> Result<(), ScriptError> {
   let bytecode = Arc::clone(&bundle.bytecode);
+  let graph = bundle.graph.clone();
   let label = bundle.module_name.clone();
   let mapper = bundle.mapper();
   ferrijs::vm_with!(vm => |ctx| {
+    if let Some(graph) = &graph {
+      ferrijs::modules::stage_graph(&ctx, graph);
+    }
     ferrijs::source_map::register_bundle(&ctx, mapper);
     ferrijs::eval_bytecode(&ctx, &bytecode, &label).await.map(drop)
   })

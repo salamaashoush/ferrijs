@@ -100,6 +100,15 @@ pub trait SourceMap: Send + Sync {
   /// `(file, line, column)` in the original source for a position in
   /// the executed code, or `None` when the position cannot be mapped.
   fn remap(&self, line: u32, column: u32) -> Option<(String, u32, u32)>;
+
+  /// `(file, line, column)` in the original source for a position in a named
+  /// executed module (`file` as reported by the JS engine's stack frame).
+  ///
+  /// Multi-file module graphs override this to look up `file` in their staged
+  /// modules before falling back to the entry map.
+  fn remap_file(&self, _file: &str, line: u32, column: u32) -> Option<(String, u32, u32)> {
+    self.remap(line, column)
+  }
 }
 
 /// A host's watchdog for a runaway body — the interpreter-level

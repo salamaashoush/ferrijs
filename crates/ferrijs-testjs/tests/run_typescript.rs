@@ -123,3 +123,145 @@ async fn a_typescript_spec_runs_through_the_runner() {
     ]
   );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_file_specs_with_shared_ts_helper_remap_and_pass() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  std::fs::write(
+    dir.path().join("helper.ts"),
+    "export const double = (n: number): number => n * 2;\n",
+  )
+  .expect("write helper");
+  std::fs::write(
+    dir.path().join("a.test.ts"),
+    r#"
+import { test, expect } from "ferrijs/test";
+import { double } from "./helper";
+
+test("a uses helper", () => {
+  expect(double(21)).toBe(42);
+  expect([1, 2, 3]).toEqual([1, 2, 3]);
+  expect("hello-123").toMatch(/^[a-z]+-\d+$/i);
+});
+"#,
+  )
+  .expect("write a.test.ts");
+  std::fs::write(
+    dir.path().join("b.test.ts"),
+    r#"
+import { test, expect } from "ferrijs/test";
+import { double } from "./helper";
+
+test("b uses helper", () => {
+  expect({ ok: true, n: double(5) }).toEqual({ ok: true, n: 10 });
+});
+"#,
+  )
+  .expect("write b.test.ts");
+  let report = dir.path().join("report.json");
+
+  let config = TestConfig {
+    test_dir: Some(dir.path().display().to_string()),
+    config_dir: Some(dir.path().to_path_buf()),
+    output_dir: dir.path().join("test-results"),
+    workers: Some(2),
+    reporter: vec![ReporterConfig {
+      name: "json".into(),
+      options: [(
+        "outputFile".to_string(),
+        serde_json::Value::String(report.display().to_string()),
+      )]
+      .into_iter()
+      .collect(),
+    }],
+    ..TestConfig::default()
+  };
+
+  let frontend = JsFrontend::new(Arc::new(ferrijs::Runtime::builder), "ferrijs-testjs-multi");
+  let (plan, sessions) = frontend
+    .plan(&config, dir.path())
+    .await
+    .expect("plan")
+    .expect("tests found");
+  assert_eq!(plan.total_tests, 2);
+
+  let code = TestRunner::new(config, CliOverrides::default()).run(plan).await;
+  sessions.teardown().await;
+  assert_eq!(code, 0, "multi-file specs should pass");
+
+  let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).expect("report")).expect("json");
+  assert_eq!(
+    statuses(&report),
+    vec![
+      ("a uses helper".to_string(), "passed".to_string()),
+      ("b uses helper".to_string(), "passed".to_string()),
+    ]
+  );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "manual release benchmark for expect hot paths"]
+async fn bench_expect_hot_paths() {
+  use std::time::Instant;
+
+  let dir = tempfile::tempdir().expect("tempdir");
+  std::fs::write(
+    dir.path().join("bench.test.ts"),
+    r#"
+import { test, expect } from "ferrijs/test";
+
+const leftObj = {
+  id: 42,
+  name: "widget",
+  tags: ["alpha", "beta", "gamma", "delta"],
+  nested: { ok: true, count: 100, list: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+};
+const rightObj = {
+  id: 42,
+  name: "widget",
+  tags: ["alpha", "beta", "gamma", "delta"],
+  nested: { ok: true, count: 100, list: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+};
+
+test("5000 toBe", () => {
+  for (let i = 0; i < 5000; i++) {
+    expect(i).toBe(i);
+  }
+});
+
+test("1000 toEqual nested", () => {
+  for (let i = 0; i < 1000; i++) {
+    expect(leftObj).toEqual(rightObj);
+  }
+});
+
+test("1000 toMatch regex", () => {
+  for (let i = 0; i < 1000; i++) {
+    expect("item-12345").toMatch(/^[a-z]+-\d+$/i);
+  }
+});
+"#,
+  )
+  .expect("write bench spec");
+
+  let config = TestConfig {
+    test_dir: Some(dir.path().display().to_string()),
+    config_dir: Some(dir.path().to_path_buf()),
+    output_dir: dir.path().join("test-results"),
+    workers: Some(1),
+    ..TestConfig::default()
+  };
+
+  let frontend = JsFrontend::new(Arc::new(ferrijs::Runtime::builder), "ferrijs-testjs-bench");
+  let (plan, sessions) = frontend
+    .plan(&config, dir.path())
+    .await
+    .expect("plan")
+    .expect("tests found");
+  let t0 = Instant::now();
+  let code = TestRunner::new(config, CliOverrides::default()).run(plan).await;
+  let elapsed = t0.elapsed();
+  sessions.teardown().await;
+  assert_eq!(code, 0);
+  println!("BENCH_TOTAL_MS={:.2}", elapsed.as_secs_f64() * 1000.0);
+}

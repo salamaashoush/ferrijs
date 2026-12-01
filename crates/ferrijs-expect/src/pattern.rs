@@ -278,6 +278,75 @@ fn quantifier_len(chars: &[char]) -> Option<usize> {
 /// Returns [`PatternError`] for unknown flags or when the
 /// resulting regex fails to compile.
 pub fn compile_js_regex(source: &str, flags: &str) -> Result<regex::Regex, PatternError> {
+  use std::borrow::Borrow;
+  use std::cell::RefCell;
+  use std::collections::HashMap;
+  use std::hash::{Hash, Hasher};
+
+  const MAX_CACHED_REGEXES: usize = 256;
+
+  #[derive(Eq)]
+  struct OwnedKey(String, String);
+
+  trait KeyPair {
+    fn parts(&self) -> (&str, &str);
+  }
+
+  impl KeyPair for OwnedKey {
+    fn parts(&self) -> (&str, &str) {
+      (&self.0, &self.1)
+    }
+  }
+
+  impl KeyPair for (&str, &str) {
+    fn parts(&self) -> (&str, &str) {
+      (self.0, self.1)
+    }
+  }
+
+  impl<'a> Borrow<dyn KeyPair + 'a> for OwnedKey {
+    fn borrow(&self) -> &(dyn KeyPair + 'a) {
+      self
+    }
+  }
+
+  impl PartialEq for dyn KeyPair + '_ {
+    fn eq(&self, other: &Self) -> bool {
+      self.parts() == other.parts()
+    }
+  }
+
+  impl Eq for dyn KeyPair + '_ {}
+
+  impl PartialEq for OwnedKey {
+    fn eq(&self, other: &Self) -> bool {
+      self.parts() == other.parts()
+    }
+  }
+
+  impl Hash for dyn KeyPair + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+      self.parts().hash(state);
+    }
+  }
+
+  impl Hash for OwnedKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+      self.parts().hash(state);
+    }
+  }
+
+  thread_local! {
+    static CACHE: RefCell<HashMap<OwnedKey, regex::Regex>> = RefCell::new(HashMap::new());
+  }
+
+  if let Some(re) = CACHE.with(|c| {
+    let lookup: &dyn KeyPair = &(source, flags);
+    c.borrow().get(lookup).cloned()
+  }) {
+    return Ok(re);
+  }
+
   let mut inline_flags = String::new();
   for c in flags.chars() {
     match c {
@@ -296,5 +365,14 @@ pub fn compile_js_regex(source: &str, flags: &str) -> Result<regex::Regex, Patte
   } else {
     format!("(?{inline_flags}){translated}")
   };
-  regex::Regex::new(&pattern).map_err(|e| PatternError(format!("regex {source:?} failed to compile: {e}")))
+  let re = regex::Regex::new(&pattern).map_err(|e| PatternError(format!("regex {source:?} failed to compile: {e}")))?;
+
+  CACHE.with(|c| {
+    let mut map = c.borrow_mut();
+    if map.len() >= MAX_CACHED_REGEXES {
+      map.clear();
+    }
+    map.insert(OwnedKey(source.to_string(), flags.to_string()), re.clone());
+  });
+  Ok(re)
 }
