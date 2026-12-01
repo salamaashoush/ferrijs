@@ -14,6 +14,7 @@ mod rename;
 mod rm;
 mod stats;
 mod symlink;
+mod unlink;
 mod write_file;
 
 use crate::utils::module::ModuleInfo;
@@ -55,6 +56,8 @@ impl ModuleDef for FsPromisesModule {
         declare.declare("constants")?;
         declare.declare("chmod")?;
         declare.declare("symlink")?;
+        declare.declare("unlink")?;
+        declare.declare("copyFile")?;
 
         declare.declare("default")?;
 
@@ -100,6 +103,8 @@ impl ModuleDef for FsModule {
         declare.declare("chmodSync")?;
         declare.declare("renameSync")?;
         declare.declare("symlinkSync")?;
+        declare.declare("unlinkSync")?;
+        declare.declare("copyFileSync")?;
 
         declare.declare("default")?;
 
@@ -136,6 +141,8 @@ pub fn fill_fs<'js>(ctx: &Ctx<'js>, target: &Object<'js>) -> Result<()> {
     target.set("existsSync", Func::from(exists_sync_guarded))?;
     target.set("rmdirSync", Func::from(rmdir_sync_guarded))?;
     target.set("rmSync", Func::from(rmfile_sync_guarded))?;
+    target.set("unlinkSync", Func::from(unlink_sync_guarded))?;
+    target.set("copyFileSync", Func::from(copy_file_sync_guarded))?;
     target.set("statSync", Func::from(stat_sync_guarded))?;
     target.set("lstatSync", Func::from(lstat_sync_guarded))?;
     target.set("writeFileSync", Func::from(write_file_sync_guarded))?;
@@ -221,6 +228,8 @@ fn export_promises<'js>(ctx: &Ctx<'js>, exports: &Object<'js>) -> Result<()> {
     exports.set("mkdir", Func::from(Async(mkdir_guarded)))?;
     exports.set("mkdtemp", Func::from(Async(mkdtemp_guarded)))?;
     exports.set("rm", Func::from(Async(rmfile_guarded)))?;
+    exports.set("unlink", Func::from(Async(unlink_guarded)))?;
+    exports.set("copyFile", Func::from(Async(copy_file_guarded)))?;
     exports.set("rmdir", Func::from(Async(rmdir_guarded)))?;
     exports.set("stat", Func::from(Async(stat_guarded)))?;
     exports.set("lstat", Func::from(Async(lstat_guarded)))?;

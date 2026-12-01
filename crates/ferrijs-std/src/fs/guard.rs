@@ -26,6 +26,7 @@ use super::rename::{rename, rename_sync};
 use super::rm::{rmdir, rmdir_sync, rmfile, rmfile_sync};
 use super::stats::{lstat_fn, lstat_fn_sync, stat_fn, stat_fn_sync, Stats};
 use super::symlink::{symlink, symlink_sync};
+use super::unlink::{copy_file, copy_file_sync, unlink, unlink_sync};
 use super::write_file::{write_file, write_file_sync, WriteFileOptions};
 use crate::permissions::{check_read, check_write};
 
@@ -395,4 +396,28 @@ pub(super) fn write_file_sync_guarded<'js>(
     let path = path.0;
     check_write(&ctx, Path::new(&path))?;
     write_file_sync(ctx, path, bytes, options)
+}
+
+pub(super) async fn unlink_guarded(ctx: Ctx<'_>, path: PathLike) -> Result<()> {
+    let path = path.0;
+    check_write(&ctx, Path::new(&path))?;
+    unlink(ctx, path).await
+}
+
+pub(super) fn unlink_sync_guarded(ctx: Ctx<'_>, path: PathLike) -> Result<()> {
+    let path = path.0;
+    check_write(&ctx, Path::new(&path))?;
+    unlink_sync(ctx, path)
+}
+
+pub(super) async fn copy_file_guarded(ctx: Ctx<'_>, src: PathLike, dest: PathLike) -> Result<()> {
+    check_read(&ctx, Path::new(&src.0))?;
+    check_write(&ctx, Path::new(&dest.0))?;
+    copy_file(ctx, src.0, dest.0).await
+}
+
+pub(super) fn copy_file_sync_guarded(ctx: Ctx<'_>, src: PathLike, dest: PathLike) -> Result<()> {
+    check_read(&ctx, Path::new(&src.0))?;
+    check_write(&ctx, Path::new(&dest.0))?;
+    copy_file_sync(ctx, src.0, dest.0)
 }
