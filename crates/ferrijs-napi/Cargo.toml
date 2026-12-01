@@ -1,0 +1,23 @@
+[package]
+name = "ferrijs-napi"
+description = "Node-API (N-API v1-v10) host engine over QuickJS for loading native .node and napi-rs addons in ferrijs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ferrijs-std = { workspace = true }
+libc = { workspace = true }
+libloading = "0.9"
+rquickjs = { workspace = true }
+rustc-hash = { workspace = true }
+tokio = { workspace = true }

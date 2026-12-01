@@ -43,6 +43,7 @@ ferrijs-permissions = { path = "crates/ferrijs-permissions", version = "0.10.1" 
 ferrijs-bundle = { path = "crates/ferrijs-bundle", version = "0.10.1" }
 ferrijs-serde = { path = "crates/ferrijs-serde", version = "0.10.1" }
 ferrijs-intl = { path = "crates/ferrijs-intl", version = "0.10.1" }
+ferrijs-napi = { path = "crates/ferrijs-napi", version = "0.10.1" }
 # `full-async` does NOT imply `parallel`; without it the AsyncRuntime is
 # !Send/!Sync and every cross-task dispatch closure (which must be
 # `Arc<dyn Fn + Send + Sync>`) fails to compile. `half` backs
