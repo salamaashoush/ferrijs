@@ -409,7 +409,8 @@ async fn oxc_graph_binds_a_name_an_external_does_not_export_to_undefined() {
   let listed = compile(vec![("node:path".to_string(), vec!["join".to_string()])]);
   let rt = Runtime::builder().minimal().build().await.unwrap();
   let run = rt.eval_module(&listed, &[], RunOptions::default()).await;
-  assert_eq!(run.result.unwrap(), serde_json::json!(["undefined", "a/b"]));
+  let expected_ab = format!("a{}b", std::path::MAIN_SEPARATOR);
+  assert_eq!(run.result.unwrap(), serde_json::json!(["undefined", expected_ab]));
 }
 
 #[test]
@@ -524,9 +525,11 @@ async fn oxc_graph_shims_missing_external_reexports_and_plain_mjs_imports() {
 
   let rt = Runtime::builder().minimal().build().await.unwrap();
   let run = rt.eval_module(&compiled, &[], RunOptions::default()).await;
+  let expected_ab = format!("a{}b", std::path::MAIN_SEPARATOR);
+  let expected_xy = format!("x{}y", std::path::MAIN_SEPARATOR);
   assert_eq!(
     run.result.unwrap(),
-    serde_json::json!(["a/b", "undefined", "undefined", 42, ["undefined", "x/y"]])
+    serde_json::json!([expected_ab, "undefined", "undefined", 42, ["undefined", expected_xy]])
   );
 }
 
