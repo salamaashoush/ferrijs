@@ -230,13 +230,10 @@ pub fn resolve_snapshot_paths(
 
   // `{arg}` is the name without its extension, directory included.
   let sub = Path::new(&sub_path);
-  let stem = sub
-    .file_name()
-    .map(|f| {
-      let f = f.to_string_lossy();
-      f.strip_suffix(&ext).map_or_else(|| f.to_string(), ToString::to_string)
-    })
-    .unwrap_or_default();
+  let stem = sub.file_name().map_or_default(|f| {
+    let f = f.to_string_lossy();
+    f.strip_suffix(&ext).map_or_else(|| f.to_string(), ToString::to_string)
+  });
   let name_argument = match sub.parent() {
     Some(dir) if !dir.as_os_str().is_empty() => dir.join(stem).to_string_lossy().into_owned(),
     _ => stem,
@@ -292,16 +289,13 @@ pub fn apply_path_template(cx: &SnapshotPathContext, template: &str, name_argume
   let relative_test_file = relative_to(&cx.test_dir, &cx.test_file);
   let file_dir = relative_test_file
     .parent()
-    .map(|p| p.to_string_lossy().into_owned())
-    .unwrap_or_default();
+    .map_or_default(|p| p.to_string_lossy().into_owned());
   let file_base = relative_test_file
     .file_stem()
-    .map(|s| s.to_string_lossy().into_owned())
-    .unwrap_or_default();
+    .map_or_default(|s| s.to_string_lossy().into_owned());
   let file_name = relative_test_file
     .file_name()
-    .map(|s| s.to_string_lossy().into_owned())
-    .unwrap_or_default();
+    .map_or_default(|s| s.to_string_lossy().into_owned());
   let project_segment = sanitize_for_file_path(&cx.project_name);
 
   // `{testDir}` and `{snapshotDir}` are ABSOLUTE in Playwright -- both

@@ -190,7 +190,6 @@ pub struct ExpectJs {
 /// Eliminates repeated `globalThis.Object` / `Symbol` / `Error` lookups and
 /// per-assertion `Vec<String>` clones on the hot path.
 struct ExpectCache {
-  object_is: Persistent<Function<'static>>,
   object_has_own: Persistent<Function<'static>>,
   object_to_string: Persistent<Function<'static>>,
   error_ctor: Persistent<rquickjs::function::Constructor<'static>>,
@@ -209,7 +208,6 @@ fn ensure_expect_cache<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
   }
   let globals = ctx.globals();
   let object: Object<'js> = globals.get("Object")?;
-  let object_is: Function<'js> = object.get("is")?;
   let object_has_own: Function<'js> = object.get("hasOwn")?;
   let proto: Object<'js> = object.get("prototype")?;
   let object_to_string: Function<'js> = proto.get("toString")?;
@@ -218,7 +216,6 @@ fn ensure_expect_cache<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
   let symbol_iterator: Value<'js> = symbol.get("iterator")?;
   let symbol_has_instance: Value<'js> = symbol.get("hasInstance")?;
   let cache = ExpectCache {
-    object_is: Persistent::save(ctx, object_is),
     object_has_own: Persistent::save(ctx, object_has_own),
     object_to_string: Persistent::save(ctx, object_to_string),
     error_ctor: Persistent::save(ctx, error_ctor),
@@ -235,14 +232,6 @@ fn with_expect_cache<R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut ExpectCache) -> R) ->
   let ud = ctx.userdata::<ExpectCacheUd>()?;
   let mut cache = ud.0.borrow_mut();
   Some(f(&mut cache))
-}
-
-fn cached_object_is<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
-  if let Some(saved) = with_expect_cache(ctx, |c| c.object_is.clone()) {
-    return saved.restore(ctx);
-  }
-  let object: Object<'js> = ctx.globals().get("Object")?;
-  object.get("is")
 }
 
 fn cached_object_has_own<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {

@@ -70,7 +70,7 @@ fn spawn_echo_body() -> (String, std::thread::JoinHandle<()>) {
       // Kept verbatim: reqwest already writes header names lowercase,
       // and the multipart boundary is case-sensitive.
       let head = String::from_utf8_lossy(&raw[..split.unwrap_or(0)]).to_string();
-      let body = split.map(|i| raw[i + 4..].to_vec()).unwrap_or_default();
+      let body = split.map_or_default(|i| raw[i + 4..].to_vec());
       let payload = serde_json::json!({
         "head": head,
         "body": String::from_utf8_lossy(&body),

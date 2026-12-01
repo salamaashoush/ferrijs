@@ -82,8 +82,7 @@ fn spawn_raw() -> (String, std::thread::JoinHandle<()>) {
       let body = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .map(|i| raw[i + 4..].to_vec())
-        .unwrap_or_default();
+        .map_or_default(|i| raw[i + 4..].to_vec());
       let mut resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()

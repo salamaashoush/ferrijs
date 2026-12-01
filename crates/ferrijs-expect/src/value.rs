@@ -32,7 +32,7 @@ pub fn format_failure(
   rich_diff: Option<String>,
 ) -> AssertionFailure {
   let not = if is_not { ".not" } else { "" };
-  let prefix = prefix.map(|m| format!("{m}: ")).unwrap_or_default();
+  let prefix = prefix.map_or_default(|m| format!("{m}: "));
   let message = format!("{prefix}expect(value){not}.{method}() failed");
   let summary_diff = format!("Expected: {expected}\nReceived: {received}");
   let body = match rich_diff {
@@ -280,7 +280,7 @@ impl ExpectValue {
     let desc = format!(
       "property {} {}",
       path_describe(&segments),
-      expected.map(|v| format!("= {}", json_short(v))).unwrap_or_default()
+      expected.map_or_default(|v| format!("= {}", json_short(v)))
     );
     let received = match descend(&self.actual, &segments) {
       Some(v) => format!("= {}", json_short(v)),
@@ -643,7 +643,7 @@ impl ExpectValue {
     let desc = format!(
       "property {} {}",
       path_describe(&segments),
-      expected.map(|v| format!("= {}", json_short(v))).unwrap_or_default()
+      expected.map_or_default(|v| format!("= {}", json_short(v)))
     );
     let received = match descend(&self.actual, &segments) {
       Some(v) => format!("= {}", json_short(v)),

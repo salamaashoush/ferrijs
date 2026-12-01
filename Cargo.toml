@@ -8,9 +8,9 @@ edition = "2024"
 # The floor the workspace is actually verified on, which is also the
 # channel `rust-toolchain.toml` pins and the number `clippy.toml` reads.
 # It is not a lower bound anyone asked for: `sysinfo` wants 1.95 and
-# oxc 0.158 wants 1.96, so a smaller promise here would be one
+# oxc 0.161 wants 1.98, so a smaller promise here would be one
 # `cargo check` away from being false.
-rust-version = "1.97.0"
+rust-version = "1.98.0"
 license = "MIT OR Apache-2.0"
 authors = ["Salama Ashoush <salamaashoush@gmail.com>"]
 repository = "https://github.com/salamaashoush/ferrijs"
@@ -56,7 +56,7 @@ ferrijs-napi = { path = "crates/ferrijs-napi", version = "0.11.0" }
 # `NDEBUG` for the vendored quickjs-ng build: without it every
 # `assert()` in the interpreter's hot paths is live in a release
 # artifact, which is not how upstream ships it.
-rquickjs = { version = "0.14", features = [
+rquickjs = { version = "0.15", features = [
   "std",
   "futures",
   "parallel",

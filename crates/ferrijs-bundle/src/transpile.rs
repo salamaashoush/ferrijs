@@ -190,11 +190,15 @@ pub(crate) fn try_transpile_standalone(
 /// Serialize source-map `sources`, `names`, and `mappings` WITHOUT
 /// `sourcesContent`, avoiding tripling cached bytecode blobs with full source
 /// text (only `sources` and `mappings` are consulted by `ferrijs::source_map`).
-pub(crate) fn compact_sourcemap_json(sources: &[String], names: &[String], mappings: &str) -> Option<String> {
+pub(crate) fn compact_sourcemap_json<S: serde::Serialize>(
+  sources: &[S],
+  names: &[String],
+  mappings: &str,
+) -> Option<String> {
   #[derive(serde::Serialize)]
-  struct CompactMap<'a> {
+  struct CompactMap<'a, S: serde::Serialize> {
     version: u8,
-    sources: &'a [String],
+    sources: &'a [S],
     names: &'a [String],
     mappings: &'a str,
   }

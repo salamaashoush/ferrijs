@@ -216,10 +216,14 @@ impl StringDecoder {
 impl StringDecoder {
     #[qjs(constructor)]
     pub fn new(ctx: Ctx<'_>, encoding: Opt<CString<'_>>) -> Result<Self> {
-        let encoding = encoding.0.as_ref().map(|e| e.as_str()).unwrap_or("utf-8");
+        let encoding = encoding
+            .0
+            .as_ref()
+            .map(|e| String::from_utf8_lossy(e.as_bytes()))
+            .unwrap_or(std::borrow::Cow::Borrowed("utf-8"));
 
-        let encoder = Encoder::from_str(encoding).map_err(|_| {
-            let msg = ["Unknown encoding: ", encoding].concat();
+        let encoder = Encoder::from_str(&encoding).map_err(|_| {
+            let msg = ["Unknown encoding: ", &encoding].concat();
             Exception::throw_type(&ctx, &msg)
         })?;
 

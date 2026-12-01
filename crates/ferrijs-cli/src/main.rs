@@ -272,7 +272,7 @@ async fn run_file_with(
   stream: bool,
 ) -> Result<ferrijs::Run<serde_json::Value>, String> {
   let file = std::fs::canonicalize(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-  let root = file.parent().map(PathBuf::from).unwrap_or_default();
+  let root = file.parent().map_or_default(PathBuf::from);
   let rt = grants.runtime_with(root.clone(), stream).await?;
   let source = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
   let args = parse_args(&args);

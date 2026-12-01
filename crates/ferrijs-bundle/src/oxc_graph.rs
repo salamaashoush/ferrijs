@@ -2109,7 +2109,7 @@ fn wrap_cjs_as_esm(
     }
   }
   let filename_lit = serde_json::to_string(&path.to_string_lossy()).unwrap_or_else(|_| "\"\"".to_string());
-  let dirname_lit = serde_json::to_string(&path.parent().map(|d| d.to_string_lossy()).unwrap_or_default())
+  let dirname_lit = serde_json::to_string(&path.parent().map_or_default(|d| d.to_string_lossy()))
     .unwrap_or_else(|_| "\"\"".to_string());
   let _ = writeln!(out, "const __cjs_filename = {filename_lit};");
   let _ = writeln!(out, "const __cjs_dirname = {dirname_lit};");

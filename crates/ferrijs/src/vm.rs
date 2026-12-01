@@ -341,7 +341,7 @@ pub(crate) async fn drive_vm_loop(
   mut rx: tokio::sync::mpsc::UnboundedReceiver<VmMessage>,
   mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
-  loop_ctx
+  let _ = loop_ctx
     .async_with(async |ctx| {
       loop {
         tokio::select! {

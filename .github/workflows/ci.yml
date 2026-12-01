@@ -161,7 +161,7 @@ jobs:
   # rolldown's oxc tree needed 1.96.
   # ---------------------------------------------------------------------------
   msrv:
-    name: MSRV 1.97
+    name: MSRV 1.98
     needs: [basics]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -171,7 +171,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.97.0"
+          toolchain: "1.98.0"
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}

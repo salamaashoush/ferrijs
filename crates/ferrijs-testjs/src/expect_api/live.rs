@@ -1,6 +1,6 @@
 use super::{
-  Atom, Ctx, Function, JsType, JsonValue, LiveValue, Object, Value, cached_object_has_own, cached_object_is,
-  cached_object_to_string, cached_symbol_atom, deep_equal, serde_from_js, type_error,
+  Atom, Ctx, Function, JsType, JsonValue, LiveValue, Object, Value, cached_object_has_own, cached_object_to_string,
+  cached_symbol_atom, deep_equal, serde_from_js, type_error,
 };
 
 /// A live JS value under assertion — the host half of
@@ -42,32 +42,7 @@ impl<'js> LiveValue for JsLive<'js> {
   }
 
   fn same_value(&self, other: &Self) -> rquickjs::Result<bool> {
-    use rquickjs::Type;
-    match (self.0.type_of(), other.0.type_of()) {
-      (
-        Type::Undefined | Type::Uninitialized | Type::Unknown,
-        Type::Undefined | Type::Uninitialized | Type::Unknown,
-      )
-      | (Type::Null, Type::Null) => Ok(true),
-      (Type::Bool, Type::Bool) => Ok(self.0.as_bool() == other.0.as_bool()),
-      (Type::Int, Type::Int) => Ok(self.0.as_int() == other.0.as_int()),
-      (Type::Int | Type::Float, Type::Int | Type::Float) => {
-        let a = self.0.as_number().unwrap_or(f64::NAN);
-        let b = other.0.as_number().unwrap_or(f64::NAN);
-        Ok((a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits())
-      },
-      (Type::String, Type::String) => {
-        if self.0 == other.0 {
-          return Ok(true);
-        }
-        let a = self.0.as_string().map(rquickjs::String::to_string).transpose()?;
-        let b = other.0.as_string().map(rquickjs::String::to_string).transpose()?;
-        Ok(a == b)
-      },
-      (Type::BigInt, Type::BigInt) => cached_object_is(self.ctx())?.call((self.0.clone(), other.0.clone())),
-      (a, b) if a == b => Ok(self.0 == other.0),
-      _ => Ok(false),
-    }
+    Ok(self.0.same_value(&other.0))
   }
 
   fn structurally_equal(&self, other: &Self) -> bool {
@@ -96,8 +71,8 @@ impl<'js> LiveValue for JsLive<'js> {
       JsType::String => self
         .0
         .as_string()
-        .and_then(|s| s.to_string().ok())
-        .is_some_and(|s| !s.is_empty()),
+        .and_then(|s| s.clone().to_cstring().ok())
+        .is_some_and(|s| !s.as_bytes().is_empty()),
       _ => true,
     }
   }

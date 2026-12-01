@@ -352,8 +352,7 @@ fn render_table(table: &Table) -> String {
             .cells
             .iter()
             .find(|(k, _)| k == column)
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default(),
+            .map_or_default(|(_, v)| v.clone()),
         );
       }
       if table.has_values_column {
@@ -391,7 +390,7 @@ fn render_table(table: &Table) -> String {
   let line = |cells: &[String]| {
     let mut s = String::from("│");
     for (i, w) in widths.iter().enumerate() {
-      let cell = cells.get(i).map(String::as_str).unwrap_or_default();
+      let cell = cells.get(i).map_or_default(String::as_str);
       let pad = w.saturating_sub(cell.chars().count());
       s.push(' ');
       s.push_str(cell);
