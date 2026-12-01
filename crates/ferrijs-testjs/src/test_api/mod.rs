@@ -45,8 +45,8 @@ mod collect;
 mod registry;
 mod runner;
 
+pub(crate) use builders::optional_bridge;
 pub use builders::{base_is_sealed, install_test, namespace, seal_base_fixtures};
-pub(crate) use builders::{current_bridge, optional_bridge};
 pub use collect::{
   CollectedFileAnnotation, CollectedFileConfigure, CollectedFileUse, CollectedFixture, CollectedModifier,
   CollectedSuite, CollectedTest, CollectedTestHook, CollectedTests, collect_tests,

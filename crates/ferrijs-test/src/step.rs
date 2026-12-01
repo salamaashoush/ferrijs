@@ -355,6 +355,35 @@ pub async fn run<T, F>(
 where
   F: Future<Output = Result<T, StepBodyError>>,
 {
+  run_with_timeout(
+    driver,
+    spec,
+    |limit, fut| async move { tokio::time::timeout(limit, fut).await.ok() },
+    body,
+  )
+  .await
+}
+
+/// Extensible variant of [`run`] that lets a host supply its own timeout
+/// primitive (e.g. a pause-aware clock for `--debug`).
+///
+/// `race_timeout(limit, body)` returns `Some(body_result)` when `body`
+/// completes within `limit`, or `None` when the timeout expires.
+///
+/// # Errors
+///
+/// As [`run`].
+pub async fn run_with_timeout<T, F, R, RFut>(
+  driver: &dyn StepDriver,
+  spec: StepSpec,
+  race_timeout: R,
+  body: impl FnOnce(Arc<StepRun>) -> F,
+) -> Result<T, StepError>
+where
+  F: Future<Output = Result<T, StepBodyError>>,
+  R: FnOnce(Duration, F) -> RFut,
+  RFut: Future<Output = Option<Result<T, StepBodyError>>>,
+{
   let expectation = spec.expectation;
   let timeout = spec.options.timeout;
   let started = driver.begin_step(spec).await;
@@ -367,9 +396,9 @@ where
 
   let body = body(Arc::clone(&run));
   let result: Result<T, StepError> = match timeout {
-    Some(limit) => match tokio::time::timeout(limit, body).await {
-      Ok(inner) => inner.map_err(StepError::Body),
-      Err(_) => Err(StepError::Timeout {
+    Some(limit) => match race_timeout(limit, body).await {
+      Some(inner) => inner.map_err(StepError::Body),
+      None => Err(StepError::Timeout {
         message: timeout_message(limit),
       }),
     },

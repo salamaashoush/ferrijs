@@ -35,9 +35,131 @@ use extend::parse_property_path;
 use extend::{install_user_matchers, table_names};
 use live::JsLive;
 use matchers::{extract_error, parse_throw_matcher};
-use poll::{ExpectPollJs, make_poll_fn};
+pub use poll::ExpectPollJs;
+use poll::make_poll_fn;
 use promise::build_settled;
 use steps::install_matcher_steps;
+
+// ── ExpectHost extension seam ────────────────────────────────────────
+
+/// Host services `expect_api` delegates to while a test is running:
+/// recording soft assertion failures, opening/closing expect steps, and
+/// comparing value snapshots (`toMatchSnapshot`).
+///
+/// Hosts running on `ferrijs-test` automatically use the installed
+/// [`ferrijs_test::host::TestHostBridge`]. External hosts (such as a
+/// browser runner with its own runner/bridge) can register a custom
+/// [`ExpectHost`] via [`set_expect_host`] and attach additional matchers
+/// via [`install_prototype_matchers`].
+pub use ferrijs_expect::config::{ExpectConfig, ToPassConfig};
+pub use ferrijs_test::snapshot::SnapshotValue;
+pub use ferrijs_test::snapshot_path::SnapshotName;
+pub use ferrijs_test::step::{StepOutcome, StepSpec};
+
+pub trait ExpectHost: Send + Sync {
+  fn record_soft_error(&self, message: String, diff: Option<String>, error_context: Option<String>);
+  fn errors(&self) -> Vec<String>;
+  fn open_step_now(&self, spec: StepSpec, nests: bool) -> Option<String>;
+  fn close_step_now(&self, step_id: &str, outcome: StepOutcome);
+  /// Compare a `string` or byte snapshot against its baseline.
+  ///
+  /// # Errors
+  ///
+  /// Returns a formatted failure message on mismatch or missing baseline.
+  fn match_value_snapshot(&self, received: SnapshotValue, name: SnapshotName, is_not: bool) -> Result<(), String>;
+}
+
+/// Zero-allocation handle to whichever host is active on this VM (either an
+/// external [`ExpectHost`] or `ferrijs-test`'s own [`TestHostBridge`]).
+pub(super) enum ActiveExpectHost {
+  Custom(Arc<dyn ExpectHost>),
+  Bridge(Arc<dyn ferrijs_test::host::TestHostBridge>),
+}
+
+impl ActiveExpectHost {
+  pub(super) fn record_soft_error(&self, message: String, diff: Option<String>, error_context: Option<String>) {
+    match self {
+      Self::Custom(h) => h.record_soft_error(message, diff, error_context),
+      Self::Bridge(b) => b.record_soft_error(message, diff, error_context),
+    }
+  }
+
+  pub(super) fn errors(&self) -> Vec<String> {
+    match self {
+      Self::Custom(h) => h.errors(),
+      Self::Bridge(b) => b.errors(),
+    }
+  }
+
+  pub(super) fn open_step_now(&self, spec: StepSpec, nests: bool) -> Option<String> {
+    match self {
+      Self::Custom(h) => h.open_step_now(spec, nests),
+      Self::Bridge(b) => b.open_step_now(spec, nests),
+    }
+  }
+
+  pub(super) fn close_step_now(&self, step_id: &str, outcome: StepOutcome) {
+    match self {
+      Self::Custom(h) => h.close_step_now(step_id, outcome),
+      Self::Bridge(b) => b.close_step_now(step_id, outcome),
+    }
+  }
+
+  pub(super) fn match_value_snapshot(
+    &self,
+    received: SnapshotValue,
+    name: SnapshotName,
+    is_not: bool,
+  ) -> Result<(), String> {
+    match self {
+      Self::Custom(h) => h.match_value_snapshot(received, name, is_not),
+      Self::Bridge(b) => b.match_value_snapshot(received, name, is_not),
+    }
+  }
+}
+
+#[derive(Default, JsLifetime)]
+struct ExpectHostUd(RefCell<Option<Arc<dyn ExpectHost>>>);
+
+/// Callback that extracts a step subtitle (e.g. a locator selector) from a
+/// live JS subject when opening an `expect` step.
+pub type SubjectSubtitleFn = fn(&Ctx<'_>, &Value<'_>) -> Option<String>;
+
+#[derive(JsLifetime)]
+struct SubjectSubtitleUd(SubjectSubtitleFn);
+
+/// Register a realm-level callback that produces the step subtitle for
+/// host-specific `expect(subject)` values (e.g. a locator's selector).
+pub fn set_subject_subtitle(ctx: &Ctx<'_>, f: SubjectSubtitleFn) {
+  let _ = ctx.store_userdata(SubjectSubtitleUd(f));
+}
+
+/// Install or clear an external [`ExpectHost`] on this VM.
+///
+/// When set to `Some(host)`, soft assertions, expect step recording, and
+/// `toMatchSnapshot` delegate to `host` instead of `ferrijs-test`'s own
+/// bridge.
+pub fn set_expect_host(ctx: &Ctx<'_>, host: Option<Arc<dyn ExpectHost>>) {
+  if let Some(ud) = ctx.userdata::<ExpectHostUd>() {
+    *ud.0.borrow_mut() = host;
+    return;
+  }
+  let _ = ctx.store_userdata(ExpectHostUd(RefCell::new(host)));
+}
+
+pub(super) fn optional_expect_host(ctx: &Ctx<'_>) -> Option<ActiveExpectHost> {
+  if let Some(ud) = ctx.userdata::<ExpectHostUd>()
+    && let Some(host) = ud.0.borrow().as_ref()
+  {
+    return Some(ActiveExpectHost::Custom(Arc::clone(host)));
+  }
+  crate::test_api::optional_bridge(ctx).map(ActiveExpectHost::Bridge)
+}
+
+pub(super) fn current_expect_host(ctx: &Ctx<'_>, op: &str) -> rquickjs::Result<ActiveExpectHost> {
+  optional_expect_host(ctx)
+    .ok_or_else(|| crate::convert::throw_named(ctx, "Error", format!("{op} can only be called inside a test")))
+}
 
 // ── ExpectJs ─────────────────────────────────────────────────────────
 
@@ -167,6 +289,9 @@ fn cached_symbol_atom<'js>(ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Atom<
 #[derive(Clone)]
 struct ExpectSubject {
   live: Persistent<Value<'static>>,
+  /// Cached `value.is_object()` so hot-path step subtitle extraction skips
+  /// restoring `Persistent<Value>` for primitive subjects.
+  is_object: bool,
 }
 
 /// The `expect` block the test currently running in this VM resolved to.
@@ -178,7 +303,7 @@ struct ExpectSubject {
 pub(crate) struct ExpectDefaultsUd(pub std::cell::RefCell<Arc<ferrijs_test::config::ExpectConfig>>);
 
 /// Publish the running test's resolved `expect` block to this VM.
-pub(crate) fn set_expect_defaults(ctx: &Ctx<'_>, expect: Arc<ferrijs_test::config::ExpectConfig>) {
+pub fn set_expect_defaults(ctx: &Ctx<'_>, expect: Arc<ferrijs_test::config::ExpectConfig>) {
   if let Some(ud) = ctx.userdata::<ExpectDefaultsUd>() {
     *ud.0.borrow_mut() = expect;
     return;
@@ -206,6 +331,57 @@ fn default_timeout(ctx: &Ctx<'_>) -> Duration {
 }
 
 impl ExpectJs {
+  /// The live JS subject wrapped by `expect(subject)`.
+  ///
+  /// # Errors
+  ///
+  /// When restoring the saved QuickJS value fails.
+  pub fn subject_value<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    self.subject.live.clone().restore(ctx)
+  }
+
+  /// Whether `.not` is active on this assertion.
+  #[must_use]
+  pub fn is_not(&self) -> bool {
+    self.is_not
+  }
+
+  /// Whether `.soft` is active on this assertion.
+  #[must_use]
+  pub fn is_soft(&self) -> bool {
+    self.is_soft
+  }
+
+  /// Default timeout for auto-retrying matchers on this assertion.
+  #[must_use]
+  pub fn timeout(&self) -> Duration {
+    self.timeout
+  }
+
+  /// Per-call timeout taking an optional `{ timeout }` override from `obj`.
+  #[must_use]
+  pub fn timeout_for_call(&self, obj: Option<&Object<'_>>) -> Duration {
+    u64_field(obj, "timeout").map_or(self.timeout, Duration::from_millis)
+  }
+
+  /// Optional custom failure message prefix (`expect(x, "msg")`).
+  #[must_use]
+  pub fn message(&self) -> Option<&str> {
+    self.message.as_deref()
+  }
+
+  /// Human-readable description of the live subject for error messages.
+  #[must_use]
+  pub fn describe_subject(&self, ctx: &Ctx<'_>) -> String {
+    self.live(ctx).map_or_else(|_| "unknown".to_string(), |v| v.describe())
+  }
+
+  /// Pre-captured call-site stack, if any.
+  #[must_use]
+  pub fn stack(&self) -> Option<&str> {
+    self.stack.as_deref()
+  }
+
   fn new(subject: ExpectSubject, timeout: Duration) -> Self {
     Self {
       subject,
@@ -335,7 +511,8 @@ impl ExpectJs {
 
   /// Return the pre-captured call-site stack (for async paths) or capture it
   /// lazily right now on failure (zero cost on passing sync assertions).
-  fn stack_for_failure(&self, ctx: &Ctx<'_>) -> Option<Cow<'_, str>> {
+  #[must_use]
+  pub fn stack_for_failure(&self, ctx: &Ctx<'_>) -> Option<Cow<'_, str>> {
     self
       .stack
       .as_deref()
@@ -344,9 +521,29 @@ impl ExpectJs {
   }
 
   /// [`report`] under this assertion's call-site stack.
-  fn fail(&self, ctx: &Ctx<'_>, err: AssertionFailure) -> rquickjs::Result<()> {
+  ///
+  /// # Errors
+  ///
+  /// Throws an `AssertionError` unless the assertion is soft and a host is active.
+  pub fn fail(&self, ctx: &Ctx<'_>, err: AssertionFailure) -> rquickjs::Result<()> {
     let stack = self.stack_for_failure(ctx);
     report(ctx, err, stack.as_deref())
+  }
+
+  /// [`report`] using an explicit pre-captured async call stack (falling back
+  /// to the assertion's own stack).
+  ///
+  /// # Errors
+  ///
+  /// Throws an `AssertionError` unless the assertion is soft and a host is active.
+  pub fn fail_with_stack(
+    &self,
+    ctx: &Ctx<'_>,
+    err: AssertionFailure,
+    call_stack: Option<&str>,
+  ) -> rquickjs::Result<()> {
+    let stack = self.stack.as_deref().or(call_stack);
+    report(ctx, err, stack)
   }
 
   /// [`live_report`] under this assertion's call-site stack.
@@ -406,11 +603,15 @@ fn snapshot_failure(ctx: &Ctx<'_>, is_soft: bool, message: String, stack: Option
 /// Outside a test there is nothing to record into, so a soft failure
 /// throws — the same rule `ferrijs_expect::soft` applies on the Rust
 /// side, where an absent sink means the failure surfaces.
-fn report(ctx: &Ctx<'_>, err: AssertionFailure, stack: Option<&str>) -> rquickjs::Result<()> {
+///
+/// # Errors
+///
+/// Throws an `AssertionError` unless `err.soft` and a running test host absorbs it.
+pub fn report(ctx: &Ctx<'_>, err: AssertionFailure, stack: Option<&str>) -> rquickjs::Result<()> {
   if err.soft
-    && let Some(bridge) = crate::test_api::optional_bridge(ctx)
+    && let Some(host) = optional_expect_host(ctx)
   {
-    bridge.record_soft_error(assertion_text(&err), err.diff, err.error_context);
+    host.record_soft_error(assertion_text(&err), err.diff, err.error_context);
     return Ok(());
   }
   Err(assertion_to_rq(ctx, err, stack))
@@ -424,7 +625,9 @@ fn assertion_text(err: &AssertionFailure) -> String {
   }
 }
 
-fn assertion_to_rq(ctx: &Ctx<'_>, err: AssertionFailure, stack: Option<&str>) -> rquickjs::Error {
+/// Convert an [`AssertionFailure`] into a thrown JS `AssertionError`.
+#[must_use]
+pub fn assertion_to_rq(ctx: &Ctx<'_>, err: AssertionFailure, stack: Option<&str>) -> rquickjs::Error {
   // Concatenate title + body for the JS-thrown message so the JS stack
   // shows the full failure on one Error. Thrown as a real `Error` with
   // `name = "AssertionError"` so `e.name` checks match.
@@ -456,12 +659,15 @@ fn assertion_to_rq(ctx: &Ctx<'_>, err: AssertionFailure, stack: Option<&str>) ->
   }
 }
 
-/// The options bag of a web-first matcher call, if one was passed.
-fn opts_obj<'js>(options: &Opt<Value<'js>>) -> Option<Object<'js>> {
+/// The options bag of a matcher call, if one was passed.
+#[must_use]
+pub fn opts_obj<'js>(options: &Opt<Value<'js>>) -> Option<Object<'js>> {
   options.0.as_ref().and_then(Value::as_object).cloned()
 }
 
-fn u64_field(obj: Option<&Object<'_>>, key: &str) -> Option<u64> {
+/// Extract a non-negative integer field from an options object.
+#[must_use]
+pub fn u64_field(obj: Option<&Object<'_>>, key: &str) -> Option<u64> {
   let v = obj?.get::<_, rquickjs::Value<'_>>(key).ok()?;
   v.as_int()
     .and_then(|i| u64::try_from(i).ok())
@@ -470,7 +676,8 @@ fn u64_field(obj: Option<&Object<'_>>, key: &str) -> Option<u64> {
 
 /// Parse a `number[]` option field (e.g. `intervals`), dropping
 /// non-numeric entries; `None` when absent or empty.
-fn u64_array_field(obj: Option<&Object<'_>>, key: &str) -> Option<Vec<u64>> {
+#[must_use]
+pub fn u64_array_field(obj: Option<&Object<'_>>, key: &str) -> Option<Vec<u64>> {
   let arr = obj?.get::<_, rquickjs::Value<'_>>(key).ok()?.into_array()?;
   let out: Vec<u64> = arr
     .iter::<rquickjs::Value<'_>>()
@@ -484,7 +691,12 @@ fn u64_array_field(obj: Option<&Object<'_>>, key: &str) -> Option<Vec<u64>> {
   (!out.is_empty()).then_some(out)
 }
 
-fn parse_string_or_regex<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> rquickjs::Result<StringOrRegex> {
+/// Parse a JS `string | RegExp` value into [`StringOrRegex`].
+///
+/// # Errors
+///
+/// Throws a JS `TypeError` when `value` is neither a string nor a `RegExp`.
+pub fn parse_string_or_regex<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> rquickjs::Result<StringOrRegex> {
   if let Some(s) = value.as_string() {
     return Ok(StringOrRegex::String(s.to_string()?));
   }
@@ -503,10 +715,18 @@ fn parse_string_or_regex<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> rquickjs::R
 
 // ── factory + asymmetric helpers ─────────────────────────────────────
 
-/// Synchronous stack capture parameter for async matchers (`toPass`) so the
-/// call-site stack is recorded on entry without paying for stack capture on
-/// every synchronous `expect(x)` call.
+/// Synchronous stack capture parameter for async matchers (`toPass`,
+/// web-first matchers) so the call-site stack is recorded on entry without
+/// paying for stack capture on every synchronous `expect(x)` call.
 pub struct CallStack(Option<String>);
+
+impl CallStack {
+  /// The captured JS stack trace, if available.
+  #[must_use]
+  pub fn as_deref(&self) -> Option<&str> {
+    self.0.as_deref()
+  }
+}
 
 impl<'js> rquickjs::function::FromParam<'js> for CallStack {
   fn param_requirement() -> rquickjs::function::ParamRequirement {
@@ -524,15 +744,19 @@ impl<'js> rquickjs::function::FromParam<'js> for CallStack {
 /// `expect(x)` itself never fails and passing sync assertions never walk the
 /// JS stack.
 fn build_expect<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> ExpectJs {
+  let is_object = value.is_object();
   ExpectJs::new(
     ExpectSubject {
       live: Persistent::save(ctx, value),
+      is_object,
     },
     default_timeout(ctx),
   )
 }
 
-fn capture_stack(ctx: &Ctx<'_>) -> Option<String> {
+/// Capture the current JS stack trace using the realm's cached `Error` constructor.
+#[must_use]
+pub fn capture_stack(ctx: &Ctx<'_>) -> Option<String> {
   let ctor: rquickjs::function::Constructor<'_> = match with_expect_cache(ctx, |c| c.error_ctor.clone()) {
     Some(saved) => saved.restore(ctx).ok()?,
     None => ctx.globals().get("Error").ok()?,
@@ -572,19 +796,17 @@ fn make_asymmetric<'js>(ctx: &Ctx<'js>, tag: &str, payload: Object<'js>) -> rqui
   Ok(payload)
 }
 
-/// Install the `expect` global. Exposes:
-/// - `expect(value | locator | page | apiResponse | fn) -> Expect`
-/// - `expect.poll(fn, opts?) -> ExpectPoll`
-/// - `expect.soft(target) -> Expect` (with `.is_soft` set)
-/// - Asymmetric matchers: `any`, `anything`, `arrayContaining`,
-///   `objectContaining`, `stringContaining`, `stringMatching`,
-///   `closeTo`, plus the `expect.not.*` shorthand.
+/// Install `Expect`, `ExpectPoll`, `globalThis.expect`, and
+/// `globalThis.mergeExpects` without touching `ferrijs-test`'s own namespace.
+///
+/// External hosts (like a browser test runner) call this, mirror the globals
+/// into their own module namespace, and register additional matchers via
+/// [`install_prototype_matchers`].
 ///
 /// # Errors
 ///
-/// When defining the classes, building `expect` or setting the globals
-/// fails.
-pub fn install_expect<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+/// When defining the classes, building `expect`, or setting the globals fails.
+pub fn install_expect_core<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
   ensure_expect_cache(ctx)?;
   // Define the class prototype once so `expect(x)` can return
   // `ExpectJs` instances JS can call methods on.
@@ -595,7 +817,6 @@ pub fn install_expect<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
 
   let root = create_expect(ctx, &ferrijs_expect::ExpectMeta::default(), 0)?;
   ctx.globals().set("expect", root)?;
-  crate::test_api::namespace(ctx)?.set("expect", ctx.globals().get::<_, Value<'js>>("expect")?)?;
 
   // Playwright exports `mergeExpects` from `@playwright/test`; the
   // module surface reads it off the globals like `expect` itself.
@@ -607,6 +828,47 @@ pub fn install_expect<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
   )?;
   merge.set_name("mergeExpects")?;
   ctx.globals().set("mergeExpects", merge)?;
+  Ok(())
+}
+
+/// Register host-specific matchers (such as web-first browser matchers) onto
+/// `Expect.prototype`, automatically wrapping every newly added or replaced
+/// `to*` matcher in the expect-step wrapper and refreshing the realm's
+/// `.resolves`/`.rejects` matcher list.
+///
+/// # Errors
+///
+/// When `Expect.prototype` is missing, `install` fails, or wrapping fails.
+pub fn install_prototype_matchers<'js>(
+  ctx: &Ctx<'js>,
+  install: impl FnOnce(&Object<'js>) -> rquickjs::Result<()>,
+) -> rquickjs::Result<()> {
+  let proto = Class::<ExpectJs>::prototype(ctx)?
+    .ok_or_else(|| type_error(ctx, "expect: the Expect class has no prototype in this context"))?;
+  install(&proto)?;
+  steps::wrap_unstepped_prototype_matchers(ctx, &proto)?;
+  let _ = with_expect_cache(ctx, |c| {
+    c.builtin_matcher_names = None;
+  });
+  Ok(())
+}
+
+/// Install the `expect` global and mirror it onto `ferrijs-test`'s namespace.
+/// Exposes:
+/// - `expect(value | fn) -> Expect`
+/// - `expect.poll(fn, opts?) -> ExpectPoll`
+/// - `expect.soft(target) -> Expect` (with `.is_soft` set)
+/// - Asymmetric matchers: `any`, `anything`, `arrayContaining`,
+///   `objectContaining`, `stringContaining`, `stringMatching`,
+///   `closeTo`, plus the `expect.not.*` shorthand.
+///
+/// # Errors
+///
+/// When defining the classes, building `expect` or setting the globals
+/// fails.
+pub fn install_expect<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+  install_expect_core(ctx)?;
+  crate::test_api::namespace(ctx)?.set("expect", ctx.globals().get::<_, Value<'js>>("expect")?)?;
   crate::test_api::namespace(ctx)?.set("mergeExpects", ctx.globals().get::<_, Value<'js>>("mergeExpects")?)?;
   Ok(())
 }

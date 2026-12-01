@@ -99,6 +99,27 @@ pub(super) fn install_matcher_steps<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()>
   Ok(())
 }
 
+/// Wrap any `to*` functions on `proto` that are not yet wrapped with
+/// `_matcherStep` (used when an external host registers extra matchers on
+/// `Expect.prototype`).
+pub(super) fn wrap_unstepped_prototype_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> rquickjs::Result<()> {
+  let step = matcher_step_wrapper(ctx)?;
+  let object_global: Object<'js> = ctx.globals().get("Object")?;
+  let own_names: Function<'js> = object_global.get("getOwnPropertyNames")?;
+  let names: Vec<String> = own_names.call((proto.clone(),))?;
+  for name in names.into_iter().filter(|n| n.starts_with("to")) {
+    let raw: Value<'js> = proto.get(name.as_str())?;
+    let Some(obj) = raw.as_object() else { continue };
+    if !raw.is_function() || obj.contains_key("_rawMatcher")? {
+      continue;
+    }
+    let nests = name == "toPass";
+    let stepped: Value<'js> = step.call((name.as_str(), raw, nests))?;
+    proto.set(name.as_str(), stepped)?;
+  }
+  Ok(())
+}
+
 /// The `step(name, raw, nests)` wrapper [`install_matcher_steps`] built.
 pub(super) fn matcher_step_wrapper<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
   let proto = Class::<ExpectJs>::prototype(ctx)?
@@ -142,7 +163,7 @@ fn begin_matcher_step<'js>(
   nests: bool,
   expected: Option<Value<'js>>,
 ) -> Option<String> {
-  let bridge = crate::test_api::optional_bridge(ctx)?;
+  let host = super::optional_expect_host(ctx)?;
   // Playwright reports `JSON.parse(JSON.stringify(args[0]))`: a RegExp
   // reads as `{}`, a value JSON cannot hold as nothing at all.
   let expected = expected.and_then(|value| step_expected_json(ctx, value));
@@ -156,6 +177,12 @@ fn begin_matcher_step<'js>(
     step.is_not = assertion.is_not;
     step.is_soft = assertion.is_soft;
     step.message.clone_from(&assertion.message);
+    if assertion.subject.is_object
+      && let Some(subtitle_fn) = ctx.userdata::<super::SubjectSubtitleUd>()
+      && let Ok(val) = assertion.subject_value(ctx)
+    {
+      step.subtitle = (subtitle_fn.0)(ctx, &val);
+    }
   } else if let Ok(class) = Class::<ExpectPollJs>::from_value(this) {
     let assertion = class.borrow();
     step.is_poll = true;
@@ -172,24 +199,24 @@ fn begin_matcher_step<'js>(
       .frames
       .push(ferrijs_test::step::StepFrame::Host { file, line, column });
   }
-  let step_id = bridge.open_step_now(spec, nests)?;
+  let step_id = host.open_step_now(spec, nests)?;
   if step.is_soft
     && let Some(baselines) = ctx.userdata::<SoftBaselines>()
   {
-    baselines.0.borrow_mut().insert(step_id.clone(), bridge.errors().len());
+    baselines.0.borrow_mut().insert(step_id.clone(), host.errors().len());
   }
   Some(step_id)
 }
 
 fn end_matcher_step(ctx: &Ctx<'_>, step_id: &str, error: Option<String>) {
-  let Some(bridge) = crate::test_api::optional_bridge(ctx) else {
+  let Some(host) = super::optional_expect_host(ctx) else {
     return;
   };
   let baseline = ctx
     .userdata::<SoftBaselines>()
     .and_then(|baselines| baselines.0.borrow_mut().remove(step_id));
   let error = error.or_else(|| {
-    let errors = bridge.errors();
+    let errors = host.errors();
     baseline.filter(|before| errors.len() > *before)?;
     errors.last().cloned()
   });
@@ -198,7 +225,7 @@ fn end_matcher_step(ctx: &Ctx<'_>, step_id: &str, error: Option<String>) {
   } else {
     ferrijs_test::model::StepStatus::Passed
   };
-  bridge.close_step_now(
+  host.close_step_now(
     step_id,
     ferrijs_test::step::StepOutcome {
       status,

@@ -55,6 +55,24 @@ pub struct SnapshotComparison {
   pub actual: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub diff: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub previous: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub diff_pixels: Option<u64>,
+  /// `diff_pixels` over the expected image's pixels, unrounded.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub diff_ratio: Option<f64>,
+  /// The actual image's size.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub width: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub height: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub threshold: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_diff_pixels: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_diff_pixel_ratio: Option<f64>,
 }
 
 impl SnapshotComparison {
@@ -71,7 +89,37 @@ impl SnapshotComparison {
       expected: None,
       actual: None,
       diff: None,
+      previous: None,
+      diff_pixels: None,
+      diff_ratio: None,
+      width: None,
+      height: None,
+      threshold: None,
+      max_diff_pixels: None,
+      max_diff_pixel_ratio: None,
     }
+  }
+
+  /// Fill in the budget an image comparison ran under.
+  #[must_use]
+  pub fn with_image_budget(
+    mut self,
+    threshold: Option<f64>,
+    max_diff_pixels: Option<u64>,
+    max_diff_pixel_ratio: Option<f64>,
+  ) -> Self {
+    self.threshold = threshold;
+    self.max_diff_pixels = max_diff_pixels;
+    self.max_diff_pixel_ratio = max_diff_pixel_ratio;
+    self
+  }
+
+  /// Fill in what an image comparison measured.
+  pub fn set_image_metrics(&mut self, diff_pixels: u64, diff_ratio: f64, width: u32, height: u32) {
+    self.diff_pixels = Some(diff_pixels);
+    self.diff_ratio = Some(diff_ratio);
+    self.width = Some(width);
+    self.height = Some(height);
   }
 }
 
