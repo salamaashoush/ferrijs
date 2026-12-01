@@ -335,7 +335,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// When restoring the saved QuickJS value fails.
+  /// When restoring the saved `QuickJS` value fails.
   pub fn subject_value<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
     self.subject.live.clone().restore(ctx)
   }
