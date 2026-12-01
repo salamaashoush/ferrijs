@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rquickjs::module::Declared;
 use rquickjs::{Ctx, Exception, Module, Object, Value, qjs};
@@ -43,17 +43,17 @@ struct LoadedAddon {
 unsafe impl Send for LoadedAddon {}
 unsafe impl Sync for LoadedAddon {}
 
-static LOADED_ADDONS: OnceLock<Mutex<FxHashMap<PathBuf, Arc<LoadedAddon>>>> = OnceLock::new();
+static LOADED_ADDONS: OnceLock<RwLock<FxHashMap<PathBuf, Arc<LoadedAddon>>>> = OnceLock::new();
 static DLOPEN_MUTEX: Mutex<()> = Mutex::new(());
 
-fn addon_cache() -> &'static Mutex<FxHashMap<PathBuf, Arc<LoadedAddon>>> {
-  LOADED_ADDONS.get_or_init(|| Mutex::new(FxHashMap::default()))
+fn addon_cache() -> &'static RwLock<FxHashMap<PathBuf, Arc<LoadedAddon>>> {
+  LOADED_ADDONS.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
 fn open_addon_library(canonical: &Path) -> Result<Arc<LoadedAddon>, String> {
   ensure_symbols_exported();
   {
-    let cache = addon_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cache = addon_cache().read().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(found) = cache.get(canonical) {
       return Ok(Arc::clone(found));
     }
@@ -63,7 +63,7 @@ fn open_addon_library(canonical: &Path) -> Result<Arc<LoadedAddon>, String> {
 
   // Double-check after acquiring the dlopen lock.
   {
-    let cache = addon_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cache = addon_cache().read().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(found) = cache.get(canonical) {
       return Ok(Arc::clone(found));
     }
@@ -96,7 +96,7 @@ fn open_addon_library(canonical: &Path) -> Result<Arc<LoadedAddon>, String> {
     register,
   });
   addon_cache()
-    .lock()
+    .write()
     .unwrap_or_else(std::sync::PoisonError::into_inner)
     .insert(canonical.to_path_buf(), Arc::clone(&loaded));
   Ok(loaded)

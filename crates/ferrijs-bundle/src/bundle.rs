@@ -199,7 +199,7 @@ impl Bundler {
   pub fn env_fingerprint(&self) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    "oxc-graph-v2".hash(&mut h);
+    "oxc-graph-v3".hash(&mut h);
     self.options.fingerprint().hash(&mut h);
     self.registry.fingerprint().hash(&mut h);
     h.finish()

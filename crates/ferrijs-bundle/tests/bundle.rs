@@ -367,3 +367,125 @@ async fn native_node_addons_stay_external_in_bundle() {
   let run = rt.eval_module(&compiled, &[], RunOptions::default()).await;
   assert_eq!(run.result.expect("run"), serde_json::json!("ok"));
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn bundled_cjs_allows_missing_require_inside_try_and_exports_module_exports_props() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let pkg = dir.path().join("node_modules/@acme/addon");
+  let installed_plat = dir.path().join("node_modules/@acme/addon-installed");
+  std::fs::create_dir_all(&pkg).expect("mkdir pkg");
+  std::fs::create_dir_all(&installed_plat).expect("mkdir installed plat");
+
+  std::fs::write(
+    pkg.join("package.json"),
+    r#"{"name":"@acme/addon","version":"1.2.3","main":"index.js"}"#,
+  )
+  .expect("write pkg.json");
+  // Platform optional package whose `main` is a `.node` file: must stay lazy
+  // inside `__cjs_addons` and NEVER be hoisted to top-level ESM import.
+  std::fs::write(
+    installed_plat.join("package.json"),
+    r#"{"name":"@acme/addon-installed","version":"1.2.3","main":"addon.installed.node"}"#,
+  )
+  .expect("write plat pkg.json");
+  std::fs::write(installed_plat.join("addon.installed.node"), b"not-a-real-binary").expect("write dummy node");
+
+  std::fs::write(
+    pkg.join("index.js"),
+    r"
+const loadErrors = [];
+let loadedVersion = null;
+function load() {
+  try {
+    return require('./addon.android-arm64.node');
+  } catch (e) {
+    loadErrors.push(e.code || e.message);
+  }
+  try {
+    const binding = require('@acme/addon-android-arm64');
+    const ver = require('@acme/addon-android-arm64/package.json').version;
+    return { binding, ver };
+  } catch (e) {
+    loadErrors.push(e.code || e.message);
+  }
+  try {
+    return require('node:nonexistent_module_for_test');
+  } catch (e) {
+    loadErrors.push(e.code || e.message);
+  }
+  if (false) {
+    // Installed `.node`-backed package must stay lazy and never dlopen here.
+    return require('@acme/addon-installed');
+  }
+  loadedVersion = require('@acme/addon-installed/package.json').version;
+  return { add: (a, b) => a + b, version: loadedVersion };
+}
+const nativeBinding = load();
+module.exports.add = nativeBinding.add;
+module.exports.version = nativeBinding.version;
+module.exports.errorCount = loadErrors.length;
+module.exports.hasModuleNotFound = loadErrors.includes('MODULE_NOT_FOUND');
+Object.defineProperty(module.exports, 'definedExport', { enumerable: true, value: 'ok' });
+",
+  )
+  .expect("write index.js");
+
+  std::fs::write(
+    dir.path().join("entry.ts"),
+    r"
+import * as ns from '@acme/addon';
+import def, { add, version, definedExport } from '@acme/addon';
+export default {
+  nsAdd: ns.add(10, 32),
+  namedAdd: add(20, 22),
+  defAdd: def.add(1, 2),
+  version,
+  definedExport,
+  errorCount: ns.errorCount,
+  hasModuleNotFound: ns.hasModuleNotFound,
+};
+",
+  )
+  .expect("write entry.ts");
+
+  let compiled = bundler(BytecodeCache::disabled())
+    .compile(&[dir.path().join("entry.ts")], dir.path(), "entry.js")
+    .await
+    .expect("bundle napi-rs-style loader with missing optional try-requires");
+
+  let rt = Runtime::builder()
+    .permissions(Permissions::none())
+    .build()
+    .await
+    .expect("runtime");
+  let run = rt.eval_module(&compiled, &[], RunOptions::default()).await;
+  assert_eq!(
+    run.result.expect("run"),
+    serde_json::json!({
+      "nsAdd": 42,
+      "namedAdd": 42,
+      "defAdd": 3,
+      "version": "1.2.3",
+      "definedExport": "ok",
+      "errorCount": 3,
+      "hasModuleNotFound": true,
+    })
+  );
+
+  // A missing `require(...)` OUTSIDE a `try` block must still fail bundling.
+  std::fs::write(
+    dir.path().join("broken.cjs"),
+    "module.exports = require('@acme/definitely-missing-top-level');\n",
+  )
+  .expect("write broken.cjs");
+  let err = bundler(BytecodeCache::disabled())
+    .compile(&[dir.path().join("broken.cjs")], dir.path(), "broken.js")
+    .await
+    .expect_err("top-level missing require must still fail at bundle time");
+  assert!(
+    err.message.contains("@acme/definitely-missing-top-level"),
+    "unexpected error: {}",
+    err.message
+  );
+}
