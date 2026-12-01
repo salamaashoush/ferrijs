@@ -220,6 +220,52 @@ async fn each_bundled_module_reads_its_own_import_meta() {
   );
 }
 
+#[tokio::test]
+async fn commonjs_module_globals_name_the_file_that_reads_them() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let nested = dir.path().join("nested");
+  std::fs::create_dir(&nested).expect("mkdir");
+  std::fs::write(
+    nested.join("where.cjs"),
+    "module.exports = { dirname: __dirname, filename: __filename, kind: typeof __dirname };\n",
+  )
+  .expect("write");
+  std::fs::write(
+    nested.join("own.ts"),
+    "const __dirname = 'declared here';\nexport const own = __dirname;\n",
+  )
+  .expect("write");
+  std::fs::write(
+    dir.path().join("entry.ts"),
+    "import where from './nested/where.cjs';\nimport { own } from './nested/own';\nexport default { where, own, entry: __filename };\n",
+  )
+  .expect("write");
+  let compiled = bundler(BytecodeCache::disabled())
+    .compile(&[dir.path().join("entry.ts")], dir.path(), "entry.js")
+    .await
+    .expect("compile");
+  let rt = Runtime::builder()
+    .permissions(Permissions::none())
+    .build()
+    .await
+    .expect("runtime");
+  let run = rt.eval_module(&compiled, &[], RunOptions::default()).await;
+  let root = dunce::canonicalize(dir.path()).expect("canonical root");
+  let helper = root.join("nested").join("where.cjs");
+  assert_eq!(
+    run.result.expect("run"),
+    serde_json::json!({
+      "where": {
+        "dirname": root.join("nested").to_string_lossy(),
+        "filename": helper.to_string_lossy(),
+        "kind": "string",
+      },
+      "own": "declared here",
+      "entry": root.join("entry.ts").to_string_lossy(),
+    })
+  );
+}
+
 #[test]
 fn source_kind_heuristics() {
   assert!(ferrijs_bundle::is_typescript_path(std::path::Path::new("a.mts")));
