@@ -282,10 +282,17 @@ fn cpus_guarded<'js>(ctx: Ctx<'js>) -> Result<Vec<Object<'js>>> {
     get_cpus(ctx)
 }
 
-/// A fresh object carrying every `os` export, for the `require` path.
+#[derive(rquickjs::JsLifetime)]
+struct OsInstance<'js>(Object<'js>);
+
+/// The realm's cached `os` namespace object, shared across `require('os')` and ESM imports.
 pub fn os_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    if let Some(cached) = ctx.userdata::<OsInstance<'js>>() {
+        return Ok(cached.0.clone());
+    }
     let obj = Object::new(ctx.clone())?;
     fill(&obj)?;
+    let _ = ctx.store_userdata(OsInstance(obj.clone()));
     Ok(obj)
 }
 

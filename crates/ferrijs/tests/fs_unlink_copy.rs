@@ -56,3 +56,32 @@ async fn unlink_outside_the_write_grant_is_refused() {
   assert_eq!(run.result.expect("run"), serde_json::json!("ERR_ACCESS_DENIED"));
   assert!(file.exists());
 }
+
+#[tokio::test]
+async fn copy_file_excl_refuses_to_overwrite_existing_destination() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  std::fs::write(dir.path().join("src.txt"), "new").expect("write");
+  std::fs::write(dir.path().join("dst.txt"), "existing").expect("write");
+  let rt = Runtime::builder()
+    .permissions(Permissions::none().allow_read([dir.path()]).allow_write([dir.path()]))
+    .build()
+    .await
+    .expect("runtime");
+  let run = rt
+    .eval_script(
+      "const fs = require('node:fs'); const fsp = require('node:fs/promises');
+       const [dir] = args;
+       let syncThrew = false;
+       try { fs.copyFileSync(dir + '/src.txt', dir + '/dst.txt', fs.constants.COPYFILE_EXCL); } catch { syncThrew = true; }
+       let asyncThrew = false;
+       try { await fsp.copyFile(dir + '/src.txt', dir + '/dst.txt', fs.constants.COPYFILE_EXCL); } catch { asyncThrew = true; }
+       return { syncThrew, asyncThrew, body: fs.readFileSync(dir + '/dst.txt', 'utf8') };",
+      &[serde_json::json!(dir.path())],
+      RunOptions::default(),
+    )
+    .await;
+  assert_eq!(
+    run.result.expect("run"),
+    serde_json::json!({ "syncThrew": true, "asyncThrew": true, "body": "existing" })
+  );
+}

@@ -17,7 +17,7 @@
 use std::path::Path;
 
 use oxc::allocator::Allocator;
-use oxc::ast::ast::{BindingIdentifier, Expression, Program};
+use oxc::ast::ast::{BindingIdentifier, Expression, ObjectProperty, Program};
 use oxc::ast::builder::AstBuilder;
 use oxc::ast_visit::{VisitJs, VisitJsMut, walk_js_mut};
 use oxc::span::GetSpan;
@@ -72,6 +72,18 @@ struct Rewrite<'a, 'v> {
 }
 
 impl<'a> VisitJsMut<'a> for Rewrite<'a, '_> {
+  fn visit_object_property(&mut self, prop: &mut ObjectProperty<'a>) {
+    if prop.shorthand
+      && let Expression::Identifier(ident) = &prop.value
+      && ((ident.name.as_str() == "__dirname" && self.free_dirname)
+        || (ident.name.as_str() == "__filename" && self.free_filename))
+    {
+      // `{ __dirname }` cannot stay shorthand once its value becomes a string literal.
+      prop.shorthand = false;
+    }
+    walk_js_mut::walk_object_property(self, prop);
+  }
+
   fn visit_expression(&mut self, expr: &mut Expression<'a>) {
     if let Expression::Identifier(ident) = expr {
       let value = match ident.name.as_str() {

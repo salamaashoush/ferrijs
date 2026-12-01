@@ -50,7 +50,6 @@ test.skip("is skipped", () => {
 "#;
 
 fn statuses(report: &serde_json::Value) -> Vec<(String, String)> {
-  let mut out = Vec::new();
   fn walk(suite: &serde_json::Value, out: &mut Vec<(String, String)>) {
     for spec in suite["specs"].as_array().into_iter().flatten() {
       for test in spec["tests"].as_array().into_iter().flatten() {
@@ -69,6 +68,7 @@ fn statuses(report: &serde_json::Value) -> Vec<(String, String)> {
       walk(child, out);
     }
   }
+  let mut out = Vec::new();
   for suite in report["suites"].as_array().into_iter().flatten() {
     walk(suite, &mut out);
   }
