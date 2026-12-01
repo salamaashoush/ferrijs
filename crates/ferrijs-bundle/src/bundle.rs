@@ -471,6 +471,33 @@ impl Bundler {
       )));
     }
 
+    // Fast path: a single standalone `.ts`/`.mts`/`.js`/`.mjs` entry whose
+    // imports (if any) are all external (`node:*` or host externals) and that
+    // needs no CJS/`import.meta`/alias/tsconfig rewriting can be transpiled
+    // directly with `oxc` in tens of microseconds instead of spinning up a
+    // full rolldown bundle (~3-4 ms).
+    if entry_paths.len() == 1
+      && env.alias.is_empty()
+      && env.virtual_modules.is_empty()
+      && env.tsconfig.is_none()
+      && !env.shim_missing_exports
+      && let Ok(source) = std::fs::read_to_string(&entry_paths[0])
+    {
+      let entry = &entry_paths[0];
+      let map_path = entry.strip_prefix(cwd).unwrap_or(entry).to_path_buf();
+      let fast = crate::transpile::try_transpile_standalone(&source, entry, map_path, |spec| {
+        self.registry.serves(spec) || env.externals.iter().any(|e| e == spec)
+      });
+      if let Some(transpiled) = fast {
+        return Ok(BundledSource {
+          code: transpiled.code,
+          source_map_json: transpiled.source_map_json,
+          modules: vec![entry.clone()],
+          config_inputs: Vec::new(),
+        });
+      }
+    }
+
     // ONE rolldown input, always. Each input produces its own entry
     // chunk and only one chunk's code can be returned, so multiple entry
     // files must be fanned out from a single synthetic entry module that
@@ -686,12 +713,13 @@ impl Bundler {
   }
 
   /// Compile many entry groups concurrently (up to `concurrency` in flight,
-  /// defaulting to available CPU parallelism when `0`), returning results in
-  /// the exact order of `jobs`.
+  /// defaulting to `2` when `0`), returning results in the exact order of
+  /// `jobs`.
   ///
-  /// Uses bounded fan-out via `futures::stream::StreamExt::buffer_unordered`
-  /// so multi-spec / multi-extension hosts saturate CPU cores during cold
-  /// builds without overwhelming file descriptors or memory.
+  /// Rolldown fans out across Rayon's global thread pool internally, so
+  /// high outer concurrency (>2) oversubscribes Rayon on multi-file rolldown
+  /// bundles; standalone single-file entries that hit the `oxc` fast path
+  /// benefit from higher concurrency passed explicitly.
   ///
   /// # Errors
   ///
@@ -703,11 +731,7 @@ impl Bundler {
   ) -> Result<Vec<CompiledModule>, ScriptError> {
     use futures::stream::{self, StreamExt as _};
 
-    let limit = if concurrency == 0 {
-      std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
-    } else {
-      concurrency
-    };
+    let limit = if concurrency == 0 { 2 } else { concurrency };
     let total = jobs.len();
     let mut results: Vec<Option<CompiledModule>> = (0..total).map(|_| None).collect();
 
