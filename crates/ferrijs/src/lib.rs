@@ -37,6 +37,7 @@
 )]
 
 pub mod alloc;
+pub mod cluster;
 pub mod console;
 pub mod console_fmt;
 pub mod error;
@@ -53,6 +54,7 @@ pub mod redact;
 pub mod result;
 pub mod runtime;
 pub mod script_cache;
+pub mod sharded;
 pub mod source_map;
 pub mod timers;
 mod to_json;
@@ -60,6 +62,7 @@ pub mod uncaught;
 pub mod value;
 pub mod vm;
 
+pub use cluster::VmCluster;
 pub use console::{ConsoleCapture, ConsoleSink};
 pub use error::{JsResultExt, ScriptError, ScriptErrorKind};
 pub use extension::{Extension, FnExtension};
@@ -71,9 +74,10 @@ pub use ferrijs_permissions::{self as permissions, Container, Denied, Permission
 pub use ferrijs_std as std;
 pub use ferrijs_std::identity::Identity;
 pub use ferrijs_std::lazy;
+pub use ferrijs_std::node::process::set_env_overlay as set_process_env_overlay;
 pub use limits::{Deadline, Limits, PauseClock, RunOptions};
 pub use modules::{ModulePolicy, ModuleRegistry, NativeModule, ObjectModule, RequireHook};
-pub use pool::RealmPool;
+pub use pool::{RealmPool, RealmPoolBuilder};
 pub use realm::RealmOptions;
 pub use redact::{Redactor, Secrets};
 pub use result::{ConsoleEntry, ConsoleLevel, Outcome, ScriptResult, ScriptSuccess};
@@ -82,6 +86,7 @@ pub use runtime::{
   Builder, Config, ConsoleOptions, ProcessOptions, Run, RunBody, Runtime, eval_bytecode, install_args, module_body,
   script_body, vm_handle,
 };
+pub use sharded::{ShardedRuntime, ShardedRuntimeBuilder};
 pub use source_map::{CompiledModule, LazyMap, SourceMapper};
 pub use uncaught::UncaughtHook;
 pub use vm::VmHandle;

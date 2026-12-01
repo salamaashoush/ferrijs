@@ -15,9 +15,11 @@ workspace = true
 
 [features]
 default = ["fetch", "napi"]
+# Zero-copy `bytes::Bytes` / `bytes::BytesMut` <-> JS `ArrayBuffer` conversions.
+bytes = ["dep:bytes"]
 # The WHATWG `fetch` global with `Headers` / `Request` / `Response` over
 # the `ferrijs-fetch` engine, under the realm's `net` grant.
-fetch = ["dep:ferrijs-fetch", "dep:bytes"]
+fetch = ["dep:ferrijs-fetch", "bytes"]
 # Node-API (N-API v1-v10) host engine for loading native `.node` addons
 # (including `napi-rs` v2/v3 addons), gated by the realm's `ffi` grant.
 napi = ["dep:ferrijs-napi"]

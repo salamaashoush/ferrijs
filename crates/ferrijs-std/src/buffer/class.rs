@@ -15,13 +15,14 @@ use rquickjs::{
     atom::PredefinedAtom,
     function::{Constructor, Opt},
     prelude::{Func, Rest, This},
-    Array, ArrayBuffer, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Result, TypedArray,
-    Value,
+    qjs, Array, ArrayBuffer, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Result,
+    TypedArray, Value,
 };
 
 #[derive(JsLifetime)]
 pub struct BufferPrimordials<'js> {
     constructor: Constructor<'js>,
+    prototype: Object<'js>,
 }
 
 impl<'js> Primordial<'js> for BufferPrimordials<'js> {
@@ -32,8 +33,12 @@ impl<'js> Primordial<'js> for BufferPrimordials<'js> {
         Self: Sized,
     {
         let constructor: Constructor = ctx.globals().get(stringify!(Buffer))?;
+        let prototype: Object = constructor.get(PredefinedAtom::Prototype)?;
 
-        Ok(Self { constructor })
+        Ok(Self {
+            constructor,
+            prototype,
+        })
     }
 }
 
@@ -80,9 +85,27 @@ impl<'js> Buffer {
     }
 
     fn from_array_buffer(ctx: &Ctx<'js>, buffer: ArrayBuffer<'js>) -> Result<Value<'js>> {
-        BufferPrimordials::get(ctx)?
-            .constructor
-            .construct((buffer,))
+        // Local delta: construct the Uint8Array view directly and set `Buffer.prototype`
+        // instead of bouncing through the JS `Buffer` subclass closure + `Rest<Value>` Vec.
+        let proto = BufferPrimordials::get(ctx)?.prototype.clone();
+        let raw_ctx = ctx.as_raw().as_ptr();
+        let mut args = [buffer.as_value().as_raw()];
+        let ta = unsafe {
+            qjs::JS_NewTypedArray(
+                raw_ctx,
+                1,
+                args.as_mut_ptr(),
+                qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8,
+            )
+        };
+        if unsafe { qjs::JS_VALUE_GET_NORM_TAG(ta) } == qjs::JS_TAG_EXCEPTION {
+            return Err(rquickjs::Error::Exception);
+        }
+        if unsafe { qjs::JS_SetPrototype(raw_ctx, ta, proto.as_raw()) } < 0 {
+            unsafe { qjs::JS_FreeValue(raw_ctx, ta) };
+            return Err(rquickjs::Error::Exception);
+        }
+        Ok(unsafe { Value::from_raw(ctx.clone(), ta) })
     }
 
     fn from_array_buffer_offset_length(
@@ -91,9 +114,31 @@ impl<'js> Buffer {
         offset: usize,
         length: usize,
     ) -> Result<Value<'js>> {
-        BufferPrimordials::get(ctx)?
-            .constructor
-            .construct((array_buffer, offset, length))
+        let proto = BufferPrimordials::get(ctx)?.prototype.clone();
+        let raw_ctx = ctx.as_raw().as_ptr();
+        let off_val = i32::try_from(offset)
+            .map(|i| qjs::JS_MKVAL(qjs::JS_TAG_INT, i))
+            .unwrap_or_else(|_| qjs::JS_NewFloat64(offset as f64));
+        let len_val = i32::try_from(length)
+            .map(|i| qjs::JS_MKVAL(qjs::JS_TAG_INT, i))
+            .unwrap_or_else(|_| qjs::JS_NewFloat64(length as f64));
+        let mut args = [array_buffer.as_value().as_raw(), off_val, len_val];
+        let ta = unsafe {
+            qjs::JS_NewTypedArray(
+                raw_ctx,
+                3,
+                args.as_mut_ptr(),
+                qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8,
+            )
+        };
+        if unsafe { qjs::JS_VALUE_GET_NORM_TAG(ta) } == qjs::JS_TAG_EXCEPTION {
+            return Err(rquickjs::Error::Exception);
+        }
+        if unsafe { qjs::JS_SetPrototype(raw_ctx, ta, proto.as_raw()) } < 0 {
+            unsafe { qjs::JS_FreeValue(raw_ctx, ta) };
+            return Err(rquickjs::Error::Exception);
+        }
+        Ok(unsafe { Value::from_raw(ctx.clone(), ta) })
     }
 
     fn from_encoding(
@@ -889,13 +934,134 @@ fn shifted_bytes(mut val: u64, bits: u8, endian: Endian) -> Vec<u8> {
     bytes
 }
 
+/// Local delta: raw QuickJS entry point for `Buffer.from` with a zero-Rust-alloc
+/// fast path for `Buffer.from(utf8String)`. All other overloads delegate to `from`.
+unsafe extern "C" fn buffer_from_cfunc(
+    raw_ctx: *mut qjs::JSContext,
+    _this: qjs::JSValue,
+    argc: std::ffi::c_int,
+    argv: *mut qjs::JSValue,
+) -> qjs::JSValue {
+    let Some(nn) = std::ptr::NonNull::new(raw_ctx) else {
+        return qjs::JS_EXCEPTION;
+    };
+    let ctx = unsafe { Ctx::from_raw(nn) };
+    if argc >= 1 && !argv.is_null() {
+        let arg0 = unsafe { *argv };
+        let tag0 = unsafe { qjs::JS_VALUE_GET_TAG(arg0) };
+        let no_encoding = argc == 1
+            || unsafe { qjs::JS_VALUE_GET_TAG(*argv.add(1)) } == qjs::JS_TAG_UNDEFINED;
+        if no_encoding && (tag0 == qjs::JS_TAG_STRING || tag0 == qjs::JS_TAG_STRING_ROPE) {
+            let Ok(primordials) = BufferPrimordials::get(&ctx) else {
+                return qjs::JS_EXCEPTION;
+            };
+            let proto_raw = primordials.prototype.as_raw();
+            let mut len: qjs::size_t = 0;
+            let ptr = unsafe { qjs::JS_ToCStringLen2(raw_ctx, &raw mut len, arg0, false) };
+            if ptr.is_null() {
+                return qjs::JS_EXCEPTION;
+            }
+            let ab = unsafe { qjs::JS_NewArrayBufferCopy(raw_ctx, ptr.cast::<u8>(), len) };
+            unsafe { qjs::JS_FreeCString(raw_ctx, ptr) };
+            if unsafe { qjs::JS_VALUE_GET_NORM_TAG(ab) } == qjs::JS_TAG_EXCEPTION {
+                return qjs::JS_EXCEPTION;
+            }
+            let mut args = [ab];
+            let ta = unsafe {
+                qjs::JS_NewTypedArray(
+                    raw_ctx,
+                    1,
+                    args.as_mut_ptr(),
+                    qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8,
+                )
+            };
+            unsafe { qjs::JS_FreeValue(raw_ctx, ab) };
+            if unsafe { qjs::JS_VALUE_GET_NORM_TAG(ta) } == qjs::JS_TAG_EXCEPTION {
+                return qjs::JS_EXCEPTION;
+            }
+            if unsafe { qjs::JS_SetPrototype(raw_ctx, ta, proto_raw) } < 0 {
+                unsafe { qjs::JS_FreeValue(raw_ctx, ta) };
+                return qjs::JS_EXCEPTION;
+            }
+            return ta;
+        }
+    }
+    let val0 = if argc >= 1 && !argv.is_null() {
+        let raw = unsafe { *argv };
+        let dup = if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(raw) } {
+            unsafe { qjs::JS_DupValue(raw_ctx, raw) }
+        } else {
+            raw
+        };
+        unsafe { Value::from_raw(ctx.clone(), dup) }
+    } else {
+        Value::new_undefined(ctx.clone())
+    };
+    let val1 = if argc >= 2 && !argv.is_null() {
+        let raw = unsafe { *argv.add(1) };
+        if unsafe { qjs::JS_VALUE_GET_TAG(raw) } == qjs::JS_TAG_UNDEFINED {
+            Opt(None)
+        } else {
+            let dup = if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(raw) } {
+                unsafe { qjs::JS_DupValue(raw_ctx, raw) }
+            } else {
+                raw
+            };
+            Opt(Some(unsafe { Value::from_raw(ctx.clone(), dup) }))
+        }
+    } else {
+        Opt(None)
+    };
+    let val2 = if argc >= 3 && !argv.is_null() {
+        let raw = unsafe { *argv.add(2) };
+        if unsafe { qjs::JS_VALUE_GET_TAG(raw) } == qjs::JS_TAG_UNDEFINED {
+            Opt(None)
+        } else {
+            let dup = if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(raw) } {
+                unsafe { qjs::JS_DupValue(raw_ctx, raw) }
+            } else {
+                raw
+            };
+            let v = unsafe { Value::from_raw(ctx.clone(), dup) };
+            match rquickjs::FromJs::from_js(&ctx, v) {
+                Ok(n) => Opt(Some(n)),
+                Err(e) => {
+                    let _ = Exception::throw_type(&ctx, &e.to_string());
+                    return qjs::JS_EXCEPTION;
+                },
+            }
+        }
+    } else {
+        Opt(None)
+    };
+    match from(ctx, val0, val1, val2) {
+        Ok(val) => {
+            let val = std::mem::ManuallyDrop::new(val);
+            val.as_raw()
+        },
+        Err(_) => qjs::JS_EXCEPTION,
+    }
+}
+
 pub(crate) fn set_prototype<'js>(ctx: &Ctx<'js>, constructor: Object<'js>) -> Result<()> {
     let _ = &constructor.set("alloc", Func::from(alloc))?;
     let _ = &constructor.set("allocUnsafe", Func::from(alloc_unsafe))?;
     let _ = &constructor.set("allocUnsafeSlow", Func::from(alloc_unsafe_slow))?;
     let _ = &constructor.set("byteLength", Func::from(byte_length))?;
     let _ = &constructor.set("concat", Func::from(concat))?;
-    let _ = &constructor.set(PredefinedAtom::From, Func::from(from))?;
+    let from_raw = unsafe {
+        qjs::JS_NewCFunction2(
+            ctx.as_raw().as_ptr(),
+            Some(buffer_from_cfunc),
+            c"from".as_ptr(),
+            1,
+            qjs::JSCFunctionEnum_JS_CFUNC_generic,
+            0,
+        )
+    };
+    let _ = &constructor.set(PredefinedAtom::From, unsafe {
+        Value::from_raw(ctx.clone(), from_raw)
+    })?;
     let _ = &constructor.set("isBuffer", Func::from(is_buffer))?;
     let _ = &constructor.set("isEncoding", Func::from(is_encoding))?;
 

@@ -22,11 +22,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::hash::Hash;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use rquickjs::function::IntoArgs;
-use rquickjs::{Ctx, FromJs, Function, JsLifetime, Persistent, Value, qjs};
+use rquickjs::function::{Constructor, IntoArgs};
+use rquickjs::{Ctx, FromJs, Function, JsLifetime, Object, Persistent, Value, qjs};
+use rustc_hash::FxHashMap;
 
 use crate::error::ScriptError;
 use crate::vm::VmHandle;
@@ -87,6 +89,106 @@ pub fn take<T: 'static>(ctx: &Ctx<'_>) -> Option<T> {
     .ok()
     .flatten()
     .map(|slot| slot.0.into_inner())
+}
+
+/// Context-keyed host state for runtimes hosting multiple `JSContext`s.
+///
+/// `rquickjs::Ctx::store_userdata` stores values per `JSRuntime`, so two
+/// `Context`s sharing one `JSRuntime` collide on [`set`] / [`with`]. Every
+/// function in this module keys by `(JSContext*, TypeId)` inside a single
+/// runtime-level table instead, isolating secondary contexts cleanly.
+///
+/// Call [`local::clear`] before dropping a secondary `JSContext` so its slots are
+/// freed promptly and cannot collide if a later context reuses the same
+/// allocator address.
+pub mod local {
+  use std::any::{Any, TypeId};
+  use std::cell::RefCell;
+
+  use rquickjs::{Ctx, JsLifetime};
+  use rustc_hash::FxHashMap;
+
+  struct ContextSlots(RefCell<FxHashMap<(usize, TypeId), Box<dyn Any>>>);
+
+  // SAFETY: every stored value is `Box<dyn Any>` (`'static`, no `'js`
+  // borrows), so restating the unused `'js` lifetime is sound.
+  #[allow(unsafe_code)]
+  unsafe impl JsLifetime<'_> for ContextSlots {
+    type Changed<'to> = ContextSlots;
+  }
+
+  #[inline]
+  fn ctx_key(ctx: &Ctx<'_>) -> usize {
+    ctx.as_raw().as_ptr() as usize
+  }
+
+  fn ensure_table(ctx: &Ctx<'_>) {
+    if ctx.userdata::<ContextSlots>().is_none() {
+      let _ = ctx.store_userdata(ContextSlots(RefCell::new(FxHashMap::default())));
+    }
+  }
+
+  /// Store `value` scoped to `ctx`, replacing any previous `T` on that
+  /// context without touching other contexts in the same runtime.
+  pub fn set<T: 'static>(ctx: &Ctx<'_>, value: T) {
+    ensure_table(ctx);
+    if let Some(slots) = ctx.userdata::<ContextSlots>() {
+      slots
+        .0
+        .borrow_mut()
+        .insert((ctx_key(ctx), TypeId::of::<T>()), Box::new(value));
+    }
+  }
+
+  /// Run `f` with the `T` stored on `ctx`, or answer `None`.
+  pub fn with<T: 'static, R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+    let slots = ctx.userdata::<ContextSlots>()?;
+    let mut map = slots.0.borrow_mut();
+    let entry = map.get_mut(&(ctx_key(ctx), TypeId::of::<T>()))?;
+    let value = entry.downcast_mut::<T>()?;
+    Some(f(value))
+  }
+
+  /// [`with`], inserting `T::default()` for `ctx` first when absent.
+  pub fn with_or_default<T: Default + 'static, R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut T) -> R) -> R {
+    ensure_table(ctx);
+    let Some(slots) = ctx.userdata::<ContextSlots>() else {
+      return f(&mut T::default());
+    };
+    let mut map = slots.0.borrow_mut();
+    let entry = map
+      .entry((ctx_key(ctx), TypeId::of::<T>()))
+      .or_insert_with(|| Box::new(T::default()));
+    match entry.downcast_mut::<T>() {
+      Some(value) => f(value),
+      None => f(&mut T::default()),
+    }
+  }
+
+  /// Clone the `T` stored on `ctx`.
+  pub fn get<T: Clone + 'static>(ctx: &Ctx<'_>) -> Option<T> {
+    with(ctx, |value: &mut T| value.clone())
+  }
+
+  /// Remove and return the `T` stored on `ctx`.
+  pub fn take<T: 'static>(ctx: &Ctx<'_>) -> Option<T> {
+    let slots = ctx.userdata::<ContextSlots>()?;
+    let removed = slots.0.borrow_mut().remove(&(ctx_key(ctx), TypeId::of::<T>()))?;
+    removed.downcast::<T>().ok().map(|b| *b)
+  }
+
+  /// Remove every context-scoped slot belonging to `ctx`, returning how many
+  /// entries were removed.
+  pub fn clear(ctx: &Ctx<'_>) -> usize {
+    let Some(slots) = ctx.userdata::<ContextSlots>() else {
+      return 0;
+    };
+    let key = ctx_key(ctx);
+    let mut map = slots.0.borrow_mut();
+    let before = map.len();
+    map.retain(|(c, _), _| *c != key);
+    before - map.len()
+  }
 }
 
 /// A script function kept for later, by the host or in host state.
@@ -364,12 +466,14 @@ impl SendCallback {
     F: for<'js> FnOnce(&Ctx<'js>, rquickjs::Result<Function<'js>>) -> R + Send + 'static,
   {
     let this = self.clone();
-    let vm = self.0.vm.clone();
-    crate::vm_with!(vm => |ctx| {
-      let function = this.restore(&ctx);
-      f(&ctx, function)
-    })
-    .await
+    self
+      .0
+      .vm
+      .with_sync(move |ctx| {
+        let function = this.restore(ctx);
+        f(ctx, function)
+      })
+      .await
   }
 }
 
@@ -427,10 +531,59 @@ impl<T: Send + 'static> Pump<T> {
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<T>(capacity.max(1));
     let pump_ctx = ctx.clone();
     ctx.spawn(async move {
-      while let Some(message) = receiver.recv().await {
-        if let Err(error) = handle(&pump_ctx, message) {
+      // Drain up to `MAX_BURST` queued messages per wakeup via `try_recv()`
+      // so bursts of events (CDP, network, console, reporter lines) pay one
+      // scheduler wakeup instead of one per message.
+      const MAX_BURST: usize = 64;
+      while let Some(first) = receiver.recv().await {
+        if let Err(error) = handle(&pump_ctx, first) {
           ferrijs_std::uncaught::report_error(&pump_ctx, &error);
         }
+        let mut drained = 1usize;
+        while drained < MAX_BURST {
+          match receiver.try_recv() {
+            Ok(message) => {
+              if let Err(error) = handle(&pump_ctx, message) {
+                ferrijs_std::uncaught::report_error(&pump_ctx, &error);
+              }
+              drained += 1;
+            },
+            Err(_) => break,
+          }
+        }
+      }
+    });
+    Self { sender }
+  }
+
+  /// Like [`Self::start`], handing the handler a slice of all currently queued
+  /// messages (up to `max_batch`) per wakeup so hosts can coalesce work across
+  /// a burst in a single JS turn.
+  pub fn start_batched(
+    ctx: &Ctx<'_>,
+    capacity: usize,
+    max_batch: usize,
+    handle: impl for<'js> Fn(&Ctx<'js>, &mut Vec<T>) -> rquickjs::Result<()> + 'static,
+  ) -> Self {
+    let cap = capacity.max(1);
+    let batch_limit = max_batch.max(1).min(cap);
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<T>(cap);
+    let pump_ctx = ctx.clone();
+    ctx.spawn(async move {
+      let mut batch = Vec::with_capacity(batch_limit.min(64));
+      while let Some(first) = receiver.recv().await {
+        batch.clear();
+        batch.push(first);
+        while batch.len() < batch_limit {
+          match receiver.try_recv() {
+            Ok(message) => batch.push(message),
+            Err(_) => break,
+          }
+        }
+        if let Err(error) = handle(&pump_ctx, &mut batch) {
+          ferrijs_std::uncaught::report_error(&pump_ctx, &error);
+        }
+        batch.clear();
       }
     });
     Self { sender }
@@ -456,5 +609,163 @@ impl<T: Send + 'static> Pump<T> {
   /// [`SendError::Closed`] when the realm is gone.
   pub async fn send(&self, message: T) -> Result<(), SendError> {
     self.sender.send(message).await.map_err(|_| SendError::Closed)
+  }
+}
+
+/// An O(1) identity cache mapping host keys `K` to JS objects via `WeakRef`,
+/// so returning the same host resource to script yields the exact same JS
+/// wrapper (`===`) without pinning it alive across garbage collection.
+///
+/// Dead entries whose target objects have been collected are pruned lazily on
+/// lookup and periodically swept when the table grows past its sweep
+/// threshold. Like [`Callback`], this holds engine references and must stay on
+/// the realm's loop (for example inside [`set`] / [`with`] host state).
+pub struct WeakIdentityCache<K> {
+  entries: FxHashMap<K, Persistent<Object<'static>>>,
+  weak_ref_ctor: Option<Persistent<Constructor<'static>>>,
+  deref_fn: Option<Persistent<Function<'static>>>,
+  sweep_threshold: usize,
+}
+
+impl<K> Default for WeakIdentityCache<K> {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl<K> std::fmt::Debug for WeakIdentityCache<K> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("WeakIdentityCache")
+      .field("len", &self.entries.len())
+      .field("sweep_threshold", &self.sweep_threshold)
+      .finish_non_exhaustive()
+  }
+}
+
+impl<K> WeakIdentityCache<K> {
+  const INITIAL_SWEEP_THRESHOLD: usize = 64;
+
+  /// Create an empty cache.
+  #[must_use]
+  pub fn new() -> Self {
+    Self {
+      entries: FxHashMap::default(),
+      weak_ref_ctor: None,
+      deref_fn: None,
+      sweep_threshold: Self::INITIAL_SWEEP_THRESHOLD,
+    }
+  }
+
+  /// Number of slots currently tracked (including any not-yet-swept dead refs).
+  #[must_use]
+  pub fn len(&self) -> usize {
+    self.entries.len()
+  }
+
+  /// Whether no entries are tracked.
+  #[must_use]
+  pub fn is_empty(&self) -> bool {
+    self.entries.is_empty()
+  }
+
+  /// Drop all cached `WeakRef` handles.
+  pub fn clear(&mut self) {
+    self.entries.clear();
+    self.sweep_threshold = Self::INITIAL_SWEEP_THRESHOLD;
+  }
+
+  fn ensure_primordials<'js>(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<(Constructor<'js>, Function<'js>)> {
+    if let (Some(ctor), Some(deref)) = (&self.weak_ref_ctor, &self.deref_fn) {
+      return Ok((ctor.clone().restore(ctx)?, deref.clone().restore(ctx)?));
+    }
+    let ctor: Constructor<'js> = ctx.globals().get("WeakRef")?;
+    let proto: Object<'js> = ctor.get("prototype")?;
+    let deref: Function<'js> = proto.get("deref")?;
+    self.weak_ref_ctor = Some(Persistent::save(ctx, ctor.clone()));
+    self.deref_fn = Some(Persistent::save(ctx, deref.clone()));
+    Ok((ctor, deref))
+  }
+
+  fn deref_entry<'js>(
+    ctx: &Ctx<'js>,
+    deref: &Function<'js>,
+    weak_ref: &Persistent<Object<'static>>,
+  ) -> rquickjs::Result<Option<Object<'js>>> {
+    let weak_obj = weak_ref.clone().restore(ctx)?;
+    let val: Value<'js> = deref.call((rquickjs::function::This(weak_obj),))?;
+    if val.is_undefined() || val.is_null() {
+      Ok(None)
+    } else {
+      Ok(val.into_object())
+    }
+  }
+}
+
+impl<K: Eq + Hash> WeakIdentityCache<K> {
+  /// Look up a live JS object for `key`, pruning the entry if its target has
+  /// already been garbage-collected.
+  pub fn get<'js>(&mut self, ctx: &Ctx<'js>, key: &K) -> Option<Object<'js>> {
+    let (_, deref) = self.ensure_primordials(ctx).ok()?;
+    let weak_ref = self.entries.get(key)?;
+    if let Ok(Some(obj)) = Self::deref_entry(ctx, &deref, weak_ref) {
+      Some(obj)
+    } else {
+      self.entries.remove(key);
+      None
+    }
+  }
+
+  /// Record `value` under `key` via a `WeakRef`.
+  ///
+  /// # Errors
+  ///
+  /// When `WeakRef` is unavailable or construction fails.
+  pub fn insert<'js>(&mut self, ctx: &Ctx<'js>, key: K, value: &Object<'js>) -> rquickjs::Result<()> {
+    let (ctor, _) = self.ensure_primordials(ctx)?;
+    let weak_ref: Object<'js> = ctor.construct((value.clone(),))?;
+    self.entries.insert(key, Persistent::save(ctx, weak_ref));
+    if self.entries.len() >= self.sweep_threshold {
+      self.sweep(ctx);
+      self.sweep_threshold = (self.entries.len() * 2).max(Self::INITIAL_SWEEP_THRESHOLD);
+    }
+    Ok(())
+  }
+
+  /// Return the live cached object for `key`, or build, cache, and return a
+  /// fresh one via `make`.
+  ///
+  /// # Errors
+  ///
+  /// Propagates `make` or `WeakRef` construction errors.
+  pub fn get_or_insert_with<'js>(
+    &mut self,
+    ctx: &Ctx<'js>,
+    key: K,
+    make: impl FnOnce() -> rquickjs::Result<Object<'js>>,
+  ) -> rquickjs::Result<Object<'js>> {
+    if let Some(existing) = self.get(ctx, &key) {
+      return Ok(existing);
+    }
+    let fresh = make()?;
+    self.insert(ctx, key, &fresh)?;
+    Ok(fresh)
+  }
+
+  /// Remove `key` from the cache, returning whether an entry was present.
+  pub fn remove(&mut self, key: &K) -> bool {
+    self.entries.remove(key).is_some()
+  }
+
+  /// Prune all entries whose target objects have been collected, returning the
+  /// number of entries removed.
+  pub fn sweep(&mut self, ctx: &Ctx<'_>) -> usize {
+    let Ok((_, deref)) = self.ensure_primordials(ctx) else {
+      return 0;
+    };
+    let before = self.entries.len();
+    self
+      .entries
+      .retain(|_, weak_ref| matches!(Self::deref_entry(ctx, &deref, weak_ref), Ok(Some(_))));
+    before - self.entries.len()
   }
 }

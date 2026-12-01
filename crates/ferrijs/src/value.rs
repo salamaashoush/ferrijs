@@ -1,8 +1,10 @@
 //! Conversions between Rust values and `rquickjs` values.
 
+use std::ffi::c_void;
+
 #[cfg(test)]
 use rquickjs::object::Property;
-use rquickjs::{Ctx, Object, Value};
+use rquickjs::{ArrayBuffer, Ctx, Function, Object, TypedArray, Value, qjs};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -13,6 +15,287 @@ use serde::de::DeserializeOwned;
 /// may run while the host holds the result, which a borrowed view does
 /// not allow.
 pub use ferrijs_std::node::bytes::{buffer_source_bytes, value_to_bytes};
+
+/// Free a boxed `Vec<u8>` backing a zero-copy `ArrayBuffer` when QuickJS
+/// detaches or collects it (`size == 0`).
+#[allow(unsafe_code)]
+unsafe extern "C" fn free_vec_ab(
+  _rt: *mut qjs::JSRuntime,
+  opaque: *mut c_void,
+  _ptr: *mut c_void,
+  size: qjs::size_t,
+) -> *mut c_void {
+  if size == 0 && !opaque.is_null() {
+    // SAFETY: `opaque` came from `Box::into_raw(Box::new(bytes))` in
+    // `vec_to_arraybuffer`, and QuickJS calls `realloc_func(..., 0)` at most
+    // once when freeing or detaching the non-resizable ArrayBuffer.
+    unsafe { drop(Box::from_raw(opaque.cast::<Vec<u8>>())) };
+  }
+  std::ptr::null_mut()
+}
+
+/// Transfer ownership of a `Vec<u8>` into a JS `ArrayBuffer` with zero copy.
+///
+/// The backing allocation is freed automatically when QuickJS collects or
+/// detaches the `ArrayBuffer`.
+///
+/// # Errors
+///
+/// When `QuickJS` cannot allocate the `ArrayBuffer` wrapper or `bytes.len()`
+/// exceeds `QuickJS`'s 2 GiB `ArrayBuffer` limit.
+#[allow(unsafe_code)]
+pub fn vec_to_arraybuffer<'js>(ctx: &Ctx<'js>, bytes: Vec<u8>) -> rquickjs::Result<ArrayBuffer<'js>> {
+  if bytes.is_empty() {
+    return ArrayBuffer::new_copy(ctx.clone(), [0u8; 0]);
+  }
+  let len = bytes.len();
+  let mut boxed = Box::new(bytes);
+  let ptr = boxed.as_mut_ptr();
+  let opaque = Box::into_raw(boxed).cast::<c_void>();
+  let raw_ctx = ctx.as_raw().as_ptr();
+  // SAFETY: `ptr` points to `len` valid writable bytes owned by `opaque`,
+  // which lives until `free_vec_ab` is called on free/detach (or reclaimed
+  // below if `JS_NewArrayBuffer` throws). `max_len == 0` marks the buffer
+  // non-resizable so QuickJS only invokes `free_vec_ab` with `size == 0`.
+  let raw = unsafe { qjs::JS_NewArrayBuffer(raw_ctx, ptr, len as qjs::size_t, 0, Some(free_vec_ab), opaque, false) };
+  if unsafe { qjs::JS_VALUE_GET_NORM_TAG(raw) } == qjs::JS_TAG_EXCEPTION {
+    // QuickJS failed before attaching `abuf`, so `free_vec_ab` was not called.
+    unsafe { drop(Box::from_raw(opaque.cast::<Vec<u8>>())) };
+    return Err(rquickjs::Error::Exception);
+  }
+  let val = unsafe { Value::from_raw(ctx.clone(), raw) };
+  ArrayBuffer::from_value(val).ok_or_else(|| type_error(ctx, "failed to create ArrayBuffer"))
+}
+
+/// Wrap an `ArrayBuffer` in a `Uint8Array` view covering all of its bytes.
+#[allow(unsafe_code)]
+fn arraybuffer_to_uint8array<'js>(ctx: &Ctx<'js>, ab: ArrayBuffer<'js>) -> rquickjs::Result<TypedArray<'js, u8>> {
+  let raw_ctx = ctx.as_raw().as_ptr();
+  let mut argv = [ab.as_value().as_raw()];
+  let raw = unsafe {
+    qjs::JS_NewTypedArray(
+      raw_ctx,
+      1,
+      argv.as_mut_ptr(),
+      qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8,
+    )
+  };
+  if unsafe { qjs::JS_VALUE_GET_NORM_TAG(raw) } == qjs::JS_TAG_EXCEPTION {
+    return Err(rquickjs::Error::Exception);
+  }
+  let val = unsafe { Value::from_raw(ctx.clone(), raw) };
+  TypedArray::from_value(val)
+}
+
+/// Transfer ownership of a `Vec<u8>` into a JS `Uint8Array` with zero copy.
+///
+/// # Errors
+///
+/// Propagates `ArrayBuffer` or `Uint8Array` creation errors.
+pub fn vec_to_uint8array<'js>(ctx: &Ctx<'js>, bytes: Vec<u8>) -> rquickjs::Result<TypedArray<'js, u8>> {
+  let ab = vec_to_arraybuffer(ctx, bytes)?;
+  arraybuffer_to_uint8array(ctx, ab)
+}
+
+#[cfg(feature = "bytes")]
+#[allow(unsafe_code)]
+unsafe extern "C" fn free_bytes_mut_ab(
+  _rt: *mut qjs::JSRuntime,
+  opaque: *mut c_void,
+  _ptr: *mut c_void,
+  size: qjs::size_t,
+) -> *mut c_void {
+  if size == 0 && !opaque.is_null() {
+    // SAFETY: `opaque` came from `Box::into_raw(Box::new(bytes))` in
+    // `bytes_mut_to_arraybuffer`.
+    unsafe { drop(Box::from_raw(opaque.cast::<bytes::BytesMut>())) };
+  }
+  std::ptr::null_mut()
+}
+
+/// Transfer ownership of a [`bytes::BytesMut`] into a JS `ArrayBuffer` with
+/// zero copy.
+///
+/// # Errors
+///
+/// When `QuickJS` cannot allocate the `ArrayBuffer` wrapper or `bytes.len()`
+/// exceeds `QuickJS`'s 2 GiB `ArrayBuffer` limit.
+#[cfg(feature = "bytes")]
+#[allow(unsafe_code)]
+pub fn bytes_mut_to_arraybuffer<'js>(ctx: &Ctx<'js>, bytes: bytes::BytesMut) -> rquickjs::Result<ArrayBuffer<'js>> {
+  if bytes.is_empty() {
+    return ArrayBuffer::new_copy(ctx.clone(), [0u8; 0]);
+  }
+  let len = bytes.len();
+  let mut boxed = Box::new(bytes);
+  let ptr = boxed.as_mut_ptr();
+  let opaque = Box::into_raw(boxed).cast::<c_void>();
+  let raw_ctx = ctx.as_raw().as_ptr();
+  // SAFETY: `BytesMut` uniquely owns its heap buffer; `ptr` remains valid
+  // until `free_bytes_mut_ab` drops the boxed `BytesMut`.
+  let raw = unsafe {
+    qjs::JS_NewArrayBuffer(
+      raw_ctx,
+      ptr,
+      len as qjs::size_t,
+      0,
+      Some(free_bytes_mut_ab),
+      opaque,
+      false,
+    )
+  };
+  if unsafe { qjs::JS_VALUE_GET_NORM_TAG(raw) } == qjs::JS_TAG_EXCEPTION {
+    unsafe { drop(Box::from_raw(opaque.cast::<bytes::BytesMut>())) };
+    return Err(rquickjs::Error::Exception);
+  }
+  let val = unsafe { Value::from_raw(ctx.clone(), raw) };
+  ArrayBuffer::from_value(val).ok_or_else(|| type_error(ctx, "failed to create ArrayBuffer"))
+}
+
+/// Transfer ownership of a [`bytes::BytesMut`] into a JS `Uint8Array` with
+/// zero copy.
+///
+/// # Errors
+///
+/// Propagates `ArrayBuffer` or `Uint8Array` creation errors.
+#[cfg(feature = "bytes")]
+pub fn bytes_mut_to_uint8array<'js>(ctx: &Ctx<'js>, bytes: bytes::BytesMut) -> rquickjs::Result<TypedArray<'js, u8>> {
+  let ab = bytes_mut_to_arraybuffer(ctx, bytes)?;
+  arraybuffer_to_uint8array(ctx, ab)
+}
+
+/// Convert [`bytes::Bytes`] into a JS `ArrayBuffer`: zero-copy when the
+/// `Bytes` buffer is uniquely owned (`try_into_mut()` succeeds), falling back
+/// to a copy when shared so JS mutation can never alias another Rust holder.
+///
+/// # Errors
+///
+/// Propagates `ArrayBuffer` creation errors.
+#[cfg(feature = "bytes")]
+pub fn bytes_to_arraybuffer<'js>(ctx: &Ctx<'js>, bytes: bytes::Bytes) -> rquickjs::Result<ArrayBuffer<'js>> {
+  if bytes.is_empty() {
+    return ArrayBuffer::new_copy(ctx.clone(), [0u8; 0]);
+  }
+  match bytes.try_into_mut() {
+    Ok(owned) => bytes_mut_to_arraybuffer(ctx, owned),
+    Err(shared) => ArrayBuffer::new_copy(ctx.clone(), shared.as_ref()),
+  }
+}
+
+/// Convert [`bytes::Bytes`] into a JS `Uint8Array`, zero-copy when uniquely
+/// owned.
+///
+/// # Errors
+///
+/// Propagates `ArrayBuffer` or `Uint8Array` creation errors.
+#[cfg(feature = "bytes")]
+pub fn bytes_to_uint8array<'js>(ctx: &Ctx<'js>, bytes: bytes::Bytes) -> rquickjs::Result<TypedArray<'js, u8>> {
+  let ab = bytes_to_arraybuffer(ctx, bytes)?;
+  arraybuffer_to_uint8array(ctx, ab)
+}
+
+/// Bridge a WHATWG `ReadableStream` to a bounded Rust channel, streaming
+/// chunks incrementally on the realm's event loop instead of buffering the
+/// whole stream in memory.
+///
+/// Calling `getReader()` happens synchronously so an invalid or already-locked
+/// stream fails immediately. Each read yields a `Result<Vec<u8>, String>` into
+/// the channel; when the Rust receiver is dropped early (for example, an HTTP
+/// client disconnected), the pump cancels the JS reader and exits cleanly.
+///
+/// # Errors
+///
+/// When `stream` is not an object with a callable `getReader()` method or
+/// `getReader()` throws (for example, the stream is already locked).
+pub fn stream_to_channel<'js>(
+  ctx: &Ctx<'js>,
+  stream: Value<'js>,
+  capacity: usize,
+) -> rquickjs::Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>> {
+  let obj = stream
+    .into_object()
+    .ok_or_else(|| type_error(ctx, "expected a ReadableStream object"))?;
+  let get_reader: Function<'js> = obj
+    .get("getReader")
+    .map_err(|_| type_error(ctx, "stream has no getReader() method"))?;
+  let reader: Object<'js> = get_reader.call((rquickjs::function::This(obj),))?;
+  let reader_persistent = rquickjs::Persistent::save(ctx, reader);
+
+  let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(capacity.max(1));
+  let pump_ctx = ctx.clone();
+
+  ctx.spawn(async move {
+    let Ok(reader) = reader_persistent.restore(&pump_ctx) else {
+      return;
+    };
+    let read_fn: Function<'_> = match reader.get("read") {
+      Ok(f) => f,
+      Err(err) => {
+        let _ = tx.send(Err(format!("stream reader has no read(): {err}"))).await;
+        return;
+      },
+    };
+    loop {
+      let read_call: rquickjs::Result<Value<'_>> = read_fn.call((rquickjs::function::This(reader.clone()),));
+      let settled = match read_call {
+        Ok(val) => await_value(&pump_ctx, val).await,
+        Err(err) => Err(err),
+      };
+      let chunk_obj = match settled {
+        Ok(val) => {
+          if let Some(o) = val.into_object() {
+            o
+          } else {
+            let _ = tx
+              .send(Err("stream reader.read() resolved to a non-object".to_string()))
+              .await;
+            break;
+          }
+        },
+        Err(err) => {
+          let caught = rquickjs::CaughtError::from_error(&pump_ctx, err);
+          let script_err = crate::ScriptError::from_caught(&pump_ctx, caught, "");
+          let _ = tx.send(Err(script_err.message)).await;
+          break;
+        },
+      };
+      let done = chunk_obj.get::<_, bool>("done").unwrap_or(false);
+      if done {
+        break;
+      }
+      let value: Value<'_> = match chunk_obj.get("value") {
+        Ok(v) => v,
+        Err(err) => {
+          let _ = tx.send(Err(format!("failed to read chunk value: {err}"))).await;
+          break;
+        },
+      };
+      let bytes = if value.is_undefined() || value.is_null() {
+        Vec::new()
+      } else {
+        match value_to_bytes(&pump_ctx, &value, None) {
+          Ok(b) => b,
+          Err(err) => {
+            let caught = rquickjs::CaughtError::from_error(&pump_ctx, err);
+            let script_err = crate::ScriptError::from_caught(&pump_ctx, caught, "");
+            let _ = tx.send(Err(script_err.message)).await;
+            break;
+          },
+        }
+      };
+      if tx.send(Ok(bytes)).await.is_err() {
+        // Downstream consumer dropped: cancel the underlying JS reader so any
+        // producer stops cleanly.
+        if let Ok(cancel_fn) = reader.get::<_, Function<'_>>("cancel") {
+          let _ = cancel_fn.call::<_, Value<'_>>((rquickjs::function::This(reader.clone()),));
+        }
+        break;
+      }
+    }
+  });
+
+  Ok(rx)
+}
 
 /// Throw a real JS `Error` with `name` set explicitly, so a script's
 /// `e.name === 'TimeoutError'` holds. `Error::new_from_js_message`

@@ -48,7 +48,7 @@ type InlineJob = Box<
     + Send,
 >;
 
-enum VmMessage {
+pub(crate) enum VmMessage {
   Inline(InlineJob),
   Spawn(VmJob),
 }
@@ -84,6 +84,25 @@ impl VmHandle {
     F: for<'js> FnOnce(Ctx<'js>) -> Pin<Box<dyn Future<Output = R> + Send + 'js>> + Send + 'static,
   {
     self.reserve()?.with(f).await
+  }
+
+  /// Run a synchronous closure `f` directly inside the VM event loop and await
+  /// its result, with zero inner `Pin<Box<dyn Future>>` allocation and zero
+  /// QuickJS async-scheduler involvement.
+  ///
+  /// Prefer this over [`Self::with`] whenever the VM work does not `.await`
+  /// (host callbacks, reporter notifications, state reads/writes, synchronous
+  /// JS function invocations).
+  ///
+  /// # Errors
+  ///
+  /// Errors when capacity is exhausted or the loop is gone.
+  pub async fn with_sync<R, F>(&self, f: F) -> Result<R, ScriptError>
+  where
+    R: Send + 'static,
+    F: for<'js> FnOnce(&Ctx<'js>) -> R + Send + 'static,
+  {
+    self.reserve()?.with_sync(f).await
   }
 
   /// Queue `job` past the admission count, for work that must not be
@@ -168,6 +187,40 @@ impl VmReservation<'_> {
     F: for<'js> FnOnce(Ctx<'js>) -> Pin<Box<dyn Future<Output = R> + Send + 'js>> + Send + 'static,
   {
     self.with_parked(f, ())
+  }
+
+  /// Synchronous variant of [`Self::with`]: executes `f(&ctx)` inline on the
+  /// VM loop with no inner boxed future allocation.
+  pub(crate) async fn with_sync<R, F>(self, f: F) -> Result<R, ScriptError>
+  where
+    R: Send + 'static,
+    F: for<'js> FnOnce(&Ctx<'js>) -> R + Send + 'static,
+  {
+    let permit = self.permit;
+    let (tx, rx) = tokio::sync::oneshot::channel::<R>();
+    let span = tracing::Span::current();
+    let job: InlineJob = Box::new(move |ctx, _cx| {
+      if tx.is_closed() {
+        drop(permit);
+        return None;
+      }
+      let result = if span.is_disabled() {
+        f(&ctx)
+      } else {
+        let _entered = span.enter();
+        f(&ctx)
+      };
+      drop(permit);
+      let _ = tx.send(result);
+      None
+    });
+    self
+      .handle
+      .tx
+      .send(VmMessage::Inline(job))
+      .map_err(|_| ScriptError::internal("session VM loop is gone".to_string()))?;
+    rx.await
+      .map_err(|_| ScriptError::internal("session VM loop dropped the job".to_string()))
   }
 
   /// [`Self::with`], raising `parked` the first time the job parks.
@@ -262,57 +315,77 @@ pub fn spawn_vm_loop(ctx: &AsyncContext) -> (VmHandle, VmShutdown) {
   spawn_vm_loop_with_capacity(ctx, DEFAULT_VM_CAPACITY)
 }
 
-pub(crate) fn spawn_vm_loop_with_capacity(ctx: &AsyncContext, capacity: usize) -> (VmHandle, VmShutdown) {
-  let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<VmMessage>();
-  let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-  let loop_ctx = ctx.clone();
-  tokio::spawn(async move {
-    loop_ctx
-      .async_with(async |ctx| {
-        loop {
-          tokio::select! {
-            // Polled in order rather than from a random start: the order
-            // is no fairness question with a shutdown branch that fires
-            // once, and the random start costs a thread-local RNG draw on
-            // every job.
-            biased;
-            msg = rx.recv() => match msg {
-              Some(first) => {
-                let mut cur = Some(first);
-                while let Some(msg) = cur {
-                  match msg {
-                    VmMessage::Inline(f) => {
-                      let mut f = Some(f);
-                      let cont = std::future::poll_fn(|cx| {
-                        Poll::Ready(f.take().and_then(|job| job(ctx.clone(), cx)))
-                      })
-                      .await;
-                      if let Some(fut) = cont {
-                        ctx.spawn(fut);
-                      }
-                    },
-                    VmMessage::Spawn(job) => ctx.spawn(job(ctx.clone())),
-                  }
-                  cur = rx.try_recv().ok();
-                }
-              },
-              None => break,
-            },
-            _ = &mut shutdown_rx => break,
-          }
-        }
-        #[cfg(feature = "napi")]
-        ferrijs_napi::teardown_env(&ctx);
-      })
-      .await;
-  });
+pub(crate) fn vm_channel_pair(
+  capacity: usize,
+) -> (
+  VmHandle,
+  VmShutdown,
+  tokio::sync::mpsc::UnboundedReceiver<VmMessage>,
+  tokio::sync::oneshot::Receiver<()>,
+) {
+  let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<VmMessage>();
+  let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
   (
     VmHandle {
       tx,
       admission: Arc::new(AtomicUsize::new(capacity)),
     },
     VmShutdown { _tx: shutdown_tx },
+    rx,
+    shutdown_rx,
   )
+}
+
+pub(crate) async fn drive_vm_loop(
+  loop_ctx: AsyncContext,
+  mut rx: tokio::sync::mpsc::UnboundedReceiver<VmMessage>,
+  mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
+) {
+  loop_ctx
+    .async_with(async |ctx| {
+      loop {
+        tokio::select! {
+          // Polled in order rather than from a random start: the order
+          // is no fairness question with a shutdown branch that fires
+          // once, and the random start costs a thread-local RNG draw on
+          // every job.
+          biased;
+          msg = rx.recv() => match msg {
+            Some(first) => {
+              let mut cur = Some(first);
+              while let Some(msg) = cur {
+                match msg {
+                  VmMessage::Inline(f) => {
+                    let mut f = Some(f);
+                    let cont = std::future::poll_fn(|cx| {
+                      Poll::Ready(f.take().and_then(|job| job(ctx.clone(), cx)))
+                    })
+                    .await;
+                    if let Some(fut) = cont {
+                      ctx.spawn(fut);
+                    }
+                  },
+                  VmMessage::Spawn(job) => ctx.spawn(job(ctx.clone())),
+                }
+                cur = rx.try_recv().ok();
+              }
+            },
+            None => break,
+          },
+          _ = &mut shutdown_rx => break,
+        }
+      }
+      #[cfg(feature = "napi")]
+      ferrijs_napi::teardown_env(&ctx);
+    })
+    .await;
+}
+
+pub(crate) fn spawn_vm_loop_with_capacity(ctx: &AsyncContext, capacity: usize) -> (VmHandle, VmShutdown) {
+  let (handle, shutdown, rx, shutdown_rx) = vm_channel_pair(capacity);
+  let loop_ctx = ctx.clone();
+  tokio::spawn(drive_vm_loop(loop_ctx, rx, shutdown_rx));
+  (handle, shutdown)
 }
 
 /// [`VmHandle::with`] with `async_with!` ergonomics: the body runs on
