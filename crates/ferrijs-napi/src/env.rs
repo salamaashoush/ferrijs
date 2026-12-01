@@ -814,13 +814,20 @@ pub(crate) fn get_or_init_env(ctx: &Ctx<'_>) -> Arc<NapiEnvBox> {
       if pump_env.is_torn_down() {
         break;
       }
+      // Drain pending JS microtasks before entering a native macrotask
+      // completion (matching Node/libuv's microtask checkpoint discipline,
+      // which `napi-rs` v3 thenable promises rely on so `then(resolve, reject)`
+      // registers resolvers before a fast background completion settles).
+      while pump_ctx.execute_pending_job() {}
       process_loop_event(&pump_ctx, &pump_env, first);
+      while pump_ctx.execute_pending_job() {}
       // Batch-drain any queued events under the same runtime lock acquisition.
       while let Ok(next) = loop_rx.try_recv() {
         if pump_env.is_torn_down() {
           break;
         }
         process_loop_event(&pump_ctx, &pump_env, next);
+        while pump_ctx.execute_pending_job() {}
       }
     }
   });
