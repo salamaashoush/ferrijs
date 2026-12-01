@@ -31,7 +31,8 @@ rolldown_plugin = "=1.3.2"
 rolldown_error = "=1.3.2"
 # The AST rolldown hands `transform_ast`; the version rolldown_ecmascript
 # 1.3.2 is built on, moved with it.
-oxc = { version = "=0.158.0", features = ["ast_visit"] }
+oxc = { version = "=0.158.0", features = ["ast_visit", "semantic", "transformer", "codegen"] }
+futures = { workspace = true }
 url = { workspace = true }
 # `canonicalize` answers `\\?\C:\...` on Windows, which rolldown resolves
 # as no module at all.

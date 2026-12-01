@@ -208,6 +208,25 @@ impl BundlerOptions {
   }
 }
 
+/// One compilation request passed to [`Bundler::compile_many`].
+#[derive(Debug, Clone)]
+pub struct CompileJob {
+  pub entry_paths: Vec<PathBuf>,
+  pub cwd: PathBuf,
+  pub module_name: String,
+}
+
+impl CompileJob {
+  /// Create a compilation job for one or more entry files under `cwd`.
+  #[must_use]
+  pub fn new(entry_paths: Vec<PathBuf>, cwd: impl Into<PathBuf>, module_name: impl Into<String>) -> Self {
+    Self {
+      entry_paths,
+      cwd: cwd.into(),
+      module_name: module_name.into(),
+    }
+  }
+}
 /// Virtual id of the synthetic entry that fans out to every requested
 /// entry file. rolldown emits ONE entry chunk per input; feeding it N
 /// step/extension files as N inputs produces N entry chunks, of which
@@ -664,6 +683,49 @@ impl Bundler {
     );
 
     Ok(compiled)
+  }
+
+  /// Compile many entry groups concurrently (up to `concurrency` in flight,
+  /// defaulting to available CPU parallelism when `0`), returning results in
+  /// the exact order of `jobs`.
+  ///
+  /// Uses bounded fan-out via `futures::stream::StreamExt::buffer_unordered`
+  /// so multi-spec / multi-extension hosts saturate CPU cores during cold
+  /// builds without overwhelming file descriptors or memory.
+  ///
+  /// # Errors
+  ///
+  /// Returns the first compilation error encountered.
+  pub async fn compile_many(
+    &self,
+    jobs: Vec<CompileJob>,
+    concurrency: usize,
+  ) -> Result<Vec<CompiledModule>, ScriptError> {
+    use futures::stream::{self, StreamExt as _};
+
+    let limit = if concurrency == 0 {
+      std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    } else {
+      concurrency
+    };
+    let total = jobs.len();
+    let mut results: Vec<Option<CompiledModule>> = (0..total).map(|_| None).collect();
+
+    let mut stream = stream::iter(jobs.into_iter().enumerate().map(|(idx, job)| async move {
+      let compiled = self.compile(&job.entry_paths, &job.cwd, &job.module_name).await?;
+      Ok::<_, ScriptError>((idx, compiled))
+    }))
+    .buffer_unordered(limit.max(1));
+
+    while let Some(item) = stream.next().await {
+      let (idx, compiled) = item?;
+      results[idx] = Some(compiled);
+    }
+
+    results
+      .into_iter()
+      .map(|opt| opt.ok_or_else(|| ScriptError::internal("compile_many missing slot")))
+      .collect()
   }
 
   /// Compile already-bundled ESM `code` to `QuickJS` bytecode.

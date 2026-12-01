@@ -27,83 +27,45 @@ use super::proxy::Proxy;
 /// cookie jar: the loop reads and writes cookies itself.
 type ClientKey = (bool, Option<(bool, bool)>);
 
-/// A cache of `reqwest::Client`s that differ only in TLS posture and the
-/// DNS-layer guard filter. Every client follows no redirects (the loop
-/// does).
-#[derive(Clone)]
-pub struct ClientPool {
+/// Type-erased pool internals so `ClientPool`'s `Send + Sync` auto-trait
+/// proof stops at a single trait object rather than forcing downstream crates
+/// to walk ~80 layers of `reqwest`/`tower`/`hyper`/`rustls` types.
+trait ErasedPool: Send + Sync {
+  fn proxy(&self) -> Option<&Proxy>;
+  fn jar(&self) -> Option<&Arc<CookieJar>>;
+  fn default_ignore_https(&self) -> bool;
+  fn client(&self, ignore_https: bool, dns: Option<(bool, bool)>) -> Result<reqwest::Client, FetchError>;
+}
+
+struct PoolInner {
   /// Built on the first request rather than with the pool: a realm per
   /// request pays for a reqwest client (TLS roots, connector, proxy
   /// lookup from the environment) whether or not its script fetches.
-  base: Arc<OnceLock<reqwest::Client>>,
+  base: OnceLock<reqwest::Client>,
   /// `Some` for a standalone client (the pool owns the jar); `None` for
   /// a context-bound client (the browser is the jar).
   jar: Option<Arc<CookieJar>>,
   default_ignore_https: bool,
-  variants: Arc<Mutex<FxHashMap<ClientKey, reqwest::Client>>>,
+  variants: Mutex<FxHashMap<ClientKey, reqwest::Client>>,
   /// `None` leaves reqwest's own choice, the `HTTP(S)_PROXY`/`NO_PROXY`
   /// environment.
   proxy: Option<Proxy>,
 }
 
-impl ClientPool {
-  /// A standalone pool with its own cookie jar.
-  #[must_use]
-  pub fn standalone(ignore_https: bool) -> Self {
-    Self {
-      base: Arc::new(OnceLock::new()),
-      jar: Some(Arc::new(CookieJar::default())),
-      default_ignore_https: ignore_https,
-      variants: Arc::new(Mutex::new(FxHashMap::default())),
-      proxy: None,
-    }
-  }
-
-  /// A context-bound pool: no jar (cookies live in the browser).
-  #[must_use]
-  pub fn bridged() -> Self {
-    Self {
-      base: Arc::new(OnceLock::new()),
-      jar: None,
-      default_ignore_https: false,
-      variants: Arc::new(Mutex::new(FxHashMap::default())),
-      proxy: None,
-    }
-  }
-
-  /// The same pool sending every request through `proxy`. Settings that do
-  /// not describe a proxy fail each request with
-  /// [`FetchError::InvalidUrl`]; [`Proxy::validate`] reports that earlier.
-  ///
-  /// The proxy resolves the names it is handed, so a [`NetGuard`]'s
-  /// per-address check sees only the proxy's own address; its URL checks
-  /// still run on every hop.
-  #[must_use]
-  pub fn with_proxy(self, proxy: Option<Proxy>) -> Self {
-    Self {
-      base: Arc::new(OnceLock::new()),
-      variants: Arc::new(Mutex::new(FxHashMap::default())),
-      proxy,
-      ..self
-    }
-  }
-
-  /// The proxy this pool sends through, if one was set.
-  #[must_use]
-  pub fn proxy(&self) -> Option<&Proxy> {
+impl ErasedPool for PoolInner {
+  fn proxy(&self) -> Option<&Proxy> {
     self.proxy.as_ref()
   }
 
-  /// The jar of a standalone pool, for a host that reads, fills or
-  /// empties it. `None` for a context-bound pool, whose cookies are the
-  /// host's own.
-  #[must_use]
-  pub fn jar(&self) -> Option<&Arc<CookieJar>> {
+  fn jar(&self) -> Option<&Arc<CookieJar>> {
     self.jar.as_ref()
   }
 
-  fn client(&self, ignore_https: bool, guard: Option<&NetGuard>) -> Result<reqwest::Client, FetchError> {
-    let dns = guard.and_then(NetGuard::dns_filter);
+  fn default_ignore_https(&self) -> bool {
+    self.default_ignore_https
+  }
+
+  fn client(&self, ignore_https: bool, dns: Option<(bool, bool)>) -> Result<reqwest::Client, FetchError> {
     if ignore_https == self.default_ignore_https && dns.is_none() {
       if let Some(cached) = self.base.get() {
         return Ok(cached.clone());
@@ -127,6 +89,95 @@ impl ClientPool {
         .or_insert_with(|| build_client(ignore_https, dns, transport))
         .clone(),
     )
+  }
+}
+
+/// A cache of `reqwest::Client`s that differ only in TLS posture and the
+/// DNS-layer guard filter. Every client follows no redirects (the loop
+/// does).
+///
+/// Internals are type-erased behind `Arc<dyn ErasedPool>` so cloning is a
+/// single atomic increment and downstream crates do not pay deep `reqwest`
+/// auto-trait proofs.
+#[derive(Clone)]
+pub struct ClientPool {
+  inner: Arc<dyn ErasedPool>,
+}
+
+impl std::fmt::Debug for ClientPool {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("ClientPool")
+      .field("has_jar", &self.jar().is_some())
+      .field("has_proxy", &self.proxy().is_some())
+      .finish_non_exhaustive()
+  }
+}
+
+impl ClientPool {
+  /// A standalone pool with its own cookie jar.
+  #[must_use]
+  pub fn standalone(ignore_https: bool) -> Self {
+    Self {
+      inner: Arc::new(PoolInner {
+        base: OnceLock::new(),
+        jar: Some(Arc::new(CookieJar::default())),
+        default_ignore_https: ignore_https,
+        variants: Mutex::new(FxHashMap::default()),
+        proxy: None,
+      }),
+    }
+  }
+
+  /// A context-bound pool: no jar (cookies live in the browser).
+  #[must_use]
+  pub fn bridged() -> Self {
+    Self {
+      inner: Arc::new(PoolInner {
+        base: OnceLock::new(),
+        jar: None,
+        default_ignore_https: false,
+        variants: Mutex::new(FxHashMap::default()),
+        proxy: None,
+      }),
+    }
+  }
+
+  /// The same pool sending every request through `proxy`. Settings that do
+  /// not describe a proxy fail each request with
+  /// [`FetchError::InvalidUrl`]; [`Proxy::validate`] reports that earlier.
+  ///
+  /// The proxy resolves the names it is handed, so a [`NetGuard`]'s
+  /// per-address check sees only the proxy's own address; its URL checks
+  /// still run on every hop.
+  #[must_use]
+  pub fn with_proxy(self, proxy: Option<Proxy>) -> Self {
+    Self {
+      inner: Arc::new(PoolInner {
+        base: OnceLock::new(),
+        jar: self.inner.jar().cloned(),
+        default_ignore_https: self.inner.default_ignore_https(),
+        variants: Mutex::new(FxHashMap::default()),
+        proxy,
+      }),
+    }
+  }
+
+  /// The proxy this pool sends through, if one was set.
+  #[must_use]
+  pub fn proxy(&self) -> Option<&Proxy> {
+    self.inner.proxy()
+  }
+
+  /// The jar of a standalone pool, for a host that reads, fills or
+  /// empties it. `None` for a context-bound pool, whose cookies are the
+  /// host's own.
+  #[must_use]
+  pub fn jar(&self) -> Option<&Arc<CookieJar>> {
+    self.inner.jar()
+  }
+
+  fn client(&self, ignore_https: bool, guard: Option<&NetGuard>) -> Result<reqwest::Client, FetchError> {
+    self.inner.client(ignore_https, guard.and_then(NetGuard::dns_filter))
   }
 }
 
