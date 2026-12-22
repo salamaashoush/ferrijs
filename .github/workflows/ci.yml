@@ -37,9 +37,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
-      # `crates/ferrijs-std` is vendored and holds itself out of this with
-      # its own `rustfmt.toml` (`disable_all_formatting`); the workspace
-      # `ignore` key is nightly-only and only warns here.
       - run: cargo fmt --all -- --check
 
   typos:
@@ -80,16 +77,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # `ferrijs-std` is excluded: it is vendored llrt, and its intra-doc
-      # links are upstream's to fix. Holding it to `-Dwarnings` would mean
-      # editing the tree a re-sync has to diff against.
-      #
       # `ferrijs-cli` is excluded because its binary is named `ferrijs`, so
       # rustdoc writes it to the same `target/doc/ferrijs` the `ferrijs` lib
       # uses. The two racing to create that directory fails the job with an
       # I/O error, and the binary has no documentation worth publishing.
       # Renaming the binary is not an option: it is the command's name.
-      - run: cargo doc --workspace --exclude ferrijs-std --exclude ferrijs-cli --all-features --no-deps
+      - run: cargo doc --workspace --exclude ferrijs-cli --all-features --no-deps
 
   basics:
     name: Basics gate
@@ -153,6 +146,8 @@ jobs:
       # QuickJS runtime, not a surface a consumer selects.
       - run: cargo hack check -p ferrijs --each-feature --no-dev-deps --exclude-features js-dump-leaks
       - run: cargo hack check -p ferrijs-permissions --each-feature --no-dev-deps
+      # A host picks its own TLS library, or brings one and enables neither.
+      - run: cargo hack check -p ferrijs-fetch --each-feature --no-dev-deps
 
   # ---------------------------------------------------------------------------
   # The declared `rust-version`, checked on exactly that toolchain rather

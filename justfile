@@ -20,10 +20,10 @@ test:
 lint:
   cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# The docs CI builds, with warnings denied as they are there. The two
-# exclusions are CI's, for the reasons `ci.yml` gives.
+# The docs CI builds, with warnings denied as they are there. The
+# exclusion is CI's, for the reason `ci.yml` gives.
 doc:
-  RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --exclude ferrijs-std --exclude ferrijs-cli --all-features --no-deps
+  RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --exclude ferrijs-cli --all-features --no-deps
 
 # Benchmarks against the engine a consumer actually gets. `--quick`
 # stops each case as soon as it converges; drop it for a publishable
@@ -88,9 +88,7 @@ unpatch:
   rm -rf vendor
   @echo "engine restored to the published crate"
 
-# Format check. `crates/ferrijs-std` is vendored and excluded by its own
-# rustfmt.toml (`disable_all_formatting`), which is the guard that holds
-# on the stable channel; the workspace `ignore` key only works on nightly.
+# Format check.
 fmt:
   cargo fmt --all -- --check
 
