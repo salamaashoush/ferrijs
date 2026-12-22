@@ -1,5 +1,5 @@
 //! `Sign`, `Verify`, `crypto.sign` and `crypto.verify` over the
-//! WebCrypto provider.
+//! `WebCrypto` provider.
 //!
 //! The provider is AWS-LC, which fixes an RSA-PSS salt at the digest
 //! length. Node's default salt for signing is the longest the key allows,
@@ -138,7 +138,9 @@ pub(super) fn verify_digest(
           .rsa_pss_verify(public, signature, digest, salt, hash)
           .map_err(fail)
       },
-      _ => Err(SignError::Unsupported("this RSA padding is not supported for verifying")),
+      _ => Err(SignError::Unsupported(
+        "this RSA padding is not supported for verifying",
+      )),
     },
     Material::Ec { curve, point, .. } => {
       let width = curve_width(*curve);
@@ -148,7 +150,9 @@ pub(super) fn verify_digest(
         (signature.len() == width * 2).then(|| signature.to_vec())
       };
       match fixed {
-        Some(fixed) => CRYPTO_PROVIDER.ecdsa_verify(*curve, point, &fixed, digest).map_err(fail),
+        Some(fixed) => CRYPTO_PROVIDER
+          .ecdsa_verify(*curve, point, &fixed, digest)
+          .map_err(fail),
         None => Ok(false),
       }
     },

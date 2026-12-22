@@ -16,14 +16,14 @@ use std::sync::Arc;
 
 use ferrijs_fetch::ByteStream;
 use ferrijs_std::context::CtxExtension;
-use ferrijs_std::stream_web::utils::promise::{PromisePrimordials, ResolveablePromise};
+use ferrijs_std::stream_web::utils::promise::{PromisePrimordials, ResolvablePromise};
 use ferrijs_std::stream_web::{
   CancelAlgorithm, PullAlgorithm, ReadableStream, ReadableStreamControllerClass, ReadableStreamDefaultControllerClass,
   readable_stream_default_controller_close_stream, readable_stream_default_controller_enqueue_value,
   readable_stream_default_controller_error_stream,
 };
 use ferrijs_std::utils::primordials::Primordial;
-use futures::StreamExt as _;
+use futures_util::StreamExt as _;
 use rquickjs::{CatchResultExt as _, Class, Ctx, TypedArray, Value};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -156,8 +156,8 @@ pub fn from_net<'js>(ctx: &Ctx<'js>, net: NetBody) -> rquickjs::Result<Class<'js
   let pull = PullAlgorithm::from_fn(move |ctx: Ctx<'js>, controller| {
     let ctrl = default_controller(&ctx, controller)?;
     let net = pull_net.clone();
-    let resolveable = ResolveablePromise::new(&ctx)?;
-    let promise = resolveable.promise.clone();
+    let resolvable = ResolvablePromise::new(&ctx)?;
+    let promise = resolvable.promise.clone();
     let ctx2 = ctx.clone();
     ctx.spawn_exit_simple(async move {
       let mut guard = net.lock().await;
@@ -184,7 +184,7 @@ pub fn from_net<'js>(ctx: &Ctx<'js>, net: NetBody) -> rquickjs::Result<Class<'js
           },
         },
       }
-      resolveable.resolve_undefined()?;
+      resolvable.resolve_undefined()?;
       Ok(())
     });
     Ok(promise)

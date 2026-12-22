@@ -19,7 +19,7 @@ has to go upstream or be published to land for them.
 
 ```
 ferrijs              the runtime: Runtime/Builder, vm loop, limits, modules, console, fetch glue
-ferrijs-std          the standard library (vendored llrt + our node/web modules) and its permission checks
+ferrijs-std          the standard library (partly from llrt, ours to change) and its permission checks
 ferrijs-permissions  the policy: Permissions, Allow, Deny, Container, PathRule, NetRule
 ferrijs-fetch        WHATWG fetch model + reqwest send loop + NetGuard (SSRF)
 ferrijs-bundle       oxc + oxc_resolver -> bytecode, BytecodeCache
@@ -44,12 +44,12 @@ Dependency flow: cli -> bundle -> ferrijs -> std -> permissions; ferrijs
 - **Never a transient `async_with` against a runtime.** The scheduler
   has one wake slot; exactly one future (the VM loop) polls it. Use
   `Runtime::with` / `vm_with!`. See `crates/ferrijs/src/vm.rs`.
-- **`crates/ferrijs-std` is vendored.** Byte-close to upstream llrt; a
-  re-sync is a diff. Every deviation is a numbered local delta in its
-  README. No `cargo fmt` there (its own `rustfmt.toml` disables it).
-  Our own code lives in `src/node/`, `src/web/`, `src/permissions.rs`,
-  `src/identity.rs`, `src/lazy.rs`, `src/uncaught.rs`, `src/fs/guard.rs`. `js/readable-stream`
-  is vendored unmodified (`node:stream`); see its `VENDORED.md`.
+- **A script never picks the size of a Rust allocation.** A failed one
+  aborts the process, and the engine's memory limit does not see it.
+  Bound the length first; `ferrijs_std::utils::alloc` does it.
+- **`js/readable-stream` is vendored unmodified** (`node:stream`); see its
+  `VENDORED.md`. Nothing else is: code that came from llrt or
+  rquickjs-serde keeps its license and is otherwise held to these rules.
 - **The bundler reads the runtime's module table.** A `Bundler` is
   built over the same `ModuleRegistry` the realm is, so what stays
   external at bundle time is what the realm serves at link time.

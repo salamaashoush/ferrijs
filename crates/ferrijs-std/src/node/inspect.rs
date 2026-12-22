@@ -4,9 +4,6 @@
 //! `util.inspect` and `util.format`'s `%o` / `%O` / `%j` specifiers — so
 //! there is one implementation here, used by the runtime's `console`
 //! global and by the `util` module next door.
-//!
-//! Written here, not vendored from llrt (upstream's `util` has no
-//! inspect at all and its console formatter is not reusable).
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -47,7 +44,6 @@ pub fn strip_ansi(input: &str) -> Cow<'_, str> {
   Cow::Owned(out)
 }
 
-
 /// Nesting depth at which containers render as `[Array]` / `[Object]`, matching
 /// `util.inspect`'s `depth: 2` default.
 pub const MAX_DEPTH: usize = 2;
@@ -86,6 +82,7 @@ pub struct Inspector {
 }
 
 impl Inspector {
+  #[must_use]
   pub fn new(styled: bool) -> Self {
     Self {
       styled,
@@ -94,11 +91,13 @@ impl Inspector {
     }
   }
 
+  #[must_use]
   pub fn with_depth(self, max_depth: usize) -> Self {
     Self { max_depth, ..self }
   }
 
   /// Quote strings even at the top level, the way `util.inspect` does.
+  #[must_use]
   pub fn quoted(self) -> Self {
     Self {
       bare_top_string: false,
@@ -215,7 +214,7 @@ impl Inspector {
     }
   }
 
-  /// Write a JS string directly from QuickJS's UTF-8 buffer without an
+  /// Write a JS string directly from `QuickJS`'s UTF-8 buffer without an
   /// intermediate Rust `String` allocation.
   #[allow(unsafe_code)]
   fn paint_js_string(self, out: &mut String, code: &str, value: &Value<'_>, quoted: bool) -> rquickjs::Result<()> {
@@ -236,7 +235,7 @@ impl Inspector {
     Ok(())
   }
 
-  /// Render raw QuickJS `argv[0..argc]` directly without boxing each argument
+  /// Render raw `QuickJS` `argv[0..argc]` directly without boxing each argument
   /// into a `Vec<Value<'_>>` or duping/freeing primitive values.
   ///
   /// # Safety
@@ -368,32 +367,32 @@ impl Inspector {
   #[allow(unsafe_code)]
   pub fn args(self, out: &mut String, args: &[Value<'_>]) -> rquickjs::Result<()> {
     let mut start = 0usize;
-    if let Some(first) = args.first() {
-      if first.is_string() {
-        let raw_ctx = first.ctx().as_raw().as_ptr();
-        let mut len: qjs::size_t = 0;
-        let ptr = unsafe { qjs::JS_ToCStringLen2(raw_ctx, &raw mut len, first.as_raw(), false) };
-        if ptr.is_null() {
-          return Err(rquickjs::Error::Exception);
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), usize::try_from(len).unwrap_or(0)) };
-        let has_pct = bytes.contains(&b'%');
-        if has_pct {
-          let fmt = String::from_utf8_lossy(bytes).into_owned();
-          unsafe { qjs::JS_FreeCString(raw_ctx, ptr) };
-          start = self.printf(out, &fmt, &args[1..])?;
+    if let Some(first) = args.first()
+      && first.is_string()
+    {
+      let raw_ctx = first.ctx().as_raw().as_ptr();
+      let mut len: qjs::size_t = 0;
+      let ptr = unsafe { qjs::JS_ToCStringLen2(raw_ctx, &raw mut len, first.as_raw(), false) };
+      if ptr.is_null() {
+        return Err(rquickjs::Error::Exception);
+      }
+      let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), usize::try_from(len).unwrap_or(0)) };
+      let has_pct = bytes.contains(&b'%');
+      if has_pct {
+        let fmt = String::from_utf8_lossy(bytes).into_owned();
+        unsafe { qjs::JS_FreeCString(raw_ctx, ptr) };
+        start = self.printf(out, &fmt, &args[1..])?;
+      } else {
+        // Common case: plain string first arg with no `%` format specifiers.
+        // Render directly from QuickJS's buffer without decoding it a second time.
+        let text = String::from_utf8_lossy(bytes);
+        if self.bare_top_string {
+          self.paint(out, "", &text);
         } else {
-          // Common case: plain string first arg with no `%` format specifiers.
-          // Render directly from QuickJS's buffer without decoding it a second time.
-          let text = String::from_utf8_lossy(bytes);
-          if self.bare_top_string {
-            self.paint(out, "", &text);
-          } else {
-            self.paint(out, STRING, &quote_js_string(&text));
-          }
-          unsafe { qjs::JS_FreeCString(raw_ctx, ptr) };
-          start = 1;
+          self.paint(out, STRING, &quote_js_string(&text));
         }
+        unsafe { qjs::JS_FreeCString(raw_ctx, ptr) };
+        start = 1;
       }
     }
     for (i, v) in args.iter().enumerate().skip(start) {
@@ -408,7 +407,7 @@ impl Inspector {
   /// Node-ish console value renderer: top-level strings unquoted (quoted
   /// with `'` inside containers, like `util.inspect`), arrays as
   /// `[ 1, 2 ]`, objects as `{ a: 1, b: 2 }`, `Map(n) { k => v }`,
-  /// `Set(n) { v }`, Dates as ISO strings, RegExp as `/src/flags`,
+  /// `Set(n) { v }`, Dates as ISO strings, `RegExp` as `/src/flags`,
   /// `[Function: name]`, `Symbol(desc)`, `123n` bigints, `name: message`
   /// (+ stack) for Error values, and `[Array]` / `[Object]` past
   /// `max_depth` nesting.
@@ -502,11 +501,11 @@ impl Inspector {
           }
           // Node prints the stack under the message; keep it at top level
           // only so nested Errors don't explode container output.
-          if depth == 0 {
-            if let Some(stack) = ex.stack().filter(|s| !s.is_empty()) {
-              rendered.push('\n');
-              rendered.push_str(&stack);
-            }
+          if depth == 0
+            && let Some(stack) = ex.stack().filter(|s| !s.is_empty())
+          {
+            rendered.push('\n');
+            rendered.push_str(&stack);
           }
           self.paint(out, REGEXP, &rendered);
         }
@@ -518,10 +517,11 @@ impl Inspector {
         }
         let Some(object) = value.as_object() else { return Ok(()) };
         let ctor = object_constructor_info(object);
-        if let Some(ref name) = ctor {
-          if name != "Object" && self.special_object_named(out, object, depth, name)? {
-            return Ok(());
-          }
+        if let Some(ref name) = ctor
+          && name != "Object"
+          && self.special_object_named(out, object, depth, name)?
+        {
+          return Ok(());
         }
         // `Foo { a: 1 }` for a class instance, `[Object: null prototype] {}`
         // for one made with `Object.create(null)` — both are how Node warns
@@ -673,7 +673,7 @@ impl Inspector {
     Ok(())
   }
 
-  /// Render Date / RegExp / Map / Set the way Node's `util.inspect` does
+  /// Render Date / `RegExp` / Map / Set the way Node's `util.inspect` does
   /// (`2026-01-01T00:00:00.000Z`, `/ab+c/i`, `Map(1) { 'a' => 1 }`,
   /// `Set(2) { 1, 2 }`). Returns `false` when `object` is none of those
   /// so the caller falls through to plain-object rendering. Detection is
@@ -884,7 +884,7 @@ fn quote_js_string(text: &str) -> String {
 
 /// Coerce a `%d` / `%i` / `%f` argument the way Node does: `%d` through
 /// `Number`, `%i` through `parseInt`, `%f` through `parseFloat` — so a numeric
-/// string converts and `'42px'` yields 42 under `%i`. BigInt keeps its `n`
+/// string converts and `'42px'` yields 42 under `%i`. `BigInt` keeps its `n`
 /// suffix and Symbol is `NaN`, neither of which the global functions accept.
 fn coerce_number(arg: &Value<'_>, spec: char) -> rquickjs::Result<String> {
   use rquickjs::Type;

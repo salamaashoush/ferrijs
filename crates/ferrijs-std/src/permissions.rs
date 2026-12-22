@@ -177,22 +177,21 @@ pub fn drop(ctx: &Ctx<'_>, kind: &str, resource: Option<&str>) -> rquickjs::Resu
   let Some(c) = container(ctx) else {
     return Ok(());
   };
-  match resource {
-    Some(r) => c.deny(kind, r).map_err(|m| rquickjs::Exception::throw_type(ctx, &m)),
-    None => {
-      let mut remaining = (*c.permissions()).clone();
-      match kind {
-        ferrijs_permissions::Kind::Read => remaining.read = ferrijs_permissions::Allow::None,
-        ferrijs_permissions::Kind::Write => remaining.write = ferrijs_permissions::Allow::None,
-        ferrijs_permissions::Kind::Net => remaining.net = ferrijs_permissions::Allow::None,
-        ferrijs_permissions::Kind::Env => remaining.env = ferrijs_permissions::Allow::None,
-        ferrijs_permissions::Kind::Sys => remaining.sys = ferrijs_permissions::Allow::None,
-        ferrijs_permissions::Kind::Run => remaining.run = ferrijs_permissions::Allow::None,
-        ferrijs_permissions::Kind::Ffi => remaining.ffi = ferrijs_permissions::Allow::None,
-      }
-      c.revoke(&remaining);
-      Ok(())
-    },
+  if let Some(r) = resource {
+    c.deny(kind, r).map_err(|m| rquickjs::Exception::throw_type(ctx, &m))
+  } else {
+    let mut remaining = (*c.permissions()).clone();
+    match kind {
+      ferrijs_permissions::Kind::Read => remaining.read = ferrijs_permissions::Allow::None,
+      ferrijs_permissions::Kind::Write => remaining.write = ferrijs_permissions::Allow::None,
+      ferrijs_permissions::Kind::Net => remaining.net = ferrijs_permissions::Allow::None,
+      ferrijs_permissions::Kind::Env => remaining.env = ferrijs_permissions::Allow::None,
+      ferrijs_permissions::Kind::Sys => remaining.sys = ferrijs_permissions::Allow::None,
+      ferrijs_permissions::Kind::Run => remaining.run = ferrijs_permissions::Allow::None,
+      ferrijs_permissions::Kind::Ffi => remaining.ffi = ferrijs_permissions::Allow::None,
+    }
+    c.revoke(&remaining);
+    Ok(())
   }
 }
 

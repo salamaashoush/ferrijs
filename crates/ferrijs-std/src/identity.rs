@@ -55,17 +55,15 @@ impl Identity {
   }
 }
 
-/// The QuickJS engine version, as the engine itself reports it.
+/// The `QuickJS` engine version, as the engine itself reports it.
 #[must_use]
 pub fn quickjs_version() -> &'static str {
   // SAFETY: `JS_GetVersion` returns a pointer to a static NUL-terminated
   // string owned by the engine; it is never freed.
   #[allow(unsafe_code)]
-  unsafe {
-    std::ffi::CStr::from_ptr(rquickjs::qjs::JS_GetVersion())
-  }
-  .to_str()
-  .unwrap_or("unknown")
+  unsafe { std::ffi::CStr::from_ptr(rquickjs::qjs::JS_GetVersion()) }
+    .to_str()
+    .unwrap_or("unknown")
 }
 
 struct IdentityUd(Identity);
@@ -87,5 +85,7 @@ pub fn set(ctx: &Ctx<'_>, identity: Identity) {
 /// The realm's identity, or the crate default when the host set none.
 #[must_use]
 pub fn get(ctx: &Ctx<'_>) -> Identity {
-  ctx.userdata::<IdentityUd>().map_or_else(Identity::default, |ud| ud.0.clone())
+  ctx
+    .userdata::<IdentityUd>()
+    .map_or_else(Identity::default, |ud| ud.0.clone())
 }

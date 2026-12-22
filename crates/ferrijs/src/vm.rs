@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::Poll;
 
-use futures::task::AtomicWaker;
+use futures_util::task::AtomicWaker;
 
 use rquickjs::{AsyncContext, Ctx};
 use tracing::Instrument;
@@ -119,6 +119,19 @@ impl VmHandle {
   /// freed at any moment.
   pub(crate) fn is_closed(&self) -> bool {
     self.tx.is_closed()
+  }
+
+  /// Wait for what a job sends, or for the loop to end.
+  ///
+  /// The loop can end under a job: a native function that panics inside a promise takes it
+  /// down, while the job stays with the engine and its sender with it.
+  async fn answer<R>(&self, mut rx: tokio::sync::oneshot::Receiver<R>) -> Result<R, ScriptError> {
+    let answer = tokio::select! {
+      biased;
+      answer = &mut rx => answer.ok(),
+      () = self.tx.closed() => rx.try_recv().ok(),
+    };
+    answer.ok_or_else(|| ScriptError::internal("the realm stopped before the job ended"))
   }
 
   pub(crate) fn reserve(&self) -> Result<VmReservation<'_>, ScriptError> {
@@ -219,8 +232,7 @@ impl VmReservation<'_> {
       .tx
       .send(VmMessage::Inline(job))
       .map_err(|_| ScriptError::internal("session VM loop is gone".to_string()))?;
-    rx.await
-      .map_err(|_| ScriptError::internal("session VM loop dropped the job".to_string()))
+    self.handle.answer(rx).await
   }
 
   /// [`Self::with`], raising `parked` the first time the job parks.
@@ -291,8 +303,7 @@ impl VmReservation<'_> {
       .tx
       .send(VmMessage::Inline(job))
       .map_err(|_| ScriptError::internal("session VM loop is gone".to_string()))?;
-    rx.await
-      .map_err(|_| ScriptError::internal("session VM loop dropped the job".to_string()))
+    self.handle.answer(rx).await
   }
 }
 

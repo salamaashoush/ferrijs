@@ -9,12 +9,37 @@
 //! a result (`toNamespacedPath`) work in UTF-16 too.
 
 const RESERVED_NAMES: [&str; 28] = [
-  "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
-  "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "COM\u{b9}", "COM\u{b2}", "COM\u{b3}", "LPT\u{b9}",
-  "LPT\u{b2}", "LPT\u{b3}",
+  "CON",
+  "PRN",
+  "AUX",
+  "NUL",
+  "COM1",
+  "COM2",
+  "COM3",
+  "COM4",
+  "COM5",
+  "COM6",
+  "COM7",
+  "COM8",
+  "COM9",
+  "LPT1",
+  "LPT2",
+  "LPT3",
+  "LPT4",
+  "LPT5",
+  "LPT6",
+  "LPT7",
+  "LPT8",
+  "LPT9",
+  "COM\u{b9}",
+  "COM\u{b2}",
+  "COM\u{b3}",
+  "LPT\u{b9}",
+  "LPT\u{b2}",
+  "LPT\u{b3}",
 ];
 
-use super::{basename_with, from_utf16, last_component, normalize_string, utf16, Parsed};
+use super::{Parsed, basename_with, from_utf16, last_component, normalize_string, utf16};
 
 const BACKSLASH: u16 = b'\\' as u16;
 
@@ -44,15 +69,14 @@ fn drive_at_start(bytes: &[u8]) -> bool {
 /// (`slice(0, -1)`); a last character outside the BMP leaves half a
 /// surrogate pair behind, which no device name matches.
 fn is_reserved_name(path: &str, colon: Option<usize>) -> bool {
-  let device = match colon {
-    Some(colon) => &path[..colon],
-    None => {
-      let mut chars = path.chars();
-      match chars.next_back() {
-        Some(last) if last.len_utf16() == 2 => return false,
-        _ => chars.as_str(),
-      }
-    },
+  let device = if let Some(colon) = colon {
+    &path[..colon]
+  } else {
+    let mut chars = path.chars();
+    match chars.next_back() {
+      Some(last) if last.len_utf16() == 2 => return false,
+      _ => chars.as_str(),
+    }
   };
   RESERVED_NAMES.contains(&device.to_uppercase().as_str())
 }
@@ -385,7 +409,11 @@ pub fn relative(cwd: &str, drive_cwd: &mut dyn FnMut(&str) -> Option<String>, fr
       }
       return String::new();
     }
-    return format!("{}{}", "..\\".repeat(from_split.len() - common), to_split[common..].join("\\"));
+    return format!(
+      "{}{}",
+      "..\\".repeat(from_split.len() - common),
+      to_split[common..].join("\\")
+    );
   }
 
   let (from, to) = (&from_units, &to_units);
@@ -452,7 +480,10 @@ pub fn relative(cwd: &str, drive_cwd: &mut dyn FnMut(&str) -> Option<String>, fr
   // One `..` per separator left in `from` past the common part, and one
   // for its end.
   let first = from_start + last_common_sep + 1;
-  let parents = from[first.min(from_end)..from_end].iter().filter(|unit| **unit == BACKSLASH).count()
+  let parents = from[first.min(from_end)..from_end]
+    .iter()
+    .filter(|unit| **unit == BACKSLASH)
+    .count()
     + usize::from(first <= from_end);
   let mut out = vec![".."; parents].join("\\");
   let mut to_start = to_start + last_common_sep;
@@ -629,11 +660,23 @@ mod tests {
   #[test]
   fn resolve_matches_node() {
     let resolve = |cwd: &str, parts: &[&str]| super::resolve(cwd, &mut no_drive_cwd, &args(parts));
-    assert_eq!(resolve("C:\\cwd", &["c:/blah\\blah", "d:/games", "c:../a"]), "c:\\blah\\a");
-    assert_eq!(resolve("C:\\cwd", &["c:/ignore", "d:\\a/b\\c/d", "\\e.exe"]), "d:\\e.exe");
+    assert_eq!(
+      resolve("C:\\cwd", &["c:/blah\\blah", "d:/games", "c:../a"]),
+      "c:\\blah\\a"
+    );
+    assert_eq!(
+      resolve("C:\\cwd", &["c:/ignore", "d:\\a/b\\c/d", "\\e.exe"]),
+      "d:\\e.exe"
+    );
     assert_eq!(resolve("C:\\cwd", &["c:/ignore", "c:/some/file"]), "c:\\some\\file");
-    assert_eq!(resolve("C:\\cwd", &["d:/ignore", "d:some/dir//"]), "d:\\ignore\\some\\dir");
-    assert_eq!(resolve("C:\\cwd", &["//server/share", "..", "relative\\"]), "\\\\server\\share\\relative");
+    assert_eq!(
+      resolve("C:\\cwd", &["d:/ignore", "d:some/dir//"]),
+      "d:\\ignore\\some\\dir"
+    );
+    assert_eq!(
+      resolve("C:\\cwd", &["//server/share", "..", "relative\\"]),
+      "\\\\server\\share\\relative"
+    );
     assert_eq!(resolve("C:\\cwd", &["c:/", "//"]), "c:\\");
     assert_eq!(resolve("C:\\cwd", &["c:/", "//dir"]), "c:\\dir");
     assert_eq!(resolve("C:\\cwd", &["c:/", "//server/share"]), "\\\\server\\share\\");
@@ -649,8 +692,14 @@ mod tests {
   #[test]
   fn a_drive_relative_path_takes_that_drive_s_directory() {
     let mut drives = |drive: &str| (drive == "D:").then(|| "D:\\work".to_string());
-    assert_eq!(super::resolve("C:\\cwd", &mut drives, &args(&["D:src"])), "D:\\work\\src");
-    assert_eq!(super::resolve("C:\\cwd", &mut no_drive_cwd, &args(&["E:src"])), "E:\\src");
+    assert_eq!(
+      super::resolve("C:\\cwd", &mut drives, &args(&["D:src"])),
+      "D:\\work\\src"
+    );
+    assert_eq!(
+      super::resolve("C:\\cwd", &mut no_drive_cwd, &args(&["E:src"])),
+      "E:\\src"
+    );
   }
 
   #[test]
@@ -685,7 +734,10 @@ mod tests {
     assert_eq!(join(&["\\/foo", "bar"]), "\\\\foo\\bar\\");
     assert_eq!(join(&["//", "foo", "bar"]), "\\foo\\bar");
     assert_eq!(join(&["c:", "file"]), "c:\\file");
-    assert_eq!(join(&["C:\\fd", "test-results", "x.har"]), "C:\\fd\\test-results\\x.har");
+    assert_eq!(
+      join(&["C:\\fd", "test-results", "x.har"]),
+      "C:\\fd\\test-results\\x.har"
+    );
     assert_eq!(join(&[]), ".");
     assert_eq!(join(&["", ""]), ".");
   }

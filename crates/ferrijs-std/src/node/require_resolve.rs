@@ -15,11 +15,7 @@
 //! Not implemented, and documented rather than faked: `require.resolve`'s
 //! `{ paths }` option and `require.resolve.paths()`. Both describe a
 //! module search path this runtime does not have.
-//!
-//! Hand-written rather than vendored: upstream llrt is ESM-only and has no
-//! `require`, let alone `require.resolve`.
 
-use simd_json::prelude::*;
 use std::path::{Path, PathBuf};
 
 /// Extensions tried when a specifier names no file that exists, in order.
@@ -42,7 +38,7 @@ pub fn resolve(base_dir: &Path, specifier: &str) -> Result<PathBuf, String> {
   resolve_with_mode(base_dir, specifier, ResolveMode::EsmFirst)
 }
 
-/// Resolve `specifier` as written in a CommonJS `require()` call inside `base_dir`,
+/// Resolve `specifier` as written in a `CommonJS` `require()` call inside `base_dir`,
 /// preferring `"require"` / `"node"` / `"default"` export conditions and `"main"`
 /// ahead of `"module"`.
 ///
@@ -87,7 +83,7 @@ fn is_path_specifier(specifier: &str) -> bool {
     || Path::new(specifier).is_absolute()
 }
 
-/// Node's LOAD_AS_FILE then LOAD_AS_DIRECTORY.
+/// Node's `LOAD_AS_FILE` then `LOAD_AS_DIRECTORY`.
 fn as_file_or_directory(path: &Path, mode: ResolveMode) -> Option<PathBuf> {
   as_file(path).or_else(|| as_directory(path, mode))
 }
@@ -118,10 +114,10 @@ fn as_directory(path: &Path, mode: ResolveMode) -> Option<PathBuf> {
   if !path.is_dir() {
     return None;
   }
-  if let Some(entry) = manifest_entry(path, None, mode) {
-    if let Some(found) = as_file_or_directory(&path.join(entry), mode) {
-      return Some(found);
-    }
+  if let Some(entry) = manifest_entry(path, None, mode)
+    && let Some(found) = as_file_or_directory(&path.join(entry), mode)
+  {
+    return Some(found);
   }
   for stem in INDEX_STEMS {
     if let Some(found) = as_file(&path.join(stem)) {
@@ -135,13 +131,12 @@ fn as_directory(path: &Path, mode: ResolveMode) -> Option<PathBuf> {
 ///
 /// `exports` first, then `module`/`main` (order depends on `mode`).
 fn manifest_entry(pkg_dir: &Path, subpath: Option<&str>, mode: ResolveMode) -> Option<String> {
-  let text = std::fs::read_to_string(pkg_dir.join("package.json")).ok()?;
-  let mut bytes = text.into_bytes();
-  let json = simd_json::to_owned_value(&mut bytes).ok()?;
-  if let Some(exports) = json.get("exports") {
-    if let Some(entry) = export_target(exports, subpath, mode) {
-      return Some(entry);
-    }
+  let text = std::fs::read(pkg_dir.join("package.json")).ok()?;
+  let json: serde_json::Value = serde_json::from_slice(&text).ok()?;
+  if let Some(exports) = json.get("exports")
+    && let Some(entry) = export_target(exports, subpath, mode)
+  {
+    return Some(entry);
   }
   if subpath.is_some() {
     return None;
@@ -160,15 +155,15 @@ fn manifest_entry(pkg_dir: &Path, subpath: Option<&str>, mode: ResolveMode) -> O
 
 /// The target of an `exports` field for `"."` or `"./<subpath>"`, resolved
 /// through the conditions this runtime presents.
-fn export_target(exports: &simd_json::OwnedValue, subpath: Option<&str>, mode: ResolveMode) -> Option<String> {
+fn export_target(exports: &serde_json::Value, subpath: Option<&str>, mode: ResolveMode) -> Option<String> {
   let conditions = match mode {
     ResolveMode::EsmFirst => ["import", "require", "default", "node"],
     ResolveMode::CjsFirst => ["require", "node", "default", "import"],
   };
-  if subpath.is_none() {
-    if let Some(direct) = exports.as_str() {
-      return Some(direct.to_string());
-    }
+  if subpath.is_none()
+    && let Some(direct) = exports.as_str()
+  {
+    return Some(direct.to_string());
   }
   let key = match subpath {
     Some(sub) => format!("./{sub}"),
@@ -182,7 +177,7 @@ fn export_target(exports: &simd_json::OwnedValue, subpath: Option<&str>, mode: R
   select_condition(root, &conditions)
 }
 
-fn select_condition(node: &simd_json::OwnedValue, conditions: &[&str]) -> Option<String> {
+fn select_condition(node: &serde_json::Value, conditions: &[&str]) -> Option<String> {
   if let Some(direct) = node.as_str() {
     return Some(direct.to_string());
   }
@@ -230,11 +225,11 @@ fn from_node_modules(base_dir: &Path, specifier: &str, mode: ResolveMode) -> Opt
 fn split_package(specifier: &str) -> (String, Option<&str>) {
   let mut parts = specifier.splitn(if specifier.starts_with('@') { 3 } else { 2 }, '/');
   let mut name = parts.next().unwrap_or(specifier).to_string();
-  if specifier.starts_with('@') {
-    if let Some(second) = parts.next() {
-      name.push('/');
-      name.push_str(second);
-    }
+  if specifier.starts_with('@')
+    && let Some(second) = parts.next()
+  {
+    name.push('/');
+    name.push_str(second);
   }
   let rest = parts.next().filter(|s| !s.is_empty());
   (name, rest)
@@ -372,11 +367,17 @@ mod tests {
     std::fs::write(pkg.join("dist/sub.mjs"), b"").expect("write");
 
     assert_eq!(
-      resolve_cjs(tmp.path(), "@acme/dual").expect("root").file_name().expect("name"),
+      resolve_cjs(tmp.path(), "@acme/dual")
+        .expect("root")
+        .file_name()
+        .expect("name"),
       "index.cjs"
     );
     assert_eq!(
-      resolve_cjs(tmp.path(), "@acme/dual/sub").expect("sub").file_name().expect("name"),
+      resolve_cjs(tmp.path(), "@acme/dual/sub")
+        .expect("sub")
+        .file_name()
+        .expect("name"),
       "sub.cjs"
     );
     assert_eq!(

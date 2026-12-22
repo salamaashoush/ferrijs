@@ -42,9 +42,10 @@ pub fn report<'js>(ctx: &Ctx<'js>, value: Value<'js>) {
   // Cloned out of the userdata guard first: the handler may run script,
   // and no userdata can be stored while a guard is held.
   let handler = ctx.userdata::<HandlerUd>().map(|handler| Rc::clone(&handler.0));
-  match handler {
-    Some(handler) => handler(ctx, value),
-    None => tracing::warn!(target: "ferrijs::uncaught", "uncaught exception: {value:?}"),
+  if let Some(handler) = handler {
+    handler(ctx, value);
+  } else {
+    tracing::warn!(target: "ferrijs::uncaught", "uncaught exception: {value:?}");
   }
 }
 

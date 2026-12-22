@@ -426,7 +426,7 @@ impl FixturePool {
 }
 
 fn teardown_future(callback: TeardownFn, value: ArcValue) -> TeardownFuture {
-  use futures::FutureExt;
+  use futures_util::FutureExt;
   Box::pin(async move {
     std::panic::AssertUnwindSafe(async move { callback(value).await })
       .catch_unwind()

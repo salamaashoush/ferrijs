@@ -1,5 +1,4 @@
-//! WHATWG `FormData` (spec subset, no deps; multipart serialization
-//! studied from the read-only llrt reference). `append`/`set`/`get`/
+//! WHATWG `FormData` (a subset of the specification; a host serializes it). `append`/`set`/`get`/
 //! `getAll`/`has`/`delete`/`keys`/`values`/`entries`/`forEach`; string,
 //! `Blob` or `File` values. `entries`/`keys`/`values`/`[Symbol.iterator]`
 //! return real live iterators (see [`super::js_iterator`]). A file entry
@@ -107,12 +106,7 @@ impl FormDataJs {
         crate::lazy::ensure(ctx, "File")?;
         let file = Class::instance(
           ctx.clone(),
-          crate::buffer::File::from_bytes(
-            ctx,
-            bytes.clone(),
-            filename.clone(),
-            Some(content_type.clone()),
-          )?,
+          crate::buffer::File::from_bytes(ctx, bytes.clone(), filename.clone(), Some(content_type.clone()))?,
         )?;
         Ok(file.into_value())
       },
@@ -153,6 +147,7 @@ impl FormDataJs {
 
   /// Build from an `application/x-www-form-urlencoded` body: `+` decodes
   /// to a space and every entry is text (the format cannot carry files).
+  #[must_use]
   pub fn from_urlencoded(body: &str) -> Self {
     Self {
       entries: url::form_urlencoded::parse(body.as_bytes())
@@ -167,11 +162,13 @@ impl FormDataJs {
   /// Spec: every platform object carries `Symbol.toStringTag`, so
   /// `Object.prototype.toString.call(x)` reads `[object FormData]`.
   #[qjs(prop, rename = PredefinedAtom::SymbolToStringTag, configurable)]
+  #[must_use]
   pub fn to_string_tag() -> &'static str {
     "FormData"
   }
 
   #[qjs(constructor)]
+  #[must_use]
   pub fn new() -> Self {
     Self::default()
   }
@@ -204,6 +201,7 @@ impl FormDataJs {
   }
 
   #[qjs(rename = "has")]
+  #[must_use]
   pub fn has(&self, name: String) -> bool {
     self.entries.iter().any(|(k, _)| k == &name)
   }

@@ -37,6 +37,7 @@
 pub mod abort;
 pub mod backend;
 pub mod body_init;
+mod body_read;
 pub mod multipart;
 pub mod streams;
 
@@ -58,9 +59,7 @@ use rquickjs::{Coerced, Ctx, IntoJs, Object, Value, class::Class, class::Trace};
 use ferrijs_std::web::js_iterator::live_iterator;
 
 use self::body_init::{BodySource, ExtractedBody, extract_body};
-use crate::value::json_to_js;
-use ferrijs_std::buffer::Blob;
-use ferrijs_std::web::form_data::FormDataJs;
+use self::body_read::{BodyKind, BodyMixin, TakenBody};
 
 /// Hard cap on a single buffered `fetch` body (`text`/`json`/
 /// `arrayBuffer`). QuickJS's `memory_limit` only bounds the JS heap;
@@ -543,90 +542,32 @@ impl<'js> FetchResponseJs<'js> {
     self.body_stream = Some(stream.clone());
     Ok(stream)
   }
+}
 
-  /// Read a `ReadableStream` to completion through its public JS reader,
-  /// so a tee'd branch, a user-constructed stream and a live socket all
-  /// drain the same way.
-  async fn drain_stream(ctx: &Ctx<'js>, stream: Class<'js, ReadableStream<'js>>) -> rquickjs::Result<Vec<u8>> {
-    let obj = stream
-      .into_value()
-      .into_object()
-      .ok_or_else(|| crate::value::type_error(ctx, "body is not a ReadableStream"))?;
-    let reader: Object<'js> = obj.get::<_, rquickjs::Function<'js>>("getReader")?.call((This(obj),))?;
-    let read: rquickjs::Function<'js> = reader.get("read")?;
-    let mut out = Vec::new();
-    loop {
-      let step: rquickjs::Promise<'js> = read.call((This(reader.clone()),))?;
-      let res: Object<'js> = step.into_future().await?;
-      if res.get::<_, bool>("done").unwrap_or(false) {
-        return Ok(out);
-      }
-      let chunk = chunk_bytes(&res.get::<_, Value<'js>>("value")?);
-      if out.len() + chunk.len() > MAX_FETCH_BODY_BYTES {
-        return Err(rquickjs::Exception::throw_type(
-          ctx,
-          &format!("response body exceeded {MAX_FETCH_BODY_BYTES} bytes"),
-        ));
-      }
-      out.extend_from_slice(&chunk);
-    }
+/// Take the stream a script was given, if it was given one, unless somebody reads it.
+fn take_stream<'js>(
+  used: &mut bool,
+  stream: Option<&Class<'js, ReadableStream<'js>>>,
+) -> Result<Option<TakenBody<'js>>, &'static str> {
+  if *used {
+    return Err("Body has already been consumed");
   }
-
-  /// WHATWG "consume body": a second read is a `TypeError`. Drains the
-  /// body stream when one has been vended (`.body`, or a `clone()` tee),
-  /// else the live response, else the in-memory bytes.
-  async fn consume(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<Vec<u8>> {
-    if self.body_used {
-      return Err(rquickjs::Exception::throw_type(ctx, "Body has already been consumed"));
-    }
-    if let Some(stream) = self.body_stream.clone() {
-      if stream.borrow().is_readable_stream_locked() {
-        return Err(rquickjs::Exception::throw_type(ctx, "Body is locked to a reader"));
-      }
-      self.body_used = true;
-      return match tokio::time::timeout(FETCH_BODY_DRAIN_TIMEOUT, Self::drain_stream(ctx, stream)).await {
-        Ok(r) => r,
-        Err(_) => Err(rquickjs::Exception::throw_type(ctx, "response body read timed out")),
-      };
-    }
-    self.body_used = true;
-    if let Some(net) = &self.net {
-      let mut guard = net.lock().await;
-      let mut out = Vec::new();
-      if let Some(body) = guard.as_mut() {
-        use futures::StreamExt as _;
-        let drained = tokio::time::timeout(FETCH_BODY_DRAIN_TIMEOUT, async {
-          while let Some(chunk) = body.next().await.transpose().map_err(|e| e.to_string())? {
-            if out.len() + chunk.len() > MAX_FETCH_BODY_BYTES {
-              return Err(format!("response body exceeded {MAX_FETCH_BODY_BYTES} bytes"));
-            }
-            out.extend_from_slice(&chunk);
-          }
-          Ok::<(), String>(())
-        })
-        .await;
-        // Free the socket regardless of outcome so a rejected read does
-        // not leave the connection (and its buffers) pinned.
-        *guard = None;
-        match drained {
-          Ok(Ok(())) => {},
-          Ok(Err(msg)) => return Err(rquickjs::Exception::throw_type(ctx, &msg)),
-          Err(_) => {
-            return Err(rquickjs::Exception::throw_type(ctx, "response body read timed out"));
-          },
-        }
-        return Ok(out);
-      }
-      *guard = None;
-      return Ok(out);
-    }
-    Ok(std::mem::take(&mut self.body))
+  if stream.is_some_and(|stream| stream.borrow().is_readable_stream_locked()) {
+    return Err("Body is locked to a reader");
   }
+  *used = true;
+  Ok(stream.cloned().map(TakenBody::Stream))
 }
 
 impl<'js> BodyMixin<'js> for FetchResponseJs<'js> {
-  async fn consume_body(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<Vec<u8>> {
-    self.consume(ctx).await
+  fn take_body(&mut self) -> Result<TakenBody<'js>, &'static str> {
+    if let Some(stream) = take_stream(&mut self.body_used, self.body_stream.as_ref())? {
+      return Ok(stream);
+    }
+    Ok(match self.net.take() {
+      Some(net) => TakenBody::Net(net),
+      None => TakenBody::Bytes(std::mem::take(&mut self.body)),
+    })
   }
 
   fn content_type(&self) -> Option<String> {
@@ -635,86 +576,15 @@ impl<'js> BodyMixin<'js> for FetchResponseJs<'js> {
 }
 
 impl<'js> BodyMixin<'js> for FetchRequestJs<'js> {
-  async fn consume_body(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<Vec<u8>> {
-    self.consume(ctx).await
+  fn take_body(&mut self) -> Result<TakenBody<'js>, &'static str> {
+    if let Some(stream) = take_stream(&mut self.body_used, self.body_stream.as_ref())? {
+      return Ok(stream);
+    }
+    Ok(TakenBody::Bytes(std::mem::take(&mut self.body)))
   }
 
   fn content_type(&self) -> Option<String> {
     self.headers.get_first("content-type").map(ToString::to_string)
-  }
-}
-
-/// The WHATWG `Body` mixin, shared verbatim by `Request` and
-/// `Response` (spec: both objects expose the same readers over the same
-/// "consume body" step). Implementors supply only how to take the bytes
-/// and what content type describes them; every reader below is defined
-/// once here.
-///
-/// `#[rquickjs::methods]` cannot see methods that come from a trait (or
-/// a macro), so each class still registers six one-line delegators — but
-/// no reader logic is duplicated.
-pub(crate) trait BodyMixin<'js> {
-  /// WHATWG "consume body": yields the bytes, marks the body used, and
-  /// fails on a second read.
-  fn consume_body(&mut self, ctx: &Ctx<'js>) -> impl Future<Output = rquickjs::Result<Vec<u8>>>;
-
-  /// The `content-type` header value, which types the `Blob` from
-  /// `blob()` and selects the `formData()` parser.
-  fn content_type(&self) -> Option<String>;
-
-  async fn mixin_text(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<String> {
-    let b = self.consume_body(ctx).await?;
-    Ok(String::from_utf8_lossy(&b).into_owned())
-  }
-
-  async fn mixin_json(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    let b = self.consume_body(ctx).await?;
-    let v: serde_json::Value =
-      serde_json::from_slice(&b).map_err(|e| crate::value::throw_error(ctx, "SyntaxError", None, &e.to_string()))?;
-    json_to_js(ctx, &v)
-  }
-
-  async fn mixin_array_buffer(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    let b = self.consume_body(ctx).await?;
-    rquickjs::ArrayBuffer::new(ctx.clone(), b).map(rquickjs::ArrayBuffer::into_value)
-  }
-
-  /// Spec: `bytes()` resolves with a `Uint8Array` (not an `ArrayBuffer`).
-  async fn mixin_bytes(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    let b = self.consume_body(ctx).await?;
-    Ok(rquickjs::TypedArray::new(ctx.clone(), b)?.into_value())
-  }
-
-  /// Spec: the blob's `type` is the body's content type, or `""`.
-  async fn mixin_blob(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    let mime = self.content_type().unwrap_or_default();
-    let b = self.consume_body(ctx).await?;
-    Ok(Class::instance(ctx.clone(), Blob::from_bytes(ctx, b, Some(mime))?)?.into_value())
-  }
-
-  /// Spec: parses `multipart/form-data` and
-  /// `application/x-www-form-urlencoded`; any other type is a
-  /// `TypeError`.
-  async fn mixin_form_data(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    let content_type = self.content_type().unwrap_or_default();
-    let boundary = ferrijs_fetch::multipart_boundary_of(&content_type);
-    let urlencoded = content_type
-      .split(';')
-      .next()
-      .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/x-www-form-urlencoded"));
-    if boundary.is_none() && !urlencoded {
-      return Err(rquickjs::Exception::throw_type(
-        ctx,
-        &format!("Could not parse content as FormData: unsupported content type {content_type:?}"),
-      ));
-    }
-
-    let bytes = self.consume_body(ctx).await?;
-    let form = match boundary {
-      Some(boundary) => self::multipart::form_data_from_fields(&ferrijs_fetch::parse_multipart(&bytes, &boundary)),
-      None => FormDataJs::from_urlencoded(&String::from_utf8_lossy(&bytes)),
-    };
-    Ok(Class::instance(ctx.clone(), form)?.into_value())
   }
 }
 
@@ -919,33 +789,33 @@ impl<'js> FetchResponseJs<'js> {
   }
 
   #[qjs(rename = "text")]
-  pub async fn text(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<String> {
-    self.mixin_text(&ctx).await
+  pub fn text(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    Self::read(&this, ctx.clone(), BodyKind::Text)?.into_js(&ctx)
   }
 
   #[qjs(rename = "json")]
-  pub async fn json(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    self.mixin_json(&ctx).await
+  pub fn json(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    Self::read(&this, ctx.clone(), BodyKind::Json)?.into_js(&ctx)
   }
 
   #[qjs(rename = "arrayBuffer")]
-  pub async fn array_buffer(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    self.mixin_array_buffer(&ctx).await
+  pub fn array_buffer(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    Self::read(&this, ctx.clone(), BodyKind::ArrayBuffer)?.into_js(&ctx)
   }
 
   #[qjs(rename = "bytes")]
-  pub async fn bytes(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    self.mixin_bytes(&ctx).await
+  pub fn bytes(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    Self::read(&this, ctx.clone(), BodyKind::Bytes)?.into_js(&ctx)
   }
 
   #[qjs(rename = "blob")]
-  pub async fn blob(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    self.mixin_blob(&ctx).await
+  pub fn blob(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    Self::read(&this, ctx.clone(), BodyKind::Blob)?.into_js(&ctx)
   }
 
   #[qjs(rename = "formData")]
-  pub async fn form_data(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    self.mixin_form_data(&ctx).await
+  pub fn form_data(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    Self::read(&this, ctx.clone(), BodyKind::FormData)?.into_js(&ctx)
   }
 
   /// `Response.clone()` — WHATWG "clone a response": the body stream is
@@ -1010,26 +880,6 @@ impl<'js> FetchRequestJs<'js> {
       let s = s.borrow();
       s.disturbed || s.is_readable_stream_locked()
     })
-  }
-
-  /// WHATWG "consume body": a second read is a `TypeError`. Drains the
-  /// body stream when one has been vended (`.body`), else the bytes.
-  async fn consume(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<Vec<u8>> {
-    if self.body_used {
-      return Err(rquickjs::Exception::throw_type(ctx, "Body has already been consumed"));
-    }
-    if let Some(stream) = self.body_stream.clone() {
-      if stream.borrow().is_readable_stream_locked() {
-        return Err(rquickjs::Exception::throw_type(ctx, "Body is locked to a reader"));
-      }
-      self.body_used = true;
-      return match tokio::time::timeout(FETCH_BODY_DRAIN_TIMEOUT, FetchResponseJs::drain_stream(ctx, stream)).await {
-        Ok(r) => r,
-        Err(_) => Err(rquickjs::Exception::throw_type(ctx, "request body read timed out")),
-      };
-    }
-    self.body_used = true;
-    Ok(std::mem::take(&mut self.body))
   }
 }
 
@@ -1266,33 +1116,33 @@ impl<'js> FetchRequestJs<'js> {
   }
 
   #[qjs(rename = "text")]
-  pub async fn text(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<String> {
-    self.mixin_text(&ctx).await
+  pub fn text(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    Self::read(&this, ctx.clone(), BodyKind::Text)?.into_js(&ctx)
   }
 
   #[qjs(rename = "json")]
-  pub async fn json(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    self.mixin_json(&ctx).await
+  pub fn json(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    Self::read(&this, ctx.clone(), BodyKind::Json)?.into_js(&ctx)
   }
 
   #[qjs(rename = "arrayBuffer")]
-  pub async fn array_buffer(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    self.mixin_array_buffer(&ctx).await
+  pub fn array_buffer(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    Self::read(&this, ctx.clone(), BodyKind::ArrayBuffer)?.into_js(&ctx)
   }
 
   #[qjs(rename = "bytes")]
-  pub async fn bytes(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    self.mixin_bytes(&ctx).await
+  pub fn bytes(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    Self::read(&this, ctx.clone(), BodyKind::Bytes)?.into_js(&ctx)
   }
 
   #[qjs(rename = "blob")]
-  pub async fn blob(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    self.mixin_blob(&ctx).await
+  pub fn blob(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    Self::read(&this, ctx.clone(), BodyKind::Blob)?.into_js(&ctx)
   }
 
   #[qjs(rename = "formData")]
-  pub async fn form_data(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    self.mixin_form_data(&ctx).await
+  pub fn form_data(this: This<Class<'js, Self>>, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    Self::read(&this, ctx.clone(), BodyKind::FormData)?.into_js(&ctx)
   }
 
   /// WHATWG "clone a request". When a body stream has already been

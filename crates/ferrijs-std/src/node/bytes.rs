@@ -30,8 +30,7 @@ pub fn buffer_source_bytes(ctx: &Ctx<'_>, value: &Value<'_>) -> rquickjs::Result
       let offset: usize = obj.get("byteOffset")?;
       let len: usize = obj.get("byteLength")?;
       // SAFETY: the property reads happen above; the copy follows.
-      let bytes = unsafe { ab.as_bytes() }
-        .ok_or_else(|| throw_named(ctx, "TypeError", "detached ArrayBuffer"))?;
+      let bytes = unsafe { ab.as_bytes() }.ok_or_else(|| throw_named(ctx, "TypeError", "detached ArrayBuffer"))?;
       return bytes
         .get(offset..offset + len)
         .map(<[u8]>::to_vec)
@@ -71,11 +70,7 @@ fn decode(ctx: &Ctx<'_>, s: &str, encoding: &str) -> rquickjs::Result<Vec<u8>> {
 ///
 /// A `TypeError` for an unsupported encoding or a value that is none of
 /// those.
-pub fn value_to_bytes<'js>(
-  ctx: &Ctx<'js>,
-  value: &Value<'js>,
-  encoding: Option<&str>,
-) -> rquickjs::Result<Vec<u8>> {
+pub fn value_to_bytes<'js>(ctx: &Ctx<'js>, value: &Value<'js>, encoding: Option<&str>) -> rquickjs::Result<Vec<u8>> {
   if let Some(s) = value.as_string() {
     return decode(ctx, &s.to_string()?, encoding.unwrap_or("utf8"));
   }

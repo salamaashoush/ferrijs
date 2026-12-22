@@ -55,9 +55,9 @@ println!("{:?} in {}ms", run.result, run.duration_ms);
   ceiling, a stack ceiling, console capture with size limits, and a
   poison flag when a run must not continue.
 
-Most of the standard library is [awslabs/llrt](https://github.com/awslabs/llrt)'s,
-vendored and kept byte-close so it re-syncs; see
-`crates/ferrijs-std/README.md` for the mapping and the local deltas.
+Much of the standard library began as [awslabs/llrt](https://github.com/awslabs/llrt)'s;
+`crates/ferrijs-std/README.md` says which parts, and where Node's behaviour is
+still missing.
 
 ## The sandbox
 
@@ -121,10 +121,9 @@ conversions and bundles.
 ## Building
 
 Stable Rust, pinned in `rust-toolchain.toml`. `just ready` is the gate:
-format, clippy with warnings denied, every test. `cargo fmt` never
-touches `crates/ferrijs-std`, which is vendored.
+format, clippy with warnings denied, docs, every test.
 
 ## License
 
 MIT or Apache-2.0, at your option. `crates/ferrijs-std` carries the
-Apache-2.0 sources it vendors from llrt; see its `LICENSE` and `NOTICE`.
+Apache-2.0 sources it took from llrt; see its `LICENSE` and `NOTICE`.

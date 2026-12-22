@@ -1384,7 +1384,7 @@ async fn run_caught<F>(fut: F) -> Result<(), TestFailure>
 where
   F: std::future::Future<Output = Result<(), TestFailure>>,
 {
-  use futures::FutureExt;
+  use futures_util::FutureExt;
   install_panic_capture();
   match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
     Ok(result) => result,

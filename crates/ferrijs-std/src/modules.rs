@@ -3,7 +3,7 @@
 //!
 //! Each entry carries its specifiers, the `ModuleDef` the ES loader
 //! declares, and the object `require()` hands back — so a host cannot
-//! wire up the import form and forget the CommonJS one, and cannot serve
+//! wire up the import form and forget the `CommonJS` one, and cannot serve
 //! a module this crate does not know about.
 
 use rquickjs::module::{Declarations, Exports, ModuleDef};
@@ -102,12 +102,12 @@ impl ModuleDef for PathWin32Module {
   }
 }
 
-/// `import { createHash } from 'node:crypto'` — the vendored llrt crypto
+/// `import { createHash } from 'node:crypto'` — the crypto
 /// module. `require('crypto')` reads the same members off the `crypto`
 /// global the runtime installs.
 pub use crate::node::crypto::CryptoModule;
 
-/// `import { Buffer } from 'node:buffer'` — the vendored llrt `Buffer`,
+/// `import { Buffer } from 'node:buffer'` — the `Buffer`,
 /// which subclasses `Uint8Array`.
 pub use crate::buffer::BufferModule;
 
@@ -116,10 +116,10 @@ pub use crate::buffer::BufferModule;
 pub(crate) fn buffer_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
   let ns = Object::new(ctx.clone())?;
   for name in ["Buffer", "atob", "btoa"] {
-    if let Ok(value) = ctx.globals().get::<_, Value<'js>>(name) {
-      if !value.is_undefined() {
-        ns.set(name, value)?;
-      }
+    if let Ok(value) = ctx.globals().get::<_, Value<'js>>(name)
+      && !value.is_undefined()
+    {
+      ns.set(name, value)?;
     }
   }
   let constants = Object::new(ctx.clone())?;
@@ -129,8 +129,7 @@ pub(crate) fn buffer_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'
   Ok(ns)
 }
 
-/// `import os from 'node:os'` — host introspection, served by the
-/// vendored `llrt_os`.
+/// `import os from 'node:os'` — host introspection.
 pub struct OsModule;
 
 const OS_MEMBERS: &[&str] = &[
@@ -240,7 +239,7 @@ impl ModuleDef for AssertStrictModule {
   }
 }
 
-/// `import { fileURLToPath } from 'node:url'` — the vendored `llrt_url`,
+/// `import { fileURLToPath } from 'node:url'` — [`crate::url`],
 /// whose `URL` and `URLSearchParams` are the runtime's globals.
 pub use crate::url::UrlModule;
 
@@ -312,16 +311,11 @@ impl ModuleDef for TimersPromisesModule {
 
   fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> rquickjs::Result<()> {
     let object = crate::node::timers::timers_promises_object(ctx)?;
-    export_node_module(
-      ctx,
-      exports,
-      &object,
-      crate::node::timers::TIMERS_PROMISES_MEMBERS,
-    )
+    export_node_module(ctx, exports, &object, crate::node::timers::TIMERS_PROMISES_MEMBERS)
   }
 }
 
-/// `import { EventEmitter } from 'node:events'` — the vendored llrt
+/// `import { EventEmitter } from 'node:events'` — the
 /// emitter, which the `EventTarget` globals already share.
 pub struct EventsModule;
 
@@ -610,20 +604,20 @@ fn stream_web_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
   let globals = ctx.globals();
   let ns = Object::new(ctx.clone())?;
   for name in STREAM_WEB_MEMBERS {
-    if let Ok(value) = globals.get::<_, Value<'js>>(*name) {
-      if !value.is_undefined() {
-        ns.set(*name, value)?;
-      }
+    if let Ok(value) = globals.get::<_, Value<'js>>(*name)
+      && !value.is_undefined()
+    {
+      ns.set(*name, value)?;
     }
   }
   Ok(ns)
 }
 
-/// Evaluate a vendored module and hand back its `default` export as the
+/// Evaluate a module and hand back its `default` export as the
 /// `require()` namespace.
 ///
-/// The vendored modules build their exports inside `evaluate` through
-/// upstream's `export_default`, so there is no Rust-side object to
+/// Some modules build their exports inside `evaluate` through
+/// `export_default`, so there is no Rust-side object to
 /// borrow the way `crypto` and `events` do. Reading the default export
 /// back is what keeps the two forms one implementation instead of two
 /// lists that drift.

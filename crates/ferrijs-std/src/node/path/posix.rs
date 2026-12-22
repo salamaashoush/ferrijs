@@ -2,7 +2,7 @@
 //! function. Only `/` separates, so the algorithms walk bytes and slice at
 //! `/` or at the ends of a common prefix, both character boundaries.
 
-use super::{basename_with, last_component, normalize_string_into, Parsed};
+use super::{Parsed, basename_with, last_component, normalize_string_into};
 
 fn is_sep(byte: u8) -> bool {
   byte == b'/'
@@ -153,7 +153,12 @@ pub fn relative(cwd: &str, from: &str, to: &str) -> String {
   // One `..` per separator left in `from` past the common part, and one
   // for its end.
   let first = from_start + last_common_sep.map_or(0, |sep| sep + 1);
-  let parents = from_bytes[first.min(from_end)..from_end].iter().filter(|byte| **byte == b'/').count()
+  // A path is too short for a vectorised count to be worth a dependency.
+  #[allow(clippy::naive_bytecount)]
+  let parents = from_bytes[first.min(from_end)..from_end]
+    .iter()
+    .filter(|byte| **byte == b'/')
+    .count()
     + usize::from(first <= from_end);
   let mut out = vec![".."; parents].join("/");
   // With no common separator Node slices from `toStart - 1`, the root.
@@ -215,7 +220,11 @@ pub fn parse(path: &str) -> Parsed {
   // The scan stops above the root, but the `..` test counts from 0.
   let component = last_component(path.as_bytes(), usize::from(absolute), 0, is_sep);
   if let Some(end) = component.end {
-    let start = if component.start == 0 && absolute { 1 } else { component.start };
+    let start = if component.start == 0 && absolute {
+      1
+    } else {
+      component.start
+    };
     parsed.base = path[start..end].to_string();
     match component.dot {
       Some(dot) => {

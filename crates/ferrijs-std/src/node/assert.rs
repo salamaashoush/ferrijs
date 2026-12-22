@@ -1,15 +1,14 @@
 //! `node:assert`.
 //!
-//! Written here rather than vendored: upstream `llrt_assert` is a single
-//! `ok`. Structural comparisons run through
+//! Structural comparisons run through
 //! [`deep_equal`](super::deep_equal), the same function `util.isDeepStrictEqual`
 //! uses, and failure messages render through the one
-//! [`Inspector`](super::inspect::Inspector).
+//! [`Inspector`](super::inspect).
 
 use rquickjs::function::{Async, Func, Opt, Rest};
 use rquickjs::{Ctx, Function, Object, Promise, Result, Value};
 
-use super::deep_equal::{deep_equal, loose_equal, strict_equal, Mode};
+use super::deep_equal::{Mode, deep_equal, loose_equal, strict_equal};
 use super::inspect::Inspector;
 
 fn render(value: &Value<'_>) -> String {
@@ -30,10 +29,10 @@ fn fail_with<'js>(
   operator: &str,
 ) -> rquickjs::Error {
   // A message that is itself an Error is thrown as-is, as Node does.
-  if let Some(value) = message.0.clone() {
-    if value.is_error() {
-      return ctx.throw(value);
-    }
+  if let Some(value) = message.0.clone()
+    && value.is_error()
+  {
+    return ctx.throw(value);
   }
   let text = match message.0.as_ref().and_then(rquickjs::Value::as_string) {
     Some(s) => s.to_string().unwrap_or(generated),
@@ -260,7 +259,7 @@ fn does_not_match<'js>(ctx: Ctx<'js>, subject: Value<'js>, regexp: Value<'js>, m
   )
 }
 
-/// Does a thrown value satisfy the expectation Node accepts: a RegExp
+/// Does a thrown value satisfy the expectation Node accepts: a `RegExp`
 /// against its message, a constructor via `instanceof`, or an object whose
 /// listed properties must deep-strict-match.
 fn thrown_matches<'js>(ctx: &Ctx<'js>, error: &Value<'js>, expected: &Value<'js>) -> Result<bool> {
@@ -310,20 +309,20 @@ fn throws<'js>(ctx: Ctx<'js>, body: Function<'js>, rest: Rest<Value<'js>>) -> Re
   match body.call::<_, Value<'js>>(()) {
     Err(_) => {
       let caught = ctx.catch();
-      if let Some(expected) = expected {
-        if !thrown_matches(&ctx, &caught, &expected)? {
-          return Err(fail_with(
-            &ctx,
-            message,
-            format!("The error did not match the expectation: {}", render(&caught)),
-            caught,
-            expected,
-            "throws",
-          ));
-        }
+      if let Some(expected) = expected
+        && !thrown_matches(&ctx, &caught, &expected)?
+      {
+        return Err(fail_with(
+          &ctx,
+          message,
+          format!("The error did not match the expectation: {}", render(&caught)),
+          caught,
+          expected,
+          "throws",
+        ));
       }
       Ok(())
-    }
+    },
     Ok(_) => Err(fail_with(
       &ctx,
       message,
@@ -337,19 +336,18 @@ fn throws<'js>(ctx: Ctx<'js>, body: Function<'js>, rest: Rest<Value<'js>>) -> Re
 
 fn does_not_throw<'js>(ctx: Ctx<'js>, body: Function<'js>, rest: Rest<Value<'js>>) -> Result<()> {
   let (_, message) = split_expectation(&rest.0);
-  match body.call::<_, Value<'js>>(()) {
-    Ok(_) => Ok(()),
-    Err(_) => {
-      let caught = ctx.catch();
-      Err(fail_with(
-        &ctx,
-        message,
-        format!("Got unwanted exception: {}", render(&caught)),
-        caught,
-        Value::new_undefined(ctx.clone()),
-        "doesNotThrow",
-      ))
-    }
+  if body.call::<_, Value<'js>>(()).is_ok() {
+    Ok(())
+  } else {
+    let caught = ctx.catch();
+    Err(fail_with(
+      &ctx,
+      message,
+      format!("Got unwanted exception: {}", render(&caught)),
+      caught,
+      Value::new_undefined(ctx.clone()),
+      "doesNotThrow",
+    ))
   }
 }
 
@@ -369,20 +367,20 @@ async fn rejects<'js>(ctx: Ctx<'js>, subject: Value<'js>, rest: Rest<Value<'js>>
   match await_subject(&ctx, subject).await {
     Err(_) => {
       let caught = ctx.catch();
-      if let Some(expected) = expected {
-        if !thrown_matches(&ctx, &caught, &expected)? {
-          return Err(fail_with(
-            &ctx,
-            message,
-            format!("The rejection did not match the expectation: {}", render(&caught)),
-            caught,
-            expected,
-            "rejects",
-          ));
-        }
+      if let Some(expected) = expected
+        && !thrown_matches(&ctx, &caught, &expected)?
+      {
+        return Err(fail_with(
+          &ctx,
+          message,
+          format!("The rejection did not match the expectation: {}", render(&caught)),
+          caught,
+          expected,
+          "rejects",
+        ));
       }
       Ok(())
-    }
+    },
     Ok(()) => Err(fail_with(
       &ctx,
       message,
@@ -396,19 +394,18 @@ async fn rejects<'js>(ctx: Ctx<'js>, subject: Value<'js>, rest: Rest<Value<'js>>
 
 async fn does_not_reject<'js>(ctx: Ctx<'js>, subject: Value<'js>, rest: Rest<Value<'js>>) -> Result<()> {
   let (_, message) = split_expectation(&rest.0);
-  match await_subject(&ctx, subject).await {
-    Ok(()) => Ok(()),
-    Err(_) => {
-      let caught = ctx.catch();
-      Err(fail_with(
-        &ctx,
-        message,
-        format!("Got unwanted rejection: {}", render(&caught)),
-        caught,
-        Value::new_undefined(ctx.clone()),
-        "doesNotReject",
-      ))
-    }
+  if let Ok(()) = await_subject(&ctx, subject).await {
+    Ok(())
+  } else {
+    let caught = ctx.catch();
+    Err(fail_with(
+      &ctx,
+      message,
+      format!("Got unwanted rejection: {}", render(&caught)),
+      caught,
+      Value::new_undefined(ctx.clone()),
+      "doesNotReject",
+    ))
   }
 }
 
@@ -476,7 +473,7 @@ pub const ASSERT_MEMBERS: &[&str] = &[
   "throws",
 ];
 
-fn install_members<'js>(target: &Object<'js>, strict_mode: bool) -> Result<()> {
+fn install_members(target: &Object<'_>, strict_mode: bool) -> Result<()> {
   target.set("ok", Func::from(ok))?;
   target.set("fail", Func::from(fail))?;
   target.set("ifError", Func::from(if_error))?;

@@ -30,7 +30,7 @@ pub(crate) fn rewrite<'a>(program: &mut Program<'a>, allocator: &'a Allocator, p
   let mut declared = Declared::default();
   declared.visit_program(program);
   let mut visitor = Rewrite {
-    builder: AstBuilder::new(allocator),
+    builder: AstBuilder::from_program(allocator, program),
     allocator,
     url: url.as_str(),
     filename: &filename,

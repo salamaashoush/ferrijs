@@ -2,17 +2,17 @@ use crate::test::test_async_with;
 use rquickjs::Promise;
 
 fn eval_async<'js>(ctx: &rquickjs::Ctx<'js>, js: &str) -> rquickjs::Result<Promise<'js>> {
-    ctx.eval(format!("(async () => {{ {js} }})()"))
+  ctx.eval(format!("(async () => {{ {js} }})()"))
 }
 
 #[tokio::test]
 async fn identity_passthrough() {
-    test_async_with(|ctx| {
-        crate::stream_web::init(&ctx).unwrap();
-        Box::pin(async move {
-            eval_async(
-                &ctx,
-                r#"
+  test_async_with(|ctx| {
+    crate::stream_web::init(&ctx).unwrap();
+    Box::pin(async move {
+      eval_async(
+        &ctx,
+        r#"
                 const ts = new TransformStream();
                 const writer = ts.writable.getWriter();
                 const reader = ts.readable.getReader();
@@ -29,24 +29,24 @@ async fn identity_passthrough() {
                 }
                 if (chunks.join(",") !== "one,two") throw new Error("got: " + chunks);
             "#,
-            )
-            .unwrap()
-            .into_future::<()>()
-            .await
-            .unwrap();
-        })
+      )
+      .unwrap()
+      .into_future::<()>()
+      .await
+      .unwrap();
     })
-    .await;
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn transform_chunks() {
-    test_async_with(|ctx| {
-        crate::stream_web::init(&ctx).unwrap();
-        Box::pin(async move {
-            eval_async(
-                &ctx,
-                r#"
+  test_async_with(|ctx| {
+    crate::stream_web::init(&ctx).unwrap();
+    Box::pin(async move {
+      eval_async(
+        &ctx,
+        r#"
                 const ts = new TransformStream({
                     transform(chunk, controller) {
                         controller.enqueue(chunk.toUpperCase());
@@ -67,24 +67,24 @@ async fn transform_chunks() {
                 }
                 if (chunks.join(" ") !== "HELLO WORLD") throw new Error("got: " + chunks);
             "#,
-            )
-            .unwrap()
-            .into_future::<()>()
-            .await
-            .unwrap();
-        })
+      )
+      .unwrap()
+      .into_future::<()>()
+      .await
+      .unwrap();
     })
-    .await;
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn one_to_many_expansion() {
-    test_async_with(|ctx| {
-        crate::stream_web::init(&ctx).unwrap();
-        Box::pin(async move {
-            eval_async(
-                &ctx,
-                r#"
+  test_async_with(|ctx| {
+    crate::stream_web::init(&ctx).unwrap();
+    Box::pin(async move {
+      eval_async(
+        &ctx,
+        r#"
                 const ts = new TransformStream({
                     transform(chunk, controller) {
                         for (const byte of chunk) {
@@ -106,23 +106,24 @@ async fn one_to_many_expansion() {
                 }
                 if (chunks.join(",") !== "1,2,3") throw new Error("got: " + chunks);
             "#,
-            )
-            .unwrap()
-            .into_future::<()>()
-            .await
-            .unwrap();
-        })
+      )
+      .unwrap()
+      .into_future::<()>()
+      .await
+      .unwrap();
     })
-    .await;
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn readable_high_water_mark_applies_backpressure() {
-    test_async_with(|ctx| {
-        crate::stream_web::init(&ctx).unwrap();
-        Box::pin(async move {
-            ctx.eval::<(), _>(
-                r#"
+  test_async_with(|ctx| {
+    crate::stream_web::init(&ctx).unwrap();
+    Box::pin(async move {
+      ctx
+        .eval::<(), _>(
+          r"
                 globalThis.transformed = [];
                 globalThis.ts = new TransformStream({
                     transform(chunk, controller) {
@@ -132,36 +133,31 @@ async fn readable_high_water_mark_applies_backpressure() {
                 }, undefined, { highWaterMark: 3 });
                 globalThis.writer = ts.writable.getWriter();
                 [0, 1, 2, 3].forEach(chunk => writer.write(chunk));
-            "#,
-            )
-            .unwrap();
+            ",
+        )
+        .unwrap();
 
-            ctx.drain_jobs().unwrap();
-            assert_eq!(
-                ctx.eval::<String, _>("transformed.join(',')").unwrap(),
-                "0,1,2"
-            );
+      ctx.drain_jobs().unwrap();
+      assert_eq!(ctx.eval::<String, _>("transformed.join(',')").unwrap(), "0,1,2");
 
-            ctx.eval::<(), _>("globalThis.reader = ts.readable.getReader(); reader.read();")
-                .unwrap();
-            ctx.drain_jobs().unwrap();
-            assert_eq!(
-                ctx.eval::<String, _>("transformed.join(',')").unwrap(),
-                "0,1,2,3"
-            );
-        })
+      ctx
+        .eval::<(), _>("globalThis.reader = ts.readable.getReader(); reader.read();")
+        .unwrap();
+      ctx.drain_jobs().unwrap();
+      assert_eq!(ctx.eval::<String, _>("transformed.join(',')").unwrap(), "0,1,2,3");
     })
-    .await;
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn flush_on_close() {
-    test_async_with(|ctx| {
-        crate::stream_web::init(&ctx).unwrap();
-        Box::pin(async move {
-            eval_async(
-                &ctx,
-                r#"
+  test_async_with(|ctx| {
+    crate::stream_web::init(&ctx).unwrap();
+    Box::pin(async move {
+      eval_async(
+        &ctx,
+        r#"
                 const ts = new TransformStream({
                     transform(chunk, controller) {
                         controller.enqueue(chunk);
@@ -184,24 +180,24 @@ async fn flush_on_close() {
                 }
                 if (chunks.join(",") !== "a,DONE") throw new Error("got: " + chunks);
             "#,
-            )
-            .unwrap()
-            .into_future::<()>()
-            .await
-            .unwrap();
-        })
+      )
+      .unwrap()
+      .into_future::<()>()
+      .await
+      .unwrap();
     })
-    .await;
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn pipe_through_chain() {
-    test_async_with(|ctx| {
-        crate::stream_web::init(&ctx).unwrap();
-        Box::pin(async move {
-            eval_async(
-                &ctx,
-                r#"
+  test_async_with(|ctx| {
+    crate::stream_web::init(&ctx).unwrap();
+    Box::pin(async move {
+      eval_async(
+        &ctx,
+        r#"
                 const source = new ReadableStream({
                     start(controller) {
                         controller.enqueue("hello");
@@ -230,24 +226,24 @@ async fn pipe_through_chain() {
                 }
                 if (chunks.join(" ") !== "HELLO! WORLD!") throw new Error("got: " + chunks);
             "#,
-            )
-            .unwrap()
-            .into_future::<()>()
-            .await
-            .unwrap();
-        })
+      )
+      .unwrap()
+      .into_future::<()>()
+      .await
+      .unwrap();
     })
-    .await;
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn async_transform() {
-    test_async_with(|ctx| {
-        crate::stream_web::init(&ctx).unwrap();
-        Box::pin(async move {
-            eval_async(
-                &ctx,
-                r#"
+  test_async_with(|ctx| {
+    crate::stream_web::init(&ctx).unwrap();
+    Box::pin(async move {
+      eval_async(
+        &ctx,
+        r#"
                 const ts = new TransformStream({
                     async transform(chunk, controller) {
                         await new Promise(r => r());
@@ -263,24 +259,24 @@ async fn async_transform() {
                 const { value } = await reader.read();
                 if (value !== 10) throw new Error("expected 10, got " + value);
             "#,
-            )
-            .unwrap()
-            .into_future::<()>()
-            .await
-            .unwrap();
-        })
+      )
+      .unwrap()
+      .into_future::<()>()
+      .await
+      .unwrap();
     })
-    .await;
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn error_propagates_to_reader() {
-    test_async_with(|ctx| {
-        crate::stream_web::init(&ctx).unwrap();
-        Box::pin(async move {
-            eval_async(
-                &ctx,
-                r#"
+  test_async_with(|ctx| {
+    crate::stream_web::init(&ctx).unwrap();
+    Box::pin(async move {
+      eval_async(
+        &ctx,
+        r#"
                 const ts = new TransformStream({
                     transform(chunk, controller) {
                         controller.error(new Error("broken"));
@@ -298,24 +294,24 @@ async fn error_propagates_to_reader() {
                     if (e.message !== "broken") throw new Error("wrong error: " + e.message);
                 }
             "#,
-            )
-            .unwrap()
-            .into_future::<()>()
-            .await
-            .unwrap();
-        })
+      )
+      .unwrap()
+      .into_future::<()>()
+      .await
+      .unwrap();
     })
-    .await;
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn start_receives_controller() {
-    test_async_with(|ctx| {
-        crate::stream_web::init(&ctx).unwrap();
-        Box::pin(async move {
-            eval_async(
-                &ctx,
-                r#"
+  test_async_with(|ctx| {
+    crate::stream_web::init(&ctx).unwrap();
+    Box::pin(async move {
+      eval_async(
+        &ctx,
+        r#"
                 let controllerRef;
                 const ts = new TransformStream({
                     start(controller) {
@@ -331,24 +327,24 @@ async fn start_receives_controller() {
                 const { value } = await reader.read();
                 if (value !== "from-start") throw new Error("got: " + value);
             "#,
-            )
-            .unwrap()
-            .into_future::<()>()
-            .await
-            .unwrap();
-        })
+      )
+      .unwrap()
+      .into_future::<()>()
+      .await
+      .unwrap();
     })
-    .await;
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn terminate_closes_readable() {
-    test_async_with(|ctx| {
-        crate::stream_web::init(&ctx).unwrap();
-        Box::pin(async move {
-            eval_async(
-                &ctx,
-                r#"
+  test_async_with(|ctx| {
+    crate::stream_web::init(&ctx).unwrap();
+    Box::pin(async move {
+      eval_async(
+        &ctx,
+        r#"
                 const ts = new TransformStream({
                     transform(chunk, controller) {
                         if (chunk === "stop") {
@@ -370,24 +366,24 @@ async fn terminate_closes_readable() {
                 const { done } = await reader.read();
                 if (!done) throw new Error("expected stream to be closed after terminate");
             "#,
-            )
-            .unwrap()
-            .into_future::<()>()
-            .await
-            .unwrap();
-        })
+      )
+      .unwrap()
+      .into_future::<()>()
+      .await
+      .unwrap();
     })
-    .await;
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn illegal_constructor() {
-    test_async_with(|ctx| {
-        crate::stream_web::init(&ctx).unwrap();
-        Box::pin(async move {
-            eval_async(
-                &ctx,
-                r#"
+  test_async_with(|ctx| {
+    crate::stream_web::init(&ctx).unwrap();
+    Box::pin(async move {
+      eval_async(
+        &ctx,
+        r#"
                 try {
                     new TransformStreamDefaultController();
                     throw new Error("should have thrown");
@@ -395,24 +391,24 @@ async fn illegal_constructor() {
                     if (!(e instanceof TypeError)) throw new Error("expected TypeError, got " + e);
                 }
             "#,
-            )
-            .unwrap()
-            .into_future::<()>()
-            .await
-            .unwrap();
-        })
+      )
+      .unwrap()
+      .into_future::<()>()
+      .await
+      .unwrap();
     })
-    .await;
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn pipe_to_writable_stream() {
-    test_async_with(|ctx| {
-        crate::stream_web::init(&ctx).unwrap();
-        Box::pin(async move {
-            eval_async(
-                &ctx,
-                r#"
+  test_async_with(|ctx| {
+    crate::stream_web::init(&ctx).unwrap();
+    Box::pin(async move {
+      eval_async(
+        &ctx,
+        r#"
                 const collected = [];
                 const source = new ReadableStream({
                     start(c) { c.enqueue(1); c.enqueue(2); c.enqueue(3); c.close(); }
@@ -428,24 +424,24 @@ async fn pipe_to_writable_stream() {
 
                 if (collected.join(",") !== "10,20,30") throw new Error("got: " + collected);
             "#,
-            )
-            .unwrap()
-            .into_future::<()>()
-            .await
-            .unwrap();
-        })
+      )
+      .unwrap()
+      .into_future::<()>()
+      .await
+      .unwrap();
     })
-    .await;
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn transform_error_rejects_write_without_leaking() {
-    test_async_with(|ctx| {
-        crate::stream_web::init(&ctx).unwrap();
-        Box::pin(async move {
-            eval_async(
-                &ctx,
-                r#"
+  test_async_with(|ctx| {
+    crate::stream_web::init(&ctx).unwrap();
+    Box::pin(async move {
+      eval_async(
+        &ctx,
+        r#"
                 const ts = new TransformStream(
                     { transform() { throw new Error("boom"); } },
                     undefined,
@@ -456,14 +452,14 @@ async fn transform_error_rejects_write_without_leaking() {
                 try { await writer.write("x"); } catch (e) { message = e.message; }
                 if (message !== "boom") throw new Error("got: " + message);
             "#,
-            )
-            .unwrap()
-            .into_future::<()>()
-            .await
-            .unwrap();
-        })
+      )
+      .unwrap()
+      .into_future::<()>()
+      .await
+      .unwrap();
     })
-    .await;
+  })
+  .await;
 }
 
 /// A `transform()` that THROWS (rather than calling `controller.error`)
@@ -471,12 +467,12 @@ async fn transform_error_rejects_write_without_leaking() {
 /// hanging forever.
 #[tokio::test]
 async fn thrown_transform_error_reaches_a_pending_read() {
-    test_async_with(|ctx| {
-        crate::stream_web::init(&ctx).unwrap();
-        Box::pin(async move {
-            eval_async(
-                &ctx,
-                r#"
+  test_async_with(|ctx| {
+    crate::stream_web::init(&ctx).unwrap();
+    Box::pin(async move {
+      eval_async(
+        &ctx,
+        r#"
                 const ts = new TransformStream({ transform() { throw new Error("boom"); } });
                 const w = ts.writable.getWriter(); const r = ts.readable.getReader();
                 w.write("x").catch(() => {});
@@ -484,11 +480,12 @@ async fn thrown_transform_error_reaches_a_pending_read() {
                 try { await r.read(); } catch (e) { message = e.message; }
                 if (message !== "boom") throw new Error("got: " + message);
             "#,
-            )
-            .unwrap()
-            .into_future::<()>()
-            .await
-            .unwrap();
-        })
-    }).await;
+      )
+      .unwrap()
+      .into_future::<()>()
+      .await
+      .unwrap();
+    })
+  })
+  .await;
 }

@@ -119,7 +119,9 @@ impl Spec {
       stdio: [stdio.get(0)?, stdio.get(1)?, stdio.get(2)?],
       argv0: options.get("argv0")?,
       #[cfg(windows)]
-      windows_verbatim: options.get::<_, Option<bool>>("windowsVerbatimArguments")?.unwrap_or(false),
+      windows_verbatim: options
+        .get::<_, Option<bool>>("windowsVerbatimArguments")?
+        .unwrap_or(false),
     })
   }
 
@@ -221,7 +223,10 @@ const SIGNALS: &[(&str, i32)] = &[
 
 #[cfg(unix)]
 fn signal_to_name(number: i32) -> &'static str {
-  SIGNALS.iter().find(|(_, n)| *n == number).map_or("SIGKILL", |(name, _)| name)
+  SIGNALS
+    .iter()
+    .find(|(_, n)| *n == number)
+    .map_or("SIGKILL", |(name, _)| name)
 }
 
 /// A signal as Node takes it, a name or a number; `SIGTERM` by default.
@@ -361,10 +366,10 @@ fn spawn_sync<'js>(ctx: Ctx<'js>, file: String, args: Array<'js>, options: Objec
     std::thread::sleep(Duration::from_millis(1));
   };
   // The writer ends once the child's stdin closes, which its exit did.
-  if let Some(writer) = writer {
-    if writer.join().is_err() {
-      tracing::debug!("child_process: the stdin writer panicked");
-    }
+  if let Some(writer) = writer
+    && writer.join().is_err()
+  {
+    tracing::debug!("child_process: the stdin writer panicked");
   }
   let collect = |handle: Option<std::thread::JoinHandle<Vec<u8>>>| handle.and_then(|h| h.join().ok());
   match collect(stdout) {
@@ -375,21 +380,18 @@ fn spawn_sync<'js>(ctx: Ctx<'js>, file: String, args: Array<'js>, options: Objec
     Some(out) => result.set("stderr", bytes(&ctx, out)?)?,
     None => result.set("stderr", Value::new_null(ctx.clone()))?,
   }
-  match status {
-    Some(status) => {
-      match status.code() {
-        Some(code) => result.set("status", code)?,
-        None => result.set("status", Value::new_null(ctx.clone()))?,
-      }
-      match signal_name(status) {
-        Some(signal) => result.set("signal", signal)?,
-        None => result.set("signal", Value::new_null(ctx.clone()))?,
-      }
-    },
-    None => {
-      result.set("status", Value::new_null(ctx.clone()))?;
-      result.set("signal", Value::new_null(ctx.clone()))?;
-    },
+  if let Some(status) = status {
+    match status.code() {
+      Some(code) => result.set("status", code)?,
+      None => result.set("status", Value::new_null(ctx.clone()))?,
+    }
+    match signal_name(status) {
+      Some(signal) => result.set("signal", signal)?,
+      None => result.set("signal", Value::new_null(ctx.clone()))?,
+    }
+  } else {
+    result.set("status", Value::new_null(ctx.clone()))?;
+    result.set("signal", Value::new_null(ctx.clone()))?;
   }
   if timed_out || overflowed.load(std::sync::atomic::Ordering::Relaxed) {
     let error = Object::new(ctx.clone())?;
@@ -495,8 +497,20 @@ fn spawn<'js>(
       }
     }
   };
-  let stdout = pump(child.stdout.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin>), "stdout");
-  let stderr = pump(child.stderr.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin>), "stderr");
+  let stdout = pump(
+    child
+      .stdout
+      .take()
+      .map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin>),
+    "stdout",
+  );
+  let stderr = pump(
+    child
+      .stderr
+      .take()
+      .map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin>),
+    "stderr",
+  );
   let callback = on_event;
   ctx.spawn(async move {
     let wait = async {

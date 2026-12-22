@@ -97,7 +97,7 @@ async fn sharded_runtime_fans_out_in_parallel_and_replaces_poisoned_shards() {
       run.result.unwrap().as_i64().unwrap()
     }
   });
-  let results = futures::future::join_all(futs).await;
+  let results = futures_util::future::join_all(futs).await;
   assert_eq!(results, (100..132).collect::<Vec<_>>());
 
   // Poison one shard with an infinite loop timeout.

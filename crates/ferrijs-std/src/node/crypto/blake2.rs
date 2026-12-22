@@ -1,6 +1,6 @@
 //! `createHash('blake2b512')` and `createHash('blake2s256')`, the two
-//! BLAKE2 digests Node serves through OpenSSL. The vendored `Hash` takes
-//! its algorithms from the WebCrypto provider, which has no BLAKE2, so
+//! BLAKE2 digests Node serves through OpenSSL. The provider behind `Hash` takes
+//! its algorithms from the `WebCrypto` provider, which has no BLAKE2, so
 //! these are answered here and every other name goes on to it.
 //!
 //! Node accepts `outputLength` for them only at the digest's own length:
@@ -91,15 +91,18 @@ fn finalized(ctx: &Ctx<'_>) -> rquickjs::Error {
 fn input_bytes<'js>(ctx: &Ctx<'js>, data: &Value<'js>, encoding: Option<&str>) -> Result<Vec<u8>> {
   if let Some(text) = data.as_string() {
     let text = text.to_string()?;
-    let encoder = encoding.and_then(|name| Encoder::from_str(name).ok()).unwrap_or(Encoder::Utf8);
+    let encoder = encoding
+      .and_then(|name| Encoder::from_str(name).ok())
+      .unwrap_or(Encoder::Utf8);
     return encoder
       .decode_from_string(text)
       .map_err(|message| coded(ctx, "TypeError", "ERR_INVALID_ARG_VALUE", &message));
   }
-  if data.is_object() && ArrayBuffer::from_value(data.clone()).is_none() {
-    if let Ok(bytes) = buffer_source_bytes(ctx, data) {
-      return Ok(bytes);
-    }
+  if data.is_object()
+    && ArrayBuffer::from_value(data.clone()).is_none()
+    && let Ok(bytes) = buffer_source_bytes(ctx, data)
+  {
+    return Ok(bytes);
   }
   Err(coded(
     ctx,
@@ -121,7 +124,9 @@ impl Blake2Hash {
     encoding: Opt<Value<'js>>,
   ) -> Result<Class<'js, Self>> {
     let data = data.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-    let encoding = encoding.0.and_then(|value| value.as_string().and_then(|s| s.to_string().ok()));
+    let encoding = encoding
+      .0
+      .and_then(|value| value.as_string().and_then(|s| s.to_string().ok()));
     let bytes = input_bytes(&ctx, &data, encoding.as_deref())?;
     this
       .0
@@ -152,7 +157,7 @@ impl Blake2Hash {
 }
 
 /// The hash `createHash(name, options)` makes when `name` is a BLAKE2
-/// digest, or `None` for the vendored `createHash` to answer.
+/// digest, or `None` for the general `createHash` to answer.
 pub(super) fn create<'js>(
   ctx: &Ctx<'js>,
   name: &Value<'js>,

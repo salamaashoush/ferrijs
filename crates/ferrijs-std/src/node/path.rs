@@ -50,6 +50,7 @@ pub fn set_cwd(ctx: &Ctx<'_>, cwd: &str) {
 /// The realm's working directory, falling back to the JS `process.cwd()`
 /// for a realm whose host installed a `process` of its own, and to `/`
 /// for one with no `process` at all.
+#[must_use]
 pub fn cwd(ctx: &Ctx<'_>) -> Arc<str> {
   if let Some(c) = ctx.userdata::<Cwd>() {
     return Arc::clone(&c.0);
@@ -320,16 +321,24 @@ pub(crate) fn received(ctx: &Ctx<'_>, value: &Value<'_>) -> String {
     if number == 0.0 && number.is_sign_negative() {
       return "type number (-0)".into();
     }
-    let text = value.get::<rquickjs::convert::Coerced<String>>().map_or_else(|_| number.to_string(), |c| c.0);
+    let text = value
+      .get::<rquickjs::convert::Coerced<String>>()
+      .map_or_else(|_| number.to_string(), |c| c.0);
     return format!("type number ({text})");
   }
   if value.is_big_int() {
-    let text = value.get::<rquickjs::convert::Coerced<String>>().map(|c| c.0).unwrap_or_default();
+    let text = value
+      .get::<rquickjs::convert::Coerced<String>>()
+      .map_or_default(|c| c.0);
     return format!("type bigint ({text}n)");
   }
   if let Some(text) = value.as_string().and_then(|text| text.to_string().ok()) {
     let units = utf16(&text);
-    let shown = if units.len() > 28 { format!("{}...", from_utf16(&units, 0, 25)) } else { text };
+    let shown = if units.len() > 28 {
+      format!("{}...", from_utf16(&units, 0, 25))
+    } else {
+      text
+    };
     return if shown.contains('\'') {
       format!(
         "type string ({})",
@@ -358,7 +367,11 @@ pub(crate) fn received(ctx: &Ctx<'_>, value: &Value<'_>) -> String {
       return format!("an instance of {name}");
     }
     let mut out = String::new();
-    if crate::node::inspect::Inspector::new(false).with_depth(0).value(&mut out, value, 0).is_ok() {
+    if crate::node::inspect::Inspector::new(false)
+      .with_depth(0)
+      .value(&mut out, value, 0)
+      .is_ok()
+    {
       return out;
     }
   }
@@ -378,11 +391,14 @@ fn invalid_arg_type(ctx: &Ctx<'_>, name: &str, expected: &str, value: &Value<'_>
     ctx,
     "TypeError",
     "ERR_INVALID_ARG_TYPE",
-    &format!("The \"{name}\" argument must be of type {expected}. Received {}", received(ctx, value)),
+    &format!(
+      "The \"{name}\" argument must be of type {expected}. Received {}",
+      received(ctx, value)
+    ),
   )
 }
 
-/// Borrowed UTF-8 view over a QuickJS string, freed on drop.
+/// Borrowed UTF-8 view over a `QuickJS` string, freed on drop.
 /// Avoids heap-allocating a `String` for every JS path argument.
 #[allow(unsafe_code)]
 struct JsStr {
@@ -425,13 +441,18 @@ impl Drop for JsStr {
 }
 
 /// Node's `validateString`; a missing argument is `undefined`.
-fn string_arg(ctx: &Ctx<'_>, value: &Option<Value<'_>>, name: &str) -> rquickjs::Result<String> {
+fn string_arg(ctx: &Ctx<'_>, value: Option<&Value<'_>>, name: &str) -> rquickjs::Result<String> {
   match value {
     Some(value) => match value.as_string() {
       Some(text) => text.to_string(),
       None => Err(invalid_arg_type(ctx, name, "string", value)),
     },
-    None => Err(invalid_arg_type(ctx, name, "string", &Value::new_undefined(ctx.clone()))),
+    None => Err(invalid_arg_type(
+      ctx,
+      name,
+      "string",
+      &Value::new_undefined(ctx.clone()),
+    )),
   }
 }
 
@@ -439,7 +460,7 @@ fn string_args(ctx: &Ctx<'_>, values: &[Value<'_>], name: impl Fn(usize) -> Stri
   values
     .iter()
     .enumerate()
-    .map(|(index, value)| string_arg(ctx, &Some(value.clone()), &name(index)))
+    .map(|(index, value)| string_arg(ctx, Some(value), &name(index)))
     .collect()
 }
 
@@ -453,7 +474,7 @@ fn posix_cwd(cwd: &str) -> Cow<'_, str> {
   match turned.find('/') {
     Some(at) => Cow::Owned(turned[at..].to_string()),
     // `slice(indexOf('/'))` with no `/` keeps the last character.
-    None => Cow::Owned(turned.chars().last().map(String::from).unwrap_or_default()),
+    None => Cow::Owned(turned.chars().last().map_or_default(String::from)),
   }
 }
 
@@ -507,7 +528,7 @@ impl Flavour {
   }
 }
 
-/// Zero-alloc raw QuickJS C function for `path.posix.join`.
+/// Zero-alloc raw `QuickJS` C function for `path.posix.join`.
 /// Avoids `Rest<Value>` `Vec` allocation, `JS_DupValue`/`JS_FreeValue` per arg,
 /// and Rust heap allocations for paths up to 512 bytes.
 #[allow(unsafe_code)]
@@ -591,7 +612,7 @@ unsafe extern "C" fn posix_join_cfunc(
   unsafe { qjs::JS_NewStringLen(raw_ctx, normalized.as_ptr().cast::<c_char>(), normalized.len() as _) }
 }
 
-/// Zero-alloc raw QuickJS C function for `path.posix.resolve`.
+/// Zero-alloc raw `QuickJS` C function for `path.posix.resolve`.
 #[allow(unsafe_code)]
 unsafe extern "C" fn posix_resolve_cfunc(
   raw_ctx: *mut qjs::JSContext,
@@ -642,7 +663,11 @@ unsafe extern "C" fn posix_resolve_cfunc(
   }
   let cwd = cwd(&ctx);
   let pcwd = posix_cwd(&cwd);
-  let resolved = if !use_vec {
+  let resolved = if use_vec {
+    let cows: Vec<Cow<'_, str>> = vec_guards.iter().map(JsStr::as_str).collect();
+    let slices: Vec<&str> = cows.iter().map(Cow::as_ref).collect();
+    posix::resolve_slices(&pcwd, &slices)
+  } else {
     let mut cows: [Cow<'_, str>; 8] = [const { Cow::Borrowed("") }; 8];
     let mut slices = [""; 8];
     for i in 0..n {
@@ -654,10 +679,6 @@ unsafe extern "C" fn posix_resolve_cfunc(
       slices[i] = cows[i].as_ref();
     }
     posix::resolve_slices(&pcwd, &slices[..n])
-  } else {
-    let cows: Vec<Cow<'_, str>> = vec_guards.iter().map(JsStr::as_str).collect();
-    let slices: Vec<&str> = cows.iter().map(Cow::as_ref).collect();
-    posix::resolve_slices(&pcwd, &slices)
   };
   unsafe { qjs::JS_NewStringLen(raw_ctx, resolved.as_ptr().cast::<c_char>(), resolved.len() as _) }
 }
@@ -696,45 +717,57 @@ fn flavour_object<'js>(ctx: &Ctx<'js>, flavour: Flavour) -> rquickjs::Result<Obj
   } else {
     o.set(
       "join",
-      Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<String> {
-        let args = string_args(&ctx, &args.0, |_| "path".to_string())?;
-        Ok(win32::join(&args))
-      })?
+      Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<String> {
+          let args = string_args(&ctx, &args.0, |_| "path".to_string())?;
+          Ok(win32::join(&args))
+        },
+      )?
       .with_name("join")?,
     )?;
     o.set(
       "resolve",
-      Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<String> {
-        let args = string_args(&ctx, &args.0, |index| format!("paths[{index}]"))?;
-        Ok(flavour.resolve(&ctx, &args))
-      })?
+      Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<String> {
+          let args = string_args(&ctx, &args.0, |index| format!("paths[{index}]"))?;
+          Ok(flavour.resolve(&ctx, &args))
+        },
+      )?
       .with_name("resolve")?,
     )?;
   }
   o.set(
     "normalize",
-    Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: Opt<Value<'js>>| -> rquickjs::Result<String> {
-      let val = path.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-      let js_str = JsStr::from_value(&ctx, &val, || Cow::Borrowed("path"))?;
-      let path = js_str.as_str();
-      Ok(match flavour {
-        Flavour::Posix => posix::normalize(&path),
-        Flavour::Win32 => win32::normalize(&path),
-      })
-    })?
+    Function::new(
+      ctx.clone(),
+      move |ctx: Ctx<'js>, path: Opt<Value<'js>>| -> rquickjs::Result<String> {
+        let val = path.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+        let js_str = JsStr::from_value(&ctx, &val, || Cow::Borrowed("path"))?;
+        let path = js_str.as_str();
+        Ok(match flavour {
+          Flavour::Posix => posix::normalize(&path),
+          Flavour::Win32 => win32::normalize(&path),
+        })
+      },
+    )?
     .with_name("normalize")?,
   )?;
   o.set(
     "isAbsolute",
-    Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: Opt<Value<'js>>| -> rquickjs::Result<bool> {
-      let val = path.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-      let js_str = JsStr::from_value(&ctx, &val, || Cow::Borrowed("path"))?;
-      let path = js_str.as_str();
-      Ok(match flavour {
-        Flavour::Posix => posix::is_absolute(&path),
-        Flavour::Win32 => win32::is_absolute(&path),
-      })
-    })?
+    Function::new(
+      ctx.clone(),
+      move |ctx: Ctx<'js>, path: Opt<Value<'js>>| -> rquickjs::Result<bool> {
+        let val = path.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+        let js_str = JsStr::from_value(&ctx, &val, || Cow::Borrowed("path"))?;
+        let path = js_str.as_str();
+        Ok(match flavour {
+          Flavour::Posix => posix::is_absolute(&path),
+          Flavour::Win32 => win32::is_absolute(&path),
+        })
+      },
+    )?
     .with_name("isAbsolute")?,
   )?;
   o.set(
@@ -742,8 +775,8 @@ fn flavour_object<'js>(ctx: &Ctx<'js>, flavour: Flavour) -> rquickjs::Result<Obj
     Function::new(
       ctx.clone(),
       move |ctx: Ctx<'js>, from: Opt<Value<'js>>, to: Opt<Value<'js>>| -> rquickjs::Result<String> {
-        let from = string_arg(&ctx, &from.0, "from")?;
-        let to = string_arg(&ctx, &to.0, "to")?;
+        let from = string_arg(&ctx, from.0.as_ref(), "from")?;
+        let to = string_arg(&ctx, to.0.as_ref(), "to")?;
         Ok(flavour.relative(&ctx, &from, &to))
       },
     )?
@@ -751,13 +784,16 @@ fn flavour_object<'js>(ctx: &Ctx<'js>, flavour: Flavour) -> rquickjs::Result<Obj
   )?;
   o.set(
     "dirname",
-    Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: Opt<Value<'js>>| -> rquickjs::Result<String> {
-      let path = string_arg(&ctx, &path.0, "path")?;
-      Ok(match flavour {
-        Flavour::Posix => posix::dirname(&path),
-        Flavour::Win32 => win32::dirname(&path),
-      })
-    })?
+    Function::new(
+      ctx.clone(),
+      move |ctx: Ctx<'js>, path: Opt<Value<'js>>| -> rquickjs::Result<String> {
+        let path = string_arg(&ctx, path.0.as_ref(), "path")?;
+        Ok(match flavour {
+          Flavour::Posix => posix::dirname(&path),
+          Flavour::Win32 => win32::dirname(&path),
+        })
+      },
+    )?
     .with_name("dirname")?,
   )?;
   o.set(
@@ -766,10 +802,10 @@ fn flavour_object<'js>(ctx: &Ctx<'js>, flavour: Flavour) -> rquickjs::Result<Obj
       ctx.clone(),
       move |ctx: Ctx<'js>, path: Opt<Value<'js>>, suffix: Opt<Value<'js>>| -> rquickjs::Result<String> {
         let suffix = match suffix.0.filter(|suffix| !suffix.is_undefined()) {
-          Some(suffix) => Some(string_arg(&ctx, &Some(suffix), "suffix")?),
+          Some(suffix) => Some(string_arg(&ctx, Some(&suffix), "suffix")?),
           None => None,
         };
-        let path = string_arg(&ctx, &path.0, "path")?;
+        let path = string_arg(&ctx, path.0.as_ref(), "path")?;
         Ok(match flavour {
           Flavour::Posix => posix::basename(&path, suffix.as_deref()),
           Flavour::Win32 => win32::basename(&path, suffix.as_deref()),
@@ -780,66 +816,78 @@ fn flavour_object<'js>(ctx: &Ctx<'js>, flavour: Flavour) -> rquickjs::Result<Obj
   )?;
   o.set(
     "extname",
-    Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: Opt<Value<'js>>| -> rquickjs::Result<String> {
-      let path = string_arg(&ctx, &path.0, "path")?;
-      Ok(match flavour {
-        Flavour::Posix => posix::extname(&path),
-        Flavour::Win32 => win32::extname(&path),
-      })
-    })?
+    Function::new(
+      ctx.clone(),
+      move |ctx: Ctx<'js>, path: Opt<Value<'js>>| -> rquickjs::Result<String> {
+        let path = string_arg(&ctx, path.0.as_ref(), "path")?;
+        Ok(match flavour {
+          Flavour::Posix => posix::extname(&path),
+          Flavour::Win32 => win32::extname(&path),
+        })
+      },
+    )?
     .with_name("extname")?,
   )?;
   o.set(
     "parse",
-    Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: Opt<Value<'js>>| -> rquickjs::Result<Object<'js>> {
-      let parsed = flavour.parse(&string_arg(&ctx, &path.0, "path")?);
-      let o = Object::new(ctx)?;
-      o.set("root", parsed.root)?;
-      o.set("dir", parsed.dir)?;
-      o.set("base", parsed.base)?;
-      o.set("ext", parsed.ext)?;
-      o.set("name", parsed.name)?;
-      Ok(o)
-    })?
+    Function::new(
+      ctx.clone(),
+      move |ctx: Ctx<'js>, path: Opt<Value<'js>>| -> rquickjs::Result<Object<'js>> {
+        let parsed = flavour.parse(&string_arg(&ctx, path.0.as_ref(), "path")?);
+        let o = Object::new(ctx)?;
+        o.set("root", parsed.root)?;
+        o.set("dir", parsed.dir)?;
+        o.set("base", parsed.base)?;
+        o.set("ext", parsed.ext)?;
+        o.set("name", parsed.name)?;
+        Ok(o)
+      },
+    )?
     .with_name("parse")?,
   )?;
   o.set(
     "format",
-    Function::new(ctx.clone(), move |ctx: Ctx<'js>, bag: Opt<Value<'js>>| -> rquickjs::Result<String> {
-      // Node's `validateObject`: an object, not null, not an array.
-      let bag = bag.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-      let object = bag
-        .as_object()
-        .filter(|object| !object.is_array() && !bag.is_function())
-        .cloned()
-        .ok_or_else(|| invalid_arg_type(&ctx, "pathObject", "object", &bag))?;
-      let field = |k: &str| -> String { object.get::<_, Option<String>>(k).ok().flatten().unwrap_or_default() };
-      Ok(format_str(
-        flavour.sep(),
-        &field("root"),
-        &field("dir"),
-        &field("base"),
-        &field("name"),
-        &field("ext"),
-      ))
-    })?
+    Function::new(
+      ctx.clone(),
+      move |ctx: Ctx<'js>, bag: Opt<Value<'js>>| -> rquickjs::Result<String> {
+        // Node's `validateObject`: an object, not null, not an array.
+        let bag = bag.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+        let object = bag
+          .as_object()
+          .filter(|object| !object.is_array() && !bag.is_function())
+          .cloned()
+          .ok_or_else(|| invalid_arg_type(&ctx, "pathObject", "object", &bag))?;
+        let field = |k: &str| -> String { object.get::<_, Option<String>>(k).ok().flatten().unwrap_or_default() };
+        Ok(format_str(
+          flavour.sep(),
+          &field("root"),
+          &field("dir"),
+          &field("base"),
+          &field("name"),
+          &field("ext"),
+        ))
+      },
+    )?
     .with_name("format")?,
   )?;
   o.set(
     "toNamespacedPath",
-    Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-      let path = path.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-      // Anything but a non-empty string comes back as it went in.
-      let Some(text) = path.as_string().map(rquickjs::String::to_string).transpose()? else {
-        return Ok(path);
-      };
-      if flavour == Flavour::Posix || text.is_empty() {
-        return Ok(path);
-      }
-      let cwd = cwd(&ctx);
-      let long = win32::to_namespaced_path(&cwd, &mut |drive| drive_cwd(&ctx, drive), &text);
-      Ok(rquickjs::String::from_str(ctx.clone(), &long)?.into_value())
-    })?
+    Function::new(
+      ctx.clone(),
+      move |ctx: Ctx<'js>, path: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+        let path = path.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+        // Anything but a non-empty string comes back as it went in.
+        let Some(text) = path.as_string().map(rquickjs::String::to_string).transpose()? else {
+          return Ok(path);
+        };
+        if flavour == Flavour::Posix || text.is_empty() {
+          return Ok(path);
+        }
+        let cwd = cwd(&ctx);
+        let long = win32::to_namespaced_path(&cwd, &mut |drive| drive_cwd(&ctx, drive), &text);
+        Ok(rquickjs::String::from_str(ctx.clone(), &long)?.into_value())
+      },
+    )?
     .with_name("toNamespacedPath")?,
   )?;
   Ok(o)
@@ -860,10 +908,10 @@ unsafe impl JsLifetime<'_> for PathNamespace {
 /// The `path` module object: the host's flavour, each flavour reaching
 /// the other as Node's do. Built once per realm.
 pub fn path_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
-  if let Some(held) = ctx.userdata::<PathNamespace>() {
-    if let Ok(path) = held.0.clone().restore(ctx) {
-      return Ok(path);
-    }
+  if let Some(held) = ctx.userdata::<PathNamespace>()
+    && let Ok(path) = held.0.clone().restore(ctx)
+  {
+    return Ok(path);
   }
   let posix = flavour_object(ctx, Flavour::Posix)?;
   let win32 = flavour_object(ctx, Flavour::Win32)?;
@@ -884,7 +932,10 @@ mod tests {
 
   #[test]
   fn format_follows_node_precedence() {
-    assert_eq!(format_str('/', "/", "/home/user", "file.txt", "", ""), "/home/user/file.txt");
+    assert_eq!(
+      format_str('/', "/", "/home/user", "file.txt", "", ""),
+      "/home/user/file.txt"
+    );
     assert_eq!(format_str('/', "/", "", "", "file", ".txt"), "/file.txt");
     // Node joins a `dir` that is not the `root` with a separator, even `/`.
     assert_eq!(format_str('/', "", "/", "index.js", "", ""), "//index.js");

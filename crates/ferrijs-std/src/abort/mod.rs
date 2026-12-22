@@ -11,15 +11,15 @@ mod abort_controller;
 mod abort_signal;
 
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
-    let globals = ctx.globals();
+  let globals = ctx.globals();
 
-    BasePrimordials::init(ctx)?;
+  BasePrimordials::init(ctx)?;
 
-    Class::<AbortController>::define(&globals)?;
-    Class::<AbortSignal>::define(&globals)?;
+  Class::<AbortController<'_>>::define(&globals)?;
+  Class::<AbortSignal<'_>>::define(&globals)?;
 
-    AbortSignal::add_event_emitter_prototype(ctx)?;
-    AbortSignal::add_event_target_prototype(ctx)?;
+  AbortSignal::add_event_emitter_prototype(ctx)?;
+  AbortSignal::add_event_target_prototype(ctx)?;
 
-    Ok(())
+  Ok(())
 }

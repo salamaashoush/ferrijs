@@ -499,22 +499,21 @@ fn parse_time_zone(name: &str) -> Option<Zone> {
 }
 
 fn parse_offset(text: &str) -> Option<i32> {
-  let bytes = text.as_bytes();
-  let sign = match bytes.first()? {
-    b'+' => 1,
-    b'-' => -1,
+  let (sign, rest) = match text.as_bytes() {
+    [b'+', rest @ ..] => (1, rest),
+    [b'-', rest @ ..] => (-1, rest),
     _ => return None,
   };
-  let rest = &text[1..];
-  let digits = |s: &str| s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit());
-  let (hours, minutes) = match rest.len() {
-    2 if digits(rest) => (rest, "00"),
-    4 if digits(&rest[..2]) && digits(&rest[2..]) => (&rest[..2], &rest[2..]),
-    5 if digits(&rest[..2]) && &rest[2..3] == ":" && digits(&rest[3..]) => (&rest[..2], &rest[3..]),
+  let (hours, minutes) = match rest {
+    [a, b] => ([a, b], [&b'0', &b'0']),
+    [a, b, c, d] | [a, b, b':', c, d] => ([a, b], [c, d]),
     _ => return None,
   };
-  let hours: i32 = hours.parse().ok()?;
-  let minutes: i32 = minutes.parse().ok()?;
+  let number = |[tens, ones]: [&u8; 2]| {
+    let digit = |byte: &u8| byte.is_ascii_digit().then(|| i32::from(byte - b'0'));
+    Some(digit(tens)? * 10 + digit(ones)?)
+  };
+  let (hours, minutes) = (number(hours)?, number(minutes)?);
   if hours > 23 || minutes > 59 {
     return None;
   }

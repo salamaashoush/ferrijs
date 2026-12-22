@@ -2,6 +2,7 @@ use std::io;
 
 use rquickjs::{Ctx, Exception, Result};
 
+#[must_use]
 pub fn throw(ctx: &Ctx<'_>, error: &io::Error, syscall: &str, path: &str) -> rquickjs::Error {
   let code = match error.raw_os_error() {
     Some(libc::ENOENT) => "ENOENT",

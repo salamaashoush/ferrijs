@@ -2,10 +2,10 @@ use crate::test::test_sync_with;
 
 #[tokio::test]
 async fn high_water_mark_uses_javascript_number_conversion() {
-    test_sync_with(|ctx| {
-        crate::stream_web::init(&ctx)?;
-        ctx.eval::<(), _>(
-            r#"
+  test_sync_with(|ctx| {
+    crate::stream_web::init(&ctx)?;
+    ctx.eval::<(), _>(
+      r#"
             const converted = {
                 valueOf() {
                     return "7.5";
@@ -51,17 +51,17 @@ async fn high_water_mark_uses_javascript_number_conversion() {
                 }
             }
             "#,
-        )
-    })
-    .await;
+    )
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn high_water_mark_conversion_order_and_errors_are_observable() {
-    test_sync_with(|ctx| {
-        crate::stream_web::init(&ctx)?;
-        ctx.eval::<(), _>(
-            r#"
+  test_sync_with(|ctx| {
+    crate::stream_web::init(&ctx)?;
+    ctx.eval::<(), _>(
+      r#"
             const order = [];
             new WritableStream({}, {
                 get highWaterMark() {
@@ -122,17 +122,17 @@ async fn high_water_mark_conversion_order_and_errors_are_observable() {
                 }
             }
             "#,
-        )
-    })
-    .await;
+    )
+  })
+  .await;
 }
 
 #[tokio::test]
 async fn invalid_converted_stream_high_water_marks_throw_range_error() {
-    test_sync_with(|ctx| {
-        crate::stream_web::init(&ctx)?;
-        ctx.eval::<(), _>(
-            r#"
+  test_sync_with(|ctx| {
+    crate::stream_web::init(&ctx)?;
+    ctx.eval::<(), _>(
+      r#"
             for (const highWaterMark of ["-1", "not a number"]) {
                 const factories = [
                     () => new ReadableStream({}, { highWaterMark }),
@@ -152,7 +152,7 @@ async fn invalid_converted_stream_high_water_marks_throw_range_error() {
                 }
             }
             "#,
-        )
-    })
-    .await;
+    )
+  })
+  .await;
 }

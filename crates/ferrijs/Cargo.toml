@@ -6,7 +6,6 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
@@ -48,8 +47,8 @@ rquickjs = { workspace = true }
 libmimalloc-sys = { workspace = true }
 # Direct serde <-> rquickjs::Value (no serde_json::Value middle-hop).
 ferrijs-serde = { workspace = true }
-tokio = { workspace = true }
-futures = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true, optional = true }
@@ -57,7 +56,6 @@ tracing = { workspace = true }
 rustc-hash = { workspace = true }
 url = { workspace = true }
 bytes = { workspace = true, optional = true }
-sourcemap = "9"
 rand = { version = "0.10", features = ["std", "std_rng", "thread_rng"], default-features = false }
 
 [dev-dependencies]

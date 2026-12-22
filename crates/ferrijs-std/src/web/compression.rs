@@ -2,7 +2,7 @@
 //!
 //! Both are "generic transform streams": not `TransformStream`
 //! subclasses, but objects exposing the `readable` / `writable` pair of
-//! one. This builds a real `TransformStream` (the vendored class in
+//! one. This builds a real `TransformStream` (the class in
 //! [`crate::stream_web`]) whose `transform` and `flush` are
 //! native functions, so backpressure, cancellation and `pipeThrough`
 //! all come from the spec-exact stream machinery rather than being
@@ -240,6 +240,7 @@ impl<'js> CompressionStreamJs<'js> {
   /// Spec: every platform object carries `Symbol.toStringTag`, so
   /// `Object.prototype.toString.call(x)` reads `[object CompressionStream]`.
   #[qjs(prop, rename = rquickjs::atom::PredefinedAtom::SymbolToStringTag, configurable)]
+  #[must_use]
   pub fn to_string_tag() -> &'static str {
     "CompressionStream"
   }
@@ -252,11 +253,13 @@ impl<'js> CompressionStreamJs<'js> {
   }
 
   #[qjs(get, rename = "readable")]
+  #[must_use]
   pub fn readable(&self) -> Value<'js> {
     self.inner.readable.clone()
   }
 
   #[qjs(get, rename = "writable")]
+  #[must_use]
   pub fn writable(&self) -> Value<'js> {
     self.inner.writable.clone()
   }
@@ -267,6 +270,7 @@ impl<'js> DecompressionStreamJs<'js> {
   /// Spec: every platform object carries `Symbol.toStringTag`, so
   /// `Object.prototype.toString.call(x)` reads `[object DecompressionStream]`.
   #[qjs(prop, rename = rquickjs::atom::PredefinedAtom::SymbolToStringTag, configurable)]
+  #[must_use]
   pub fn to_string_tag() -> &'static str {
     "DecompressionStream"
   }
@@ -279,11 +283,13 @@ impl<'js> DecompressionStreamJs<'js> {
   }
 
   #[qjs(get, rename = "readable")]
+  #[must_use]
   pub fn readable(&self) -> Value<'js> {
     self.inner.readable.clone()
   }
 
   #[qjs(get, rename = "writable")]
+  #[must_use]
   pub fn writable(&self) -> Value<'js> {
     self.inner.writable.clone()
   }

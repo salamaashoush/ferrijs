@@ -82,7 +82,7 @@ async fn cancelling_a_queued_job_never_calls_its_body() -> Result<(), Box<dyn st
       })
     });
     let mut future = std::pin::pin!(future);
-    assert!(futures::poll!(&mut future).is_pending());
+    assert!(futures_util::poll!(&mut future).is_pending());
   }
   rt.with(|_ctx| Box::pin(async {})).await?;
   assert!(!called.load(Ordering::SeqCst));

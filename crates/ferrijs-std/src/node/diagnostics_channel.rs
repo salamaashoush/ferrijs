@@ -14,7 +14,14 @@ use super::bundled::Bundled;
 static DIAGNOSTICS_CHANNEL: Bundled =
   Bundled::new("ferrijs:diagnostics_channel", include_str!("diagnostics_channel.js"));
 
-const EXPORTS: &[&str] = &["channel", "hasSubscribers", "subscribe", "tracingChannel", "unsubscribe", "Channel"];
+const EXPORTS: &[&str] = &[
+  "channel",
+  "hasSubscribers",
+  "subscribe",
+  "tracingChannel",
+  "unsubscribe",
+  "Channel",
+];
 
 #[derive(JsLifetime)]
 struct Instance<'js>(Object<'js>);

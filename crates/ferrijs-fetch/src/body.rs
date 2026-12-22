@@ -7,7 +7,7 @@
 //! through [`Body::collect`] (buffer) or [`Body::into_stream`] (stream).
 
 use bytes::Bytes;
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures_util::{Stream, StreamExt, TryStreamExt};
 use std::pin::Pin;
 
 use super::error::FetchError;
@@ -28,7 +28,7 @@ pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, FetchError>> + Sen
 /// payload.
 #[must_use = "a stream does nothing until it is polled"]
 pub fn channel_stream(rx: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>) -> ByteStream {
-  futures::stream::unfold(rx, |mut rx| async move {
+  futures_util::stream::unfold(rx, |mut rx| async move {
     let chunk = rx.recv().await?;
     let item = match chunk {
       Ok(bytes) => Ok(Bytes::from(bytes)),
@@ -133,8 +133,8 @@ impl Body {
   #[must_use = "a stream does nothing until it is polled"]
   pub fn into_stream(self) -> ByteStream {
     match self.0 {
-      Inner::Empty => futures::stream::empty().boxed(),
-      Inner::Bytes(b) => futures::stream::once(async move { Ok(b) }).boxed(),
+      Inner::Empty => futures_util::stream::empty().boxed(),
+      Inner::Bytes(b) => futures_util::stream::once(async move { Ok(b) }).boxed(),
       Inner::Stream(s) => s,
       Inner::Response(resp) => resp
         .bytes_stream()

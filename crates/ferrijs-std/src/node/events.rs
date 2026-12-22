@@ -1,5 +1,5 @@
-//! The max-listener API Node's `EventEmitter` has and the vendored one
-//! does not: `setMaxListeners`, `getMaxListeners`, `defaultMaxListeners`
+//! The max-listener API Node's `EventEmitter` has beside the listeners
+//! themselves: `setMaxListeners`, `getMaxListeners`, `defaultMaxListeners`
 //! and their static forms, after Node's `lib/events.js`. Libraries call
 //! `setMaxListeners` in a constructor (winston's console transport), so
 //! its absence was a `not a function` at load.
@@ -48,11 +48,14 @@ pub fn install<'js>(ctx: &Ctx<'js>, constructor: &Object<'js>) -> Result<()> {
 
   prototype.set(
     "setMaxListeners",
-    Function::new(ctx.clone(), |ctx: Ctx<'js>, this: This<Object<'js>>, n: Value<'js>| -> Result<Object<'js>> {
-      let n = non_negative(&ctx, &n, "n")?;
-      this.0.set("_maxListeners", n)?;
-      Ok(this.0)
-    })?,
+    Function::new(
+      ctx.clone(),
+      |ctx: Ctx<'js>, this: This<Object<'js>>, n: Value<'js>| -> Result<Object<'js>> {
+        let n = non_negative(&ctx, &n, "n")?;
+        this.0.set("_maxListeners", n)?;
+        Ok(this.0)
+      },
+    )?,
   )?;
   let store = default_store.clone();
   prototype.set(

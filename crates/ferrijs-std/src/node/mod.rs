@@ -1,5 +1,4 @@
-//! Node modules with no usable upstream in llrt, written here so the
-//! runtime has exactly one implementation of each.
+//! The Node modules, and what they share.
 
 use rquickjs::{Ctx, Object, Value};
 
@@ -22,7 +21,7 @@ pub mod timers;
 pub mod util;
 
 /// Throw an `Error` carrying a specific `name` (`TypeError`,
-/// `RangeError`, ...). QuickJS's own constructors are used so the thrown
+/// `RangeError`, ...). `QuickJS`'s own constructors are used so the thrown
 /// value is a real `Error` with a stack.
 pub fn throw_named<'js>(ctx: &Ctx<'js>, name: &str, message: impl Into<String>) -> rquickjs::Error {
   let message = message.into();
@@ -45,6 +44,7 @@ pub fn throw_named<'js>(ctx: &Ctx<'js>, name: &str, message: impl Into<String>) 
 /// `rquickjs::Error::new_from_js_message` is not a substitute: it formats
 /// through `QuickJS`'s 256-byte buffer, so a longer message is cut, and
 /// every message reads "Error converting from js ...".
+#[must_use]
 pub fn throw_error(ctx: &Ctx<'_>, kind: &str, code: Option<&str>, message: &str) -> rquickjs::Error {
   let built = (|| -> rquickjs::Result<Value<'_>> {
     let ctor: rquickjs::function::Constructor<'_> = ctx.globals().get(kind)?;

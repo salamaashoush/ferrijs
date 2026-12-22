@@ -6,7 +6,6 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
@@ -17,11 +16,10 @@ workspace = true
 ferrijs = { path = "../ferrijs", version = "0.12.1", default-features = false }
 rquickjs = { workspace = true }
 # AST, parser, semantic analyzer, TS/JSX transformer, and codegen.
-oxc = { version = "=0.161.0", features = ["ast_visit", "semantic", "transformer", "codegen"] }
+oxc = { version = "=0.164.0", features = ["ast_visit", "semantic", "transformer", "codegen"] }
 # Full Node/TypeScript module resolver (`package.json` exports/main/module,
 # `tsconfig.json` paths, `node_modules`).
-oxc_resolver = "11.24.3"
-futures = { workspace = true }
+oxc_resolver = "11.25"
 url = { workspace = true }
 # `canonicalize` answers `\\?\C:\...` on Windows, which resolvers treat
 # as an unresolvable verbatim path.
@@ -30,7 +28,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 rustc-hash = { workspace = true }
 tracing = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

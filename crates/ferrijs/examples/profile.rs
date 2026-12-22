@@ -212,7 +212,7 @@ async fn run(workload: String, iters: u64) {
             let _ = s.eval_script(script, &[], RunOptions::default()).await;
           }
         });
-        futures::future::join_all(warm).await;
+        futures_util::future::join_all(warm).await;
 
         let started = Instant::now();
         let concurrency = shards * 4;
@@ -226,7 +226,7 @@ async fn run(workload: String, iters: u64) {
             }
           }
         });
-        futures::future::join_all(workers).await;
+        futures_util::future::join_all(workers).await;
         let total = per_worker * concurrency as u64;
         let elapsed = started.elapsed();
         println!(

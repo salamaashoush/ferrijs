@@ -1,79 +1,73 @@
-//! Vendored subset of [awslabs/llrt](https://github.com/awslabs/llrt)
-//! (Apache-2.0): the WHATWG Streams implementation plus the pieces it
-//! needs (`llrt_utils`, `llrt_events`, `llrt_exceptions`, `llrt_abort`).
+//! Node's modules and the web platform's globals, for the ferrijs runtime.
 //!
-//! Upstream crate -> module here:
-//!
-//! | upstream            | module        |
-//! |---------------------|---------------|
-//! | `llrt_utils`        | [`utils`]     |
-//! | `llrt_context`      | [`context`]   |
-//! | `llrt_exceptions`   | [`exceptions`]|
-//! | `llrt_events`       | [`events`]    |
-//! | `llrt_abort`        | [`abort`]     |
-//! | `llrt_os`           | [`os`]        |
-//! | `llrt_fs`           | [`fs`]        |
-//! | `llrt_path` (helpers)| [`pathutil`] |
-//! | `llrt_encoding`     | [`encoding`]  |
-//! | `llrt_buffer`       | [`buffer`]    |
-//! | `llrt_json`         | [`json`]      |
-//! | `llrt_crypto`       | [`crypto`]    |
-//! | `llrt_stream_web`   | [`stream_web`]|
-//! | `llrt_zlib`         | [`zlib`]      |
-//! | `llrt_compression`  | [`compression`]|
-//! | `llrt_string_decoder`| [`string_decoder`]|
-//! | `llrt_perf_hooks`   | [`perf_hooks`]|
-//! | `llrt_tty`          | [`tty`]       |
-//! | `llrt_navigator`    | [`navigator`] |
-//! | `llrt_url`          | [`url`]       |
-//! | `llrt_util` (codecs)| [`text`]      |
-//! | `llrt_test`         | `test` (dev)  |
-//!
-//! Sources are kept byte-close to upstream — only `crate::` / `llrt_*`
-//! path prefixes are rewritten — so a re-sync stays a mechanical diff.
-//! Host-specific behaviour belongs in the embedding runtime, not here.
+//! Streams, events, `AbortController`, `Buffer`, the text codecs, `crypto`, `fs`, `os`, `url`,
+//! and compression began as [awslabs/llrt](https://github.com/awslabs/llrt) (Apache-2.0; see
+//! `NOTICE`) and are maintained here since. Host-specific behaviour belongs in the embedding
+//! runtime.
+
+// What binding a JavaScript engine to specified APIs asks for. rquickjs hands `Ctx`, `Opt`,
+// `This`, and values over by value; a method that promises something is `async` whether or
+// not it waits, returns `Result` whether or not it fails, and needs `&self` to be called on an
+// instance; fallible functions throw the exception their specification names; JS numbers are
+// narrowed after they were range-checked. A specified algorithm reads best as one function in
+// the specification's order, its cases listed one by one, its names those of the text.
+#![allow(
+  clippy::cast_possible_truncation,
+  clippy::cast_possible_wrap,
+  clippy::cast_precision_loss,
+  clippy::cast_sign_loss,
+  clippy::items_after_statements,
+  clippy::match_same_arms,
+  clippy::match_wildcard_for_single_variants,
+  clippy::missing_errors_doc,
+  clippy::missing_panics_doc,
+  clippy::needless_pass_by_value,
+  clippy::similar_names,
+  clippy::struct_field_names,
+  clippy::too_many_lines,
+  clippy::unnecessary_wraps,
+  clippy::unused_async,
+  clippy::unused_async_trait_impl,
+  clippy::unused_self
+)]
+// `#[rquickjs::class]` names the class without its lifetime.
+#![allow(elided_lifetimes_in_paths)]
+// Bytes cross into and out of memory QuickJS owns; each block says why it may.
+#![allow(unsafe_code)]
 
 pub mod abort;
-pub mod context;
 pub mod buffer;
-/// Codec back-ends behind `zlib` (upstream `llrt_compression`).
-pub mod compression;
-pub mod crypto;
-pub mod encoding;
+/// Codec back-ends behind `zlib`.
+mod compression;
+pub mod context;
+mod crypto;
+mod encoding;
 pub mod events;
 pub mod exceptions;
 pub mod fs;
 pub mod identity;
-pub mod json;
 /// Globals installed on first touch, for the standard library's own
 /// groups and for a host's.
 pub mod lazy;
 pub mod modules;
-pub mod navigator;
-/// Node modules this crate implements itself, because upstream llrt has
-/// none or only a stub. Written to the repo's style, but compiled under
-/// this crate's relaxed lints: pedantic's `needless_pass_by_value` is
-/// unsatisfiable for rquickjs callback signatures, which must take owned
-/// JS values.
+mod navigator;
+/// The Node modules, and what they share.
 pub mod node;
-pub mod os;
-pub mod perf_hooks;
+mod os;
+/// Path helpers `fs` needs. The `path` module itself is in [`node`].
+mod pathutil;
+mod perf_hooks;
 pub mod permissions;
-/// Path helpers the vendored `fs` needs (upstream `llrt_path`). The
-/// `path` MODULE is this crate's own; only these Rust helpers come from
-/// upstream, so `fs` stays byte-close to it.
-pub mod pathutil;
 pub mod stream_web;
-pub mod string_decoder;
-pub mod text;
-pub mod tty;
+mod string_decoder;
+mod text;
+mod tty;
 pub mod uncaught;
 pub mod url;
 pub mod utils;
-pub mod zlib;
-/// Web-platform globals with no upstream in llrt, written here so the
-/// runtime has exactly one implementation of each.
+/// Web-platform globals that need no module of their own.
 pub mod web;
+mod zlib;
 
 #[cfg(test)]
 mod test;
@@ -153,7 +147,13 @@ pub const LAZY_GROUPS: &[LazyGroup] = &[
     install: url::init,
   },
   LazyGroup {
-    names: &["PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "Performance", "performance"],
+    names: &[
+      "PerformanceEntry",
+      "PerformanceMark",
+      "PerformanceMeasure",
+      "Performance",
+      "performance",
+    ],
     install: web::performance::init,
   },
   LazyGroup {

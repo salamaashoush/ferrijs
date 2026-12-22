@@ -123,7 +123,7 @@ impl ShardedRuntimeBuilder {
       let cluster = cluster.clone();
       futs.push(build_shard(factory, warm_up, cluster));
     }
-    let built = futures::future::try_join_all(futs).await?;
+    let built = futures_util::future::try_join_all(futs).await?;
     let shards = built
       .into_iter()
       .map(|rt| ShardSlot {

@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use std::fmt;
 
 use rquickjs::{Context, Ctx, Runtime, Value};
@@ -103,8 +105,14 @@ fn big_ints_deserialize_into_every_integer_type_with_a_range_check() {
   assert_eq!(from_js::<i8>("-128n"), Ok(-128));
   assert_eq!(from_js::<i32>("7n"), Ok(7));
   assert_eq!(from_js::<u64>("18446744073709551615n"), Ok(u64::MAX));
-  assert_eq!(from_js::<i128>("-170141183460469231731687303715884105728n"), Ok(i128::MIN));
-  assert_eq!(from_js::<u128>("340282366920938463463374607431768211455n"), Ok(u128::MAX));
+  assert_eq!(
+    from_js::<i128>("-170141183460469231731687303715884105728n"),
+    Ok(i128::MIN)
+  );
+  assert_eq!(
+    from_js::<u128>("340282366920938463463374607431768211455n"),
+    Ok(u128::MAX)
+  );
   assert_eq!(from_js::<Option<u64>>("({ a: 1n }).a"), Ok(Some(1)));
 
   assert_eq!(
@@ -151,7 +159,8 @@ fn big_ints_inside_structures_reach_their_fields() {
       list: vec![1, 2]
     }
   );
-  let back: Amounts = with_ctx(|ctx| ferrijs_serde::from_value(ferrijs_serde::to_value(ctx, &parsed).unwrap()).unwrap());
+  let back: Amounts =
+    with_ctx(|ctx| ferrijs_serde::from_value(ferrijs_serde::to_value(ctx, &parsed).unwrap()).unwrap());
   assert_eq!(back, parsed);
 }
 
@@ -171,11 +180,13 @@ fn bytes_serialize_to_a_uint8_array() {
 #[test]
 fn byte_views_and_buffers_deserialize_to_bytes() {
   assert_eq!(from_js::<Bytes>("new Uint8Array([1, 2, 3])"), Ok(Bytes(vec![1, 2, 3])));
-  assert_eq!(from_js::<Bytes>("new Uint8Array([0, 1, 2, 3]).subarray(1, 3)"), Ok(Bytes(vec![1, 2])));
+  assert_eq!(
+    from_js::<Bytes>("new Uint8Array([0, 1, 2, 3]).subarray(1, 3)"),
+    Ok(Bytes(vec![1, 2]))
+  );
   assert_eq!(from_js::<Bytes>("new Uint8Array([9, 8]).buffer"), Ok(Bytes(vec![9, 8])));
   assert_eq!(from_js::<Bytes>("[4, 5]"), Ok(Bytes(vec![4, 5])));
-  let round: Bytes = with_ctx(|ctx| {
-    ferrijs_serde::from_value(ferrijs_serde::to_value(ctx, Bytes(vec![0, 128, 255])).unwrap()).unwrap()
-  });
+  let round: Bytes =
+    with_ctx(|ctx| ferrijs_serde::from_value(ferrijs_serde::to_value(ctx, Bytes(vec![0, 128, 255])).unwrap()).unwrap());
   assert_eq!(round, Bytes(vec![0, 128, 255]));
 }

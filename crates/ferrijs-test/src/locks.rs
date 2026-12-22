@@ -53,7 +53,7 @@ mod tests {
     let first = acquire(["locks-test-a", "locks-test-b"].into_iter()).await;
     let other = acquire(std::iter::once("locks-test-c")).await;
     let mut blocked = Box::pin(acquire(["locks-test-b", "locks-test-a"].into_iter()));
-    assert!(futures::poll!(&mut blocked).is_pending());
+    assert!(futures_util::poll!(&mut blocked).is_pending());
     drop(first);
     drop(blocked.await);
     drop(other);

@@ -16,7 +16,7 @@ pub enum Mode {
 }
 
 /// Recursion ceiling. A cyclic graph would otherwise never terminate;
-/// Node tracks visited pairs instead, which needs identity keys QuickJS
+/// Node tracks visited pairs instead, which needs identity keys `QuickJS`
 /// does not hand out cheaply.
 const MAX_DEPTH: usize = 64;
 
@@ -91,7 +91,9 @@ fn equal_at<'js>(a: &Value<'js>, b: &Value<'js>, mode: Mode, depth: usize) -> rq
 }
 
 fn js_string(value: &Value<'_>) -> rquickjs::Result<String> {
-  value.as_string().map_or_else(|| Ok(String::new()), rquickjs::String::to_string)
+  value
+    .as_string()
+    .map_or_else(|| Ok(String::new()), rquickjs::String::to_string)
 }
 
 /// `Object.is` semantics under Strict (so `NaN` equals itself and `0` does

@@ -1,1121 +1,978 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::{mem::MaybeUninit, slice};
+use std::slice;
 
 use crate::encoding::Encoder;
 use crate::iterable_enum;
+use crate::node::coded;
+use crate::utils::alloc::zeroed;
 use crate::utils::{
-    bytes::{get_array_bytes, get_start_end_indexes, ObjectBytes},
-    error_messages::{ERROR_MSG_ARRAY_BUFFER_DETACHED, ERROR_MSG_NOT_ARRAY_BUFFER},
-    primordials::Primordial,
-    result::ResultExt,
-    string::{get_coerced_string, get_string},
+  bytes::{ObjectBytes, get_array_bytes, get_start_end_indexes},
+  error_messages::{ERROR_MSG_ARRAY_BUFFER_DETACHED, ERROR_MSG_NOT_ARRAY_BUFFER},
+  primordials::Primordial,
+  result::ResultExt,
+  string::{get_coerced_string, get_string},
 };
 use rquickjs::{
-    atom::PredefinedAtom,
-    function::{Constructor, Opt},
-    prelude::{Func, Rest, This},
-    qjs, Array, ArrayBuffer, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Result,
-    TypedArray, Value,
+  Array, ArrayBuffer, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Result, TypedArray, Value,
+  atom::PredefinedAtom,
+  function::{Constructor, Opt},
+  prelude::{Func, Rest, This},
+  qjs,
 };
 
 #[derive(JsLifetime)]
 pub struct BufferPrimordials<'js> {
-    constructor: Constructor<'js>,
-    prototype: Object<'js>,
+  constructor: Constructor<'js>,
+  prototype: Object<'js>,
 }
 
 impl<'js> Primordial<'js> for BufferPrimordials<'js> {
-    const LAZY_GLOBAL: Option<&'static str> = Some("Buffer");
+  const LAZY_GLOBAL: Option<&'static str> = Some("Buffer");
 
-    fn new(ctx: &Ctx<'js>) -> Result<Self>
-    where
-        Self: Sized,
-    {
-        let constructor: Constructor = ctx.globals().get(stringify!(Buffer))?;
-        let prototype: Object = constructor.get(PredefinedAtom::Prototype)?;
+  fn new(ctx: &Ctx<'js>) -> Result<Self>
+  where
+    Self: Sized,
+  {
+    let constructor: Constructor<'_> = ctx.globals().get(stringify!(Buffer))?;
+    let prototype: Object<'_> = constructor.get(PredefinedAtom::Prototype)?;
 
-        Ok(Self {
-            constructor,
-            prototype,
-        })
-    }
+    Ok(Self { constructor, prototype })
+  }
 }
 
 pub struct Buffer(pub Vec<u8>);
 
 fn resolve_view_bytes<'js>(
-    ctx: &Ctx<'js>,
-    array_buffer: ArrayBuffer<'js>,
-    byte_length: usize,
-    byte_offset: usize,
+  ctx: &Ctx<'js>,
+  array_buffer: ArrayBuffer<'js>,
+  byte_length: usize,
+  byte_offset: usize,
 ) -> Result<&'js mut [u8]> {
-    let raw = array_buffer
-        .as_raw()
-        .ok_or(ERROR_MSG_ARRAY_BUFFER_DETACHED)
-        .or_throw(ctx)?;
+  let raw = array_buffer
+    .as_raw()
+    .ok_or(ERROR_MSG_ARRAY_BUFFER_DETACHED)
+    .or_throw(ctx)?;
 
-    if byte_offset > raw.len() || byte_length > raw.len() - byte_offset {
-        return Err(Exception::throw_range(
-            ctx,
-            "The value of \"byteOffset\" is out of range",
-        ));
-    }
+  if byte_offset > raw.len() || byte_length > raw.len() - byte_offset {
+    return Err(Exception::throw_range(
+      ctx,
+      "The value of \"byteOffset\" is out of range",
+    ));
+  }
 
-    // SAFETY: bounds checked above.
-    Ok(unsafe { slice::from_raw_parts_mut(raw.cast::<u8>().as_ptr().add(byte_offset), byte_length) })
+  // SAFETY: bounds checked above.
+  Ok(unsafe { slice::from_raw_parts_mut(raw.cast::<u8>().as_ptr().add(byte_offset), byte_length) })
 }
 
 impl<'js> IntoJs<'js> for Buffer {
-    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        let array_buffer = ArrayBuffer::new(ctx.clone(), self.0)?;
-        Self::from_array_buffer(ctx, array_buffer)
-    }
+  fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+    let array_buffer = ArrayBuffer::new(ctx.clone(), self.0)?;
+    Self::from_array_buffer(ctx, array_buffer)
+  }
 }
 
 impl<'js> Buffer {
-    pub fn alloc(length: usize) -> Self {
-        Self(vec![0; length])
-    }
+  #[must_use]
+  pub fn alloc(length: usize) -> Self {
+    Self(vec![0; length])
+  }
 
-    pub fn to_string(&self, ctx: &Ctx<'js>, encoding: &str) -> Result<String> {
-        Encoder::from_str(encoding)
-            .and_then(|enc| enc.encode_to_string(self.0.as_ref(), true))
-            .or_throw(ctx)
-    }
+  pub fn to_string(&self, ctx: &Ctx<'js>, encoding: &str) -> Result<String> {
+    Encoder::from_str(encoding)
+      .and_then(|enc| enc.encode_to_string(self.0.as_ref(), true))
+      .or_throw(ctx)
+  }
 
-    fn from_array_buffer(ctx: &Ctx<'js>, buffer: ArrayBuffer<'js>) -> Result<Value<'js>> {
-        // Local delta: construct the Uint8Array view directly and set `Buffer.prototype`
-        // instead of bouncing through the JS `Buffer` subclass closure + `Rest<Value>` Vec.
-        let proto = BufferPrimordials::get(ctx)?.prototype.clone();
-        let raw_ctx = ctx.as_raw().as_ptr();
-        let mut args = [buffer.as_value().as_raw()];
-        let ta = unsafe {
-            qjs::JS_NewTypedArray(
-                raw_ctx,
-                1,
-                args.as_mut_ptr(),
-                qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8,
-            )
-        };
-        if unsafe { qjs::JS_VALUE_GET_NORM_TAG(ta) } == qjs::JS_TAG_EXCEPTION {
-            return Err(rquickjs::Error::Exception);
-        }
-        if unsafe { qjs::JS_SetPrototype(raw_ctx, ta, proto.as_raw()) } < 0 {
-            unsafe { qjs::JS_FreeValue(raw_ctx, ta) };
-            return Err(rquickjs::Error::Exception);
-        }
-        Ok(unsafe { Value::from_raw(ctx.clone(), ta) })
+  fn from_array_buffer(ctx: &Ctx<'js>, buffer: ArrayBuffer<'js>) -> Result<Value<'js>> {
+    // Construct the Uint8Array view directly and set `Buffer.prototype`
+    // instead of bouncing through the JS `Buffer` subclass closure + `Rest<Value>` Vec.
+    let proto = BufferPrimordials::get(ctx)?.prototype.clone();
+    let raw_ctx = ctx.as_raw().as_ptr();
+    let mut args = [buffer.as_value().as_raw()];
+    let ta = unsafe {
+      qjs::JS_NewTypedArray(
+        raw_ctx,
+        1,
+        args.as_mut_ptr(),
+        qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8,
+      )
+    };
+    if unsafe { qjs::JS_VALUE_GET_NORM_TAG(ta) } == qjs::JS_TAG_EXCEPTION {
+      return Err(rquickjs::Error::Exception);
     }
+    if unsafe { qjs::JS_SetPrototype(raw_ctx, ta, proto.as_raw()) } < 0 {
+      unsafe { qjs::JS_FreeValue(raw_ctx, ta) };
+      return Err(rquickjs::Error::Exception);
+    }
+    Ok(unsafe { Value::from_raw(ctx.clone(), ta) })
+  }
 
-    fn from_array_buffer_offset_length(
-        ctx: &Ctx<'js>,
-        array_buffer: ArrayBuffer<'js>,
-        offset: usize,
-        length: usize,
-    ) -> Result<Value<'js>> {
-        let proto = BufferPrimordials::get(ctx)?.prototype.clone();
-        let raw_ctx = ctx.as_raw().as_ptr();
-        let off_val = i32::try_from(offset)
-            .map(|i| qjs::JS_MKVAL(qjs::JS_TAG_INT, i))
-            .unwrap_or_else(|_| qjs::JS_NewFloat64(offset as f64));
-        let len_val = i32::try_from(length)
-            .map(|i| qjs::JS_MKVAL(qjs::JS_TAG_INT, i))
-            .unwrap_or_else(|_| qjs::JS_NewFloat64(length as f64));
-        let mut args = [array_buffer.as_value().as_raw(), off_val, len_val];
-        let ta = unsafe {
-            qjs::JS_NewTypedArray(
-                raw_ctx,
-                3,
-                args.as_mut_ptr(),
-                qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8,
-            )
-        };
-        if unsafe { qjs::JS_VALUE_GET_NORM_TAG(ta) } == qjs::JS_TAG_EXCEPTION {
-            return Err(rquickjs::Error::Exception);
-        }
-        if unsafe { qjs::JS_SetPrototype(raw_ctx, ta, proto.as_raw()) } < 0 {
-            unsafe { qjs::JS_FreeValue(raw_ctx, ta) };
-            return Err(rquickjs::Error::Exception);
-        }
-        Ok(unsafe { Value::from_raw(ctx.clone(), ta) })
+  fn from_array_buffer_offset_length(
+    ctx: &Ctx<'js>,
+    array_buffer: ArrayBuffer<'js>,
+    offset: usize,
+    length: usize,
+  ) -> Result<Value<'js>> {
+    let proto = BufferPrimordials::get(ctx)?.prototype.clone();
+    let raw_ctx = ctx.as_raw().as_ptr();
+    let off_val = i32::try_from(offset).map_or_else(
+      |_| qjs::JS_NewFloat64(offset as f64),
+      |i| qjs::JS_MKVAL(qjs::JS_TAG_INT, i),
+    );
+    let len_val = i32::try_from(length).map_or_else(
+      |_| qjs::JS_NewFloat64(length as f64),
+      |i| qjs::JS_MKVAL(qjs::JS_TAG_INT, i),
+    );
+    let mut args = [array_buffer.as_value().as_raw(), off_val, len_val];
+    let ta = unsafe {
+      qjs::JS_NewTypedArray(
+        raw_ctx,
+        3,
+        args.as_mut_ptr(),
+        qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8,
+      )
+    };
+    if unsafe { qjs::JS_VALUE_GET_NORM_TAG(ta) } == qjs::JS_TAG_EXCEPTION {
+      return Err(rquickjs::Error::Exception);
     }
+    if unsafe { qjs::JS_SetPrototype(raw_ctx, ta, proto.as_raw()) } < 0 {
+      unsafe { qjs::JS_FreeValue(raw_ctx, ta) };
+      return Err(rquickjs::Error::Exception);
+    }
+    Ok(unsafe { Value::from_raw(ctx.clone(), ta) })
+  }
 
-    fn from_encoding(
-        ctx: &Ctx<'js>,
-        mut bytes: Vec<u8>,
-        encoding: Option<String>,
-    ) -> Result<Value<'js>> {
-        if let Some(encoding) = encoding {
-            let encoder = Encoder::from_str(&encoding).or_throw(ctx)?;
-            bytes = encoder.decode(bytes).or_throw(ctx)?;
-        }
-        Buffer(bytes).into_js(ctx)
+  fn from_encoding(ctx: &Ctx<'js>, mut bytes: Vec<u8>, encoding: Option<String>) -> Result<Value<'js>> {
+    if let Some(encoding) = encoding {
+      let encoder = Encoder::from_str(&encoding).or_throw(ctx)?;
+      bytes = encoder.decode(bytes).or_throw(ctx)?;
     }
+    Buffer(bytes).into_js(ctx)
+  }
 
-    fn from_string_encoding(
-        ctx: &Ctx<'js>,
-        string: String,
-        encoding: Option<String>,
-    ) -> Result<Value<'js>> {
-        let bytes = if let Some(encoding) = encoding {
-            let encoder = Encoder::from_str(&encoding).or_throw(ctx)?;
-            encoder.decode_from_string(string).or_throw(ctx)?
-        } else {
-            string.into_bytes()
-        };
-        Buffer(bytes).into_js(ctx)
-    }
+  fn from_string_encoding(ctx: &Ctx<'js>, string: String, encoding: Option<String>) -> Result<Value<'js>> {
+    let bytes = if let Some(encoding) = encoding {
+      let encoder = Encoder::from_str(&encoding).or_throw(ctx)?;
+      encoder.decode_from_string(string).or_throw(ctx)?
+    } else {
+      string.into_bytes()
+    };
+    Buffer(bytes).into_js(ctx)
+  }
 }
 
 // Static Methods
-fn alloc<'js>(
-    ctx: Ctx<'js>,
-    length: usize,
-    fill: Opt<Value<'js>>,
-    encoding: Opt<String>,
-) -> Result<Value<'js>> {
-    if let Some(value) = fill.0 {
-        if let Some(value) = value.as_string() {
-            let string = value.to_string()?;
+fn alloc<'js>(ctx: Ctx<'js>, length: usize, fill: Opt<Value<'js>>, encoding: Opt<String>) -> Result<Value<'js>> {
+  if let Some(value) = fill.0 {
+    if let Some(value) = value.as_string() {
+      let string = value.to_string()?;
 
-            if let Some(encoding) = encoding.0 {
-                let encoder = Encoder::from_str(&encoding).or_throw(&ctx)?;
-                let bytes = encoder.decode_from_string(string).or_throw(&ctx)?;
-                return alloc_byte_ref(&ctx, &bytes, length);
-            }
+      if let Some(encoding) = encoding.0 {
+        let encoder = Encoder::from_str(&encoding).or_throw(&ctx)?;
+        let bytes = encoder.decode_from_string(string).or_throw(&ctx)?;
+        return alloc_byte_ref(&ctx, &bytes, length);
+      }
 
-            let byte_ref = string.as_bytes();
+      let byte_ref = string.as_bytes();
 
-            return alloc_byte_ref(&ctx, byte_ref, length);
-        }
-        if let Some(value) = value.as_int() {
-            let bytes = vec![value as u8; length];
-            return Buffer(bytes).into_js(&ctx);
-        }
-        if let Some(obj) = value.as_object() {
-            if let Some(ob) = ObjectBytes::from_array_buffer(obj)? {
-                let bytes = ob.as_bytes(&ctx)?;
-                return alloc_byte_ref(&ctx, bytes, length);
-            }
-        }
+      return alloc_byte_ref(&ctx, byte_ref, length);
     }
+    if let Some(value) = value.as_int() {
+      let mut bytes = zeroed(&ctx, "size", length)?;
+      bytes.fill(value as u8);
+      return Buffer(bytes).into_js(&ctx);
+    }
+    if let Some(obj) = value.as_object()
+      && let Some(ob) = ObjectBytes::from_array_buffer(obj)?
+    {
+      let bytes = ob.as_bytes(&ctx)?;
+      return alloc_byte_ref(&ctx, bytes, length);
+    }
+  }
 
-    Buffer(vec![0; length]).into_js(&ctx)
+  Buffer(zeroed(&ctx, "size", length)?).into_js(&ctx)
 }
 
-fn alloc_byte_ref<'js>(ctx: &Ctx<'js>, byte_ref: &[u8], length: usize) -> Result<Value<'js>> {
-    let mut bytes = vec![0; length];
-    let byte_ref_length = byte_ref.len();
-    for i in 0..length {
-        bytes[i] = byte_ref[i % byte_ref_length];
+fn alloc_byte_ref<'js>(ctx: &Ctx<'js>, pattern: &[u8], length: usize) -> Result<Value<'js>> {
+  let mut bytes = zeroed(ctx, "size", length)?;
+  if !pattern.is_empty() {
+    for chunk in bytes.chunks_mut(pattern.len()) {
+      chunk.copy_from_slice(&pattern[..chunk.len()]);
     }
-    Buffer(bytes).into_js(ctx)
+  }
+  Buffer(bytes).into_js(ctx)
 }
 
+/// `Buffer.allocUnsafe` and `allocUnsafeSlow`. Zeroed all the same: a script has no business
+/// seeing what the host had in that memory, and fresh pages come zeroed anyway.
 fn alloc_unsafe(ctx: Ctx<'_>, size: usize) -> Result<Value<'_>> {
-    let mut bytes: Vec<MaybeUninit<u8>> = Vec::with_capacity(size);
-    unsafe {
-        bytes.set_len(size);
-    }
-
-    Buffer(maybeuninit_to_u8(bytes)).into_js(&ctx)
-}
-
-fn maybeuninit_to_u8(vec: Vec<MaybeUninit<u8>>) -> Vec<u8> {
-    let len = vec.len();
-    let capacity = vec.capacity();
-    let ptr = vec.as_ptr() as *mut u8;
-
-    std::mem::forget(vec);
-
-    // This conversion is safe because MaybeUninit has the same memory layout as u8, meaning the underlying bytes are identical.
-    // Since Vec<MaybeUninit> and Vec share the same memory representation, a simple reinterpretation of the pointer is valid.
-    // Additionally, Vec::from_raw_parts correctly reconstructs the vector using the original length and capacity, ensuring that memory ownership remains consistent.
-    // The call to std::mem::forget(vec) prevents the original Vec<MaybeUninit> from being dropped, avoiding double frees or memory corruption.
-    // However, this conversion is only safe if all elements of MaybeUninit are properly initialized.
-    // If any uninitialized values exist, reading them as u8 would lead to undefined behavior.
-    unsafe { Vec::from_raw_parts(ptr, len, capacity) }
-}
-
-fn alloc_unsafe_slow(ctx: Ctx<'_>, size: usize) -> Result<Value<'_>> {
-    let layout = std::alloc::Layout::array::<u8>(size).or_throw(&ctx)?;
-
-    let bytes = unsafe {
-        let ptr = std::alloc::alloc(layout);
-        if ptr.is_null() {
-            return Err(Exception::throw_internal(&ctx, "Memory allocation failed"));
-        }
-        Vec::from_raw_parts(ptr, size, size)
-    };
-    Buffer(bytes).into_js(&ctx)
+  Buffer(zeroed(&ctx, "size", size)?).into_js(&ctx)
 }
 
 fn byte_length<'js>(ctx: Ctx<'js>, value: Value<'js>, encoding: Opt<String>) -> Result<usize> {
-    //slow path
-    // Local delta: Node measures a string by its encoding's arithmetic
-    // rather than by decoding it, and measures anything else by its bytes
-    // whatever the encoding says.
-    if let (Some(encoding), Some(string)) = (encoding.0.as_deref(), value.as_string()) {
-        let encoder = Encoder::from_str(encoding).or_throw(&ctx)?;
-        let text = string.to_string()?;
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        let units = utf16.len();
-        let padding = u16::from(b'=');
-        return Ok(match encoder {
-            Encoder::Hex => units >> 1,
-            // `base64ByteLength`: up to two trailing `=` do not count.
-            Encoder::Base64 | Encoder::Base64Url => {
-                let mut len = units;
-                if len > 0 && utf16[len - 1] == padding {
-                    len -= 1;
-                }
-                if len > 1 && utf16[len - 1] == padding {
-                    len -= 1;
-                }
-                (len * 3) >> 2
-            },
-            Encoder::Utf16le | Encoder::Utf16be => units * 2,
-            Encoder::Latin1 | Encoder::Ascii | Encoder::Windows1252 => units,
-            Encoder::Utf8 => text.len(),
-        });
-    }
-    //fast path
-    if let Some(val) = value.as_string() {
-        return Ok(val.to_string()?.len());
-    }
-
-    if value.is_array() {
-        let array = value.as_array().unwrap();
-
-        for val in array.iter::<u8>() {
-            val.or_throw_msg(&ctx, "array value is not u8")?;
+  //slow path
+  // Node measures a string by its encoding's arithmetic
+  // rather than by decoding it, and measures anything else by its bytes
+  // whatever the encoding says.
+  if let (Some(encoding), Some(string)) = (encoding.0.as_deref(), value.as_string()) {
+    let encoder = Encoder::from_str(encoding).or_throw(&ctx)?;
+    let text = string.to_string()?;
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let units = utf16.len();
+    let padding = u16::from(b'=');
+    return Ok(match encoder {
+      Encoder::Hex => units >> 1,
+      // `base64ByteLength`: up to two trailing `=` do not count.
+      Encoder::Base64 | Encoder::Base64Url => {
+        let mut len = units;
+        if len > 0 && utf16[len - 1] == padding {
+          len -= 1;
         }
-
-        return Ok(array.len());
-    }
-
-    if let Some(obj) = value.as_object() {
-        if let Some(ob) = ObjectBytes::from_array_buffer(obj)? {
-            return Ok(ob.as_bytes(&ctx)?.len());
+        if len > 1 && utf16[len - 1] == padding {
+          len -= 1;
         }
+        (len * 3) >> 2
+      },
+      Encoder::Utf16le | Encoder::Utf16be => units * 2,
+      Encoder::Latin1 | Encoder::Ascii | Encoder::Windows1252 => units,
+      Encoder::Utf8 => text.len(),
+    });
+  }
+  //fast path
+  if let Some(val) = value.as_string() {
+    return Ok(val.to_string()?.len());
+  }
+
+  if let Some(array) = value.as_array() {
+    for val in array.iter::<u8>() {
+      val.or_throw_msg(&ctx, "array value is not u8")?;
     }
 
-    Err(Exception::throw_message(
-        &ctx,
-        "value must be typed DataView, Buffer, ArrayBuffer, Uint8Array or string",
-    ))
+    return Ok(array.len());
+  }
+
+  if let Some(obj) = value.as_object()
+    && let Some(ob) = ObjectBytes::from_array_buffer(obj)?
+  {
+    return Ok(ob.as_bytes(&ctx)?.len());
+  }
+
+  Err(Exception::throw_message(
+    &ctx,
+    "value must be typed DataView, Buffer, ArrayBuffer, Uint8Array or string",
+  ))
 }
 
 fn concat<'js>(ctx: Ctx<'js>, list: Array<'js>, max_length: Opt<usize>) -> Result<Value<'js>> {
-    let mut bytes = Vec::new();
-    let mut total_length = 0;
-    let mut length;
-    for value in list.iter::<Object>() {
-        let typed_array = TypedArray::<u8>::from_object(value?)?;
-        // SAFETY: copied before the iterator advances, which is the only
-        // thing here that re-enters JS.
-        let bytes_ref: &[u8] = unsafe { typed_array.as_bytes() }.unwrap_or_default();
+  let mut bytes = Vec::new();
+  let mut total_length = 0;
+  let mut length;
+  for value in list.iter::<Object<'_>>() {
+    let typed_array = TypedArray::<u8>::from_object(value?)?;
+    // SAFETY: copied before the iterator advances, which is the only
+    // thing here that re-enters JS.
+    let bytes_ref: &[u8] = unsafe { typed_array.as_bytes() }.unwrap_or_default();
 
-        length = bytes_ref.len();
+    length = bytes_ref.len();
 
-        if length == 0 {
-            continue;
-        }
-
-        if let Some(max_length) = max_length.0 {
-            total_length += length;
-            if total_length > max_length {
-                let diff = max_length - (total_length - length);
-                bytes.extend_from_slice(&bytes_ref[0..diff]);
-                break;
-            }
-        }
-        bytes.extend_from_slice(bytes_ref);
+    if length == 0 {
+      continue;
     }
 
-    Buffer(bytes).into_js(&ctx)
+    if let Some(max_length) = max_length.0 {
+      total_length += length;
+      if total_length > max_length {
+        let diff = max_length - (total_length - length);
+        bytes.extend_from_slice(&bytes_ref[0..diff]);
+        break;
+      }
+    }
+    bytes.extend_from_slice(bytes_ref);
+  }
+
+  Buffer(bytes).into_js(&ctx)
 }
 
 fn from<'js>(
-    ctx: Ctx<'js>,
-    value: Value<'js>,
-    offset_or_encoding: Opt<Value<'js>>,
-    length: Opt<usize>,
+  ctx: Ctx<'js>,
+  value: Value<'js>,
+  offset_or_encoding: Opt<Value<'js>>,
+  length: Opt<usize>,
 ) -> Result<Value<'js>> {
-    let mut encoding: Option<String> = None;
-    let mut offset = 0;
+  let mut encoding: Option<String> = None;
+  let mut offset = 0;
 
-    if let Some(offset_or_encoding) = offset_or_encoding.0 {
-        if offset_or_encoding.is_string() {
-            encoding = Some(offset_or_encoding.get()?);
-        } else if offset_or_encoding.is_number() {
-            offset = offset_or_encoding.get()?;
-        }
+  if let Some(offset_or_encoding) = offset_or_encoding.0 {
+    if offset_or_encoding.is_string() {
+      encoding = Some(offset_or_encoding.get()?);
+    } else if offset_or_encoding.is_number() {
+      offset = offset_or_encoding.get()?;
     }
+  }
 
-    // WARN: This is currently bugged for strings that can't be converted to utf8
-    // See https://github.com/quickjs-ng/quickjs/issues/992
-    if let Some(string) = get_string(&value)? {
-        return Buffer::from_string_encoding(&ctx, string, encoding)?.into_js(&ctx);
+  // WARN: This is currently bugged for strings that can't be converted to utf8
+  // See https://github.com/quickjs-ng/quickjs/issues/992
+  if let Some(string) = get_string(&value)? {
+    return Buffer::from_string_encoding(&ctx, string, encoding)?.into_js(&ctx);
+  }
+  if let Some(bytes) = get_array_bytes(&value, offset, length.0)? {
+    return Buffer::from_encoding(&ctx, bytes, encoding)?.into_js(&ctx);
+  }
+
+  if let Some(obj) = value.as_object()
+    && let Some(ab_bytes) = ObjectBytes::from_array_buffer(obj)?
+  {
+    let bytes = ab_bytes.as_bytes(&ctx)?;
+    let (start, end) = get_start_end_indexes(bytes.len(), length.0, offset);
+
+    //buffers from buffer should be copied
+    if obj.get::<_, Option<String>>(PredefinedAtom::Meta)?.as_deref() == Some(stringify!(Buffer)) || encoding.is_some()
+    {
+      let bytes = bytes.into();
+      return Buffer::from_encoding(&ctx, bytes, encoding)?.into_js(&ctx);
     }
-    if let Some(bytes) = get_array_bytes(&value, offset, length.0)? {
-        return Buffer::from_encoding(&ctx, bytes, encoding)?.into_js(&ctx);
-    }
+    let (array_buffer, _, source_offset) = ab_bytes
+      .get_array_buffer()?
+      .or_throw_msg(&ctx, ERROR_MSG_NOT_ARRAY_BUFFER)?;
+    return Buffer::from_array_buffer_offset_length(&ctx, array_buffer, start + source_offset, end - start);
+  }
 
-    if let Some(obj) = value.as_object() {
-        if let Some(ab_bytes) = ObjectBytes::from_array_buffer(obj)? {
-            let bytes = ab_bytes.as_bytes(&ctx)?;
-            let (start, end) = get_start_end_indexes(bytes.len(), length.0, offset);
+  if let Some(string) = get_coerced_string(&value) {
+    return Buffer::from_string_encoding(&ctx, string, encoding)?.into_js(&ctx);
+  }
 
-            //buffers from buffer should be copied
-            if obj
-                .get::<_, Option<String>>(PredefinedAtom::Meta)?
-                .as_deref()
-                == Some(stringify!(Buffer))
-                || encoding.is_some()
-            {
-                let bytes = bytes.into();
-                return Buffer::from_encoding(&ctx, bytes, encoding)?.into_js(&ctx);
-            } else {
-                let (array_buffer, _, source_offset) = ab_bytes.get_array_buffer()?.unwrap(); //we know it's an array buffer
-                return Buffer::from_array_buffer_offset_length(
-                    &ctx,
-                    array_buffer,
-                    start + source_offset,
-                    end - start,
-                );
-            }
-        }
-    }
-
-    if let Some(string) = get_coerced_string(&value) {
-        return Buffer::from_string_encoding(&ctx, string, encoding)?.into_js(&ctx);
-    }
-
-    Err(Exception::throw_message(
-        &ctx,
-        "value must be typed DataView, Buffer, ArrayBuffer, Uint8Array or interpretable as string",
-    ))
+  Err(Exception::throw_message(
+    &ctx,
+    "value must be typed DataView, Buffer, ArrayBuffer, Uint8Array or interpretable as string",
+  ))
 }
 
 fn is_buffer<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<bool> {
-    if let Some(object) = value.as_object() {
-        let constructor = BufferPrimordials::get(&ctx)?;
-        return Ok(object.is_instance_of(&constructor.constructor));
-    }
+  if let Some(object) = value.as_object() {
+    let constructor = BufferPrimordials::get(&ctx)?;
+    return Ok(object.is_instance_of(&constructor.constructor));
+  }
 
-    Ok(false)
+  Ok(false)
 }
 
-fn is_encoding(value: Value) -> Result<bool> {
-    if let Some(js_string) = value.as_string() {
-        let std_string = js_string.to_string()?;
-        return Ok(Encoder::from_str(std_string.as_str()).is_ok());
-    }
+fn is_encoding(value: Value<'_>) -> Result<bool> {
+  if let Some(js_string) = value.as_string() {
+    let std_string = js_string.to_string()?;
+    return Ok(Encoder::from_str(std_string.as_str()).is_ok());
+  }
 
-    Ok(false)
+  Ok(false)
 }
 
 // Prototype Methods
-fn copy<'js>(
-    this: This<Object<'js>>,
-    ctx: Ctx<'js>,
-    target: ObjectBytes<'js>,
-    args: Rest<usize>,
-) -> Result<usize> {
-    let mut args_iter = args.0.into_iter();
-    let target_start = args_iter.next().unwrap_or_default();
-    let source_start = args_iter.next().unwrap_or_default();
-    let source_end = args_iter.next().unwrap_or_else(|| this.0.len());
+fn copy<'js>(this: This<Object<'js>>, ctx: Ctx<'js>, target: Value<'js>, args: Rest<usize>) -> Result<usize> {
+  let target = target
+    .as_object()
+    .and_then(|object| ObjectBytes::from_array_buffer(object).transpose())
+    .transpose()?
+    .ok_or_else(|| {
+      coded(
+        &ctx,
+        "TypeError",
+        "ERR_INVALID_ARG_TYPE",
+        "The \"target\" argument must be an instance of Buffer or Uint8Array",
+      )
+    })?;
+  let mut args_iter = args.0.into_iter();
+  let target_start = args_iter.next().unwrap_or_default();
+  let source_start = args_iter.next().unwrap_or_default();
+  let source_end = args_iter.next().unwrap_or_else(|| this.0.len());
 
-    let source_bytes = ObjectBytes::from(&ctx, this.0.as_inner())?;
-    let source_bytes = source_bytes.as_bytes(&ctx)?;
+  let source_bytes = ObjectBytes::from(&ctx, this.0.as_inner())?;
+  let source_bytes = source_bytes.as_bytes(&ctx)?;
 
-    if source_start > source_bytes.len() {
-        return Err(Exception::throw_range(
-            &ctx,
-            "The value of \"sourceStart\" is out of range",
-        ));
+  if source_start > source_bytes.len() {
+    return Err(Exception::throw_range(
+      &ctx,
+      "The value of \"sourceStart\" is out of range",
+    ));
+  }
+
+  // sourceEnd is clamped (not an error), unlike sourceStart above.
+  let source_end = source_end.min(source_bytes.len());
+
+  let mut copyable_length = 0;
+
+  if source_start >= source_end {
+    return Ok(copyable_length);
+  }
+
+  if let Some((array_buffer, target_byte_length, target_byte_offset)) = target.get_array_buffer()? {
+    let target_bytes = resolve_view_bytes(&ctx, array_buffer, target_byte_length, target_byte_offset)?;
+
+    if target_start <= target_bytes.len() {
+      copyable_length = (source_end - source_start).min(target_bytes.len() - target_start);
+
+      target_bytes[target_start..target_start + copyable_length]
+        .copy_from_slice(&source_bytes[source_start..source_start + copyable_length]);
     }
+  }
 
-    // sourceEnd is clamped (not an error), unlike sourceStart above.
-    let source_end = source_end.min(source_bytes.len());
-
-    let mut copyable_length = 0;
-
-    if source_start >= source_end {
-        return Ok(copyable_length);
-    }
-
-    if let Some((array_buffer, target_byte_length, target_byte_offset)) =
-        target.get_array_buffer()?
-    {
-        let target_bytes =
-            resolve_view_bytes(&ctx, array_buffer, target_byte_length, target_byte_offset)?;
-
-        if target_start <= target_bytes.len() {
-            copyable_length = (source_end - source_start).min(target_bytes.len() - target_start);
-
-            target_bytes[target_start..target_start + copyable_length]
-                .copy_from_slice(&source_bytes[source_start..source_start + copyable_length]);
-        }
-    }
-
-    Ok(copyable_length)
+  Ok(copyable_length)
 }
 
-fn subarray<'js>(
-    this: This<Object<'js>>,
-    ctx: Ctx<'js>,
-    start: Opt<isize>,
-    end: Opt<isize>,
-) -> Result<Value<'js>> {
-    let view = TypedArray::<u8>::from_object(this.0.clone())?;
+fn subarray<'js>(this: This<Object<'js>>, ctx: Ctx<'js>, start: Opt<isize>, end: Opt<isize>) -> Result<Value<'js>> {
+  let view = TypedArray::<u8>::from_object(this.0.clone())?;
 
-    let array_buffer = view.arraybuffer()?;
-    let view_offset = this.0.get::<_, isize>("byteOffset")?;
-    let view_length = this.0.get::<_, isize>("byteLength")?;
+  let array_buffer = view.arraybuffer()?;
+  let view_offset = this.0.get::<_, isize>("byteOffset")?;
+  let view_length = this.0.get::<_, isize>("byteLength")?;
 
-    let start_index = start.map_or(0, |s| {
-        if s < 0 {
-            (view_length + s).max(0)
-        } else {
-            s.min(view_length)
-        }
-    });
+  let start_index = start.map_or(0, |s| {
+    if s < 0 {
+      (view_length + s).max(0)
+    } else {
+      s.min(view_length)
+    }
+  });
 
-    let end_index = end.map_or(view_length, |e| {
-        if e < 0 {
-            (view_length + e).max(0)
-        } else {
-            e.min(view_length)
-        }
-    });
+  let end_index = end.map_or(view_length, |e| {
+    if e < 0 {
+      (view_length + e).max(0)
+    } else {
+      e.min(view_length)
+    }
+  });
 
-    let length = (end_index - start_index).max(0) as usize;
-    let new_offset = (view_offset + start_index).max(0) as usize;
+  let length = (end_index - start_index).max(0) as usize;
+  let new_offset = (view_offset + start_index).max(0) as usize;
 
-    Buffer::from_array_buffer_offset_length(&ctx, array_buffer, new_offset, length)
+  Buffer::from_array_buffer_offset_length(&ctx, array_buffer, new_offset, length)
 }
 
 fn to_string(
-    this: This<Object<'_>>,
-    ctx: Ctx,
-    encoding: Opt<String>,
-    start: Opt<i32>,
-    end: Opt<i32>,
+  this: This<Object<'_>>,
+  ctx: Ctx<'_>,
+  encoding: Opt<String>,
+  start: Opt<i32>,
+  end: Opt<i32>,
 ) -> Result<String> {
-    let typed_array = TypedArray::<u8>::from_object(this.0)?;
-    // SAFETY: the slicing and the encoder are pure Rust; nothing here
-    // re-enters script.
-    let bytes: &[u8] = unsafe { typed_array.as_bytes() }.unwrap_or_default();
+  let typed_array = TypedArray::<u8>::from_object(this.0)?;
+  // SAFETY: the slicing and the encoder are pure Rust; nothing here
+  // re-enters script.
+  let bytes: &[u8] = unsafe { typed_array.as_bytes() }.unwrap_or_default();
 
-    let start = start
-        .0
-        .map(|s| s.max(0) as usize)
-        .unwrap_or(0)
-        .min(bytes.len());
-    let end = end
-        .0
-        .map(|e| e.max(0) as usize)
-        .unwrap_or(bytes.len())
-        .min(bytes.len());
-    let bytes = &bytes[start..end];
+  let start = start.0.map_or(0, |s| s.max(0) as usize).min(bytes.len());
+  let end = end.0.map_or(bytes.len(), |e| e.max(0) as usize).min(bytes.len());
+  let bytes = &bytes[start..end];
 
-    let encoder = Encoder::from_optional_str(encoding.as_deref()).or_throw(&ctx)?;
-    encoder.encode_to_string(bytes, true).or_throw(&ctx)
+  let encoder = Encoder::from_optional_str(encoding.as_deref()).or_throw(&ctx)?;
+  encoder.encode_to_string(bytes, true).or_throw(&ctx)
 }
 
-fn write<'js>(
-    this: This<Object<'js>>,
-    ctx: Ctx<'js>,
-    string: String,
-    args: Rest<Value<'js>>,
-) -> Result<usize> {
-    let (offset, length, encoding) = get_write_parameters(&ctx, &args, this.0.len())?;
+fn write<'js>(this: This<Object<'js>>, ctx: Ctx<'js>, string: String, args: Rest<Value<'js>>) -> Result<usize> {
+  let (offset, length, encoding) = get_write_parameters(&ctx, &args, this.0.len())?;
 
-    let target = ObjectBytes::from(&ctx, this.0.as_inner())?;
+  let target = ObjectBytes::from(&ctx, this.0.as_inner())?;
 
-    let mut writable_length = 0;
+  let mut writable_length = 0;
 
-    if let Some((array_buffer, target_byte_length, target_byte_offset)) =
-        target.get_array_buffer()?
-    {
-        let target_bytes =
-            resolve_view_bytes(&ctx, array_buffer, target_byte_length, target_byte_offset)?;
+  if let Some((array_buffer, target_byte_length, target_byte_offset)) = target.get_array_buffer()? {
+    let target_bytes = resolve_view_bytes(&ctx, array_buffer, target_byte_length, target_byte_offset)?;
 
-        let encoder = Encoder::from_str(&encoding).or_throw(&ctx)?;
+    let encoder = Encoder::from_str(&encoding).or_throw(&ctx)?;
 
-        if encoder.as_label() == "utf-8" {
-            let (source_slice, valid_length) = safe_byte_slice(&string, length.min(string.len()));
-            writable_length = valid_length;
-            target_bytes[offset..offset + writable_length].copy_from_slice(source_slice);
-        } else {
-            let decode_bytes = encoder.decode_from_string(string).or_throw(&ctx)?;
-            writable_length = length.min(decode_bytes.len());
-            target_bytes[offset..offset + writable_length]
-                .copy_from_slice(&decode_bytes[..writable_length]);
-        };
+    if encoder.as_label() == "utf-8" {
+      let (source_slice, valid_length) = safe_byte_slice(&string, length.min(string.len()));
+      writable_length = valid_length;
+      target_bytes[offset..offset + writable_length].copy_from_slice(source_slice);
+    } else {
+      let decode_bytes = encoder.decode_from_string(string).or_throw(&ctx)?;
+      writable_length = length.min(decode_bytes.len());
+      target_bytes[offset..offset + writable_length].copy_from_slice(&decode_bytes[..writable_length]);
     }
+  }
 
-    Ok(writable_length)
+  Ok(writable_length)
 }
 
-fn get_write_parameters<'js>(
-    ctx: &Ctx<'js>,
-    args: &Rest<Value<'js>>,
-    len: usize,
-) -> Result<(usize, usize, String)> {
-    let mut offset = 0;
-    let mut length = len;
-    let mut encoding = "utf8".to_owned();
+fn get_write_parameters<'js>(ctx: &Ctx<'js>, args: &Rest<Value<'js>>, len: usize) -> Result<(usize, usize, String)> {
+  let mut offset = 0;
+  let mut length = len;
+  let mut encoding = "utf8".to_owned();
 
-    if let Some(v1) = args.0.first() {
-        if let Some(s) = v1.as_string() {
-            return Ok((0, len, s.to_string()?));
-        }
-        offset = v1.as_int().unwrap_or(0) as usize;
-        if offset > len {
-            return Err(Exception::throw_range(
-                ctx,
-                "The value of \"offset\" is out of range",
-            ));
-        }
-        length = len - offset;
+  if let Some(v1) = args.0.first() {
+    if let Some(s) = v1.as_string() {
+      return Ok((0, len, s.to_string()?));
     }
-
-    if let Some(v2) = args.0.get(1) {
-        if let Some(s) = v2.as_string() {
-            return Ok((offset, len - offset, s.to_string()?));
-        }
-        length = v2
-            .as_int()
-            .map_or(len - offset, |l| (l as usize).min(len - offset));
+    offset = v1.as_int().unwrap_or(0) as usize;
+    if offset > len {
+      return Err(Exception::throw_range(ctx, "The value of \"offset\" is out of range"));
     }
+    length = len - offset;
+  }
 
-    if let Some(v3) = args.0.get(2) {
-        if let Some(s) = v3.as_string() {
-            encoding = s.to_string()?;
-        }
+  if let Some(v2) = args.0.get(1) {
+    if let Some(s) = v2.as_string() {
+      return Ok((offset, len - offset, s.to_string()?));
     }
+    length = v2.as_int().map_or(len - offset, |l| (l as usize).min(len - offset));
+  }
 
-    Ok((offset, length, encoding))
+  if let Some(v3) = args.0.get(2)
+    && let Some(s) = v3.as_string()
+  {
+    encoding = s.to_string()?;
+  }
+
+  Ok((offset, length, encoding))
 }
 
 fn safe_byte_slice(s: &str, end: usize) -> (&[u8], usize) {
-    let bytes = s.as_bytes();
+  let bytes = s.as_bytes();
 
-    if bytes.len() <= end {
-        return (bytes, bytes.len());
-    }
+  if bytes.len() <= end {
+    return (bytes, bytes.len());
+  }
 
-    let valid_end = s
-        .char_indices()
-        .map(|(i, _)| i)
-        .rfind(|&i| i <= end)
-        .unwrap_or(0);
+  let valid_end = s.char_indices().map(|(i, _)| i).rfind(|&i| i <= end).unwrap_or(0);
 
-    (&bytes[0..valid_end], valid_end)
+  (&bytes[0..valid_end], valid_end)
 }
 
 #[derive(Clone, Copy)]
 pub enum Endian {
-    Little,
-    Big,
+  Little,
+  Big,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NumberKind {
-    Int8,
-    UInt8,
-    Int16,
-    UInt16,
-    Int32,
-    UInt32,
-    Float32,
-    Float64,
-    BigInt,
-    BigUInt,
+  Int8,
+  UInt8,
+  Int16,
+  UInt16,
+  Int32,
+  UInt32,
+  Float32,
+  Float64,
+  BigInt,
+  BigUInt,
 }
 
 impl NumberKind {
-    pub fn bits(&self) -> u8 {
-        match self {
-            NumberKind::Int8 => 8,
-            NumberKind::UInt8 => 8,
-            NumberKind::Int16 => 16,
-            NumberKind::UInt16 => 16,
-            NumberKind::Int32 => 32,
-            NumberKind::UInt32 => 32,
-            NumberKind::Float32 => 32,
-            NumberKind::Float64 => 64,
-            NumberKind::BigInt => 64,
-            NumberKind::BigUInt => 64,
-        }
+  #[must_use]
+  pub fn bits(self) -> u8 {
+    match self {
+      NumberKind::Int8 => 8,
+      NumberKind::UInt8 => 8,
+      NumberKind::Int16 => 16,
+      NumberKind::UInt16 => 16,
+      NumberKind::Int32 => 32,
+      NumberKind::UInt32 => 32,
+      NumberKind::Float32 => 32,
+      NumberKind::Float64 => 64,
+      NumberKind::BigInt => 64,
+      NumberKind::BigUInt => 64,
     }
+  }
 
-    pub fn is_signed(&self) -> bool {
-        matches!(
-            self,
-            NumberKind::Int8 | NumberKind::Int16 | NumberKind::Int32
-        )
-    }
+  #[must_use]
+  pub fn is_signed(self) -> bool {
+    matches!(self, NumberKind::Int8 | NumberKind::Int16 | NumberKind::Int32)
+  }
 
-    pub fn prototype(&self) -> &'static [(Endian, &'static str, Option<&'static str>)] {
-        match self {
-            NumberKind::Int8 => &[(Endian::Little, "Int8", None)],
-            NumberKind::UInt8 => &[(Endian::Little, "UInt8", Some("Uint8"))],
-            NumberKind::Int16 => &[
-                (Endian::Little, "Int16LE", None),
-                (Endian::Big, "Int16BE", None),
-            ],
-            NumberKind::UInt16 => &[
-                (Endian::Little, "UInt16LE", Some("Uint16LE")),
-                (Endian::Big, "UInt16BE", Some("Uint16BE")),
-            ],
-            NumberKind::Int32 => &[
-                (Endian::Little, "Int32LE", None),
-                (Endian::Big, "Int32BE", None),
-            ],
-            NumberKind::UInt32 => &[
-                (Endian::Little, "UInt32LE", Some("Uint32LE")),
-                (Endian::Big, "UInt32BE", Some("Uint32BE")),
-            ],
-            NumberKind::Float32 => &[
-                (Endian::Little, "FloatLE", None),
-                (Endian::Big, "FloatBE", None),
-            ],
-            NumberKind::Float64 => &[
-                (Endian::Little, "DoubleLE", None),
-                (Endian::Big, "DoubleBE", None),
-            ],
-            NumberKind::BigInt => &[
-                (Endian::Little, "BigInt64LE", None),
-                (Endian::Big, "BigInt64BE", None),
-            ],
-            NumberKind::BigUInt => &[
-                (Endian::Little, "BigUInt64LE", Some("BigUint64LE")),
-                (Endian::Big, "BigUInt64BE", Some("BigUint64BE")),
-            ],
-        }
+  #[must_use]
+  pub fn prototype(self) -> &'static [(Endian, &'static str, Option<&'static str>)] {
+    match self {
+      NumberKind::Int8 => &[(Endian::Little, "Int8", None)],
+      NumberKind::UInt8 => &[(Endian::Little, "UInt8", Some("Uint8"))],
+      NumberKind::Int16 => &[(Endian::Little, "Int16LE", None), (Endian::Big, "Int16BE", None)],
+      NumberKind::UInt16 => &[
+        (Endian::Little, "UInt16LE", Some("Uint16LE")),
+        (Endian::Big, "UInt16BE", Some("Uint16BE")),
+      ],
+      NumberKind::Int32 => &[(Endian::Little, "Int32LE", None), (Endian::Big, "Int32BE", None)],
+      NumberKind::UInt32 => &[
+        (Endian::Little, "UInt32LE", Some("Uint32LE")),
+        (Endian::Big, "UInt32BE", Some("Uint32BE")),
+      ],
+      NumberKind::Float32 => &[(Endian::Little, "FloatLE", None), (Endian::Big, "FloatBE", None)],
+      NumberKind::Float64 => &[(Endian::Little, "DoubleLE", None), (Endian::Big, "DoubleBE", None)],
+      NumberKind::BigInt => &[(Endian::Little, "BigInt64LE", None), (Endian::Big, "BigInt64BE", None)],
+      NumberKind::BigUInt => &[
+        (Endian::Little, "BigUInt64LE", Some("BigUint64LE")),
+        (Endian::Big, "BigUInt64BE", Some("BigUint64BE")),
+      ],
     }
+  }
 }
 
 iterable_enum!(
-    NumberKind, Int8, UInt8, Int16, UInt16, Int32, UInt32, Float32, Float64, BigInt, BigUInt
+  NumberKind, Int8, UInt8, Int16, UInt16, Int32, UInt32, Float32, Float64, BigInt, BigUInt
 );
 
 #[allow(clippy::too_many_arguments)]
 fn write_buf<'js>(
-    this: &This<Object<'js>>,
-    ctx: &Ctx<'js>,
-    value: &Value<'js>,
-    offset: &Opt<usize>,
-    endian: Endian,
-    kind: NumberKind,
+  this: &This<Object<'js>>,
+  ctx: &Ctx<'js>,
+  value: &Value<'js>,
+  offset: &Opt<usize>,
+  endian: Endian,
+  kind: NumberKind,
 ) -> Result<usize> {
-    let offset = offset.0.unwrap_or_default();
+  let offset = offset.0.unwrap_or_default();
 
-    // Extract and convert value
-    let (byte_count, bytes) = match kind {
-        NumberKind::BigInt => {
-            let Some(bigint) = value.as_big_int() else {
-                return Err(Exception::throw_type(ctx, "Expected BigInt"));
-            };
-            let (byte_count, val) = (8, bigint.clone().to_i64().or_throw(ctx)? as u64);
-            (byte_count, endian_bytes(val, endian))
-        },
-        NumberKind::BigUInt => {
-            return Err(Exception::throw_type(ctx, "Uint64 is not supported"));
-        },
-        NumberKind::Float32 => {
-            let Some(float_val) = value.as_float() else {
-                return Err(Exception::throw_type(ctx, "Expected number"));
-            };
-            match endian {
-                Endian::Big => (4, (float_val as f32).to_bits().to_be_bytes().to_vec()),
-                Endian::Little => (4, (float_val as f32).to_bits().to_le_bytes().to_vec()),
-            }
-        },
-        NumberKind::Float64 => {
-            let Some(float_val) = value.as_float() else {
-                return Err(Exception::throw_type(ctx, "Expected number"));
-            };
-            match endian {
-                Endian::Big => (8, float_val.to_bits().to_be_bytes().to_vec()),
-                Endian::Little => (8, float_val.to_bits().to_le_bytes().to_vec()),
-            }
-        },
-        NumberKind::Int8
-        | NumberKind::UInt8
-        | NumberKind::Int16
-        | NumberKind::UInt16
-        | NumberKind::Int32
-        | NumberKind::UInt32 => {
-            let Some(int_val) = value.as_number() else {
-                return Err(Exception::throw_type(ctx, "Expected number"));
-            };
-            let int_val = int_val as i64;
-            let bit_mask = (1i64 << kind.bits()) - 1;
-            let max_val = if kind.is_signed() {
-                (1i64 << (kind.bits() - 1)) - 1
-            } else {
-                bit_mask
-            };
-            let min_val = if kind.is_signed() { -max_val - 1 } else { 0 };
+  // Extract and convert value
+  let (byte_count, bytes) = match kind {
+    NumberKind::BigInt => {
+      let Some(bigint) = value.as_big_int() else {
+        return Err(Exception::throw_type(ctx, "Expected BigInt"));
+      };
+      let (byte_count, val) = (8, bigint.clone().to_i64().or_throw(ctx)? as u64);
+      (byte_count, endian_bytes(val, endian))
+    },
+    NumberKind::BigUInt => {
+      return Err(Exception::throw_type(ctx, "Uint64 is not supported"));
+    },
+    NumberKind::Float32 => {
+      let Some(float_val) = value.as_float() else {
+        return Err(Exception::throw_type(ctx, "Expected number"));
+      };
+      match endian {
+        Endian::Big => (4, (float_val as f32).to_bits().to_be_bytes().to_vec()),
+        Endian::Little => (4, (float_val as f32).to_bits().to_le_bytes().to_vec()),
+      }
+    },
+    NumberKind::Float64 => {
+      let Some(float_val) = value.as_float() else {
+        return Err(Exception::throw_type(ctx, "Expected number"));
+      };
+      match endian {
+        Endian::Big => (8, float_val.to_bits().to_be_bytes().to_vec()),
+        Endian::Little => (8, float_val.to_bits().to_le_bytes().to_vec()),
+      }
+    },
+    NumberKind::Int8
+    | NumberKind::UInt8
+    | NumberKind::Int16
+    | NumberKind::UInt16
+    | NumberKind::Int32
+    | NumberKind::UInt32 => {
+      let Some(int_val) = value.as_number() else {
+        return Err(Exception::throw_type(ctx, "Expected number"));
+      };
+      let int_val = int_val as i64;
+      let bit_mask = (1i64 << kind.bits()) - 1;
+      let max_val = if kind.is_signed() {
+        (1i64 << (kind.bits() - 1)) - 1
+      } else {
+        bit_mask
+      };
+      let min_val = if kind.is_signed() { -max_val - 1 } else { 0 };
 
-            if int_val < min_val || int_val > max_val {
-                return Err(Exception::throw_range(ctx, "Value out of range"));
-            }
+      if int_val < min_val || int_val > max_val {
+        return Err(Exception::throw_range(ctx, "Value out of range"));
+      }
 
-            let masked = int_val & bit_mask;
-            (
-                (kind.bits() / 8) as usize,
-                shifted_bytes(masked as u64, kind.bits(), endian),
-            )
-        },
-    };
+      let masked = int_val & bit_mask;
+      (
+        (kind.bits() / 8) as usize,
+        shifted_bytes(masked as u64, kind.bits(), endian),
+      )
+    },
+  };
 
-    if offset >= this.0.len() || offset + byte_count > this.0.len() {
-        return Err(Exception::throw_range(
-            ctx,
-            "The specified offset is out of range",
-        ));
-    }
+  if offset >= this.0.len() || offset + byte_count > this.0.len() {
+    return Err(Exception::throw_range(ctx, "The specified offset is out of range"));
+  }
 
-    let target = ObjectBytes::from(ctx, this.0.as_inner())?;
-    let mut writable_length = 0;
+  let target = ObjectBytes::from(ctx, this.0.as_inner())?;
+  let mut writable_length = 0;
 
-    if let Some((array_buffer, target_byte_length, target_byte_offset)) =
-        target.get_array_buffer()?
-    {
-        let target_bytes =
-            resolve_view_bytes(ctx, array_buffer, target_byte_length, target_byte_offset)?;
+  if let Some((array_buffer, target_byte_length, target_byte_offset)) = target.get_array_buffer()? {
+    let target_bytes = resolve_view_bytes(ctx, array_buffer, target_byte_length, target_byte_offset)?;
 
-        writable_length = offset + bytes.len();
-        target_bytes[offset..writable_length].copy_from_slice(&bytes);
-    }
+    writable_length = offset + bytes.len();
+    target_bytes[offset..writable_length].copy_from_slice(&bytes);
+  }
 
-    Ok(writable_length)
+  Ok(writable_length)
 }
 
 fn read_buf<'js>(
-    this: &This<Object<'js>>,
-    ctx: &Ctx<'js>,
-    offset: &Opt<usize>,
-    endian: Endian,
-    kind: NumberKind,
+  this: &This<Object<'js>>,
+  ctx: &Ctx<'js>,
+  offset: &Opt<usize>,
+  endian: Endian,
+  kind: NumberKind,
 ) -> Result<Value<'js>> {
-    // Retrieve the array buffer
-    let target = ObjectBytes::from(ctx, this.0.as_inner())?;
-    let Some((array_buffer, target_byte_length, target_byte_offset)) = target.get_array_buffer()?
-    else {
-        return Err(Exception::throw_message(ctx, ERROR_MSG_NOT_ARRAY_BUFFER));
-    };
-    let target_bytes =
-        resolve_view_bytes(ctx, array_buffer, target_byte_length, target_byte_offset)?;
+  // Retrieve the array buffer
+  let target = ObjectBytes::from(ctx, this.0.as_inner())?;
+  let Some((array_buffer, target_byte_length, target_byte_offset)) = target.get_array_buffer()? else {
+    return Err(Exception::throw_message(ctx, ERROR_MSG_NOT_ARRAY_BUFFER));
+  };
+  let target_bytes = resolve_view_bytes(ctx, array_buffer, target_byte_length, target_byte_offset)?;
 
-    // Enforce the bounds
-    let start = offset.0.unwrap_or_default();
-    let end = start + (kind.bits() / 8) as usize;
-    if end > target_bytes.len() {
-        return Err(Exception::throw_range(
-            ctx,
-            "The value of \"offset\" is out of range",
-        ));
-    }
+  // Enforce the bounds
+  let start = offset.0.unwrap_or_default();
+  let end = start + (kind.bits() / 8) as usize;
+  if end > target_bytes.len() {
+    return Err(Exception::throw_range(ctx, "The value of \"offset\" is out of range"));
+  }
 
-    let bytes = &target_bytes[start..end];
+  let bytes = &target_bytes[start..end];
+  macro_rules! number {
+    ($number:ty) => {{
+      let raw = bytes.try_into().or_throw(ctx)?;
+      match endian {
+        Endian::Big => <$number>::from_be_bytes(raw),
+        Endian::Little => <$number>::from_le_bytes(raw),
+      }
+    }};
+  }
 
-    let value = match kind {
-        NumberKind::BigInt => {
-            let value = match endian {
-                Endian::Big => i64::from_be_bytes(bytes.try_into().unwrap()),
-                Endian::Little => i64::from_le_bytes(bytes.try_into().unwrap()),
-            };
-            Value::new_big_int(ctx.clone(), value)?
-        },
-        NumberKind::BigUInt => {
-            return Err(Exception::throw_type(ctx, "Uint64 is not supported"));
-        },
-        NumberKind::Float32 => {
-            let value = match endian {
-                Endian::Big => f32::from_be_bytes(bytes.try_into().unwrap()),
-                Endian::Little => f32::from_le_bytes(bytes.try_into().unwrap()),
-            };
-            Value::new_float(ctx.clone(), value as f64)
-        },
-        NumberKind::Float64 => {
-            let value = match endian {
-                Endian::Big => f64::from_be_bytes(bytes.try_into().unwrap()),
-                Endian::Little => f64::from_le_bytes(bytes.try_into().unwrap()),
-            };
-            Value::new_float(ctx.clone(), value)
-        },
-        NumberKind::Int8 => {
-            let value = match endian {
-                Endian::Big => i8::from_be_bytes(bytes.try_into().unwrap()),
-                Endian::Little => i8::from_le_bytes(bytes.try_into().unwrap()),
-            };
-            Value::new_int(ctx.clone(), value as i32)
-        },
-        NumberKind::UInt8 => {
-            let value = match endian {
-                Endian::Big => u8::from_be_bytes(bytes.try_into().unwrap()),
-                Endian::Little => u8::from_le_bytes(bytes.try_into().unwrap()),
-            };
-            Value::new_int(ctx.clone(), value as i32)
-        },
-        NumberKind::Int16 => {
-            let value = match endian {
-                Endian::Big => i16::from_be_bytes(bytes.try_into().unwrap()),
-                Endian::Little => i16::from_le_bytes(bytes.try_into().unwrap()),
-            };
-            Value::new_int(ctx.clone(), value as i32)
-        },
-        NumberKind::UInt16 => {
-            let value = match endian {
-                Endian::Big => u16::from_be_bytes(bytes.try_into().unwrap()),
-                Endian::Little => u16::from_le_bytes(bytes.try_into().unwrap()),
-            };
-            Value::new_int(ctx.clone(), value as i32)
-        },
-        NumberKind::Int32 => {
-            let value = match endian {
-                Endian::Big => i32::from_be_bytes(bytes.try_into().unwrap()),
-                Endian::Little => i32::from_le_bytes(bytes.try_into().unwrap()),
-            };
-            Value::new_int(ctx.clone(), value)
-        },
-        NumberKind::UInt32 => {
-            let value = match endian {
-                Endian::Big => u32::from_be_bytes(bytes.try_into().unwrap()),
-                Endian::Little => u32::from_le_bytes(bytes.try_into().unwrap()),
-            };
-            Value::new_float(ctx.clone(), value as f64)
-        },
-    };
-    Ok(value)
+  let value = match kind {
+    NumberKind::BigInt => {
+      let value = number!(i64);
+      Value::new_big_int(ctx.clone(), value)?
+    },
+    NumberKind::BigUInt => {
+      return Err(Exception::throw_type(ctx, "Uint64 is not supported"));
+    },
+    NumberKind::Float32 => {
+      let value = number!(f32);
+      Value::new_float(ctx.clone(), f64::from(value))
+    },
+    NumberKind::Float64 => {
+      let value = number!(f64);
+      Value::new_float(ctx.clone(), value)
+    },
+    NumberKind::Int8 => {
+      let value = number!(i8);
+      Value::new_int(ctx.clone(), i32::from(value))
+    },
+    NumberKind::UInt8 => {
+      let value = number!(u8);
+      Value::new_int(ctx.clone(), i32::from(value))
+    },
+    NumberKind::Int16 => {
+      let value = number!(i16);
+      Value::new_int(ctx.clone(), i32::from(value))
+    },
+    NumberKind::UInt16 => {
+      let value = number!(u16);
+      Value::new_int(ctx.clone(), i32::from(value))
+    },
+    NumberKind::Int32 => {
+      let value = number!(i32);
+      Value::new_int(ctx.clone(), value)
+    },
+    NumberKind::UInt32 => {
+      let value = number!(u32);
+      Value::new_float(ctx.clone(), f64::from(value))
+    },
+  };
+  Ok(value)
 }
 
-// Pure mathematical byte generation
-fn endian_bytes(mut val: u64, endian: Endian) -> Vec<u8> {
-    let mut bytes = vec![0u8; 8];
-
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..8 {
-        bytes[i] = match endian {
-            Endian::Big => (val >> (56 - i * 8)) as u8,
-            Endian::Little => (val >> (i * 8)) as u8,
-        };
-        // Clear processed bits
-        match endian {
-            Endian::Big => val &= !(0xFF << ((7 - i) * 8)),
-            Endian::Little => val &= !(0xFF << (i * 8)),
-        }
-    }
-    bytes
+fn endian_bytes(value: u64, endian: Endian) -> Vec<u8> {
+  match endian {
+    Endian::Big => value.to_be_bytes(),
+    Endian::Little => value.to_le_bytes(),
+  }
+  .to_vec()
 }
 
 fn shifted_bytes(mut val: u64, bits: u8, endian: Endian) -> Vec<u8> {
-    let byte_count = (bits / 8) as usize;
-    let mut bytes = vec![0u8; byte_count];
+  let byte_count = (bits / 8) as usize;
+  let mut bytes = vec![0u8; byte_count];
 
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..byte_count {
-        let shift = match endian {
-            Endian::Big => (byte_count - 1 - i) * 8,
-            Endian::Little => i * 8,
-        };
-        bytes[i] = (val >> shift) as u8;
-        val &= !(0xFF << shift); // Clear processed bits
-    }
-    bytes
+  #[allow(clippy::needless_range_loop)]
+  for i in 0..byte_count {
+    let shift = match endian {
+      Endian::Big => (byte_count - 1 - i) * 8,
+      Endian::Little => i * 8,
+    };
+    bytes[i] = (val >> shift) as u8;
+    val &= !(0xFF << shift); // Clear processed bits
+  }
+  bytes
 }
 
-/// Local delta: raw QuickJS entry point for `Buffer.from` with a zero-Rust-alloc
+/// Raw `QuickJS` entry point for `Buffer.from` with a zero-Rust-alloc
 /// fast path for `Buffer.from(utf8String)`. All other overloads delegate to `from`.
 unsafe extern "C" fn buffer_from_cfunc(
-    raw_ctx: *mut qjs::JSContext,
-    _this: qjs::JSValue,
-    argc: std::ffi::c_int,
-    argv: *mut qjs::JSValue,
+  raw_ctx: *mut qjs::JSContext,
+  _this: qjs::JSValue,
+  argc: std::ffi::c_int,
+  argv: *mut qjs::JSValue,
 ) -> qjs::JSValue {
-    let Some(nn) = std::ptr::NonNull::new(raw_ctx) else {
+  let Some(nn) = std::ptr::NonNull::new(raw_ctx) else {
+    return qjs::JS_EXCEPTION;
+  };
+  let ctx = unsafe { Ctx::from_raw(nn) };
+  if argc >= 1 && !argv.is_null() {
+    let arg0 = unsafe { *argv };
+    let tag0 = unsafe { qjs::JS_VALUE_GET_TAG(arg0) };
+    let no_encoding = argc == 1 || unsafe { qjs::JS_VALUE_GET_TAG(*argv.add(1)) } == qjs::JS_TAG_UNDEFINED;
+    if no_encoding && (tag0 == qjs::JS_TAG_STRING || tag0 == qjs::JS_TAG_STRING_ROPE) {
+      let Ok(primordials) = BufferPrimordials::get(&ctx) else {
         return qjs::JS_EXCEPTION;
-    };
-    let ctx = unsafe { Ctx::from_raw(nn) };
-    if argc >= 1 && !argv.is_null() {
-        let arg0 = unsafe { *argv };
-        let tag0 = unsafe { qjs::JS_VALUE_GET_TAG(arg0) };
-        let no_encoding = argc == 1
-            || unsafe { qjs::JS_VALUE_GET_TAG(*argv.add(1)) } == qjs::JS_TAG_UNDEFINED;
-        if no_encoding && (tag0 == qjs::JS_TAG_STRING || tag0 == qjs::JS_TAG_STRING_ROPE) {
-            let Ok(primordials) = BufferPrimordials::get(&ctx) else {
-                return qjs::JS_EXCEPTION;
-            };
-            let proto_raw = primordials.prototype.as_raw();
-            let mut len: qjs::size_t = 0;
-            let ptr = unsafe { qjs::JS_ToCStringLen2(raw_ctx, &raw mut len, arg0, false) };
-            if ptr.is_null() {
-                return qjs::JS_EXCEPTION;
-            }
-            let ab = unsafe { qjs::JS_NewArrayBufferCopy(raw_ctx, ptr.cast::<u8>(), len) };
-            unsafe { qjs::JS_FreeCString(raw_ctx, ptr) };
-            if unsafe { qjs::JS_VALUE_GET_NORM_TAG(ab) } == qjs::JS_TAG_EXCEPTION {
-                return qjs::JS_EXCEPTION;
-            }
-            let mut args = [ab];
-            let ta = unsafe {
-                qjs::JS_NewTypedArray(
-                    raw_ctx,
-                    1,
-                    args.as_mut_ptr(),
-                    qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8,
-                )
-            };
-            unsafe { qjs::JS_FreeValue(raw_ctx, ab) };
-            if unsafe { qjs::JS_VALUE_GET_NORM_TAG(ta) } == qjs::JS_TAG_EXCEPTION {
-                return qjs::JS_EXCEPTION;
-            }
-            if unsafe { qjs::JS_SetPrototype(raw_ctx, ta, proto_raw) } < 0 {
-                unsafe { qjs::JS_FreeValue(raw_ctx, ta) };
-                return qjs::JS_EXCEPTION;
-            }
-            return ta;
-        }
+      };
+      let proto_raw = primordials.prototype.as_raw();
+      let mut len: qjs::size_t = 0;
+      let ptr = unsafe { qjs::JS_ToCStringLen2(raw_ctx, &raw mut len, arg0, false) };
+      if ptr.is_null() {
+        return qjs::JS_EXCEPTION;
+      }
+      let ab = unsafe { qjs::JS_NewArrayBufferCopy(raw_ctx, ptr.cast::<u8>(), len) };
+      unsafe { qjs::JS_FreeCString(raw_ctx, ptr) };
+      if unsafe { qjs::JS_VALUE_GET_NORM_TAG(ab) } == qjs::JS_TAG_EXCEPTION {
+        return qjs::JS_EXCEPTION;
+      }
+      let mut args = [ab];
+      let ta = unsafe {
+        qjs::JS_NewTypedArray(
+          raw_ctx,
+          1,
+          args.as_mut_ptr(),
+          qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8,
+        )
+      };
+      unsafe { qjs::JS_FreeValue(raw_ctx, ab) };
+      if unsafe { qjs::JS_VALUE_GET_NORM_TAG(ta) } == qjs::JS_TAG_EXCEPTION {
+        return qjs::JS_EXCEPTION;
+      }
+      if unsafe { qjs::JS_SetPrototype(raw_ctx, ta, proto_raw) } < 0 {
+        unsafe { qjs::JS_FreeValue(raw_ctx, ta) };
+        return qjs::JS_EXCEPTION;
+      }
+      return ta;
     }
-    let val0 = if argc >= 1 && !argv.is_null() {
-        let raw = unsafe { *argv };
-        let dup = if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(raw) } {
-            unsafe { qjs::JS_DupValue(raw_ctx, raw) }
-        } else {
-            raw
-        };
-        unsafe { Value::from_raw(ctx.clone(), dup) }
+  }
+  let val0 = if argc >= 1 && !argv.is_null() {
+    let raw = unsafe { *argv };
+    let dup = if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(raw) } {
+      unsafe { qjs::JS_DupValue(raw_ctx, raw) }
     } else {
-        Value::new_undefined(ctx.clone())
+      raw
     };
-    let val1 = if argc >= 2 && !argv.is_null() {
-        let raw = unsafe { *argv.add(1) };
-        if unsafe { qjs::JS_VALUE_GET_TAG(raw) } == qjs::JS_TAG_UNDEFINED {
-            Opt(None)
-        } else {
-            let dup = if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(raw) } {
-                unsafe { qjs::JS_DupValue(raw_ctx, raw) }
-            } else {
-                raw
-            };
-            Opt(Some(unsafe { Value::from_raw(ctx.clone(), dup) }))
-        }
+    unsafe { Value::from_raw(ctx.clone(), dup) }
+  } else {
+    Value::new_undefined(ctx.clone())
+  };
+  let val1 = if argc >= 2 && !argv.is_null() {
+    let raw = unsafe { *argv.add(1) };
+    if unsafe { qjs::JS_VALUE_GET_TAG(raw) } == qjs::JS_TAG_UNDEFINED {
+      Opt(None)
     } else {
-        Opt(None)
-    };
-    let val2 = if argc >= 3 && !argv.is_null() {
-        let raw = unsafe { *argv.add(2) };
-        if unsafe { qjs::JS_VALUE_GET_TAG(raw) } == qjs::JS_TAG_UNDEFINED {
-            Opt(None)
-        } else {
-            let dup = if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(raw) } {
-                unsafe { qjs::JS_DupValue(raw_ctx, raw) }
-            } else {
-                raw
-            };
-            let v = unsafe { Value::from_raw(ctx.clone(), dup) };
-            match rquickjs::FromJs::from_js(&ctx, v) {
-                Ok(n) => Opt(Some(n)),
-                Err(e) => {
-                    let _ = Exception::throw_type(&ctx, &e.to_string());
-                    return qjs::JS_EXCEPTION;
-                },
-            }
-        }
+      let dup = if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(raw) } {
+        unsafe { qjs::JS_DupValue(raw_ctx, raw) }
+      } else {
+        raw
+      };
+      Opt(Some(unsafe { Value::from_raw(ctx.clone(), dup) }))
+    }
+  } else {
+    Opt(None)
+  };
+  let val2 = if argc >= 3 && !argv.is_null() {
+    let raw = unsafe { *argv.add(2) };
+    if unsafe { qjs::JS_VALUE_GET_TAG(raw) } == qjs::JS_TAG_UNDEFINED {
+      Opt(None)
     } else {
-        Opt(None)
-    };
-    match from(ctx, val0, val1, val2) {
-        Ok(val) => {
-            let val = std::mem::ManuallyDrop::new(val);
-            val.as_raw()
+      let dup = if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(raw) } {
+        unsafe { qjs::JS_DupValue(raw_ctx, raw) }
+      } else {
+        raw
+      };
+      let v = unsafe { Value::from_raw(ctx.clone(), dup) };
+      match rquickjs::FromJs::from_js(&ctx, v) {
+        Ok(n) => Opt(Some(n)),
+        Err(e) => {
+          let _ = Exception::throw_type(&ctx, &e.to_string());
+          return qjs::JS_EXCEPTION;
         },
-        Err(_) => qjs::JS_EXCEPTION,
+      }
     }
+  } else {
+    Opt(None)
+  };
+  match from(ctx, val0, val1, val2) {
+    Ok(val) => {
+      let val = std::mem::ManuallyDrop::new(val);
+      val.as_raw()
+    },
+    Err(_) => qjs::JS_EXCEPTION,
+  }
 }
 
 pub(crate) fn set_prototype<'js>(ctx: &Ctx<'js>, constructor: Object<'js>) -> Result<()> {
-    let _ = &constructor.set("alloc", Func::from(alloc))?;
-    let _ = &constructor.set("allocUnsafe", Func::from(alloc_unsafe))?;
-    let _ = &constructor.set("allocUnsafeSlow", Func::from(alloc_unsafe_slow))?;
-    let _ = &constructor.set("byteLength", Func::from(byte_length))?;
-    let _ = &constructor.set("concat", Func::from(concat))?;
-    let from_raw = unsafe {
-        qjs::JS_NewCFunction2(
-            ctx.as_raw().as_ptr(),
-            Some(buffer_from_cfunc),
-            c"from".as_ptr(),
-            1,
-            qjs::JSCFunctionEnum_JS_CFUNC_generic,
-            0,
-        )
-    };
-    let _ = &constructor.set(PredefinedAtom::From, unsafe {
-        Value::from_raw(ctx.clone(), from_raw)
-    })?;
-    let _ = &constructor.set("isBuffer", Func::from(is_buffer))?;
-    let _ = &constructor.set("isEncoding", Func::from(is_encoding))?;
+  let () = &constructor.set("alloc", Func::from(alloc))?;
+  let () = &constructor.set("allocUnsafe", Func::from(alloc_unsafe))?;
+  let () = &constructor.set("allocUnsafeSlow", Func::from(alloc_unsafe))?;
+  let () = &constructor.set("byteLength", Func::from(byte_length))?;
+  let () = &constructor.set("concat", Func::from(concat))?;
+  let from_raw = unsafe {
+    qjs::JS_NewCFunction2(
+      ctx.as_raw().as_ptr(),
+      Some(buffer_from_cfunc),
+      c"from".as_ptr(),
+      1,
+      qjs::JSCFunctionEnum_JS_CFUNC_generic,
+      0,
+    )
+  };
+  let () = &constructor.set(PredefinedAtom::From, unsafe { Value::from_raw(ctx.clone(), from_raw) })?;
+  let () = &constructor.set("isBuffer", Func::from(is_buffer))?;
+  let () = &constructor.set("isEncoding", Func::from(is_encoding))?;
 
-    let prototype: &Object = &constructor.get(PredefinedAtom::Prototype)?;
-    prototype.set("copy", Func::from(copy))?;
-    prototype.set("subarray", Func::from(subarray))?;
-    prototype.set(PredefinedAtom::ToString, Func::from(to_string))?;
-    prototype.set("write", Func::from(write))?;
+  let prototype: &Object<'_> = &constructor.get(PredefinedAtom::Prototype)?;
+  prototype.set("copy", Func::from(copy))?;
+  prototype.set("subarray", Func::from(subarray))?;
+  prototype.set(PredefinedAtom::ToString, Func::from(to_string))?;
+  prototype.set("write", Func::from(write))?;
 
-    // Set all write and read methods
-    for kind in NumberKind::iter() {
-        for (endian, name, alias) in kind.prototype() {
-            let write_func = Function::new(ctx.clone(), |t, c, v, o| {
-                write_buf(&t, &c, &v, &o, *endian, *kind)
-            })?;
-            let read_func =
-                Function::new(ctx.clone(), |t, c, o| read_buf(&t, &c, &o, *endian, *kind))?;
-            if let Some(alias) = alias {
-                prototype.set(["write", alias].concat(), write_func.clone())?;
-                prototype.set(["read", alias].concat(), read_func.clone())?;
-            }
-            prototype.set(["write", name].concat(), write_func)?;
-            prototype.set(["read", name].concat(), read_func)?;
-        }
+  // Set all write and read methods
+  for kind in NumberKind::iter() {
+    for (endian, name, alias) in kind.prototype() {
+      let write_func = Function::new(ctx.clone(), |t, c, v, o| write_buf(&t, &c, &v, &o, *endian, *kind))?;
+      let read_func = Function::new(ctx.clone(), |t, c, o| read_buf(&t, &c, &o, *endian, *kind))?;
+      if let Some(alias) = alias {
+        prototype.set(["write", alias].concat(), write_func.clone())?;
+        prototype.set(["read", alias].concat(), read_func.clone())?;
+      }
+      prototype.set(["write", name].concat(), write_func)?;
+      prototype.set(["read", name].concat(), read_func)?;
     }
+  }
 
-    //not assessable from js
-    prototype.prop(PredefinedAtom::Meta, stringify!(Buffer))?;
+  //not assessable from js
+  prototype.prop(PredefinedAtom::Meta, stringify!(Buffer))?;
 
-    ctx.globals().set(stringify!(Buffer), constructor)?;
+  ctx.globals().set(stringify!(Buffer), constructor)?;
 
-    Ok(())
+  Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::test::{call_test, test_async_with, ModuleEvaluator};
+  use crate::test::{ModuleEvaluator, call_test, test_async_with};
 
-    use crate::buffer::BufferModule;
+  use crate::buffer::BufferModule;
 
-    #[tokio::test]
-    async fn test_subarray() {
-        test_async_with(|ctx| {
-            Box::pin(async move {
-                crate::buffer::init(&ctx).unwrap();
-                ModuleEvaluator::eval_rust::<BufferModule>(ctx.clone(), "buffer")
-                    .await
-                    .unwrap();
+  #[tokio::test]
+  async fn test_subarray() {
+    test_async_with(|ctx| {
+      Box::pin(async move {
+        crate::buffer::init(&ctx).unwrap();
+        ModuleEvaluator::eval_rust::<BufferModule>(ctx.clone(), "buffer")
+          .await
+          .unwrap();
 
-                let data = "hello world".to_string().into_bytes();
-                let module = ModuleEvaluator::eval_js(
-                    ctx.clone(),
-                    "test",
-                    r#"
+        let data = "hello world".to_string().into_bytes();
+        let module = ModuleEvaluator::eval_js(
+          ctx.clone(),
+          "test",
+          r#"
                         import { Buffer } from 'buffer';
 
                         export async function test(data) {
@@ -1124,30 +981,30 @@ mod tests {
                             return sub.toString();
                         }
                     "#,
-                )
-                .await
-                .unwrap();
-                let result = call_test::<String, _>(&ctx, &module, (data,)).await;
-                assert_eq!(result, "world");
-            })
-        })
-        .await;
-    }
+        )
+        .await
+        .unwrap();
+        let result = call_test::<String, _>(&ctx, &module, (data,)).await;
+        assert_eq!(result, "world");
+      })
+    })
+    .await;
+  }
 
-    #[tokio::test]
-    async fn test_subarray_partial() {
-        test_async_with(|ctx| {
-            Box::pin(async move {
-                crate::buffer::init(&ctx).unwrap();
-                ModuleEvaluator::eval_rust::<BufferModule>(ctx.clone(), "buffer")
-                    .await
-                    .unwrap();
+  #[tokio::test]
+  async fn test_subarray_partial() {
+    test_async_with(|ctx| {
+      Box::pin(async move {
+        crate::buffer::init(&ctx).unwrap();
+        ModuleEvaluator::eval_rust::<BufferModule>(ctx.clone(), "buffer")
+          .await
+          .unwrap();
 
-                let data = "hello world".to_string().into_bytes();
-                let module = ModuleEvaluator::eval_js(
-                    ctx.clone(),
-                    "test",
-                    r#"
+        let data = "hello world".to_string().into_bytes();
+        let module = ModuleEvaluator::eval_js(
+          ctx.clone(),
+          "test",
+          r#"
                         import { Buffer } from 'buffer';
 
                         export async function test(data) {
@@ -1156,30 +1013,30 @@ mod tests {
                             return sub.toString();
                         }
                     "#,
-                )
-                .await
-                .unwrap();
-                let result = call_test::<String, _>(&ctx, &module, (data,)).await;
-                assert_eq!(result, "hello");
-            })
-        })
-        .await;
-    }
+        )
+        .await
+        .unwrap();
+        let result = call_test::<String, _>(&ctx, &module, (data,)).await;
+        assert_eq!(result, "hello");
+      })
+    })
+    .await;
+  }
 
-    #[tokio::test]
-    async fn test_subarray_out_of_bounds() {
-        test_async_with(|ctx| {
-            Box::pin(async move {
-                crate::buffer::init(&ctx).unwrap();
-                ModuleEvaluator::eval_rust::<BufferModule>(ctx.clone(), "buffer")
-                    .await
-                    .unwrap();
+  #[tokio::test]
+  async fn test_subarray_out_of_bounds() {
+    test_async_with(|ctx| {
+      Box::pin(async move {
+        crate::buffer::init(&ctx).unwrap();
+        ModuleEvaluator::eval_rust::<BufferModule>(ctx.clone(), "buffer")
+          .await
+          .unwrap();
 
-                let data = "hello world".to_string().into_bytes();
-                let module = ModuleEvaluator::eval_js(
-                    ctx.clone(),
-                    "test",
-                    r#"
+        let data = "hello world".to_string().into_bytes();
+        let module = ModuleEvaluator::eval_js(
+          ctx.clone(),
+          "test",
+          r#"
                         import { Buffer } from 'buffer';
 
                         export async function test(data) {
@@ -1188,44 +1045,44 @@ mod tests {
                             return sub.toString();
                         }
                     "#,
-                )
-                .await
-                .unwrap();
-                let result = call_test::<String, _>(&ctx, &module, (data,)).await;
-                assert_eq!(result, "world");
-            })
-        })
-        .await;
-    }
+        )
+        .await
+        .unwrap();
+        let result = call_test::<String, _>(&ctx, &module, (data,)).await;
+        assert_eq!(result, "world");
+      })
+    })
+    .await;
+  }
 
-    #[tokio::test]
-    async fn test_read_int_32_be() {
-        test_async_with(|ctx| {
-            Box::pin(async move {
-                crate::buffer::init(&ctx).unwrap();
-                ModuleEvaluator::eval_rust::<BufferModule>(ctx.clone(), "buffer")
-                    .await
-                    .unwrap();
+  #[tokio::test]
+  async fn test_read_int_32_be() {
+    test_async_with(|ctx| {
+      Box::pin(async move {
+        crate::buffer::init(&ctx).unwrap();
+        ModuleEvaluator::eval_rust::<BufferModule>(ctx.clone(), "buffer")
+          .await
+          .unwrap();
 
-                let data = "hello world".to_string().into_bytes();
-                let module = ModuleEvaluator::eval_js(
-                    ctx.clone(),
-                    "test",
-                    r#"
+        let data = "hello world".to_string().into_bytes();
+        let module = ModuleEvaluator::eval_js(
+          ctx.clone(),
+          "test",
+          r"
                         import { Buffer } from 'buffer';
 
                         export async function test(data) {
                             const buf = Buffer.from([1, 2, 3, 4, 0, 0, 0, 0]);
                             return buf.readInt32BE();
                         }
-                    "#,
-                )
-                .await
-                .unwrap();
-                let result = call_test::<i32, _>(&ctx, &module, (data,)).await;
-                assert_eq!(result, 0x01020304);
-            })
-        })
-        .await;
-    }
+                    ",
+        )
+        .await
+        .unwrap();
+        let result = call_test::<i32, _>(&ctx, &module, (data,)).await;
+        assert_eq!(result, 0x0102_0304);
+      })
+    })
+    .await;
+  }
 }

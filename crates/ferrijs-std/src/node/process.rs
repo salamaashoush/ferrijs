@@ -87,6 +87,7 @@ impl std::fmt::Debug for ProcessOptions {
       .field("argv", &self.argv)
       .field("argv0", &self.argv0)
       .field("exit", &self.exit.is_some())
+      .field("napi_version", &self.napi_version)
       .finish()
   }
 }
@@ -221,10 +222,10 @@ pub fn install(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> 
       i64::from(now.subsec_nanos()),
     );
     if let Some(arr) = prev.0.first().and_then(|v| v.as_array()) {
-      let ps = arr.get::<i64>(0).unwrap_or(0);
-      let pn = arr.get::<i64>(1).unwrap_or(0);
-      s -= ps;
-      n -= pn;
+      let before_secs = arr.get::<i64>(0).unwrap_or(0);
+      let before_nanos = arr.get::<i64>(1).unwrap_or(0);
+      s -= before_secs;
+      n -= before_nanos;
       if n < 0 {
         s -= 1;
         n += 1_000_000_000;
@@ -247,8 +248,8 @@ pub fn install(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> 
       // Through a generic fn, as `hrtime.bigint` is, so the `Ctx` and
       // the argument share one `'js`.
       Function::new(ctx.clone(), move |ctx, code| exit(ctx, code, &hook))?
-      .with_name("exit")?
-      .with_length(1)?,
+        .with_name("exit")?
+        .with_length(1)?,
     )?,
     None => p.set(
       "exit",
@@ -271,25 +272,29 @@ pub fn install(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> 
   let permission = Object::new(ctx.clone())?;
   permission.set(
     "has",
-    Func::from(|ctx: Ctx<'_>, scope: String, reference: Rest<Value<'_>>| -> rquickjs::Result<bool> {
-      let reference = reference
-        .0
-        .first()
-        .and_then(|v| v.as_string())
-        .and_then(|s| s.to_string().ok());
-      crate::permissions::has(&ctx, &scope, reference.as_deref())
-    }),
+    Func::from(
+      |ctx: Ctx<'_>, scope: String, reference: Rest<Value<'_>>| -> rquickjs::Result<bool> {
+        let reference = reference
+          .0
+          .first()
+          .and_then(|v| v.as_string())
+          .and_then(|s| s.to_string().ok());
+        crate::permissions::has(&ctx, &scope, reference.as_deref())
+      },
+    ),
   )?;
   permission.set(
     "drop",
-    Func::from(|ctx: Ctx<'_>, scope: String, reference: Rest<Value<'_>>| -> rquickjs::Result<()> {
-      let reference = reference
-        .0
-        .first()
-        .and_then(|v| v.as_string())
-        .and_then(|s| s.to_string().ok());
-      crate::permissions::drop(&ctx, &scope, reference.as_deref())
-    }),
+    Func::from(
+      |ctx: Ctx<'_>, scope: String, reference: Rest<Value<'_>>| -> rquickjs::Result<()> {
+        let reference = reference
+          .0
+          .first()
+          .and_then(|v| v.as_string())
+          .and_then(|s| s.to_string().ok());
+        crate::permissions::drop(&ctx, &scope, reference.as_deref())
+      },
+    ),
   )?;
   freeze(ctx, &permission)?;
   p.set("permission", permission)?;
@@ -325,7 +330,11 @@ fn exit_code<'js>(ctx: &Ctx<'js>, code: Option<Value<'js>>) -> rquickjs::Result<
   let number = match code.as_string() {
     Some(text) => {
       let text = text.to_string()?;
-      text.trim().parse::<f64>().ok().filter(|n| !text.is_empty() && n.fract() == 0.0)
+      text
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|n| !text.is_empty() && n.fract() == 0.0)
     },
     None => code.as_number(),
   };
@@ -340,13 +349,20 @@ fn exit_code<'js>(ctx: &Ctx<'js>, code: Option<Value<'js>>) -> rquickjs::Result<
       ),
     ));
   };
-  let shown = || code.get::<rquickjs::convert::Coerced<String>>().map_or_else(|_| number.to_string(), |text| text.0);
+  let shown = || {
+    code
+      .get::<rquickjs::convert::Coerced<String>>()
+      .map_or_else(|_| number.to_string(), |text| text.0)
+  };
   if !number.is_finite() || number.fract() != 0.0 {
     return Err(super::coded(
       ctx,
       "RangeError",
       "ERR_OUT_OF_RANGE",
-      &format!("The value of \"code\" is out of range. It must be an integer. Received {}", shown()),
+      &format!(
+        "The value of \"code\" is out of range. It must be an integer. Received {}",
+        shown()
+      ),
     ));
   }
   const SAFE: f64 = 9_007_199_254_740_991.0;
@@ -452,4 +468,3 @@ fn next_tick<'js>(ctx: Ctx<'js>, cb: Value<'js>, args: Rest<Value<'js>>) -> rqui
   let bound: Function<'js> = bind.call_arg(bind_args)?;
   queue.call((bound,))
 }
-

@@ -60,7 +60,12 @@ impl<'js> AsProperty<'js, ()> for Pair<'js> {
       | qjs::JS_PROP_HAS_ENUMERABLE
       | qjs::JS_PROP_HAS_GET
       | qjs::JS_PROP_HAS_SET) as PropertyFlags;
-    Ok((flags, Value::new_undefined(ctx.clone()), self.get.into_value(), self.set.into_value()))
+    Ok((
+      flags,
+      Value::new_undefined(ctx.clone()),
+      self.get.into_value(),
+      self.set.into_value(),
+    ))
   }
 }
 
@@ -166,27 +171,19 @@ where
   for (slot, name) in names.iter().enumerate() {
     let (get, set) = if can_use_magic {
       let magic = ((index << MAGIC_SLOT_BITS) | slot) as std::ffi::c_int;
-      let raw_get = unsafe {
-        qjs::JS_NewCFunctionData(raw_ctx, Some(lazy_getter), 0, magic, 0, std::ptr::null_mut())
-      };
+      let raw_get = unsafe { qjs::JS_NewCFunctionData(raw_ctx, Some(lazy_getter), 0, magic, 0, std::ptr::null_mut()) };
       if unsafe { qjs::JS_VALUE_GET_NORM_TAG(raw_get) } == qjs::JS_TAG_EXCEPTION {
         return Err(rquickjs::Error::Exception);
       }
-      let raw_set = unsafe {
-        qjs::JS_NewCFunctionData(raw_ctx, Some(lazy_setter), 1, magic, 0, std::ptr::null_mut())
-      };
+      let raw_set = unsafe { qjs::JS_NewCFunctionData(raw_ctx, Some(lazy_setter), 1, magic, 0, std::ptr::null_mut()) };
       if unsafe { qjs::JS_VALUE_GET_NORM_TAG(raw_set) } == qjs::JS_TAG_EXCEPTION {
         unsafe { qjs::JS_FreeValue(raw_ctx, raw_get) };
         return Err(rquickjs::Error::Exception);
       }
       let get_val = unsafe { Value::from_raw(ctx.clone(), raw_get) };
       let set_val = unsafe { Value::from_raw(ctx.clone(), raw_set) };
-      let get = get_val
-        .into_function()
-        .ok_or(rquickjs::Error::Exception)?;
-      let set = set_val
-        .into_function()
-        .ok_or(rquickjs::Error::Exception)?;
+      let get = get_val.into_function().ok_or(rquickjs::Error::Exception)?;
+      let set = set_val.into_function().ok_or(rquickjs::Error::Exception)?;
       (get, set)
     } else {
       let get = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>> {

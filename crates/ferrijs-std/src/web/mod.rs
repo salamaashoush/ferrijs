@@ -1,10 +1,10 @@
-//! Web-platform globals with no upstream in llrt: `atob` / `btoa`,
+//! Web-platform globals: `atob` / `btoa`,
 //! `structuredClone`, `performance`, `FormData`, the compression streams
 //! and the timers.
 //!
 //! The timers are not installed by [`init`]: they carry host state across
 //! a scheduled callback, so the host installs them with its own
-//! [`timers::CallbackPolicy`].
+//! [`CallbackPolicy`](crate::web::timers::CallbackPolicy).
 
 pub mod blob_bytes;
 pub mod compression;

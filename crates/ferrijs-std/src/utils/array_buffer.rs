@@ -11,7 +11,7 @@
 //!   borrows the bytes of an existing one (no memcpy), kept alive via a
 //!   dup'd `JSValue` reference. The view is marked immutable, which is
 //!   both a correctness guarantee (consumer mutations can't leak into the
-//!   source) and a hard safety rail (the only QuickJS code path that
+//!   source) and a hard safety rail (the only `QuickJS` code path that
 //!   would lose our refcount handle is `.transfer()`, which immutability
 //!   blocks at the JS layer).
 //! * [`set_immutable`] — flip the immutable flag on an existing
@@ -24,22 +24,22 @@
 
 use std::ffi::c_void;
 
-use rquickjs::{qjs, ArrayBuffer, Ctx, Exception, Result, Value};
+use rquickjs::{ArrayBuffer, Ctx, Exception, Result, Value, qjs};
 
 /// Mark an `ArrayBuffer` as immutable: subsequent writes through any
 /// `Uint8Array` / `DataView` view silently fail (or `TypeError` in strict
 /// mode), and `.transfer()` throws `TypeError: ArrayBuffer is immutable`.
 ///
 /// Calling this on an already-immutable buffer is a no-op. Calling it on
-/// a detached buffer is a no-op (QuickJS returns -1 internally). The flag
+/// a detached buffer is a no-op (`QuickJS` returns -1 internally). The flag
 /// is checked at write/transfer time, not at create time, so the buffer
 /// can be initialised with bytes before being sealed.
 pub fn set_immutable(ab: &ArrayBuffer<'_>) {
-    // Safety: the JSValue is owned by `ab`; we only flip a boolean flag
-    // on the underlying `JSArrayBuffer` struct.
-    unsafe {
-        qjs::JS_SetImmutableArrayBuffer(ab.as_value().as_raw(), true);
-    }
+  // Safety: the JSValue is owned by `ab`; we only flip a boolean flag
+  // on the underlying `JSArrayBuffer` struct.
+  unsafe {
+    qjs::JS_SetImmutableArrayBuffer(ab.as_value().as_raw(), true);
+  }
 }
 
 /// Create a fresh, **immutable** `ArrayBuffer` that shares storage with
@@ -56,82 +56,81 @@ pub fn set_immutable(ab: &ArrayBuffer<'_>) {
 ///   * `buffer.transfer()` throws `TypeError: ArrayBuffer is immutable`
 ///     — so a consumer can't detach the view and drop the `opaque`
 ///     pointer that keeps the source alive. Without this guard the
-///     `free_func` would later fire with `opaque=NULL` (QuickJS strips
+///     `free_func` would later fire with `opaque=NULL` (`QuickJS` strips
 ///     `opaque` on transfer; see `js_array_buffer_constructor3`) and
 ///     panic in `Box::from_raw(null)`. Because immutability blocks
 ///     transfer at the JS layer, that path is unreachable.
 ///
 /// If a future caller wants a *mutable* shared view, they need a
-/// different cleanup strategy (ptr-keyed side table, upstream QuickJS
+/// different cleanup strategy (ptr-keyed side table, a `QuickJS`
 /// patch, or accepting a per-transfer leak).
 pub fn shared_array_buffer_view<'js>(
-    ctx: &Ctx<'js>,
-    source: &ArrayBuffer<'js>,
-    offset: usize,
-    len: usize,
+  ctx: &Ctx<'js>,
+  source: &ArrayBuffer<'js>,
+  offset: usize,
+  len: usize,
 ) -> Result<ArrayBuffer<'js>> {
-    let raw = source
-        .as_raw()
-        .ok_or_else(|| Exception::throw_type(ctx, "cannot view a detached ArrayBuffer"))?;
-    debug_assert!(
-        offset.checked_add(len).is_some_and(|e| e <= raw.len()),
-        "shared_array_buffer_view: slice out of range"
-    );
-    let ptr = unsafe { raw.cast::<u8>().as_ptr().add(offset) };
+  let raw = source
+    .as_raw()
+    .ok_or_else(|| Exception::throw_type(ctx, "cannot view a detached ArrayBuffer"))?;
+  debug_assert!(
+    offset.checked_add(len).is_some_and(|e| e <= raw.len()),
+    "shared_array_buffer_view: slice out of range"
+  );
+  let ptr = unsafe { raw.cast::<u8>().as_ptr().add(offset) };
 
-    // Dup the source's JSValue. The returned ArrayBuffer's free-callback
-    // (below) will drop this reference.
-    let ctx_ptr = ctx.as_raw().as_ptr();
-    let rt = unsafe { qjs::JS_GetRuntime(ctx_ptr) };
-    let source_val = unsafe { qjs::JS_DupValueRT(rt, source.as_value().as_raw()) };
-    let opaque = Box::into_raw(Box::new(source_val)) as *mut c_void;
+  // Dup the source's JSValue. The returned ArrayBuffer's free-callback
+  // (below) will drop this reference.
+  let ctx_ptr = ctx.as_raw().as_ptr();
+  let rt = unsafe { qjs::JS_GetRuntime(ctx_ptr) };
+  let source_val = unsafe { qjs::JS_DupValueRT(rt, source.as_value().as_raw()) };
+  let opaque = Box::into_raw(Box::new(source_val)).cast::<c_void>();
 
-    // QuickJS manages this block through one realloc-shaped callback:
-    // `size == 0` means free and return null, anything else is a resize
-    // request. The buffer is created non-resizable (`max_len` 0) and
-    // immutable, so only the free case can arrive; a resize is refused
-    // by returning null, which QuickJS reads as "cannot", leaving the
-    // block valid at its current size.
-    unsafe extern "C" fn realloc_shared(
-        rt: *mut qjs::JSRuntime,
-        opaque: *mut c_void,
-        _ptr: *mut c_void,
-        size: qjs::size_t,
-    ) -> *mut c_void {
-        if size != 0 {
-            return std::ptr::null_mut();
-        }
-        // `opaque` is guaranteed non-null: the only QuickJS code path
-        // that loses it is `.transfer()`, which is blocked by the
-        // immutability flag we set below.
-        unsafe {
-            let boxed = Box::from_raw(opaque as *mut qjs::JSValue);
-            qjs::JS_FreeValueRT(rt, *boxed);
-        }
-        std::ptr::null_mut()
+  // QuickJS manages this block through one realloc-shaped callback:
+  // `size == 0` means free and return null, anything else is a resize
+  // request. The buffer is created non-resizable (`max_len` 0) and
+  // immutable, so only the free case can arrive; a resize is refused
+  // by returning null, which QuickJS reads as "cannot", leaving the
+  // block valid at its current size.
+  unsafe extern "C" fn realloc_shared(
+    rt: *mut qjs::JSRuntime,
+    opaque: *mut c_void,
+    _ptr: *mut c_void,
+    size: qjs::size_t,
+  ) -> *mut c_void {
+    if size != 0 {
+      return std::ptr::null_mut();
     }
+    // `opaque` is guaranteed non-null: the only QuickJS code path
+    // that loses it is `.transfer()`, which is blocked by the
+    // immutability flag we set below.
+    unsafe {
+      let boxed = Box::from_raw(opaque.cast::<qjs::JSValue>());
+      qjs::JS_FreeValueRT(rt, *boxed);
+    }
+    std::ptr::null_mut()
+  }
 
-    let view = unsafe {
-        let val = qjs::JS_NewArrayBuffer(
-            ctx_ptr,
-            ptr,
-            len as _,
-            /*max_len=*/ 0,
-            Some(realloc_shared),
-            opaque,
-            /*is_shared=*/ false,
-        );
-        if qjs::JS_IsException(val) {
-            // QuickJS didn't take ownership of `opaque`; drop it ourselves.
-            let boxed = Box::from_raw(opaque as *mut qjs::JSValue);
-            qjs::JS_FreeValueRT(rt, *boxed);
-            return Err(ctx.throw(ctx.catch()));
-        }
-        let value = Value::from_raw(ctx.clone(), val);
-        ArrayBuffer::from_value(value)
-            .ok_or_else(|| Exception::throw_type(ctx, "expected ArrayBuffer"))?
-    };
+  let view = unsafe {
+    let val = qjs::JS_NewArrayBuffer(
+      ctx_ptr,
+      ptr,
+      len as _,
+      /*max_len=*/ 0,
+      Some(realloc_shared),
+      opaque,
+      /*is_shared=*/ false,
+    );
+    if qjs::JS_IsException(val) {
+      // QuickJS didn't take ownership of `opaque`; drop it ourselves.
+      let boxed = Box::from_raw(opaque.cast::<qjs::JSValue>());
+      qjs::JS_FreeValueRT(rt, *boxed);
+      return Err(ctx.throw(ctx.catch()));
+    }
+    let value = Value::from_raw(ctx.clone(), val);
+    ArrayBuffer::from_value(value).ok_or_else(|| Exception::throw_type(ctx, "expected ArrayBuffer"))?
+  };
 
-    set_immutable(&view);
-    Ok(view)
+  set_immutable(&view);
+  Ok(view)
 }

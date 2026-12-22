@@ -8,11 +8,15 @@
 //! several bundles (an entry plus the extensions installed beside it)
 //! never maps one bundle's lines through another's map.
 
+mod mappings;
+
 use std::cell::RefCell;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use rquickjs::{Ctx, JsLifetime};
+
+use mappings::Mappings;
 
 /// A bundle's source map, parsed the first time something asks to remap.
 ///
@@ -24,7 +28,7 @@ pub struct LazyMap(Option<Arc<LazyMapInner>>);
 
 struct LazyMapInner {
   json: Box<str>,
-  parsed: OnceLock<Option<Arc<sourcemap::SourceMap>>>,
+  parsed: OnceLock<Option<Mappings>>,
 }
 
 impl LazyMap {
@@ -49,24 +53,15 @@ impl LazyMap {
     self.0.is_some()
   }
 
-  fn get(&self) -> Option<&Arc<sourcemap::SourceMap>> {
+  fn get(&self) -> Option<&Mappings> {
     let inner = self.0.as_ref()?;
-    inner
-      .parsed
-      .get_or_init(|| {
-        sourcemap::SourceMap::from_slice(inner.json.as_bytes())
-          .ok()
-          .map(Arc::new)
-      })
-      .as_ref()
+    inner.parsed.get_or_init(|| Mappings::parse(&inner.json)).as_ref()
   }
 
   /// The `sources` the map names, for a cache that fingerprints them.
   #[must_use]
   pub fn sources(&self) -> Vec<String> {
-    self
-      .get()
-      .map_or_default(|sm| sm.sources().map(ToString::to_string).collect())
+    self.get().map_or_default(|map| map.sources().to_vec())
   }
 }
 
@@ -129,10 +124,9 @@ impl SourceMapper {
   /// to the original source location.
   #[must_use]
   pub fn remap(&self, line: u32, col: u32) -> Option<(String, u32, u32)> {
-    let sm = self.map.get()?;
-    let token = sm.lookup_token(line.saturating_sub(1), col.saturating_sub(1))?;
-    let src = token.get_source().unwrap_or("<unknown>").to_string();
-    Some((src, token.get_src_line() + 1, token.get_src_col() + 1))
+    let map = self.map.get()?;
+    let (source, line, column) = map.lookup(line.saturating_sub(1), col.saturating_sub(1))?;
+    Some((source.to_owned(), line + 1, column + 1))
   }
 }
 

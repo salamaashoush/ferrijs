@@ -1,7 +1,7 @@
 //! `node:util`.
 //!
 //! Rendering (`format`, `formatWithOptions`, `inspect`) runs through the
-//! one [`Inspector`](super::inspect::Inspector) the `console` global uses,
+//! one [`Inspector`](super::inspect) the `console` global uses,
 //! so a value prints the same wherever it is printed.
 //!
 //! The wrappers (`promisify`, `callbackify`, `deprecate`) hold their target
@@ -135,7 +135,12 @@ fn settle_callback<'js>(callback: Function<'js>, is_error: bool, value: Value<'j
 
 /// The body of a callbackified function: `(original, ...args, callback)`
 /// with the original bound in.
-fn callbackified<'js>(ctx: Ctx<'js>, this: This<Value<'js>>, original: Function<'js>, args: Rest<Value<'js>>) -> Result<()> {
+fn callbackified<'js>(
+  ctx: Ctx<'js>,
+  this: This<Value<'js>>,
+  original: Function<'js>,
+  args: Rest<Value<'js>>,
+) -> Result<()> {
   let mut args = args.0;
   let callback: Function<'js> = match args.pop().and_then(|v| v.as_function().cloned()) {
     Some(f) => f,
@@ -155,8 +160,16 @@ fn callbackified<'js>(ctx: Ctx<'js>, this: This<Value<'js>>, original: Function<
   let promise: Promise<'js> = call.apply(&original)?;
 
   let settle = Function::new(ctx.clone(), settle_callback)?;
-  let on_ok = bind(&ctx, &settle, vec![callback.clone().into_value(), Value::new_bool(ctx.clone(), false)])?;
-  let on_err = bind(&ctx, &settle, vec![callback.into_value(), Value::new_bool(ctx.clone(), true)])?;
+  let on_ok = bind(
+    &ctx,
+    &settle,
+    vec![callback.clone().into_value(), Value::new_bool(ctx.clone(), false)],
+  )?;
+  let on_err = bind(
+    &ctx,
+    &settle,
+    vec![callback.into_value(), Value::new_bool(ctx.clone(), true)],
+  )?;
   let then: Function<'js> = promise.get("then")?;
   then.call::<_, ()>((This(promise), on_ok, on_err))
 }
@@ -180,10 +193,10 @@ fn deprecated<'js>(
     // already warned
   } else {
     original.set("__deprecation_warned__", true)?;
-    if let Ok(console) = ctx.globals().get::<_, Object<'js>>("console") {
-      if let Ok(warn) = console.get::<_, Function<'js>>("warn") {
-        warn.call::<_, ()>((format!("DeprecationWarning: {message}"),))?;
-      }
+    if let Ok(console) = ctx.globals().get::<_, Object<'js>>("console")
+      && let Ok(warn) = console.get::<_, Function<'js>>("warn")
+    {
+      warn.call::<_, ()>((format!("DeprecationWarning: {message}"),))?;
     }
   }
   let mut call = rquickjs::function::Args::new(ctx.clone(), args.0.len());
@@ -199,7 +212,10 @@ fn deprecate<'js>(ctx: Ctx<'js>, original: Function<'js>, message: String) -> Re
   bind(
     &ctx,
     &body,
-    vec![original.into_value(), rquickjs::String::from_str(ctx.clone(), &message)?.into_value()],
+    vec![
+      original.into_value(),
+      rquickjs::String::from_str(ctx.clone(), &message)?.into_value(),
+    ],
   )
 }
 
@@ -242,9 +258,7 @@ const TYPED_ARRAY_TAGS: &[&str] = &[
 
 fn types_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let types = Object::new(ctx.clone())?;
-  let tagged = |tag: &'static str| {
-    Func::from(move |value: Value<'_>| -> Result<bool> { Ok(tag_of(&value)? == tag) })
-  };
+  let tagged = |tag: &'static str| Func::from(move |value: Value<'_>| -> Result<bool> { Ok(tag_of(&value)? == tag) });
   types.set("isDate", tagged("[object Date]"))?;
   types.set("isRegExp", tagged("[object RegExp]"))?;
   types.set("isMap", tagged("[object Map]"))?;
@@ -318,18 +332,15 @@ pub fn util_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   util.set("deprecate", Func::from(deprecate))?;
   util.set("inherits", Func::from(inherits))?;
   util.set("types", types_object(ctx)?)?;
-  util.set(
-    "isDeepStrictEqual",
-    Func::from(is_deep_strict_equal),
-  )?;
+  util.set("isDeepStrictEqual", Func::from(is_deep_strict_equal))?;
 
   // The text codecs are web-platform globals this runtime already installs;
   // `util` re-exports the same objects rather than defining its own.
   for name in ["TextEncoder", "TextDecoder"] {
-    if let Ok(class) = ctx.globals().get::<_, Value<'js>>(name) {
-      if !class.is_undefined() {
-        util.set(name, class)?;
-      }
+    if let Ok(class) = ctx.globals().get::<_, Value<'js>>(name)
+      && !class.is_undefined()
+    {
+      util.set(name, class)?;
     }
   }
 

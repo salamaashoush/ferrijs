@@ -1,6 +1,6 @@
 //! Reading bytes back out of a `Blob` or `File`.
 //!
-//! The classes are the vendored ones (`crate::buffer`); this is
+//! The classes are in `crate::buffer`; this is
 //! the synchronous accessor the request-body and form-data paths need,
 //! which the JS surface only exposes as promises.
 
@@ -9,6 +9,7 @@ use rquickjs::{Class, Value};
 
 /// Bytes + MIME type of a value that is a `Blob` — or a `File`, which is
 /// one.
+#[must_use]
 pub fn blob_parts(value: &Value<'_>) -> Option<(Vec<u8>, String)> {
   if let Ok(blob) = Class::<Blob<'_>>::from_value(value) {
     let blob = blob.borrow();
@@ -18,6 +19,7 @@ pub fn blob_parts(value: &Value<'_>) -> Option<(Vec<u8>, String)> {
 }
 
 /// Bytes + MIME type + filename of a value that is a `File`.
+#[must_use]
 pub fn file_parts(value: &Value<'_>) -> Option<(Vec<u8>, String, String)> {
   let file = Class::<File<'_>>::from_value(value).ok()?;
   let file = file.borrow();

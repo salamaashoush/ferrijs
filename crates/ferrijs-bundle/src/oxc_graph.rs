@@ -25,7 +25,7 @@ use oxc::ast::ast::{
 };
 use oxc::ast_visit::{VisitJs, walk_js};
 use oxc::codegen::{Codegen, CodegenOptions};
-use oxc::parser::Parser;
+use oxc::parser::{ParseOptions, Parser};
 use oxc::semantic::SemanticBuilder;
 use oxc::span::SourceType;
 use oxc::transformer::{TransformOptions, Transformer};
@@ -50,6 +50,14 @@ const GRAPH_BLOB_MAGIC: &[u8; 5] = b"FJSG\x04";
 /// [`OxcGraphCompiler::env_fingerprint`]. Bump whenever emitted JS/wrapper
 /// semantics change so stale disk caches are invalidated automatically.
 pub(crate) const OXC_GRAPH_CACHE_VERSION: &str = "oxc-graph-v4";
+
+/// Have the parser say what a file imports and whether it is a module.
+pub(crate) fn module_record_options() -> ParseOptions {
+  ParseOptions {
+    build_module_record: true,
+    ..ParseOptions::default()
+  }
+}
 /// Header line identifying a serialized multi-file `oxc` source graph in
 /// [`crate::BundledSource::code`] (for split client/host IPC via
 /// [`crate::Bundler::compile_source`]).
@@ -1673,7 +1681,9 @@ fn transpile_module_source(
   let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
 
   let allocator = Allocator::default();
-  let parsed = Parser::new(&allocator, source, source_type).parse();
+  let parsed = Parser::new(&allocator, source, source_type)
+    .with_options(module_record_options())
+    .parse();
   if !parsed.diagnostics.is_empty() {
     let msgs: Vec<String> = parsed.diagnostics.iter().map(ToString::to_string).collect();
     return Err(ScriptError::internal(format!(
@@ -1683,7 +1693,7 @@ fn transpile_module_source(
     )));
   }
 
-  let has_esm = parsed.module_record.has_module_syntax;
+  let has_esm = parsed.module_record.is_some_and(|record| record.has_module_syntax);
   let mut program = parsed.program;
 
   // Optimization #3: Pure barrel pruning. If this module consists solely of
@@ -1919,12 +1929,14 @@ pub fn module_export_names(path: &Path) -> Option<Vec<String>> {
   let source = std::fs::read_to_string(path).ok()?;
   let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
   let allocator = Allocator::default();
-  let parsed = Parser::new(&allocator, &source, source_type).parse();
+  let parsed = Parser::new(&allocator, &source, source_type)
+    .with_options(module_record_options())
+    .parse();
   if !parsed.diagnostics.is_empty() {
     return None;
   }
 
-  let has_esm = parsed.module_record.has_module_syntax;
+  let has_esm = parsed.module_record.is_some_and(|record| record.has_module_syntax);
   let mut program = parsed.program;
   let needs_ts_or_jsx = matches!(ext, "ts" | "tsx" | "mts" | "cts" | "jsx");
   let is_cjs_ext = matches!(ext, "cjs" | "cts");
@@ -2760,7 +2772,7 @@ fn collect_runtime_esm(program: &oxc::ast::ast::Program<'_>) -> RuntimeEsmInfo {
 }
 
 fn collect_decl_names(decl: &oxc::ast::ast::Declaration<'_>, out: &mut FxHashSet<String>) {
-  use oxc::ast::ast::{BindingPattern, Declaration};
+  use oxc::ast::ast::{ArrayPatternElement, BindingPattern, Declaration};
   fn collect_pattern_names(pat: &BindingPattern<'_>, out: &mut FxHashSet<String>) {
     match pat {
       BindingPattern::BindingIdentifier(id) => {
@@ -2775,7 +2787,7 @@ fn collect_decl_names(decl: &oxc::ast::ast::Declaration<'_>, out: &mut FxHashSet
         }
       },
       BindingPattern::ArrayPattern(arr) => {
-        for elem in arr.elements.iter().flatten() {
+        for elem in arr.elements.iter().filter_map(ArrayPatternElement::as_binding_pattern) {
           collect_pattern_names(elem, out);
         }
         if let Some(rest) = &arr.rest {

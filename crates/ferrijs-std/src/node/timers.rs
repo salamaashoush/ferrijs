@@ -26,10 +26,10 @@ pub const TIMERS_PROMISES_MEMBERS: &[&str] = &["setImmediate", "setTimeout"];
 pub fn timers_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let timers = Object::new(ctx.clone())?;
   for name in TIMERS_MEMBERS {
-    if let Ok(value) = ctx.globals().get::<_, Value<'js>>(*name) {
-      if !value.is_undefined() {
-        timers.set(*name, value)?;
-      }
+    if let Ok(value) = ctx.globals().get::<_, Value<'js>>(*name)
+      && !value.is_undefined()
+    {
+      timers.set(*name, value)?;
     }
   }
   Ok(timers)

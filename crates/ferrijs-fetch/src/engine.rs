@@ -313,8 +313,22 @@ impl<S> tower_layer::Layer<S> for ConnectClockLayer {
   }
 }
 
+/// Give rustls the crypto library this crate was built with, unless the program chose one.
+fn install_crypto_provider() {
+  #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+  if rustls::crypto::CryptoProvider::get_default().is_none() {
+    #[cfg(feature = "aws-lc-rs")]
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    #[cfg(not(feature = "aws-lc-rs"))]
+    let provider = rustls::crypto::ring::default_provider();
+    // An error means another thread was first, which is as good.
+    let _ = provider.install_default();
+  }
+}
+
 /// Build a no-redirect reqwest client. `dns` is the SSRF address filter.
 fn build_client(ignore_https: bool, dns: Option<(bool, bool)>, proxy: Option<reqwest::Proxy>) -> reqwest::Client {
+  install_crypto_provider();
   let (block_metadata, block_private) = dns.unwrap_or((false, false));
   let mut builder = reqwest::Client::builder()
     .redirect(reqwest::redirect::Policy::none())

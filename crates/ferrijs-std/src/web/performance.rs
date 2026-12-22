@@ -89,7 +89,11 @@ fn mark_options<'js>(ctx: &Ctx<'js>, options: Option<&Value<'js>>) -> rquickjs::
     }
     start_time = n;
   }
-  if let Some(given) = options.get::<_, Value<'js>>("detail").ok().filter(|v| !v.is_undefined()) {
+  if let Some(given) = options
+    .get::<_, Value<'js>>("detail")
+    .ok()
+    .filter(|v| !v.is_undefined())
+  {
     detail = given;
   }
   Ok((start_time, detail))
@@ -437,9 +441,8 @@ impl<'js> PerformanceJs<'js> {
 
     let mut detail = Value::new_null(ctx.clone());
     let (start_time, duration) = if let Some(options) = options {
-      let get = |key: &str| -> Option<Value<'js>> {
-        options.get::<_, Value<'js>>(key).ok().filter(|v| !v.is_undefined())
-      };
+      let get =
+        |key: &str| -> Option<Value<'js>> { options.get::<_, Value<'js>>(key).ok().filter(|v| !v.is_undefined()) };
       let (start, end, dur) = (get("start"), get("end"), get("duration"));
 
       // Both an options bag and a trailing endMark is ambiguous about
@@ -522,7 +525,7 @@ impl<'js> PerformanceJs<'js> {
   /// Drop every measure, or every measure with `name`.
   fn clear_measures(&mut self, name: Opt<String>) {
     match name.0 {
-      Some(name) => self.entries.retain(|e| !(!e.is_mark && e.name == name)),
+      Some(name) => self.entries.retain(|e| e.is_mark || e.name != name),
       None => self.entries.retain(|e| e.is_mark),
     }
   }
@@ -573,9 +576,9 @@ impl<'js> PerformanceJs<'js> {
 pub fn init(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   let globals = ctx.globals();
   Class::<PerformanceEntryJs>::define(&globals)?;
-  Class::<PerformanceMarkJs>::define(&globals)?;
-  Class::<PerformanceMeasureJs>::define(&globals)?;
-  Class::<PerformanceJs>::define(&globals)?;
+  Class::<PerformanceMarkJs<'_>>::define(&globals)?;
+  Class::<PerformanceMeasureJs<'_>>::define(&globals)?;
+  Class::<PerformanceJs<'_>>::define(&globals)?;
   chain_entry_prototypes(ctx)?;
 
   let performance = Class::instance(ctx.clone(), PerformanceJs::new())?;
@@ -591,10 +594,10 @@ fn chain_entry_prototypes(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   let Some(entry_proto) = Class::<PerformanceEntryJs>::prototype(ctx)? else {
     return Ok(());
   };
-  if let Some(mark_proto) = Class::<PerformanceMarkJs>::prototype(ctx)? {
+  if let Some(mark_proto) = Class::<PerformanceMarkJs<'_>>::prototype(ctx)? {
     mark_proto.set_prototype(Some(&entry_proto))?;
   }
-  if let Some(measure_proto) = Class::<PerformanceMeasureJs>::prototype(ctx)? {
+  if let Some(measure_proto) = Class::<PerformanceMeasureJs<'_>>::prototype(ctx)? {
     measure_proto.set_prototype(Some(&entry_proto))?;
   }
   Ok(())

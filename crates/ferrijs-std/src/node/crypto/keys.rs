@@ -1,6 +1,6 @@
 //! Key material behind a `KeyObject`, and its PEM, DER and JWK forms.
 //!
-//! The material is held in the shapes the WebCrypto provider signs with:
+//! The material is held in the shapes the `WebCrypto` provider signs with:
 //! PKCS#1 for RSA, the scalar and point for EC, the seed and public key
 //! for Ed25519. Every encoding Node exports is rebuilt from those, so a
 //! key round-trips to the bytes Node would print whatever form it was
@@ -213,10 +213,15 @@ impl Material {
         &der::bits(public),
       ]),
       Self::Ec { curve, point, .. } => der::sequence(&[
-        &der::sequence(&[&der::tlv(der::OID, EC_PUBLIC_KEY), &der::tlv(der::OID, curve_oid(*curve))]),
+        &der::sequence(&[
+          &der::tlv(der::OID, EC_PUBLIC_KEY),
+          &der::tlv(der::OID, curve_oid(*curve)),
+        ]),
         &der::bits(point),
       ]),
-      Self::Ed25519 { public, .. } => der::sequence(&[&der::sequence(&[&der::tlv(der::OID, ED25519)]), &der::bits(public)]),
+      Self::Ed25519 { public, .. } => {
+        der::sequence(&[&der::sequence(&[&der::tlv(der::OID, ED25519)]), &der::bits(public)])
+      },
     }
   }
 
@@ -238,7 +243,10 @@ impl Material {
         ]);
         der::sequence(&[
           &version,
-          &der::sequence(&[&der::tlv(der::OID, EC_PUBLIC_KEY), &der::tlv(der::OID, curve_oid(*curve))]),
+          &der::sequence(&[
+            &der::tlv(der::OID, EC_PUBLIC_KEY),
+            &der::tlv(der::OID, curve_oid(*curve)),
+          ]),
           &der::tlv(der::OCTET_STRING, &inner),
         ])
       },
@@ -344,7 +352,9 @@ fn algorithm(content: &[u8]) -> KeyResult<(&[u8], Option<der::Element<'_>>)> {
 }
 
 fn rsa_public(public: Vec<u8>) -> KeyResult<Material> {
-  CRYPTO_PROVIDER.import_rsa_public_key_pkcs1(&public).map_err(from_provider)?;
+  CRYPTO_PROVIDER
+    .import_rsa_public_key_pkcs1(&public)
+    .map_err(from_provider)?;
   Ok(Material::Rsa { public, private: None })
 }
 
@@ -377,21 +387,18 @@ fn ec_public(curve: EllipticCurve, point: &[u8]) -> KeyResult<Material> {
 
 fn ec_private(curve: EllipticCurve, scalar: &[u8], point: Option<&[u8]>) -> KeyResult<Material> {
   let scalar = der::padded(scalar, curve_width(curve)).ok_or_else(|| malformed("an EC private key"))?;
-  let point = match point {
-    Some(point) => {
-      CRYPTO_PROVIDER
-        .import_ec_public_key_sec1(point, curve)
-        .map_err(from_provider)?
-        .key_data
-    },
-    None => {
-      let pkcs8 = CRYPTO_PROVIDER
-        .import_ec_private_key_sec1(&scalar, curve)
-        .map_err(from_provider)?;
-      CRYPTO_PROVIDER
-        .export_ec_public_key_sec1(&pkcs8.key_data, curve, true)
-        .map_err(from_provider)?
-    },
+  let point = if let Some(point) = point {
+    CRYPTO_PROVIDER
+      .import_ec_public_key_sec1(point, curve)
+      .map_err(from_provider)?
+      .key_data
+  } else {
+    let pkcs8 = CRYPTO_PROVIDER
+      .import_ec_private_key_sec1(&scalar, curve)
+      .map_err(from_provider)?;
+    CRYPTO_PROVIDER
+      .export_ec_public_key_sec1(&pkcs8.key_data, curve, true)
+      .map_err(from_provider)?
   };
   Ok(Material::Ec {
     curve,
@@ -472,7 +479,13 @@ fn spki(input: &[u8]) -> KeyResult<Material> {
 fn pkcs8(input: &[u8]) -> KeyResult<Material> {
   let (content, _) = der::expect(input, der::SEQUENCE).ok_or_else(|| malformed("a private key"))?;
   let parts = der::elements(content).ok_or_else(|| malformed("a private key"))?;
-  let [(der::INTEGER, _), (der::SEQUENCE, identifier), (der::OCTET_STRING, key), ..] = parts.as_slice() else {
+  let [
+    (der::INTEGER, _),
+    (der::SEQUENCE, identifier),
+    (der::OCTET_STRING, key),
+    ..,
+  ] = parts.as_slice()
+  else {
     return Err(malformed("a private key"));
   };
   match algorithm(identifier)? {
@@ -534,7 +547,9 @@ pub(super) fn from_pem(text: &str) -> KeyResult<Material> {
     "PRIVATE KEY" => pkcs8(&bytes),
     "RSA PRIVATE KEY" => rsa_private(&bytes),
     "EC PRIVATE KEY" => sec1(&bytes, None),
-    _ => Err(KeyError::Unsupported("error:1E08010C:DECODER routines::unsupported".into())),
+    _ => Err(KeyError::Unsupported(
+      "error:1E08010C:DECODER routines::unsupported".into(),
+    )),
   }
 }
 
@@ -542,8 +557,13 @@ fn jwk_field(jwk: &Object<'_>, name: &str) -> KeyResult<Option<Vec<u8>>> {
   match jwk.get::<_, Value<'_>>(name) {
     Ok(value) if value.is_undefined() => Ok(None),
     Ok(value) => {
-      let text = value.as_string().and_then(|s| s.to_string().ok()).ok_or(KeyError::InvalidJwk)?;
-      bytes_from_b64(text.into_bytes()).map(Some).map_err(|_| KeyError::InvalidJwk)
+      let text = value
+        .as_string()
+        .and_then(|s| s.to_string().ok())
+        .ok_or(KeyError::InvalidJwk)?;
+      bytes_from_b64(text.into_bytes())
+        .map(Some)
+        .map_err(|_| KeyError::InvalidJwk)
     },
     Err(_) => Err(KeyError::InvalidJwk),
   }
@@ -555,6 +575,7 @@ fn jwk_string(jwk: &Object<'_>, name: &str) -> Option<String> {
 
 /// A key from a JWK. `private` asks for the private half; a public JWK
 /// then fails.
+#[expect(clippy::many_single_char_names, reason = "RFC 7518 names them so")]
 pub(super) fn from_jwk(jwk: &Object<'_>, private: bool) -> KeyResult<Material> {
   let required = |name: &str| jwk_field(jwk, name)?.ok_or(KeyError::InvalidJwk);
   let material = match jwk_string(jwk, "kty").as_deref() {
@@ -594,7 +615,14 @@ pub(super) fn from_jwk(jwk: &Object<'_>, private: bool) -> KeyResult<Material> {
       let y = der::padded(&required("y")?, width).ok_or(KeyError::InvalidJwk)?;
       let d = jwk_field(jwk, "d")?;
       CRYPTO_PROVIDER
-        .import_ec_jwk(EcJwkImport { x: &x, y: &y, d: d.as_deref() }, curve)
+        .import_ec_jwk(
+          EcJwkImport {
+            x: &x,
+            y: &y,
+            d: d.as_deref(),
+          },
+          curve,
+        )
         .map_err(|_| KeyError::InvalidJwk)?;
       let point = [&[0x04][..], &x, &y].concat();
       match d {

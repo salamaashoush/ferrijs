@@ -6,7 +6,6 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
@@ -23,11 +22,10 @@ default = ["intl"]
 intl = ["ferrijs/intl"]
 
 [dependencies]
-ferrijs = { path = "../ferrijs", version = "0.12.1" }
-ferrijs-bundle = { path = "../ferrijs-bundle", version = "0.12.1" }
-ferrijs-permissions = { workspace = true }
+ferrijs = { workspace = true }
+ferrijs-bundle = { workspace = true }
 clap = { version = "4", features = ["derive", "wrap_help"] }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 serde_json = { workspace = true }
 tracing-subscriber = { workspace = true }
 

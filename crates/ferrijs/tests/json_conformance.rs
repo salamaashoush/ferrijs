@@ -1,17 +1,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
-//! What a realm's `JSON` must do, checked against what Node answers.
-//!
-//! `ferrijs-std` vendors a simd-json-backed `JSON` (`json::
-//! redefine_static_methods`) that is about a third faster than the
-//! engine's both ways. It is not installed, and these are the cases
-//! that say why: every expectation below is the literal output of
-//! Node 22 for the same input, and the vendored implementation fails
-//! eight of them -- one by handing back an object whose prototype the
-//! parsed text chose.
-//!
-//! So this file is two things at once. It pins the behaviour a realm
-//! has today, and it is the bar the faster implementation has to clear
-//! before anyone turns it on.
+//! What a realm's `JSON` must do, checked against what Node answers: every
+//! expectation is the literal output of Node 22 for the same input. The
+//! engine's own `JSON` passes, and a faster replacement would have to.
 
 use ferrijs::{RunOptions, Runtime};
 
@@ -21,7 +11,6 @@ async fn realm() -> Runtime {
 
 /// `(what, script, what Node prints)`.
 const CASES: &[(&str, &str, &str)] = &[
-  // --- the eight the vendored implementation gets wrong ---------------
   (
     "an undefined or function array element is null, not a hole",
     "return JSON.stringify([undefined, function () {}, 1])",

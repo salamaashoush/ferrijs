@@ -133,19 +133,17 @@ pub(crate) fn try_transpile_standalone(
 
   let source_type = SourceType::from_path(entry_path).ok()?;
   let allocator = Allocator::default();
-  let parsed = Parser::new(&allocator, source, source_type).parse();
+  let parsed = Parser::new(&allocator, source, source_type)
+    .with_options(crate::oxc_graph::module_record_options())
+    .parse();
   if !parsed.diagnostics.is_empty() {
     return None;
   }
-  if !parsed.module_record.dynamic_imports.is_empty() {
+  let record = parsed.module_record?;
+  if !record.dynamic_imports.is_empty() {
     return None;
   }
-  if !parsed
-    .module_record
-    .requested_modules
-    .keys()
-    .all(|spec| is_external(spec.as_str()))
-  {
+  if !record.requested_modules.keys().all(|spec| is_external(spec.as_str())) {
     return None;
   }
 

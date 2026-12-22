@@ -1,7 +1,7 @@
-//! `node:crypto`: the vendored hashing and random functions, plus
+//! `node:crypto`: the hashing and random functions of `crate::crypto`, plus
 //! `KeyObject`, `createSign` / `createVerify`, `crypto.sign` /
 //! `crypto.verify`, key generation, `timingSafeEqual` and the BLAKE2
-//! digests, which upstream does not have.
+//! digests.
 //!
 //! The classes are JavaScript (`crypto.js`), shaped after Node's
 //! `lib/internal/crypto/keys.js` and `sig.js`; the key material, its
@@ -18,7 +18,7 @@
 //!
 //! `Sign` and `Verify` are not streams. Node makes them `Writable`s, and
 //! loading `node:stream` for one costs a realm several times its own
-//! build; the vendored `Hash` and `Hmac` are not streams either.
+//! build; `Hash` and `Hmac` are not streams either.
 
 mod blake2;
 mod der;
@@ -46,8 +46,8 @@ use sig::{Options, SignError};
 
 static CRYPTO_JS: Bundled = Bundled::new("ferrijs:crypto", include_str!("crypto.js"));
 
-/// The members this module adds to the vendored ones (`createHmac` is
-/// both: the vendored one, taught to take a `KeyObject`).
+/// The members this module adds to those of [`crate::crypto`] (`createHmac` is
+/// both: the one there, taught to take a `KeyObject`).
 const OWN_EXPORTS: &[&str] = &[
   "KeyObject",
   "createSecretKey",
@@ -143,9 +143,7 @@ fn native<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
       |ctx: Ctx<'js>, data: Value<'js>, format: String, type_name: Option<String>, private: bool| {
         let parsed = match format.as_str() {
           "jwk" => {
-            let jwk = data
-              .as_object()
-              .ok_or_else(|| KeyError::InvalidJwk.throw(&ctx))?;
+            let jwk = data.as_object().ok_or_else(|| KeyError::InvalidJwk.throw(&ctx))?;
             keys::from_jwk(jwk, private)
           },
           "der" => {
@@ -200,8 +198,7 @@ fn native<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
           details.set("modulusLength", material.modulus_bits())?;
           let exponent = material
             .rsa_numbers()
-            .map(|(_, e)| e.iter().fold(0u64, |n, b| (n << 8) | u64::from(*b)))
-            .unwrap_or_default();
+            .map_or_default(|(_, e)| e.iter().fold(0u64, |n, b| (n << 8) | u64::from(*b)));
           details.set("publicExponent", BigInt::from_u64(ctx.clone(), exponent)?)?;
         },
         Material::Ec { curve, .. } => details.set("namedCurve", keys::curve_node_name(*curve))?,
@@ -240,12 +237,13 @@ fn native<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 
   native.set(
     "secretBytes",
-    Function::new(ctx.clone(), |ctx: Ctx<'js>, key: Class<'js, KeyHandle>| {
-      match material(&key).as_ref() {
+    Function::new(
+      ctx.clone(),
+      |ctx: Ctx<'js>, key: Class<'js, KeyHandle>| match material(&key).as_ref() {
         Material::Secret(bytes) => buffer(&ctx, bytes.clone()),
         _ => Ok(Value::new_undefined(ctx.clone())),
-      }
-    })?,
+      },
+    )?,
   )?;
 
   native.set(
@@ -382,7 +380,9 @@ fn native<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 
   native.set(
     "isHandle",
-    Function::new(ctx.clone(), |value: Value<'js>| Class::<KeyHandle>::from_value(&value).is_ok())?,
+    Function::new(ctx.clone(), |value: Value<'js>| {
+      Class::<KeyHandle>::from_value(&value).is_ok()
+    })?,
   )?;
 
   Ok(native)
@@ -395,10 +395,10 @@ struct Instance<'js>(Object<'js>);
 #[derive(JsLifetime)]
 struct Loaded<'js>(Object<'js>);
 
-/// The vendored functions `crypto.js` builds on, kept before the
+/// The hashing functions `crypto.js` builds on, kept before the
 /// namespace's own `createHmac` replaces one of them.
 #[derive(JsLifetime)]
-struct Vendored<'js>(Object<'js>);
+struct HashingModule<'js>(Object<'js>);
 
 /// The functions the namespace forwards to `crypto.js`.
 const FORWARDED: &[(&str, usize)] = &[
@@ -443,12 +443,12 @@ fn implementation<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   if let Some(members) = loaded(ctx) {
     return Ok(members);
   }
-  let vendored = ctx
-    .userdata::<Vendored<'js>>()
-    .map(|vendored| vendored.0.clone())
+  let hashing = ctx
+    .userdata::<HashingModule<'js>>()
+    .map(|hashing| hashing.0.clone())
     .ok_or(rquickjs::Error::Unknown)?;
   let load: Function<'js> = CRYPTO_JS.evaluate(ctx)?.get()?;
-  let members: Object<'js> = load.call((native(ctx)?, vendored))?;
+  let members: Object<'js> = load.call((native(ctx)?, hashing))?;
   let _ = ctx.store_userdata(Loaded(members.clone()));
   Ok(members)
 }
@@ -542,11 +542,11 @@ pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let (module, _promise) = Module::evaluate_def::<crate::crypto::CryptoModule, _>(ctx.clone(), "ferrijs:crypto-base")?;
   let namespace: Object<'js> = module.namespace()?.get("default")?;
 
-  let vendored = Object::new(ctx.clone())?;
+  let hashing = Object::new(ctx.clone())?;
   let create_hmac: Function<'js> = namespace.get("createHmac")?;
-  vendored.set("createHash", namespace.get::<_, Value<'js>>("createHash")?)?;
-  vendored.set("createHmac", create_hmac.clone())?;
-  let _ = ctx.store_userdata(Vendored(vendored));
+  hashing.set("createHash", namespace.get::<_, Value<'js>>("createHash")?)?;
+  hashing.set("createHmac", create_hmac.clone())?;
+  let _ = ctx.store_userdata(HashingModule(hashing));
 
   for (name, length) in FORWARDED {
     let name = *name;
@@ -568,7 +568,7 @@ pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     namespace.set(*name, stand_in)?;
   }
   // A key object exists only once `crypto.js` has run, so until then the
-  // vendored function answers every call.
+  // general function answers every call.
   namespace.set(
     "createHmac",
     Function::new(
@@ -589,19 +589,22 @@ pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     Function::new(
       ctx.clone(),
       move |ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>| -> Result<Value<'js>> {
-        let name = args.0.first().cloned().unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-        match blake2::create(&ctx, &name, args.0.get(1))? {
-          Some(hash) => Ok(hash.into_value()),
-          None => {
-            // Read from the realm rather than captured: a native closure
-            // holding a JS value is a cycle the collector cannot see.
-            let vendored = ctx
-              .userdata::<Vendored<'js>>()
-              .map(|vendored| vendored.0.clone())
-              .ok_or(rquickjs::Error::Unknown)?;
-            let create_hash: Function<'js> = vendored.get("createHash")?;
-            forward(&ctx, &create_hash, this.0, args.0)
-          },
+        let name = args
+          .0
+          .first()
+          .cloned()
+          .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+        if let Some(hash) = blake2::create(&ctx, &name, args.0.get(1))? {
+          Ok(hash.into_value())
+        } else {
+          // Read from the realm rather than captured: a native closure
+          // holding a JS value is a cycle the collector cannot see.
+          let hashing = ctx
+            .userdata::<HashingModule<'js>>()
+            .map(|hashing| hashing.0.clone())
+            .ok_or(rquickjs::Error::Unknown)?;
+          let create_hash: Function<'js> = hashing.get("createHash")?;
+          forward(&ctx, &create_hash, this.0, args.0)
         }
       },
     )?

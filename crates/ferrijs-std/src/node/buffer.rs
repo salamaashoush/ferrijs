@@ -24,7 +24,10 @@ const MAX_LENGTH: f64 = 9_007_199_254_740_991.0;
 /// Propagates the property writes.
 pub fn install<'js>(ctx: &Ctx<'js>, buffer: &Constructor<'js>, prototype: &Object<'js>) -> Result<()> {
   prototype.set("indexOf", Function::new(ctx.clone(), index_of)?.with_length(1)?)?;
-  prototype.set("lastIndexOf", Function::new(ctx.clone(), last_index_of)?.with_length(1)?)?;
+  prototype.set(
+    "lastIndexOf",
+    Function::new(ctx.clone(), last_index_of)?.with_length(1)?,
+  )?;
   prototype.set("includes", Function::new(ctx.clone(), includes)?.with_length(1)?)?;
   prototype.set("fill", Function::new(ctx.clone(), fill)?.with_length(1)?)?;
   prototype.set("compare", Function::new(ctx.clone(), compare)?.with_length(1)?)?;
@@ -59,10 +62,10 @@ fn view<'js>(ctx: &Ctx<'js>, value: &Value<'js>, name: &str) -> Result<TypedArra
 /// A copy of a view's bytes, so no JS can run while engine memory is
 /// borrowed.
 fn bytes_of(array: &TypedArray<'_, u8>) -> Vec<u8> {
-  array.as_raw().map(|raw| {
+  array.as_raw().map_or_default(|raw| {
     // SAFETY: read and copied at once, with no JS run in between.
     unsafe { raw.as_ref() }.to_vec()
-  }).unwrap_or_default()
+  })
 }
 
 /// Node's `normalizeEncoding`, answering whether it is UCS-2 as well.
@@ -70,8 +73,14 @@ fn encoding(ctx: &Ctx<'_>, name: Option<&str>) -> Result<(Encoder, bool)> {
   let Some(name) = name else {
     return Ok((Encoder::Utf8, false));
   };
-  let encoder = Encoder::from_str(name)
-    .map_err(|_| coded(ctx, "TypeError", "ERR_UNKNOWN_ENCODING", &format!("Unknown encoding: {name}")))?;
+  let encoder = Encoder::from_str(name).map_err(|_| {
+    coded(
+      ctx,
+      "TypeError",
+      "ERR_UNKNOWN_ENCODING",
+      &format!("Unknown encoding: {name}"),
+    )
+  })?;
   let ucs2 = matches!(encoder, Encoder::Utf16le);
   Ok((encoder, ucs2))
 }
@@ -81,7 +90,7 @@ fn string_bytes(value: &Value<'_>, encoder: &Encoder) -> Result<Vec<u8>> {
   Ok(encoder.decode_from_string(text).unwrap_or_default())
 }
 
-/// ECMAScript's ToUint32 of a number.
+/// ECMAScript's `ToUint32` of a number.
 fn to_uint32(n: f64) -> u32 {
   if !n.is_finite() {
     return 0;
@@ -173,7 +182,9 @@ fn bidirectional<'js>(
     let found = if forward {
       haystack[start..].iter().position(|b| *b == byte).map(|at| at + start)
     } else {
-      haystack[..=start.min(haystack.len() - 1)].iter().rposition(|b| *b == byte)
+      haystack[..=start.min(haystack.len() - 1)]
+        .iter()
+        .rposition(|b| *b == byte)
     };
     return Ok(found.map_or(-1, |at| i64::try_from(at).unwrap_or(-1)));
   }
@@ -184,7 +195,9 @@ fn bidirectional<'js>(
   };
   let (needle, ucs2, needle_chars) = if value.is_string() {
     let (encoder, ucs2) = encoding(ctx, encoding_name.as_deref())?;
-    let chars: usize = value.as_string().map_or(0, |s| s.to_string().map_or(0, |s| s.encode_utf16().count()));
+    let chars: usize = value
+      .as_string()
+      .map_or(0, |s| s.to_string().map_or(0, |s| s.encode_utf16().count()));
     (string_bytes(value, &encoder)?, ucs2, Some(chars))
   } else if let Some(other) = as_view(value) {
     let ucs2 = encoding_name
@@ -202,7 +215,11 @@ fn bidirectional<'js>(
 
   // A UCS-2 search runs over whole 16-bit units: an odd last byte is not
   // part of the haystack at all.
-  let haystack = if ucs2 { &haystack[..haystack.len() & !1] } else { &haystack[..] };
+  let haystack = if ucs2 {
+    &haystack[..haystack.len() & !1]
+  } else {
+    &haystack[..]
+  };
   let length = i64::try_from(haystack.len()).unwrap_or(i64::MAX);
   let needle_length = i64::try_from(needle.len()).unwrap_or(i64::MAX);
   let start = index_of_offset(length, position, needle_length, forward);
@@ -370,7 +387,12 @@ fn fill<'js>(
 
   if let Some(number) = number {
     if start > stop || stop > length {
-      return Err(coded(&ctx, "RangeError", "ERR_BUFFER_OUT_OF_BOUNDS", "Attempt to access memory outside buffer bounds"));
+      return Err(coded(
+        &ctx,
+        "RangeError",
+        "ERR_BUFFER_OUT_OF_BOUNDS",
+        "Attempt to access memory outside buffer bounds",
+      ));
     }
     // `TypedArray.prototype.fill`: ToUint8 of the number.
     let byte = Coerced::<i32>::from_js(&ctx, Value::new_number(ctx.clone(), number))?.0;
@@ -381,16 +403,22 @@ fn fill<'js>(
 
   let pattern = match pattern {
     Some(pattern) => pattern,
-    None => match as_view(&value) {
-      Some(other) => bytes_of(&other),
-      None => {
+    None => {
+      if let Some(other) = as_view(&value) {
+        bytes_of(&other)
+      } else {
         let byte = to_uint32(Coerced::<f64>::from_js(&ctx, value.clone())?.0);
         vec![byte.to_le_bytes()[0]]
-      },
+      }
     },
   };
   if stop > length {
-    return Err(coded(&ctx, "RangeError", "ERR_BUFFER_OUT_OF_BOUNDS", "Attempt to access memory outside buffer bounds"));
+    return Err(coded(
+      &ctx,
+      "RangeError",
+      "ERR_BUFFER_OUT_OF_BOUNDS",
+      "Attempt to access memory outside buffer bounds",
+    ));
   }
   if pattern.is_empty() {
     return Err(coded(
@@ -435,9 +463,13 @@ fn compare<'js>(
   #[allow(clippy::cast_precision_loss)]
   let (ts, te, ss, se) = (
     given(&target_start.0).map_or(Ok(0), |v| offset_arg(&ctx, &v, "targetStart", MAX_LENGTH))?,
-    given(&target_end.0).map_or(Ok(target.len()), |v| offset_arg(&ctx, &v, "targetEnd", target.len() as f64))?,
+    given(&target_end.0).map_or(Ok(target.len()), |v| {
+      offset_arg(&ctx, &v, "targetEnd", target.len() as f64)
+    })?,
     given(&source_start.0).map_or(Ok(0), |v| offset_arg(&ctx, &v, "sourceStart", MAX_LENGTH))?,
-    given(&source_end.0).map_or(Ok(source.len()), |v| offset_arg(&ctx, &v, "sourceEnd", source.len() as f64))?,
+    given(&source_end.0).map_or(Ok(source.len()), |v| {
+      offset_arg(&ctx, &v, "sourceEnd", source.len() as f64)
+    })?,
   );
   if ss >= se {
     return Ok(if ts >= te { 0 } else { -1 });
@@ -446,12 +478,25 @@ fn compare<'js>(
     return Ok(1);
   }
   if ss > source.len() {
-    return Err(coded(&ctx, "RangeError", "ERR_OUT_OF_RANGE", "The value of \"sourceStart\" is out of range."));
+    return Err(coded(
+      &ctx,
+      "RangeError",
+      "ERR_OUT_OF_RANGE",
+      "The value of \"sourceStart\" is out of range.",
+    ));
   }
   if ts > target.len() {
-    return Err(coded(&ctx, "RangeError", "ERR_OUT_OF_RANGE", "The value of \"targetStart\" is out of range."));
+    return Err(coded(
+      &ctx,
+      "RangeError",
+      "ERR_OUT_OF_RANGE",
+      "The value of \"targetStart\" is out of range.",
+    ));
   }
-  Ok(ordering(&source[ss..se.min(source.len())], &target[ts..te.min(target.len())]))
+  Ok(ordering(
+    &source[ss..se.min(source.len())],
+    &target[ts..te.min(target.len())],
+  ))
 }
 
 fn swap<'js>(ctx: Ctx<'js>, this: This<Value<'js>>, width: usize) -> Result<Value<'js>> {

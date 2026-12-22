@@ -77,6 +77,10 @@ pub(crate) fn canonicalize_list<'js>(ctx: &Ctx<'js>, locales: Option<&Value<'js>
   };
   let length: Value<'js> = object.get("length")?;
   let length = to_length(length.get::<Coerced<f64>>()?.0);
+  // The walk below runs in Rust, out of reach of the realm's time limit.
+  if length > MAX_LOCALES {
+    return Err(Exception::throw_range(ctx, "Too many locales"));
+  }
   for index in 0..length {
     let key = index.to_string();
     if !object.contains_key(&*key)? {
@@ -95,6 +99,9 @@ pub(crate) fn canonicalize_list<'js>(ctx: &Ctx<'js>, locales: Option<&Value<'js>
   }
   Ok(seen)
 }
+
+/// More locales than anybody lists.
+const MAX_LOCALES: u64 = 10_000;
 
 fn to_length(number: f64) -> u64 {
   if number.is_nan() || number <= 0.0 {
