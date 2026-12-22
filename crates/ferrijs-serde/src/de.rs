@@ -273,8 +273,13 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     if is_array_or_proxy_of_array(&self.value)
       && let Some(seq) = self.value.as_object()
     {
-      let seq_access = SeqAccess::new(self, seq.clone())?;
-      return visitor.visit_seq(seq_access);
+      // A visitor of a fixed length stops at its last element, before the access learns of the
+      // end and takes the sequence off the stack.
+      let seq = seq.clone();
+      let depth = self.stack.len();
+      let visited = visitor.visit_seq(SeqAccess::new(self, seq)?);
+      self.stack.truncate(depth);
+      return visited;
     }
 
     if self.value.is_object() {
@@ -774,6 +779,24 @@ mod tests {
       Ok(val) => val,
       Err(e) => panic!("{}", e.catch(&ctx)),
     }
+  }
+
+  #[test]
+  fn test_tuples_in_a_sequence() {
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Holder {
+      pairs: Vec<(String, i32)>,
+      last: [i32; 2],
+    }
+    let rt = Runtime::default();
+    rt.context().with(|cx| {
+      let val: Value<'_> = cx.eval(r#"({ pairs: [["a", 1], ["b", 2]], last: [3, 4] })"#).unwrap();
+      let expected = Holder {
+        pairs: vec![("a".into(), 1), ("b".into(), 2)],
+        last: [3, 4],
+      };
+      assert_eq!(deserialize_value::<Holder>(val), expected);
+    });
   }
 
   #[test]
