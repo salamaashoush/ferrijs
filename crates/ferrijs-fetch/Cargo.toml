@@ -29,11 +29,10 @@ client = [
   "dep:tower-service",
   "dep:tracing",
 ]
-# Which library TLS computes with. A program that enables neither installs a
-# `rustls::crypto::CryptoProvider` before the first request; one that
-# installs its own keeps it whatever is enabled here.
+# The library TLS computes with. A program that turns this off installs a
+# `rustls::crypto::CryptoProvider` of its own before the first request; one
+# that installs its own anyway keeps it.
 aws-lc-rs = ["client", "rustls/aws-lc-rs"]
-ring = ["client", "rustls/ring"]
 
 [dependencies]
 ferrijs-permissions = { workspace = true, optional = true }

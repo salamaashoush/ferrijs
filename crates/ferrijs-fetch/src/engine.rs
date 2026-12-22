@@ -315,14 +315,10 @@ impl<S> tower_layer::Layer<S> for ConnectClockLayer {
 
 /// Give rustls the crypto library this crate was built with, unless the program chose one.
 fn install_crypto_provider() {
-  #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+  #[cfg(feature = "aws-lc-rs")]
   if rustls::crypto::CryptoProvider::get_default().is_none() {
-    #[cfg(feature = "aws-lc-rs")]
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
-    #[cfg(not(feature = "aws-lc-rs"))]
-    let provider = rustls::crypto::ring::default_provider();
     // An error means another thread was first, which is as good.
-    let _ = provider.install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
   }
 }
 

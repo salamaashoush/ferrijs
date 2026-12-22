@@ -146,7 +146,7 @@ jobs:
       # QuickJS runtime, not a surface a consumer selects.
       - run: cargo hack check -p ferrijs --each-feature --no-dev-deps --exclude-features js-dump-leaks
       - run: cargo hack check -p ferrijs-permissions --each-feature --no-dev-deps
-      # A host picks its own TLS library, or brings one and enables neither.
+      # A host may bring its own TLS library, or want no client at all.
       - run: cargo hack check -p ferrijs-fetch --each-feature --no-dev-deps
 
   # ---------------------------------------------------------------------------
