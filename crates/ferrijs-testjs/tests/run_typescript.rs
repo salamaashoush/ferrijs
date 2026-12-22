@@ -13,6 +13,12 @@ test("adds", () => {
   expect(1 + 1).toBe(2);
 });
 
+test("rounds left of the point", () => {
+  expect(101).toBeCloseTo(100, -1);
+  expect(105).not.toBeCloseTo(100, -1);
+  expect({ a: 101 }).toEqual({ a: expect.closeTo(100, -1) });
+});
+
 test.describe("group", () => {
   test("compares objects", () => {
     expect({ a: 1 }).toEqual({ a: 2 });
@@ -105,7 +111,7 @@ async fn a_typescript_spec_runs_through_the_runner() {
     .await
     .expect("plan")
     .expect("tests found");
-  assert_eq!(plan.total_tests, 5);
+  assert_eq!(plan.total_tests, 6);
 
   let code = TestRunner::new(config, CliOverrides::default()).run(plan).await;
   sessions.teardown().await;
@@ -119,6 +125,7 @@ async fn a_typescript_spec_runs_through_the_runner() {
       ("an auto fixture may provide no value".to_string(), "passed".to_string()),
       ("compares objects".to_string(), "failed".to_string()),
       ("is skipped".to_string(), "skipped".to_string()),
+      ("rounds left of the point".to_string(), "passed".to_string()),
       ("uses a fixture".to_string(), "passed".to_string()),
     ]
   );

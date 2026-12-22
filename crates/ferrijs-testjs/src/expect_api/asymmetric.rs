@@ -147,7 +147,7 @@ pub(super) fn install_asymmetric_factories<'js>(ctx: &Ctx<'js>, target: &Object<
   )?;
   let close_to_fn = Function::new(
     ctx.clone(),
-    |ctx: Ctx<'js>, value: f64, digits: Opt<u8>| -> rquickjs::Result<Object<'js>> {
+    |ctx: Ctx<'js>, value: f64, digits: Opt<i32>| -> rquickjs::Result<Object<'js>> {
       let obj = Object::new(ctx.clone())?;
       obj.set("value", value)?;
       obj.set("digits", digits.0.unwrap_or(2))?;

@@ -443,7 +443,7 @@ impl ExpectValue {
   /// `expected`; outright when `actual` is not a number. See [the failure
   /// rules](ExpectValue#failures).
   #[track_caller]
-  pub fn to_be_close_to(&self, expected: f64, digits: Option<u8>) -> Result<(), AssertionFailure> {
+  pub fn to_be_close_to(&self, expected: f64, digits: Option<i32>) -> Result<(), AssertionFailure> {
     let digits = digits.unwrap_or(2);
     let actual = self.actual.as_f64().ok_or_else(|| {
       self.fail(
@@ -454,7 +454,7 @@ impl ExpectValue {
         Some(Location::caller()),
       )
     })?;
-    let pass = close_enough_within(actual, expected, digits);
+    let pass = crate::asymmetric::close_enough(actual, expected, digits);
     self.check(
       pass,
       "toBeCloseTo",
@@ -733,14 +733,6 @@ impl ExpectValue {
   }
 }
 
-fn close_enough_within(a: f64, b: f64, digits: u8) -> bool {
-  if !a.is_finite() || !b.is_finite() {
-    return float_bit_eq(a, b);
-  }
-  let tol = 10f64.powi(-i32::from(digits)) / 2.0;
-  (a - b).abs() < tol
-}
-
 fn is_truthy(v: &Value) -> bool {
   match v {
     Value::Null => false,
@@ -936,6 +928,8 @@ mod tests {
   fn close_to_default_two_digits() {
     ok(expect_value(json!(0.1 + 0.2)).to_be_close_to(0.3, None));
     err(expect_value(json!(0.1 + 0.2)).to_be_close_to(0.4, None));
+    ok(expect_value(json!(104)).to_be_close_to(100.0, Some(-1)));
+    err(expect_value(json!(105)).to_be_close_to(100.0, Some(-1)));
   }
 
   #[test]

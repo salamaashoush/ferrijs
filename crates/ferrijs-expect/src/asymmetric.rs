@@ -19,7 +19,7 @@ pub enum Asymmetric {
   StringMatching(StringOrRegex),
   CloseTo {
     value: f64,
-    digits: u8,
+    digits: i32,
   },
   /// `expect.arrayOf(sample)` — an array whose EVERY item matches.
   ArrayOf(Box<Value>),
@@ -134,10 +134,10 @@ impl Asymmetric {
       },
       "closeTo" => {
         let value = obj.get("value")?.as_f64()?;
-        let digits = obj.get("digits").and_then(Value::as_u64).unwrap_or(2);
+        let digits = obj.get("digits").and_then(Value::as_i64).unwrap_or(2);
         Some(Self::CloseTo {
           value,
-          digits: u8::try_from(digits).unwrap_or(u8::MAX),
+          digits: i32::try_from(digits).unwrap_or(i32::MAX),
         })
       },
       "arrayOf" => Some(Self::ArrayOf(Box::new(obj.get("sample")?.clone()))),
@@ -271,12 +271,14 @@ impl Asymmetric {
   }
 }
 
+/// Whether `a` is within half of `10^-digits` of `b`. Negative `digits` count left of the
+/// decimal point.
 #[must_use]
-pub fn close_enough(a: f64, b: f64, digits: u8) -> bool {
+pub fn close_enough(a: f64, b: f64, digits: i32) -> bool {
   if !a.is_finite() || !b.is_finite() {
     return float_bit_eq(a, b);
   }
-  let tol = 10f64.powi(-i32::from(digits)) / 2.0;
+  let tol = 10f64.powi(digits.saturating_neg()) / 2.0;
   (a - b).abs() < tol
 }
 

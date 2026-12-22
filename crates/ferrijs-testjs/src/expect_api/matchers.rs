@@ -284,7 +284,7 @@ impl ExpectJs {
       clippy::needless_pass_by_value,
       reason = "rquickjs extracts JS arguments by value; a `&T` parameter would mean a borrowed class instance"
     )]
-    digits: Opt<u8>,
+    digits: Opt<i32>,
   ) -> rquickjs::Result<()> {
     self
       .build_value_expect(&ctx)?
