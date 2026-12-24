@@ -1,8 +1,8 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 mod access;
-mod append_file;
 mod chmod;
+mod fd;
 mod file_handle;
 mod guard;
 mod mkdir;
@@ -18,7 +18,7 @@ mod unlink;
 mod write_file;
 
 use rquickjs::Value;
-use rquickjs::{Class, Ctx, Object, Result};
+use rquickjs::{Class, Ctx, Function, Object, Result};
 use rquickjs::{
   module::{Declarations, Exports, ModuleDef},
   prelude::{Async, Func},
@@ -26,16 +26,16 @@ use rquickjs::{
 
 use self::file_handle::FileHandle;
 use self::guard::{
-  access_guarded, access_sync_guarded, append_file_guarded, append_file_sync_guarded, chmod_guarded,
-  chmod_sync_guarded, copy_file_guarded, copy_file_sync_guarded, exists_sync_guarded, lstat_guarded,
-  lstat_sync_guarded, mkdir_guarded, mkdir_sync_guarded, mkdtemp_guarded, mkdtemp_sync_guarded, open_guarded,
-  read_dir_guarded, read_dir_sync_guarded, read_file_guarded, read_file_sync_guarded, realpath_guarded,
-  realpath_sync_guarded, rename_guarded, rename_sync_guarded, rmdir_guarded, rmdir_sync_guarded, rmfile_guarded,
-  rmfile_sync_guarded, stat_guarded, stat_sync_guarded, symlink_guarded, symlink_sync_guarded, unlink_guarded,
-  unlink_sync_guarded, write_file_guarded, write_file_sync_guarded,
+  access_guarded, access_sync_guarded, chmod_guarded, chmod_sync_guarded, copy_file_guarded, copy_file_sync_guarded,
+  exists_sync_guarded, lstat_guarded, lstat_sync_guarded, mkdir_guarded, mkdir_sync_guarded, mkdtemp_guarded,
+  mkdtemp_sync_guarded, open_guarded, read_dir_guarded, read_dir_sync_guarded, read_file_guarded,
+  read_file_sync_guarded, realpath_guarded, realpath_sync_guarded, rename_guarded, rename_sync_guarded, rmdir_guarded,
+  rmdir_sync_guarded, rmfile_guarded, rmfile_sync_guarded, stat_guarded, stat_sync_guarded, symlink_guarded,
+  symlink_sync_guarded, unlink_guarded, unlink_sync_guarded, write_file_guarded, write_file_sync_guarded,
 };
 use self::read_dir::Dirent;
 use self::stats::Stats;
+use crate::node::bundled::Bundled;
 
 pub const CONSTANT_F_OK: u32 = 0;
 pub const CONSTANT_R_OK: u32 = 4;
@@ -45,30 +45,138 @@ pub const CONSTANT_COPYFILE_EXCL: u32 = 1;
 pub const CONSTANT_COPYFILE_FICLONE: u32 = 2;
 pub const CONSTANT_COPYFILE_FICLONE_FORCE: u32 = 4;
 
+static FS: Bundled = Bundled::new("ferrijs:fs", include_str!("fs.js"));
+
+const PROMISES_EXPORTS: &[&str] = &[
+  "access",
+  "appendFile",
+  "chmod",
+  "chown",
+  "constants",
+  "copyFile",
+  "cp",
+  "link",
+  "lstat",
+  "mkdir",
+  "mkdtemp",
+  "mkdtempDisposable",
+  "open",
+  "opendir",
+  "readFile",
+  "readdir",
+  "readlink",
+  "realpath",
+  "rename",
+  "rm",
+  "rmdir",
+  "stat",
+  "symlink",
+  "truncate",
+  "unlink",
+  "utimes",
+  "watch",
+  "writeFile",
+];
+
+const FS_EXPORTS: &[&str] = &[
+  "Dir",
+  "Dirent",
+  "FileReadStream",
+  "FileWriteStream",
+  "ReadStream",
+  "Stats",
+  "WriteStream",
+  "access",
+  "accessSync",
+  "appendFile",
+  "appendFileSync",
+  "chmod",
+  "chmodSync",
+  "chown",
+  "chownSync",
+  "close",
+  "closeSync",
+  "constants",
+  "copyFile",
+  "copyFileSync",
+  "cp",
+  "cpSync",
+  "createReadStream",
+  "createWriteStream",
+  "exists",
+  "existsSync",
+  "fdatasync",
+  "fdatasyncSync",
+  "fstat",
+  "fstatSync",
+  "fsync",
+  "fsyncSync",
+  "ftruncate",
+  "ftruncateSync",
+  "futimes",
+  "futimesSync",
+  "link",
+  "linkSync",
+  "lstat",
+  "lstatSync",
+  "mkdir",
+  "mkdirSync",
+  "mkdtemp",
+  "mkdtempDisposable",
+  "mkdtempDisposableSync",
+  "mkdtempSync",
+  "open",
+  "openAsBlob",
+  "openSync",
+  "opendir",
+  "opendirSync",
+  "promises",
+  "read",
+  "readFile",
+  "readFileSync",
+  "readSync",
+  "readdir",
+  "readdirSync",
+  "readlink",
+  "readlinkSync",
+  "readv",
+  "readvSync",
+  "realpath",
+  "realpathSync",
+  "rename",
+  "renameSync",
+  "rm",
+  "rmSync",
+  "rmdir",
+  "rmdirSync",
+  "stat",
+  "statSync",
+  "symlink",
+  "symlinkSync",
+  "truncate",
+  "truncateSync",
+  "unlink",
+  "unlinkSync",
+  "unwatchFile",
+  "utimes",
+  "utimesSync",
+  "watch",
+  "watchFile",
+  "write",
+  "writeFile",
+  "writeFileSync",
+  "writeSync",
+  "writev",
+  "writevSync",
+];
+
 pub struct FsPromisesModule;
 
 impl ModuleDef for FsPromisesModule {
   fn declare(declare: &Declarations<'_>) -> Result<()> {
-    declare.declare("access")?;
-    declare.declare("appendFile")?;
-    declare.declare("open")?;
-    declare.declare("readFile")?;
-    declare.declare("realpath")?;
-    declare.declare("writeFile")?;
-    declare.declare("rename")?;
-    declare.declare("readdir")?;
-    declare.declare("mkdir")?;
-    declare.declare("mkdtemp")?;
-    declare.declare("rm")?;
-    declare.declare("rmdir")?;
-    declare.declare("stat")?;
-    declare.declare("lstat")?;
-    declare.declare("constants")?;
-    declare.declare("chmod")?;
-    declare.declare("symlink")?;
-    declare.declare("unlink")?;
-    declare.declare("copyFile")?;
-
+    for name in PROMISES_EXPORTS {
+      declare.declare(*name)?;
+    }
     declare.declare("default")?;
 
     Ok(())
@@ -86,27 +194,9 @@ pub struct FsModule;
 
 impl ModuleDef for FsModule {
   fn declare(declare: &Declarations<'_>) -> Result<()> {
-    declare.declare("promises")?;
-    declare.declare("accessSync")?;
-    declare.declare("appendFileSync")?;
-    declare.declare("mkdirSync")?;
-    declare.declare("mkdtempSync")?;
-    declare.declare("readdirSync")?;
-    declare.declare("readFileSync")?;
-    declare.declare("realpathSync")?;
-    declare.declare("existsSync")?;
-    declare.declare("rmdirSync")?;
-    declare.declare("rmSync")?;
-    declare.declare("statSync")?;
-    declare.declare("lstatSync")?;
-    declare.declare("writeFileSync")?;
-    declare.declare("constants")?;
-    declare.declare("chmodSync")?;
-    declare.declare("renameSync")?;
-    declare.declare("symlinkSync")?;
-    declare.declare("unlinkSync")?;
-    declare.declare("copyFileSync")?;
-
+    for name in FS_EXPORTS {
+      declare.declare(*name)?;
+    }
     declare.declare("default")?;
 
     Ok(())
@@ -132,7 +222,6 @@ pub fn fill_fs<'js>(ctx: &Ctx<'js>, target: &Object<'js>) -> Result<()> {
   // too.
   target.set("promises", promises)?;
   target.set("accessSync", Func::from(access_sync_guarded))?;
-  target.set("appendFileSync", Func::from(append_file_sync_guarded))?;
   target.set("mkdirSync", Func::from(mkdir_sync_guarded))?;
   target.set("mkdtempSync", Func::from(mkdtemp_sync_guarded))?;
   target.set("readdirSync", Func::from(read_dir_sync_guarded))?;
@@ -188,14 +277,15 @@ fn cached<'js>(ctx: &Ctx<'js>, promises: bool) -> Result<Object<'js>> {
       return Ok(obj);
     }
   }
-  define_classes(ctx)?;
   let fs = Object::new(ctx.clone())?;
+  define_classes(&fs)?;
   fill_fs(ctx, &fs)?;
   let promises_obj = Object::new(ctx.clone())?;
   export_promises(ctx, &promises_obj)?;
   // `fs.promises` and the `fs/promises` module are the same object in
   // Node, so the namespace built here is the one `fs` carries.
   fs.set("promises", promises_obj.clone())?;
+  extend(ctx, &fs, &promises_obj)?;
   let answer = if promises { promises_obj.clone() } else { fs.clone() };
   let _ = ctx.store_userdata(FsNamespaces {
     fs: rquickjs::Persistent::save(ctx, fs),
@@ -205,20 +295,38 @@ fn cached<'js>(ctx: &Ctx<'js>, promises: bool) -> Result<Object<'js>> {
 }
 
 /// `Dirent` / `FileHandle` / `Stats` are returned BY these functions, so
-/// they have to be defined whichever way the surface was reached.
-fn define_classes(ctx: &Ctx<'_>) -> Result<()> {
-  let globals = ctx.globals();
-  Class::<Dirent>::define(&globals)?;
-  Class::<FileHandle>::define(&globals)?;
-  Class::<Stats>::define(&globals)?;
+/// they have to be defined whichever way the surface was reached. The first
+/// and the last are members of `fs`, as in Node; a `FileHandle` is only ever
+/// handed out.
+fn define_classes(fs: &Object<'_>) -> Result<()> {
+  Class::<Dirent>::define(fs)?;
+  Class::<Stats>::define(fs)?;
+  Class::<FileHandle>::define(fs)?;
+  fs.remove("FileHandle")?;
   Ok(())
+}
+
+/// Hand the native surface to `fs.js`, which completes it in place.
+fn extend<'js>(ctx: &Ctx<'js>, fs: &Object<'js>, promises: &Object<'js>) -> Result<()> {
+  let deps = Object::new(ctx.clone())?;
+  deps.set("Buffer", ctx.globals().get::<_, Value<'js>>("Buffer")?)?;
+  // Both only when something needs them: the streams are a large module.
+  deps.set(
+    "stream",
+    Function::new(ctx.clone(), |ctx: Ctx<'js>| crate::node::stream::stream_namespace(&ctx))?,
+  )?;
+  deps.set(
+    "process",
+    Function::new(ctx.clone(), |ctx: Ctx<'js>| crate::node::process::process_object(&ctx))?,
+  )?;
+  let factory: Function<'js> = FS.evaluate(ctx)?.get()?;
+  factory.call((fs.clone(), promises.clone(), fd::natives(ctx)?, deps))
 }
 
 fn export_promises<'js>(ctx: &Ctx<'js>, exports: &Object<'js>) -> Result<()> {
   export_constants(ctx, exports)?;
 
   exports.set("access", Func::from(Async(access_guarded)))?;
-  exports.set("appendFile", Func::from(Async(append_file_guarded)))?;
   exports.set("open", Func::from(Async(open_guarded)))?;
   exports.set("readFile", Func::from(Async(read_file_guarded)))?;
   exports.set("realpath", Func::from(Async(realpath_guarded)))?;
@@ -248,6 +356,8 @@ fn export_constants<'js>(ctx: &Ctx<'js>, exports: &Object<'js>) -> Result<()> {
   constants.set("COPYFILE_EXCL", CONSTANT_COPYFILE_EXCL)?;
   constants.set("COPYFILE_FICLONE", CONSTANT_COPYFILE_FICLONE)?;
   constants.set("COPYFILE_FICLONE_FORCE", CONSTANT_COPYFILE_FICLONE_FORCE)?;
+
+  fd::constants(&constants)?;
 
   exports.set("constants", constants)?;
 

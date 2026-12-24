@@ -35,6 +35,17 @@ pub struct Stats {
 
 #[rquickjs::methods(rename_all = "camelCase")]
 impl Stats {
+  /// There for `instanceof`: only this module makes one.
+  #[qjs(constructor)]
+  pub fn construct(ctx: Ctx<'_>) -> Result<Self> {
+    Err(crate::node::coded(
+      &ctx,
+      "TypeError",
+      "ERR_ILLEGAL_CONSTRUCTOR",
+      "Illegal constructor",
+    ))
+  }
+
   #[qjs(skip)]
   pub fn new(metadata: Metadata) -> Self {
     Self { metadata }

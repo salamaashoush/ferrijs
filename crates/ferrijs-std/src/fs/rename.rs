@@ -1,18 +1,13 @@
-use crate::utils::result::ResultExt;
+use crate::node::system_error;
 use rquickjs::{Ctx, Result};
-
-pub(crate) fn rename_error(from: &str, to: &str) -> String {
-  ["Can't rename file/folder from \"", from, "\" to \"", to, "\""].concat()
-}
 
 pub async fn rename(ctx: Ctx<'_>, old_path: String, new_path: String) -> Result<()> {
   tokio::fs::rename(&old_path, &new_path)
     .await
-    .or_throw_msg(&ctx, &rename_error(&old_path, &new_path))?;
-  Ok(())
+    .map_err(|error| system_error::throw_between(&ctx, &error, "rename", &old_path, &new_path))
 }
 
 pub fn rename_sync(ctx: Ctx<'_>, old_path: String, new_path: String) -> Result<()> {
-  std::fs::rename(&old_path, &new_path).or_throw_msg(&ctx, &rename_error(&old_path, &new_path))?;
-  Ok(())
+  std::fs::rename(&old_path, &new_path)
+    .map_err(|error| system_error::throw_between(&ctx, &error, "rename", &old_path, &new_path))
 }

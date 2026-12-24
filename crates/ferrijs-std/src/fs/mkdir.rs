@@ -1,40 +1,38 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use crate::fs::chmod::{set_mode, set_mode_sync};
+use std::io;
 
+use crate::node::system_error;
 use crate::pathutil::resolve_path;
-use crate::utils::result::ResultExt;
 use rand::RngExt;
 use rquickjs::{Ctx, Object, Result, function::Opt};
-use tokio::fs;
+
+/// `mode` is what the directory is created with, so the process's umask
+/// narrows it. Setting it afterwards would undo that and leave every
+/// directory open to the world.
+fn create(path: &str, recursive: bool, mode: u32) -> io::Result<()> {
+  let mut builder = std::fs::DirBuilder::new();
+  builder.recursive(recursive);
+  #[cfg(unix)]
+  std::os::unix::fs::DirBuilderExt::mode(&mut builder, mode);
+  #[cfg(not(unix))]
+  let _ = mode;
+  builder.create(path)
+}
 
 pub async fn mkdir<'js>(ctx: Ctx<'js>, path: String, options: Opt<Object<'js>>) -> Result<String> {
   let (recursive, mode, path) = get_params(&path, options)?;
-
-  if recursive {
-    fs::create_dir_all(&path).await
-  } else {
-    fs::create_dir(&path).await
-  }
-  .or_throw_msg(&ctx, &["Can't create dir \"", &path, "\""].concat())?;
-
-  set_mode(ctx, &path, mode).await?;
-
+  let target = path.clone();
+  tokio::task::spawn_blocking(move || create(&target, recursive, mode))
+    .await
+    .map_err(io::Error::other)?
+    .map_err(|error| system_error::throw(&ctx, &error, "mkdir", &path))?;
   Ok(path)
 }
 
 pub fn mkdir_sync<'js>(ctx: Ctx<'js>, path: String, options: Opt<Object<'js>>) -> Result<String> {
   let (recursive, mode, path) = get_params(&path, options)?;
-
-  if recursive {
-    std::fs::create_dir_all(&path)
-  } else {
-    std::fs::create_dir(&path)
-  }
-  .or_throw_msg(&ctx, &["Can't create dir \"", &path, "\""].concat())?;
-
-  set_mode_sync(ctx, &path, mode)?;
-
+  create(&path, recursive, mode).map_err(|error| system_error::throw(&ctx, &error, "mkdir", &path))?;
   Ok(path)
 }
 
@@ -65,15 +63,12 @@ fn random_chars(len: usize) -> String {
 }
 
 pub async fn mkdtemp(ctx: Ctx<'_>, prefix: String) -> Result<String> {
-  let path = [prefix.as_str(), random_chars(6).as_str()].join(",");
-  fs::create_dir_all(&path)
-    .await
-    .or_throw_msg(&ctx, &["Can't create dir \"", &path, "\""].concat())?;
-  Ok(path)
+  mkdtemp_sync(ctx, prefix)
 }
 
+/// Only its owner may read a temporary directory, as with `mkdtemp(3)`.
 pub fn mkdtemp_sync(ctx: Ctx<'_>, prefix: String) -> Result<String> {
-  let path = [prefix.as_str(), random_chars(6).as_str()].join(",");
-  std::fs::create_dir_all(&path).or_throw_msg(&ctx, &["Can't create dir \"", &path, "\""].concat())?;
+  let path = prefix.clone() + &random_chars(6);
+  create(&path, false, 0o700).map_err(|error| system_error::throw(&ctx, &error, "mkdtemp", &(prefix + "XXXXXX")))?;
   Ok(path)
 }

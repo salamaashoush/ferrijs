@@ -3,7 +3,7 @@
 
 use std::io;
 
-use crate::utils::result::ResultExt;
+use crate::node::system_error;
 use rquickjs::{Ctx, Result, function::Opt};
 
 fn symlink_blocking(target: &str, path: &str, type_value: Option<String>) -> io::Result<()> {
@@ -33,14 +33,15 @@ fn symlink_blocking(target: &str, path: &str, type_value: Option<String>) -> io:
 }
 
 pub async fn symlink(ctx: Ctx<'_>, target: String, path: String, type_value: Opt<String>) -> Result<()> {
-  let path_clone = path.clone();
+  let names = (target.clone(), path.clone());
 
-  tokio::task::spawn_blocking(move || symlink_blocking(&target, &path_clone, type_value.0))
+  tokio::task::spawn_blocking(move || symlink_blocking(&names.0, &names.1, type_value.0))
     .await
     .map_err(io::Error::other)?
-    .or_throw_msg(&ctx, &["Can't create symlink \"", &path, "\""].concat())
+    .map_err(|error| system_error::throw_between(&ctx, &error, "symlink", &target, &path))
 }
 
 pub fn symlink_sync(ctx: Ctx<'_>, target: String, path: String, type_value: Opt<String>) -> Result<()> {
-  symlink_blocking(&target, &path, type_value.0).or_throw_msg(&ctx, &["Can't create symlink \"", &path, "\""].concat())
+  symlink_blocking(&target, &path, type_value.0)
+    .map_err(|error| system_error::throw_between(&ctx, &error, "symlink", &target, &path))
 }

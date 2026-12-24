@@ -3,7 +3,7 @@
 use std::fs::Metadata;
 
 use crate::node::system_error;
-use rquickjs::{Ctx, Exception, Result, prelude::Opt};
+use rquickjs::{Ctx, Result, prelude::Opt};
 use tokio::fs;
 
 #[allow(dead_code, unused_imports)]
@@ -14,22 +14,23 @@ pub async fn access(ctx: Ctx<'_>, path: String, mode: Opt<u32>) -> Result<()> {
     .await
     .map_err(|error| system_error::throw(&ctx, &error, "access", &path))?;
 
-  verify_metadata(&ctx, mode, metadata)
+  verify_metadata(&ctx, mode, &metadata, &path)
 }
 
 pub fn access_sync(ctx: Ctx<'_>, path: String, mode: Opt<u32>) -> Result<()> {
   let metadata = std::fs::metadata(&path).map_err(|error| system_error::throw(&ctx, &error, "access", &path))?;
 
-  verify_metadata(&ctx, mode, metadata)
+  verify_metadata(&ctx, mode, &metadata, &path)
 }
 
-fn verify_metadata(ctx: &Ctx<'_>, mode: Opt<u32>, metadata: Metadata) -> Result<()> {
+fn verify_metadata(ctx: &Ctx<'_>, mode: Opt<u32>, metadata: &Metadata, path: &str) -> Result<()> {
+  let denied = || system_error::throw(ctx, &std::io::Error::from_raw_os_error(libc::EACCES), "access", path);
   let permissions = metadata.permissions();
 
   let mode = mode.unwrap_or(CONSTANT_F_OK);
 
   if mode & CONSTANT_W_OK != 0 && permissions.readonly() {
-    return Err(Exception::throw_message(ctx, "Permission denied. File not writable"));
+    return Err(denied());
   }
 
   if mode & CONSTANT_X_OK != 0 {
@@ -37,7 +38,7 @@ fn verify_metadata(ctx: &Ctx<'_>, mode: Opt<u32>, metadata: Metadata) -> Result<
     {
       use std::os::unix::fs::PermissionsExt;
       if permissions.mode() & 0o100 == 0 {
-        return Err(Exception::throw_message(ctx, "Permission denied. File not executable"));
+        return Err(denied());
       }
     }
     // On Windows, X_OK behaves like F_OK (file exists check only)

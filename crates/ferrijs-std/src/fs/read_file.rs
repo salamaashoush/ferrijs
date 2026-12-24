@@ -19,13 +19,12 @@ pub fn read_file_sync(ctx: Ctx<'_>, path: String, options: Opt<Either<String, Re
   handle_read_file_bytes(&ctx, options, bytes)
 }
 
+/// A directory opens, and only reading it fails; that call names no path.
 fn read_error(ctx: &Ctx<'_>, error: &std::io::Error, path: &str) -> Error {
-  let syscall = if error.raw_os_error() == Some(libc::EISDIR) {
-    "read"
-  } else {
-    "open"
-  };
-  system_error::throw(ctx, error, syscall, path)
+  if error.raw_os_error() == Some(libc::EISDIR) {
+    return system_error::throw_call(ctx, error, "read");
+  }
+  system_error::throw(ctx, error, "open", path)
 }
 
 pub(crate) fn handle_read_file_bytes<'a>(

@@ -1,20 +1,15 @@
 #[cfg(unix)]
-use crate::utils::result::ResultExt;
+use crate::node::system_error;
 use rquickjs::{Ctx, Result};
 #[cfg(unix)]
 use std::os::unix::prelude::PermissionsExt;
-
-#[cfg(unix)]
-pub(crate) fn chmod_error(path: &str) -> String {
-  ["Can't set permissions of \"", path, "\""].concat()
-}
 
 pub(crate) async fn set_mode(ctx: Ctx<'_>, path: &str, mode: u32) -> Result<()> {
   #[cfg(unix)]
   {
     tokio::fs::set_permissions(path, PermissionsExt::from_mode(mode))
       .await
-      .or_throw_msg(&ctx, &chmod_error(path))?;
+      .map_err(|error| system_error::throw(&ctx, &error, "chmod", path))?;
   }
   #[cfg(not(unix))]
   {
@@ -28,7 +23,8 @@ pub(crate) async fn set_mode(ctx: Ctx<'_>, path: &str, mode: u32) -> Result<()> 
 pub(crate) fn set_mode_sync(ctx: Ctx<'_>, path: &str, mode: u32) -> Result<()> {
   #[cfg(unix)]
   {
-    std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).or_throw_msg(&ctx, &chmod_error(path))?;
+    std::fs::set_permissions(path, PermissionsExt::from_mode(mode))
+      .map_err(|error| system_error::throw(&ctx, &error, "chmod", path))?;
   }
   #[cfg(not(unix))]
   {

@@ -14,7 +14,6 @@ use either::Either;
 use rquickjs::{Ctx, Object, Result, Value, function::Opt};
 
 use super::access::{access, access_sync};
-use super::append_file::{append_file, append_file_sync};
 use super::chmod::{chmod, chmod_sync};
 use super::file_handle::FileHandle;
 use super::mkdir::{mkdir, mkdir_sync, mkdtemp, mkdtemp_sync};
@@ -27,7 +26,7 @@ use super::rm::{rmdir, rmdir_sync, rmfile, rmfile_sync};
 use super::stats::{Stats, lstat_fn, lstat_fn_sync, stat_fn, stat_fn_sync};
 use super::symlink::{symlink, symlink_sync};
 use super::unlink::{copy_file, copy_file_sync, unlink, unlink_sync};
-use super::write_file::{WriteFileOptions, write_file, write_file_sync};
+use super::write_file::{write_file, write_file_sync};
 use crate::permissions::{check_read, check_write};
 
 /// A path as Node's `fs` takes one: a string, a `Buffer` or other byte
@@ -112,28 +111,6 @@ fn check_access_mode(ctx: &Ctx<'_>, path: &str, mode: Option<u32>) -> Result<()>
   Ok(())
 }
 
-pub(super) async fn append_file_guarded<'js>(
-  ctx: Ctx<'js>,
-  path: PathLike,
-  data: Value<'js>,
-  options: Opt<Either<String, WriteFileOptions>>,
-) -> Result<()> {
-  let path = path.0;
-  check_write(&ctx, Path::new(&path))?;
-  append_file(ctx, path, data, options).await
-}
-
-pub(super) fn append_file_sync_guarded<'js>(
-  ctx: Ctx<'js>,
-  path: PathLike,
-  bytes: ObjectBytes<'js>,
-  options: Opt<Either<String, WriteFileOptions>>,
-) -> Result<()> {
-  let path = path.0;
-  check_write(&ctx, Path::new(&path))?;
-  append_file_sync(ctx, path, bytes, options)
-}
-
 pub(super) async fn realpath_guarded<'js>(ctx: Ctx<'js>, path: PathLike, options: Opt<Value<'js>>) -> Result<String> {
   let path = path.0;
   check_read(&ctx, Path::new(&path))?;
@@ -210,13 +187,13 @@ fn check_open_flags(ctx: &Ctx<'_>, path: &str, flags: Option<&str>) -> Result<()
 pub(super) async fn read_dir_guarded(ctx: Ctx<'_>, path: PathLike, options: Opt<Object<'_>>) -> Result<ReadDir> {
   let path = path.0;
   check_read(&ctx, Path::new(&path))?;
-  read_dir(path, options).await
+  read_dir(ctx, path, options).await
 }
 
 pub(super) fn read_dir_sync_guarded(ctx: Ctx<'_>, path: PathLike, options: Opt<Object<'_>>) -> Result<ReadDir> {
   let path = path.0;
   check_read(&ctx, Path::new(&path))?;
-  read_dir_sync(path, options)
+  read_dir_sync(ctx, path, options)
 }
 
 pub(super) async fn read_file_guarded(
@@ -286,10 +263,10 @@ pub(super) async fn rmfile_guarded<'js>(ctx: Ctx<'js>, path: PathLike, options: 
   rmfile(ctx, path, options).await
 }
 
-pub(super) fn rmfile_sync_guarded(ctx: Ctx<'_>, path: PathLike, options: Opt<Object<'_>>) -> Result<()> {
+pub(super) fn rmfile_sync_guarded<'js>(ctx: Ctx<'js>, path: PathLike, options: Opt<Object<'js>>) -> Result<()> {
   let path = path.0;
   check_write(&ctx, Path::new(&path))?;
-  rmfile_sync(path, options)
+  rmfile_sync(ctx, path, options)
 }
 
 pub(super) async fn stat_guarded(ctx: Ctx<'_>, path: PathLike) -> Result<Stats> {
@@ -340,26 +317,16 @@ pub(super) fn symlink_sync_guarded(
   symlink_sync(ctx, target, path, type_value)
 }
 
-pub(super) async fn write_file_guarded<'js>(
-  ctx: Ctx<'js>,
-  path: PathLike,
-  data: Value<'js>,
-  options: Opt<Either<String, WriteFileOptions>>,
-) -> Result<()> {
+pub(super) async fn write_file_guarded<'js>(ctx: Ctx<'js>, path: PathLike, data: Value<'js>) -> Result<()> {
   let path = path.0;
   check_write(&ctx, Path::new(&path))?;
-  write_file(ctx, path, data, options).await
+  write_file(ctx, path, data).await
 }
 
-pub(super) fn write_file_sync_guarded<'js>(
-  ctx: Ctx<'js>,
-  path: PathLike,
-  bytes: ObjectBytes<'js>,
-  options: Opt<Either<String, WriteFileOptions>>,
-) -> Result<()> {
+pub(super) fn write_file_sync_guarded<'js>(ctx: Ctx<'js>, path: PathLike, bytes: ObjectBytes<'js>) -> Result<()> {
   let path = path.0;
   check_write(&ctx, Path::new(&path))?;
-  write_file_sync(ctx, path, bytes, options)
+  write_file_sync(ctx, path, bytes)
 }
 
 pub(super) async fn unlink_guarded(ctx: Ctx<'_>, path: PathLike) -> Result<()> {
