@@ -51,7 +51,7 @@ const GRAPH_BLOB_MAGIC: &[u8; 5] = b"FJSG\x05";
 /// Version tag folded into [`crate::Bundler::env_fingerprint`] and
 /// [`OxcGraphCompiler::env_fingerprint`]. Bump whenever emitted JS/wrapper
 /// semantics change so stale disk caches are invalidated automatically.
-pub(crate) const OXC_GRAPH_CACHE_VERSION: &str = "oxc-graph-v5";
+pub(crate) const OXC_GRAPH_CACHE_VERSION: &str = "oxc-graph-v6";
 
 /// Have the parser say what a file imports and whether it is a module.
 pub(crate) fn module_record_options() -> ParseOptions {
