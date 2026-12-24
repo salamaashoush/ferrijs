@@ -54,6 +54,8 @@ static napi_value num(napi_env env, int n) { napi_value v; napi_create_int32(env
 const ADDON: &str = r#"
 static int finalized = 0;
 static void count(napi_env env, void* d, void* h) { finalized++; }
+/* For the finalizers nothing counts: every test shares this library. */
+static void uncounted(napi_env env, void* d, void* h) {}
 F(finalizedCount) { return num(env, finalized); }
 
 /* Two finalizers over one allocation, each deleting both references. */
@@ -91,7 +93,7 @@ F(hugeBigint) { uint64_t w = 1; napi_value v = NULL; return num(env, napi_create
 F(shared) { void* p; napi_value v; bool is; node_api_create_sharedarraybuffer(env, 4, &p, &v); ((char*)p)[1] = 7; node_api_is_sharedarraybuffer(env, v, &is); return is ? v : NULL; }
 F(halves) { ARGS(1); napi_value v = NULL; napi_create_typedarray(env, 11, 2, argv[0], 0, &v); return v; }
 F(reproto) { ARGS(2); node_api_set_prototype(env, argv[0], argv[1]); return argv[0]; }
-F(nullBuffer) { napi_value v; napi_create_external_arraybuffer(env, NULL, 100, count, NULL, &v); return v; }
+F(nullBuffer) { napi_value v; napi_create_external_arraybuffer(env, NULL, 100, uncounted, NULL, &v); return v; }
 
 /* A thread that outlives the function it was given. */
 static napi_threadsafe_function fn;
@@ -99,15 +101,18 @@ static volatile int lastStatus = -1;
 static void ignore(napi_env env, napi_value f, void* c, void* d) {}
 static void* late(void* arg) { usleep(20000); lastStatus = napi_call_threadsafe_function(fn, NULL, 1); return NULL; }
 F(abortUnderThread) { napi_value n; pthread_t t; napi_create_string_utf8(env, "t", 1, &n);
-  napi_create_threadsafe_function(env, NULL, NULL, n, 0, 2, NULL, count, NULL, ignore, &fn); pthread_create(&t, NULL, late, NULL); pthread_detach(t);
+  napi_create_threadsafe_function(env, NULL, NULL, n, 0, 2, NULL, uncounted, NULL, ignore, &fn); pthread_create(&t, NULL, late, NULL); pthread_detach(t);
   napi_release_threadsafe_function(fn, 1); return NULL; }
 F(lateStatus) { return num(env, lastStatus); }
 
 /* What ending the realm still owes, written where the test can read it. */
 static int* ledger;
+static void owed(napi_env env, void* d) { ((volatile int*)d)[2] = 1; usleep(30000); ++*(int*)d; }
 static void settle(napi_env env, void* d, void* h) { ledger[1] = ledger[0]; }
-F(oweAtTeardown) { ARGS(1); napi_value n; napi_async_work w; ledger = (int*)calloc(2, sizeof(int)); napi_create_string_utf8(env, "w", 1, &n);
-  napi_add_finalizer(env, argv[0], NULL, settle, NULL, NULL); napi_create_async_work(env, NULL, n, slow, fired, ledger, &w); napi_queue_async_work(env, w); return NULL; }
+F(oweAtTeardown) { ARGS(1); napi_value n; napi_async_work w; ledger = (int*)calloc(3, sizeof(int)); napi_create_string_utf8(env, "w", 1, &n);
+  napi_add_finalizer(env, argv[0], NULL, settle, NULL, NULL); napi_create_async_work(env, NULL, n, owed, fired, ledger, &w); napi_queue_async_work(env, w);
+  /* A realm that ends first cancels the work instead, as Node does. */
+  while (!((volatile int*)ledger)[2]) usleep(1000); return NULL; }
 __attribute__((visibility("default"))) int ledger_settled(void) { return ledger ? ledger[1] : -1; }
 
 __attribute__((visibility("default"))) napi_value napi_register_module_v1(napi_env env, napi_value exports) {
