@@ -11,6 +11,8 @@ struct RawMap {
   source_root: Option<String>,
   #[serde(default)]
   mappings: String,
+  #[serde(default, rename = "x_ferrijs_identity")]
+  identity: bool,
 }
 
 /// Where a run of generated code came from. All positions are 0-based.
@@ -32,6 +34,10 @@ pub(super) struct Mappings {
   sources: Vec<String>,
   /// Sorted by generated position.
   segments: Vec<Segment>,
+  /// The module runs as its one source was written, or with characters
+  /// replaced one for one, so a position is its own origin. The segments of
+  /// such a map name lines only and would lose the column.
+  identity: bool,
 }
 
 impl Mappings {
@@ -47,6 +53,14 @@ impl Mappings {
       .into_iter()
       .map(|source| under_root(root.as_deref(), source.unwrap_or_default()))
       .collect();
+
+    if raw.identity && sources.len() == 1 {
+      return Some(Self {
+        sources,
+        segments: Vec::new(),
+        identity: true,
+      });
+    }
 
     let mut segments = Vec::with_capacity(raw.mappings.len() / 5);
     let (mut source, mut source_line, mut source_column) = (0_i64, 0_i64, 0_i64);
@@ -79,7 +93,11 @@ impl Mappings {
       }
     }
     segments.sort_by_key(|segment| (segment.line, segment.column));
-    Some(Self { sources, segments })
+    Some(Self {
+      sources,
+      segments,
+      identity: false,
+    })
   }
 
   pub(super) fn sources(&self) -> &[String] {
@@ -89,6 +107,9 @@ impl Mappings {
   /// The source, line, and column the generated position came from: those of the last
   /// segment at or before it.
   pub(super) fn lookup(&self, line: u32, column: u32) -> Option<(&str, u32, u32)> {
+    if self.identity {
+      return Some((self.sources.first()?, line, column));
+    }
     let position = (line, column);
     let after = self
       .segments

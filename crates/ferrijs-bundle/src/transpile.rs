@@ -155,6 +155,12 @@ pub(crate) fn try_transpile_standalone(
   }
 
   let mut program = parsed.program;
+  if let Some(code) = crate::strip::strip_types(&program, source) {
+    return Some(TranspiledSource {
+      code,
+      source_map_json: Some(crate::oxc_graph::identity_source_map_json(&source_map_path, source)),
+    });
+  }
   let semantic = SemanticBuilder::new()
     .with_excess_capacity(2.0)
     .with_enum_eval(true)

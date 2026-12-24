@@ -1585,7 +1585,8 @@ fn compile_batch_sync(
   stub_specs: &Arc<FxHashSet<String>>,
   batch: &[(usize, String, String)],
 ) -> Result<Vec<(usize, Vec<u8>)>, ScriptError> {
-  let runtime = SyncRuntime::new().map_err(|e| ScriptError::internal(format!("bytecode runtime: {e}")))?;
+  let runtime = SyncRuntime::new_with_alloc(ferrijs::alloc::MiAllocator)
+    .map_err(|e| ScriptError::internal(format!("bytecode runtime: {e}")))?;
   let (native_resolver, native_loader) = registry.loader();
   let stubs = CompileTimeStubs {
     allowed: Arc::clone(stub_specs),
@@ -1756,6 +1757,44 @@ fn transpile_module_source(
     }
   }
 
+  // A TypeScript module that nothing below has to rewrite only needs its types
+  // gone, which takes no semantic analysis, transform or printing.
+  let must_print = may_need_meta_rewrite
+    || has_missing_external_binding(&program, external_exports)
+    || matches!(demand, RequestedExports::Named(needed)
+      if program.body.iter().any(|statement| prunable_export_name(statement, needed).is_some()));
+  if has_esm
+    && matches!(ext, "ts" | "mts")
+    && !must_print
+    && let Some(code) = crate::strip::strip_types(&program, source)
+  {
+    let esm_info = collect_runtime_esm(&program);
+    let imports = esm_info
+      .specifiers
+      .into_iter()
+      .map(|raw_spec| ModuleImportEdge {
+        raw_spec,
+        target_id: String::new(),
+        is_external: false,
+        is_cjs: false,
+      })
+      .collect();
+    return Ok(ParsedNode {
+      id,
+      source_map_json: source_map_path.as_deref().map(|p| identity_source_map_json(p, source)),
+      js_code: Some(code),
+      cached_bytecode: None,
+      imports,
+      spec_demand: esm_info.spec_demand,
+      exported_names: esm_info.exported_names,
+      has_star_export: esm_info.has_star_export,
+      named_imports: esm_info.named_imports,
+      cache_path,
+      cache_stamp,
+      is_pruned_barrel: false,
+    });
+  }
+
   // Rewrite `import.meta.{url,filename,dirname}` and free `__dirname`/`__filename`
   // for real files.
   if may_need_meta_rewrite {
@@ -1877,17 +1916,25 @@ fn transpile_module_source(
   })
 }
 
-/// Emit a compact 1:1 Source Map v3 JSON for zero-transform `.js`/`.mjs`
-/// modules whose line coordinates match the authored file on disk verbatim.
-fn identity_source_map_json(path: &Path, source: &str) -> String {
+/// Emit a compact 1:1 Source Map v3 JSON for a module whose positions are the
+/// authored file's: a zero-transform `.js`/`.mjs`, or a `.ts` with its types
+/// blanked. `x_ferrijs_identity` tells `ferrijs::source_map` that columns
+/// match too, which the line-only `mappings` cannot say.
+pub(crate) fn identity_source_map_json(path: &Path, source: &str) -> String {
   let line_count = source.bytes().filter(|&b| b == b'\n').count() + 1;
   let mut mappings = String::with_capacity(line_count.saturating_mul(5));
   mappings.push_str("AAAA");
   for _ in 1..line_count {
     mappings.push_str(";AACA");
   }
-  let sources = [path.to_string_lossy().into_owned()];
-  crate::transpile::compact_sourcemap_json(&sources, &[], &mappings).unwrap_or_default()
+  serde_json::json!({
+    "version": 3,
+    "sources": [path.to_string_lossy()],
+    "names": [],
+    "mappings": mappings,
+    "x_ferrijs_identity": true,
+  })
+  .to_string()
 }
 
 /// Collect identifier references (plus `eval`/`with` bail-outs) inside a statement.
@@ -2647,6 +2694,9 @@ fn add_named_demand(map: &mut FxHashMap<String, RequestedExports>, spec: &str, n
   }
 }
 
+///
+/// `program` may still hold its types: a statement whose every binding is a
+/// type is no edge, since both ways of compiling the module drop it.
 fn collect_runtime_esm(program: &oxc::ast::ast::Program<'_>) -> RuntimeEsmInfo {
   let mut specifiers = Vec::new();
   let mut spec_demand: FxHashMap<String, RequestedExports> = FxHashMap::default();
@@ -2663,7 +2713,13 @@ fn collect_runtime_esm(program: &oxc::ast::ast::Program<'_>) -> RuntimeEsmInfo {
   for stmt in &program.body {
     match stmt {
       Statement::ImportDeclaration(decl) => {
-        if decl.import_kind.is_type() {
+        let only_types = decl.specifiers.as_ref().is_some_and(|items| {
+          !items.is_empty()
+            && items.iter().all(|item| {
+              matches!(item, oxc::ast::ast::ImportDeclarationSpecifier::ImportSpecifier(s) if s.import_kind.is_type())
+            })
+        });
+        if decl.import_kind.is_type() || only_types {
           continue;
         }
         let Some(spec) = decl.source.value.as_str() else {
@@ -2701,7 +2757,8 @@ fn collect_runtime_esm(program: &oxc::ast::ast::Program<'_>) -> RuntimeEsmInfo {
         }
       },
       Statement::ExportFromDeclaration(decl) => {
-        if decl.export_kind.is_type() {
+        let only_types = !decl.specifiers.is_empty() && decl.specifiers.iter().all(|item| item.export_kind.is_type());
+        if decl.export_kind.is_type() || only_types {
           continue;
         }
         let Some(spec) = decl.source.value.as_str() else {
@@ -2736,8 +2793,15 @@ fn collect_runtime_esm(program: &oxc::ast::ast::Program<'_>) -> RuntimeEsmInfo {
         }
       },
       Statement::ExportDeclaration(decl) => {
-        collect_decl_names(&decl.declaration, &mut exported_names);
+        if !is_ambient(&decl.declaration) {
+          collect_decl_names(&decl.declaration, &mut exported_names);
+        }
       },
+      Statement::ExportDefaultDeclaration(decl)
+        if matches!(
+          decl.declaration,
+          oxc::ast::ast::ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+        ) => {},
       Statement::ExportDefaultDeclaration(_) => {
         exported_names.insert("default".to_string());
       },
@@ -2771,7 +2835,17 @@ fn collect_runtime_esm(program: &oxc::ast::ast::Program<'_>) -> RuntimeEsmInfo {
   }
 }
 
-fn collect_decl_names(decl: &oxc::ast::ast::Declaration<'_>, out: &mut FxHashSet<String>) {
+/// Whether `decl` only declares: `declare`, or an overload with no body.
+fn is_ambient(decl: &Declaration<'_>) -> bool {
+  match decl {
+    Declaration::VariableDeclaration(it) => it.declare,
+    Declaration::FunctionDeclaration(it) => it.declare,
+    Declaration::ClassDeclaration(it) => it.declare,
+    _ => false,
+  }
+}
+
+pub(crate) fn collect_decl_names(decl: &oxc::ast::ast::Declaration<'_>, out: &mut FxHashSet<String>) {
   use oxc::ast::ast::{ArrayPatternElement, BindingPattern, Declaration};
   fn collect_pattern_names(pat: &BindingPattern<'_>, out: &mut FxHashSet<String>) {
     match pat {

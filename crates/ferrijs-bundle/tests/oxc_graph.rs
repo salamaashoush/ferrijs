@@ -897,3 +897,58 @@ fn oxc_prunes_unreferenced_pure_exports_when_named_imports_narrow_demand() {
   assert!(bundled.code.contains("add"));
   assert!(!bundled.code.contains("TREE_SHAKE_ME_AWAY_MARKER"));
 }
+
+/// A `.ts` module whose types are blanked, one that needs the transform, and a
+/// plain `.mjs` report a throw where it was written, line and column.
+#[tokio::test]
+async fn positions_are_the_authored_ones_however_a_module_was_compiled() {
+  let tmp = tempfile::tempdir().expect("tempdir");
+  let dir = tmp.path().canonicalize().expect("canonicalize");
+  std::fs::write(
+    dir.join("stripped.ts"),
+    "interface Pair<T> { a: T }\nexport function fail(p: Pair<string>, q?: number): never {\n  const x = p as unknown as string; throw new Error(x + q);\n}\n",
+  )
+  .expect("write");
+  std::fs::write(
+    dir.join("transformed.ts"),
+    "enum E { A }\nexport function fail(p: E): never {\n  throw new Error(String(p));\n}\n",
+  )
+  .expect("write");
+  std::fs::write(
+    dir.join("plain.mjs"),
+    "export function fail() {\n  const x = 1; throw new Error(x);\n}\n",
+  )
+  .expect("write");
+  let rt = ferrijs::Runtime::builder().build().await.expect("runtime");
+  for (file, line, columns) in [
+    ("stripped.ts", 3, Some(37..=57)),
+    ("transformed.ts", 3, None),
+    ("plain.mjs", 2, Some(16..=36)),
+  ] {
+    let entry = dir.join(format!("main-{file}.ts"));
+    std::fs::write(
+      &entry,
+      format!("import {{ fail }} from \"./{file}\";\nimport {{ type Unused }} from \"./absent-types\";\nexport type {{ Gone }} from \"./absent-types\";\nfail({{}} as any, 1 as any);\n"),
+    )
+    .expect("write");
+    let compiler = OxcGraphCompiler::new(
+      BundlerOptions::default(),
+      Arc::new(ModuleRegistry::with_std()),
+      BytecodeCache::disabled(),
+    );
+    let module = compiler.compile(&[entry], &dir, file).expect("compile");
+    let run = rt.eval_module(&module, &[], ferrijs::RunOptions::default()).await;
+    let stack = run.result.expect_err("the module throws").stack.expect("a stack");
+    let (_, position) = stack
+      .split_once(&format!("{file}:{line}:"))
+      .unwrap_or_else(|| panic!("{file}: {stack}"));
+    let column: u32 = position
+      .split(|c: char| !c.is_ascii_digit())
+      .next()
+      .and_then(|digits| digits.parse().ok())
+      .expect("column");
+    if let Some(columns) = columns {
+      assert!(columns.contains(&column), "{file}: {stack}");
+    }
+  }
+}
