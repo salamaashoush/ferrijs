@@ -95,9 +95,23 @@ pub struct RunOptions {
   /// the realm's default capture or sink, restoring the previous routing when
   /// the run finishes.
   pub console_sink: Option<Arc<dyn crate::console::ConsoleSink>>,
+  /// End the run once the realm has nothing left to do rather than when the
+  /// body has answered, as Node ends a program: timers fire and promises
+  /// nobody awaited settle first, within the same budget. An `unref`'d timer
+  /// is not waited for. What another run of the realm is doing is, so this is
+  /// for a realm with one run at a time; a realm of a
+  /// [`VmCluster`](crate::VmCluster) shares its engine and ignores it.
+  pub until_idle: bool,
 }
 
 impl RunOptions {
+  /// Set [`until_idle`](Self::until_idle).
+  #[must_use]
+  pub fn until_idle(mut self) -> Self {
+    self.until_idle = true;
+    self
+  }
+
   /// Route `console.*` entries for this run to `sink`.
   #[must_use]
   pub fn with_console_sink(mut self, sink: Arc<dyn crate::console::ConsoleSink>) -> Self {

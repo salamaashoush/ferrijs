@@ -354,6 +354,7 @@ pub(crate) async fn drive_vm_loop(
 ) {
   let _ = loop_ctx
     .async_with(async |ctx| {
+      let background = ferrijs_std::background::Background::install(&ctx);
       loop {
         tokio::select! {
           // Polled in order rather than from a random start: the order
@@ -383,7 +384,10 @@ pub(crate) async fn drive_vm_loop(
             },
             None => break,
           },
-          _ = &mut shutdown_rx => break,
+          () = std::future::poll_fn(|cx| {
+            background.poll(cx);
+            std::pin::Pin::new(&mut shutdown_rx).poll(cx).map(|_| ())
+          }) => break,
         }
       }
       #[cfg(feature = "napi")]

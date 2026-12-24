@@ -31,6 +31,12 @@ or `setImmediate` callback while it runs, as Node exits on one. Outside
 a run, `on_uncaught` hears them. A timeout or an allocation fault
 poisons the realm (`Runtime::poisoned`); build a new one.
 
+A run ends when its body has answered, and what it left behind goes on
+with the realm. `RunOptions::until_idle` makes it wait for that too, as
+Node does before a program ends: timers fire and promises nobody awaited
+settle, within the same budget. `unref`'d timers are not waited for.
+`ferrijs run` runs a file this way.
+
 `process.argv` is Node's layout: `argv[0]` names the runtime (the
 `Identity` name, or `ProcessOptions::argv0`) and `ProcessOptions::argv`
 follows it, script first when there is one. `process.exit` throws by

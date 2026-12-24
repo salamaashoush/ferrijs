@@ -6,7 +6,7 @@
 //!
 //! The timer handle is a [`Timeout`] class instance (not a numeric id):
 //! it survives REPL-style across evaluations via `globalThis` and
-//! `clearTimeout(handle)` cancels through its `Notify`. Holding the JS
+//! `clearTimeout(handle)` cancels through what the two share. Holding the JS
 //! callback inside the spawned future is the sanctioned
 //! executor-owned-future shape (same as `AbortSignal.timeout`) — the
 //! future is dropped with the runtime, never stored in a traced JS field.
@@ -31,12 +31,15 @@
 //! install [`NoPolicy`].
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
-use rquickjs::function::{Func, Rest};
+use rquickjs::atom::PredefinedAtom;
+use rquickjs::function::{Func, Rest, This};
 use rquickjs::{Class, Ctx, Function, JsLifetime, Value, class::Trace};
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -58,6 +61,8 @@ const MAX_FREE_NESTING: u32 = 5;
 struct Timers {
   nesting: Arc<AtomicU32>,
   turns: Turns,
+  /// The timers a script has turned into numbers, by that number.
+  numbered: Arc<Mutex<BTreeMap<u32, Weak<Handle>>>>,
 }
 
 // SAFETY: owns only counters and wakers; no borrowed JS values, so
@@ -162,23 +167,136 @@ impl CallbackPolicy for NoPolicy {
   }
 }
 
-/// Opaque timer handle returned by `setTimeout` / `setInterval`.
+/// What a script's hold on a timer and the timer itself share.
+struct Handle {
+  told: Notify,
+  /// What the script has asked for since the timer last looked.
+  requests: AtomicU8,
+  /// Whether the timer keeps the realm busy.
+  kept: AtomicBool,
+  /// Its number, once the script has asked for one.
+  number: AtomicU32,
+}
+
+const CLEARED: u8 = 1;
+const RESTARTED: u8 = 1 << 1;
+/// `ref` or `unref`: the timer moves between the realm's two sets of futures.
+const MOVED: u8 = 1 << 2;
+
+impl Handle {
+  fn new() -> Self {
+    Self {
+      told: Notify::new(),
+      requests: AtomicU8::new(0),
+      kept: AtomicBool::new(true),
+      number: AtomicU32::new(0),
+    }
+  }
+
+  fn ask(&self, request: u8) {
+    self.requests.fetch_or(request, Ordering::Relaxed);
+    self.told.notify_one();
+  }
+
+  async fn asked(&self) -> u8 {
+    loop {
+      self.told.notified().await;
+      let requests = self.requests.swap(0, Ordering::Relaxed);
+      if requests != 0 {
+        return requests;
+      }
+    }
+  }
+}
+
+/// The handle `setTimeout` / `setInterval` / `setImmediate` return.
 #[derive(Trace, JsLifetime)]
 #[rquickjs::class]
 pub struct Timeout {
   #[qjs(skip_trace)]
-  abort: Arc<Notify>,
+  handle: Arc<Handle>,
 }
 
-/// `clearTimeout(handle?)` / `clearInterval(handle?)` / `clearImmediate(handle?)`. Node ignores
-/// `undefined`, `null`, numbers, foreign objects — anything that is not
-/// a live timer handle — so the argument is taken as a raw `Value` and
-/// only acted on when it is actually a [`Timeout`].
-fn clear_timeout(value: Rest<Value<'_>>) {
-  if let Some(v) = value.0.first()
-    && let Ok(timeout) = Class::<Timeout>::from_value(v)
-  {
-    timeout.borrow().abort.notify_one();
+#[rquickjs::methods]
+impl Timeout {
+  /// Keep the realm running until this timer fires, as a new timer does.
+  #[qjs(rename = "ref")]
+  fn keep(this: This<Class<'_, Self>>) -> Class<'_, Self> {
+    this.0.borrow().keep_realm(true);
+    this.0
+  }
+
+  /// Let the realm finish without waiting for this timer.
+  fn unref(this: This<Class<'_, Self>>) -> Class<'_, Self> {
+    this.0.borrow().keep_realm(false);
+    this.0
+  }
+
+  #[qjs(rename = "hasRef")]
+  fn has_ref(&self) -> bool {
+    self.handle.kept.load(Ordering::Relaxed)
+  }
+
+  /// Start the delay again. One that has fired is over: its callback is no
+  /// longer held, so unlike Node's it does not come back.
+  fn refresh(this: This<Class<'_, Self>>) -> Class<'_, Self> {
+    this.0.borrow().handle.ask(RESTARTED);
+    this.0
+  }
+
+  fn close(this: This<Class<'_, Self>>) -> Class<'_, Self> {
+    this.0.borrow().handle.ask(CLEARED);
+    this.0
+  }
+
+  /// The timer as a number, which `clearTimeout` takes as well.
+  #[qjs(rename = PredefinedAtom::SymbolToPrimitive)]
+  fn number(&self, ctx: Ctx<'_>) -> u32 {
+    let known = self.handle.number.load(Ordering::Relaxed);
+    if known != 0 {
+      return known;
+    }
+    let timers = timers_of(&ctx);
+    let mut numbered = timers.numbered.lock().unwrap_or_else(PoisonError::into_inner);
+    numbered.retain(|_, handle| handle.strong_count() > 0);
+    let number = numbered.last_key_value().map_or(1, |(last, _)| last + 1);
+    numbered.insert(number, Arc::downgrade(&self.handle));
+    self.handle.number.store(number, Ordering::Relaxed);
+    number
+  }
+}
+
+impl Timeout {
+  fn keep_realm(&self, keep: bool) {
+    if self.handle.kept.swap(keep, Ordering::Relaxed) != keep {
+      self.handle.ask(MOVED);
+    }
+  }
+}
+
+/// `clearTimeout(handle?)` / `clearInterval(handle?)` / `clearImmediate(handle?)`,
+/// also by the number a handle converts to. Node ignores anything that is no
+/// live timer, so the argument is taken as a raw `Value`.
+fn clear_timeout(ctx: Ctx<'_>, value: Rest<Value<'_>>) {
+  let Some(value) = value.0.first() else {
+    return;
+  };
+  if let Ok(timeout) = Class::<Timeout>::from_value(value) {
+    timeout.borrow().handle.ask(CLEARED);
+    return;
+  }
+  let number = match value.as_string() {
+    Some(text) => text.to_string().ok().and_then(|text| text.parse().ok()),
+    None => value.as_number(),
+  };
+  let Some(number) = number else {
+    return;
+  };
+  let timers = timers_of(&ctx);
+  let numbered = timers.numbered.lock().unwrap_or_else(PoisonError::into_inner);
+  #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // No number of ours is out of range.
+  if let Some(handle) = numbered.get(&(number as u32)).and_then(Weak::upgrade) {
+    handle.ask(CLEARED);
   }
 }
 
@@ -202,17 +320,17 @@ fn clamped(requested: u64, level: u32) -> Duration {
   }
 }
 
-/// Wait out `delay`. A zero delay is not a timer at all: yielding hands
+/// Wait for `deadline`. A zero delay is not a timer at all: yielding hands
 /// the loop back so the microtask checkpoint runs first (a `setTimeout`
 /// is a task, and a task never precedes a promise continuation already
 /// queued), and the callback fires on the next pass. Going through
 /// tokio's wheel instead would cost the millisecond this whole change
 /// exists to remove.
-async fn wait(delay: Duration) {
+async fn wait(delay: Duration, deadline: Instant) {
   if delay.is_zero() {
     tokio::task::yield_now().await;
   } else {
-    tokio::time::sleep(delay).await;
+    tokio::time::sleep_until(deadline).await;
   }
 }
 
@@ -224,9 +342,22 @@ enum Kind {
   Immediate,
 }
 
+/// A timer that is waiting.
+struct Armed<'js, P> {
+  callback: Function<'js>,
+  args: Vec<Value<'js>>,
+  policy: Option<P>,
+  repeats: bool,
+  requested: u64,
+  /// The nesting level its callback runs at.
+  level: u32,
+  deadline: Instant,
+  handle: Arc<Handle>,
+}
+
 fn schedule<'js, P: CallbackPolicy>(
   ctx: Ctx<'js>,
-  cb: Function<'js>,
+  callback: Function<'js>,
   kind: Kind,
   args: Vec<Value<'js>>,
 ) -> rquickjs::Result<Class<'js, Timeout>> {
@@ -234,89 +365,110 @@ fn schedule<'js, P: CallbackPolicy>(
     Kind::Timeout(delay) | Kind::Interval(delay) => requested_ms(delay),
     Kind::Immediate => 0,
   };
-  let Timers { nesting, turns } = timers_of(&ctx);
+  let timers = timers_of(&ctx);
   // A timer armed inside a callback is one level below it.
   let level = match kind {
     Kind::Immediate => 0,
-    Kind::Timeout(_) | Kind::Interval(_) => nesting.load(Ordering::Relaxed).saturating_add(1),
+    Kind::Timeout(_) | Kind::Interval(_) => timers.nesting.load(Ordering::Relaxed).saturating_add(1),
   };
+  let handle = Arc::new(Handle::new());
+  let armed = Armed {
+    callback,
+    args,
+    policy: P::capture(&ctx),
+    repeats: matches!(kind, Kind::Interval(_)),
+    requested,
+    level,
+    deadline: Instant::now() + clamped(requested, level),
+    handle: Arc::clone(&handle),
+  };
+  ctx.spawn(armed.run(timers));
+  Class::instance(ctx, Timeout { handle })
+}
 
-  let abort = Arc::new(Notify::new());
-  let abort_ref = abort.clone();
-  let policy = P::capture(&ctx);
-  let armed_at = Instant::now();
-
-  ctx.spawn(async move {
-    // Node passes `setTimeout(cb, ms, ...args)` extras through to every
-    // invocation. Answers whether the timer should keep running. The
-    // nesting level is published for the duration of the call, so a
-    // timer the callback arms sees itself as one level deeper, and is
-    // restored afterwards even when the callback throws.
-    let fire = |level: u32| {
-      let mut call_args = rquickjs::function::Args::new(cb.ctx().clone(), args.len());
-      if call_args.push_args(args.iter().cloned()).is_err() {
-        return false;
-      }
-      let outer = nesting.swap(level, Ordering::Relaxed);
-      let res: rquickjs::Result<()> = P::enter(cb.ctx(), policy.as_ref(), || cb.call_arg(call_args));
-      nesting.store(outer, Ordering::Relaxed);
-      let keep_running = match res {
-        Ok(()) => true,
-        Err(error) => {
-          crate::uncaught::report_error(cb.ctx(), &error);
-          false
-        },
-      };
-      // The microtask checkpoint after a task: what this callback queued
-      // runs before the next timer. A job that throws has its own report.
-      let _ = cb.ctx().drain_jobs();
-      keep_running
-    };
-
-    // Biased: a timer cleared by one that fired just before it must not
-    // fire, however long both have been due.
-    if !matches!(kind, Kind::Interval(_)) {
-      let delay = clamped(requested, level);
-      let in_line = turns.enter(armed_at + delay);
-      tokio::select! {
-        biased;
-        () = abort_ref.notified() => {},
-        () = async { wait(delay).await; in_line.first().await; } => { fire(level); },
-      }
-      return;
-    }
-
-    // An interval deepens a level per repeat, so its delay is recomputed
-    // each time round rather than fixed at arm time. The deadline is
-    // carried forward instead of restarted after the callback, so the
-    // period does not drift by however long the callback took; a
-    // callback that overruns its own period skips the ticks it missed
-    // rather than firing them back to back.
-    let mut level = level;
-    let mut next = armed_at + clamped(requested, level);
+impl<'js, P: CallbackPolicy> Armed<'js, P> {
+  /// Wait and fire, until the timer is over or moves to the other set.
+  async fn run(mut self, timers: Timers) {
     loop {
-      let in_line = turns.enter(next);
-      let delay = next.saturating_duration_since(Instant::now());
-      let aborted = tokio::select! {
+      let in_line = timers.turns.enter(self.deadline);
+      let delay = clamped(self.requested, self.level);
+      // Biased: a timer cleared by one that fired just before it must not
+      // fire, however long both have been due.
+      let requests = tokio::select! {
         biased;
-        () = abort_ref.notified() => true,
-        () = async { wait(delay).await; in_line.first().await; } => false,
+        requests = self.handle.asked() => requests,
+        () = async { wait(delay, self.deadline).await; in_line.first().await; } => 0,
       };
-      if aborted || !fire(level) {
-        break;
+      if requests & CLEARED != 0 {
+        return;
       }
-      drop(in_line);
-      level = level.saturating_add(1);
-      let period = clamped(requested, level);
-      next += period;
+      if requests & RESTARTED != 0 {
+        self.deadline = Instant::now() + clamped(self.requested, self.level);
+      }
+      if requests & MOVED != 0 {
+        drop(in_line);
+        return self.settle(timers);
+      }
+      if requests != 0 {
+        continue;
+      }
+      if !self.fire(&timers.nesting) || !self.repeats {
+        return;
+      }
+      // An interval deepens a level per repeat, so its delay is recomputed
+      // each time round rather than fixed at arm time. The deadline is
+      // carried forward instead of restarted after the callback, so the
+      // period does not drift by however long the callback took; a
+      // callback that overruns its own period skips the ticks it missed
+      // rather than firing them back to back.
+      self.level = self.level.saturating_add(1);
+      let period = clamped(self.requested, self.level);
+      self.deadline += period;
       let now = Instant::now();
-      if next <= now {
-        next = now + period;
+      if self.deadline <= now {
+        self.deadline = now + period;
       }
     }
-  });
+  }
 
-  Class::instance(ctx, Timeout { abort })
+  /// Go on in the set that `ref` and `unref` say.
+  fn settle(self, timers: Timers) {
+    let ctx = self.callback.ctx().clone();
+    let kept = self.handle.kept.load(Ordering::Relaxed);
+    let run: Pin<Box<dyn Future<Output = ()> + 'js>> = Box::pin(self.run(timers));
+    if kept {
+      ctx.spawn(run);
+    } else {
+      crate::background::spawn(&ctx, run);
+    }
+  }
+
+  /// Node passes `setTimeout(cb, ms, ...args)` extras through to every
+  /// invocation. Answers whether the timer should keep running. The
+  /// nesting level is published for the duration of the call, so a
+  /// timer the callback arms sees itself as one level deeper, and is
+  /// restored afterwards even when the callback throws.
+  fn fire(&self, nesting: &AtomicU32) -> bool {
+    let ctx = self.callback.ctx();
+    let mut args = rquickjs::function::Args::new(ctx.clone(), self.args.len());
+    if args.push_args(self.args.iter().cloned()).is_err() {
+      return false;
+    }
+    let outer = nesting.swap(self.level, Ordering::Relaxed);
+    let called: rquickjs::Result<()> = P::enter(ctx, self.policy.as_ref(), || self.callback.call_arg(args));
+    nesting.store(outer, Ordering::Relaxed);
+    let keep_running = match called {
+      Ok(()) => true,
+      Err(error) => {
+        crate::uncaught::report_error(ctx, &error);
+        false
+      },
+    };
+    // The microtask checkpoint after a task: what this callback queued
+    // runs before the next timer. A job that throws has its own report.
+    let _ = ctx.drain_jobs();
+    keep_running
+  }
 }
 
 fn set_timeout<'js, P: CallbackPolicy>(

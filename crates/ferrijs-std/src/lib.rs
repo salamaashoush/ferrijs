@@ -36,6 +36,7 @@
 #![allow(unsafe_code)]
 
 pub mod abort;
+pub mod background;
 pub mod buffer;
 mod call_site;
 /// Codec back-ends behind `zlib`.

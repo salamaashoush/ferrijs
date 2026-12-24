@@ -4,19 +4,21 @@
 //! there is one scheduler, and it is the host's. The promise forms are
 //! built on those same globals.
 
-use rquickjs::function::{Func, Opt};
-use rquickjs::{Ctx, Function, Object, Promise, Result, Value};
+use rquickjs::{Ctx, Function, Object, Result, Value};
+
+use super::bundled::Bundled;
 
 pub const TIMERS_MEMBERS: &[&str] = &[
   "clearImmediate",
   "clearInterval",
   "clearTimeout",
+  "promises",
   "setImmediate",
   "setInterval",
   "setTimeout",
 ];
 
-pub const TIMERS_PROMISES_MEMBERS: &[&str] = &["setImmediate", "setTimeout"];
+pub const TIMERS_PROMISES_MEMBERS: &[&str] = &["scheduler", "setImmediate", "setInterval", "setTimeout"];
 
 /// Re-export of the host's timer globals.
 ///
@@ -32,38 +34,26 @@ pub fn timers_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
       timers.set(*name, value)?;
     }
   }
+  timers.set("promises", timers_promises_object(ctx)?)?;
   Ok(timers)
 }
 
-/// `timers/promises`' `setTimeout(delay, value)`: resolve after the host
-/// timer fires, with the value the caller passed.
-fn timeout_promise<'js>(ctx: Ctx<'js>, delay: Opt<f64>, value: Opt<Value<'js>>) -> Result<Promise<'js>> {
-  let (promise, resolve, _reject) = ctx.promise()?;
-  let set_timeout: Function<'js> = ctx.globals().get("setTimeout")?;
-  let carried = value.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-  // The host's `setTimeout` forwards trailing arguments to the callback,
-  // as Node's does, which is what carries the resolution value.
-  set_timeout.call::<_, Value<'js>>((resolve, delay.0.unwrap_or(0.0), carried))?;
-  Ok(promise)
-}
+static PROMISES: Bundled = Bundled::new("ferrijs:timers/promises", include_str!("timers_promises.js"));
 
-/// `timers/promises`' `setImmediate(value)`.
-fn immediate_promise<'js>(ctx: Ctx<'js>, value: Opt<Value<'js>>) -> Result<Promise<'js>> {
-  let (promise, resolve, _reject) = ctx.promise()?;
-  let set_immediate: Function<'js> = ctx.globals().get("setImmediate")?;
-  let carried = value.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-  set_immediate.call::<_, Value<'js>>((resolve, carried))?;
-  Ok(promise)
-}
+#[derive(rquickjs::JsLifetime)]
+struct Instance<'js>(Object<'js>);
 
 /// The promise-returning timer surface.
 ///
 /// # Errors
 ///
-/// Propagates the property writes.
+/// Propagates the module's evaluation.
 pub fn timers_promises_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-  let timers = Object::new(ctx.clone())?;
-  timers.set("setTimeout", Func::from(timeout_promise))?;
-  timers.set("setImmediate", Func::from(immediate_promise))?;
-  Ok(timers)
+  if let Some(instance) = ctx.userdata::<Instance<'js>>() {
+    return Ok(instance.0.clone());
+  }
+  let load: Function<'js> = PROMISES.evaluate(ctx)?.get()?;
+  let promises: Object<'js> = load.call(())?;
+  let _ = ctx.store_userdata(Instance(promises.clone()));
+  Ok(promises)
 }

@@ -41,6 +41,7 @@ zstd = ["dep:zstd"]
 urlpattern = ["dep:urlpattern"]
 
 [dependencies]
+futures-util = { workspace = true }
 ferrijs-permissions = { workspace = true }
 either = { workspace = true }
 base64 = { workspace = true }

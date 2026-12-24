@@ -36,6 +36,10 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
+  pub(crate) fn failed(&self) -> bool {
+    self.failed.load(Ordering::Relaxed)
+  }
+
   pub(crate) fn take(&self) -> Option<ScriptError> {
     if !self.failed.load(Ordering::Relaxed) {
       return None;

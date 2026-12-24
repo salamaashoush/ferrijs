@@ -174,6 +174,17 @@ pub(crate) unsafe fn complete_async_work(
   }
 }
 
+/// Whether an addon still owes the realm something: work it queued, or a
+/// function another thread may call and that it did not `unref`.
+pub(crate) fn keeps_busy(env: &NapiEnv) -> bool {
+  !env.works.is_empty()
+    || env
+      .tsfns
+      .iter()
+      .filter_map(std::sync::Weak::upgrade)
+      .any(|tsfn| tsfn.reffed.load(Ordering::Relaxed) && !tsfn.lock().finalized)
+}
+
 /// Cancel the work no thread has started, wait for the rest, and complete it
 /// all: a worker still running owns data the finalizers are about to free.
 pub(crate) unsafe fn finish_outstanding(env: &mut NapiEnv, ctx: Option<&Ctx<'_>>) {

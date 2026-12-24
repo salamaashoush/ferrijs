@@ -1433,6 +1433,11 @@ impl Runtime {
       None => Ok(fut.await),
     };
     drop(parked_lease);
+    let raced = if options.until_idle && matches!(raced, Ok(Ok(Ok(_)))) && !self.idle().await {
+      Err(timeout.unwrap_or_default())
+    } else {
+      raced
+    };
     let outcome = match raced {
       Ok(r) => {
         let outcome = r.and_then(|inner| inner);
@@ -1452,6 +1457,41 @@ impl Runtime {
     };
     guard.settle();
     self.finish(outcome, started, console.as_deref(), timeout)
+  }
+
+  /// Wait until nothing in the realm is pending, or something was thrown that
+  /// nothing caught. `false` when the deadline came first: a callback that is
+  /// over at once never gives the engine cause to look at the clock.
+  ///
+  /// The engine tells whether anything is, not when it stops being so, hence
+  /// the polling. It starts short, since a script seldom leaves much behind.
+  async fn idle(&self) -> bool {
+    let Some(engine) = &self.engine else {
+      return true;
+    };
+    let mut pause = Duration::from_micros(100);
+    while !self.uncaught.failed() && (engine.is_job_pending().await || self.addons_busy().await) {
+      if self.timeout.expired() {
+        return false;
+      }
+      tokio::time::sleep(pause).await;
+      pause = (pause * 2).min(Duration::from_millis(8));
+    }
+    true
+  }
+
+  #[cfg(feature = "napi")]
+  async fn addons_busy(&self) -> bool {
+    self.config.napi
+      && vm_with!(self.vm => |ctx| { ferrijs_napi::keeps_busy(&ctx) })
+        .await
+        .unwrap_or(false)
+  }
+
+  #[cfg(not(feature = "napi"))]
+  #[allow(clippy::unused_async)] // The same call either way.
+  async fn addons_busy(&self) -> bool {
+    false
   }
 
   /// Build the `Run` from an outcome, applying the poison rule.

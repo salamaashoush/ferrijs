@@ -216,14 +216,12 @@ impl<'js> AbortSignal<'js> {
       }),
     )?;
 
-    {
-      use crate::context::CtxExtension;
-      ctx.clone().spawn_exit_simple(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(milliseconds)).await;
-        cb.call::<_, ()>(())?;
-        Ok(())
-      });
-    }
+    crate::background::spawn(&ctx, async move {
+      tokio::time::sleep(std::time::Duration::from_millis(milliseconds)).await;
+      if let Err(error) = cb.call::<_, ()>(()) {
+        crate::uncaught::report_error(cb.ctx(), &error);
+      }
+    });
 
     Ok(signal_instance2)
   }

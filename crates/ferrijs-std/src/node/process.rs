@@ -359,6 +359,15 @@ pub fn install_lazy(
 /// `process.exit` with the host's hook installed.
 fn exit<'js>(ctx: Ctx<'js>, code: Opt<Value<'js>>, hook: &ExitHook) -> rquickjs::Result<()> {
   let code = exit_code(&ctx, code.0)?;
+  let process = process_object(&ctx)?;
+  // Once: a listener that calls `exit` itself is already being told.
+  if !process.get::<_, bool>("_exiting").unwrap_or(false) {
+    process.set("_exiting", true)?;
+    let emit: Function<'js> = process.get("emit")?;
+    emit.call::<_, ()>((rquickjs::function::This(process.clone()), "exit", code))?;
+  }
+  // A listener may have changed it, as Node lets one.
+  let code = exit_code(&ctx, None)?;
   hook(code);
   Err(uncatchable_exit(&ctx, code))
 }

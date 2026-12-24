@@ -1134,6 +1134,20 @@ pub fn teardown_env(ctx: &Ctx<'_>) {
   }
 }
 
+/// Whether an addon of this realm still has something to report to it.
+#[must_use]
+pub fn keeps_busy(ctx: &Ctx<'_>) -> bool {
+  let realm = ctx.userdata::<NapiRealmUd>().map(|ud| Rc::clone(&ud.realm));
+  // SAFETY: on the realm's own thread, under the engine lock, with no addon
+  // call in progress.
+  realm.is_some_and(|realm| {
+    unsafe { &*realm.get() }
+      .envs
+      .iter()
+      .any(|env| crate::async_work::keeps_busy(unsafe { env.get_mut() }))
+  })
+}
+
 /// [`report_pending_exception`] for code that has only the raw context.
 unsafe fn report_uncaught(raw_ctx: *mut qjs::JSContext) {
   if unsafe { qjs::JS_HasException(raw_ctx) }

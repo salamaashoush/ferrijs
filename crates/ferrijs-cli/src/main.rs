@@ -194,7 +194,13 @@ impl Grants {
     if self.no_builtins {
       modules = modules.no_builtins();
     }
-    let rt = Runtime::builder()
+    let mut builder = Runtime::builder();
+    if stream {
+      // One program and the process it runs as, so ending it is the script's
+      // call to make. A batch is several.
+      builder = builder.on_exit(|code| std::process::exit(code));
+    }
+    let rt = builder
       .permissions(self.permissions()?)
       .limits(Limits {
         timeout: Some(Duration::from_secs(self.timeout)),
@@ -265,16 +271,14 @@ fn parse_args(raw: &[String]) -> Vec<serde_json::Value> {
     .collect()
 }
 
-async fn run_file(file: PathBuf, args: Vec<String>, grants: Grants) -> Result<ferrijs::Run<serde_json::Value>, String> {
+/// A run that is over, with the realm it ran in.
+type Finished = (Runtime, ferrijs::Run<serde_json::Value>);
+
+async fn run_file(file: PathBuf, args: Vec<String>, grants: Grants) -> Result<Finished, String> {
   run_file_with(file, args, &grants, true).await
 }
 
-async fn run_file_with(
-  file: PathBuf,
-  args: Vec<String>,
-  grants: &Grants,
-  stream: bool,
-) -> Result<ferrijs::Run<serde_json::Value>, String> {
+async fn run_file_with(file: PathBuf, args: Vec<String>, grants: &Grants, stream: bool) -> Result<Finished, String> {
   let file = std::fs::canonicalize(&file).map_err(|e| format!("{}: {e}", file.display()))?;
   let root = file.parent().map_or_default(PathBuf::from);
   let command_line = std::iter::once(file.to_string_lossy().into_owned())
@@ -284,7 +288,7 @@ async fn run_file_with(
   let source = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
   let args = parse_args(&args);
   let needs_bundle = ferrijs_bundle::is_typescript_path(&file) || ferrijs_bundle::source_is_es_module(&source);
-  if needs_bundle {
+  let run = if needs_bundle {
     let bundler = Bundler::new(
       BundlerOptions::default(),
       Arc::clone(rt.registry()),
@@ -297,9 +301,19 @@ async fn run_file_with(
       .compile(std::slice::from_ref(&file), &root, &name)
       .await
       .map_err(|e| e.to_string())?;
-    Ok(rt.eval_module(&module, &args, RunOptions::default()).await)
+    rt.eval_module(&module, &args, RunOptions::default().until_idle()).await
   } else {
-    Ok(rt.eval_script(&source, &args, RunOptions::default()).await)
+    rt.eval_script(&source, &args, RunOptions::default().until_idle()).await
+  };
+  Ok((rt, run))
+}
+
+/// End a program that ran to its end as Node does: its `exit` listeners hear
+/// about it, and `process.exitCode` is what the process answers.
+async fn leave(rt: &Runtime, run: &ferrijs::Run<serde_json::Value>) {
+  const LEAVE: &str = "if (process.exitCode || process.listenerCount('exit') > 0) process.exit()";
+  if run.result.is_ok() {
+    let _ = rt.eval_script(LEAVE, &[], RunOptions::default()).await;
   }
 }
 
@@ -318,7 +332,8 @@ async fn batch(files: Vec<PathBuf>, jobs: Option<usize>, grants: Grants) -> Exit
     let slots = Arc::clone(&slots);
     running.spawn(async move {
       let _slot = slots.acquire_owned().await;
-      (index, run_file_with(file, Vec::new(), &grants, false).await)
+      let finished = run_file_with(file, Vec::new(), &grants, false).await;
+      (index, finished.map(|(_, run)| run))
     });
   }
   let mut outcomes: Vec<Option<Result<ferrijs::Run<serde_json::Value>, String>>> = files.iter().map(|_| None).collect();
@@ -417,15 +432,19 @@ async fn async_main(stamp: &dyn Fn(&str)) -> ExitCode {
     Command::Eval { source, grants } => match grants.runtime(std::env::current_dir().unwrap_or_default()).await {
       Ok(rt) => {
         stamp("realm built");
-        let r = rt.eval_script(&source, &[], RunOptions::default()).await;
+        let r = rt.eval_script(&source, &[], RunOptions::default().until_idle()).await;
         stamp("script evaluated");
-        Ok(r)
+        Ok((rt, r))
       },
       Err(e) => Err(e),
     },
   };
   match outcome {
-    Ok(run) => report(&run),
+    Ok((rt, run)) => {
+      let code = report(&run);
+      leave(&rt, &run).await;
+      code
+    },
     Err(message) => {
       eprintln!("{message}");
       ExitCode::FAILURE
