@@ -49,11 +49,11 @@ pub struct RealmOptions {
   /// an accessor rather than a data property, and an install that runs
   /// late sees whatever the script did to the realm by then.
   pub lazy_globals: bool,
-  /// Keep one tiny live allocation in every `QuickJS` small-block arena size
-  /// class (~128 KiB per realm) so short runs don't allocate and immediately
-  /// free whole 4 KiB arenas on every turn. Turn off for high-density
-  /// micro-realms where minimum per-realm RAM matters more than single-run
-  /// arena reuse.
+  /// Hold a `QuickJS` small-block arena (4 KiB) open wherever the realm is
+  /// seen to build and free the same one over and over, whichever of its own
+  /// objects or a host's bindings brought that about. At most 256 KiB a realm,
+  /// and nothing where it does not happen. Turn off where the least memory
+  /// matters more than the time of a repeated run.
   pub pin_arenas: bool,
 }
 

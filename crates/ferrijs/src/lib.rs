@@ -37,6 +37,7 @@
 )]
 
 pub mod alloc;
+mod arena;
 pub mod cluster;
 pub mod console;
 pub mod console_fmt;
