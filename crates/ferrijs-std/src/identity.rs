@@ -10,15 +10,19 @@
 //! `semver.satisfies(process.version, ...)`, and the runtime's own
 //! version read as an ancient Node turned those features off (jsonwebtoken
 //! dropped PS256). It is [`NODE_VERSION`], the Node release whose API this
-//! runtime follows. `process.versions.node` stays absent, so a library
-//! that tests for Node itself does not take a path that needs Node's
-//! internals.
+//! runtime follows, and `process.versions.node` says the same: libraries
+//! split it to gate features, and fail to load where it is missing.
+//! `process.versions.modules` stays absent, since no addon built against
+//! V8's ABI can load here.
 
 use rquickjs::{Ctx, JsLifetime};
 
 /// The Node release whose API the standard library follows, without the
-/// leading `v`. What `process.version` reports.
-pub const NODE_VERSION: &str = "24.0.0";
+/// leading `v`. What `process.version` and `process.versions.node` report.
+pub const NODE_VERSION: &str = "27.0.0";
+
+/// [`NODE_VERSION`] as numbers, for `napi_get_node_version`.
+pub const NODE_RELEASE: [u32; 3] = [27, 0, 0];
 
 /// The runtime's name and version as scripts see them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,4 +92,14 @@ pub fn get(ctx: &Ctx<'_>) -> Identity {
   ctx
     .userdata::<IdentityUd>()
     .map_or_else(Identity::default, |ud| ud.0.clone())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn the_release_reads_the_same_both_ways() {
+    assert_eq!(NODE_RELEASE.map(|part| part.to_string()).join("."), NODE_VERSION);
+  }
 }

@@ -159,6 +159,7 @@ fn build<'js>(ctx: &Ctx<'js>, options: &ProcessOptions) -> rquickjs::Result<()> 
   // and version are in `release.name` and `versions` (see `identity`).
   p.set("version", format!("v{}", crate::identity::NODE_VERSION))?;
   let versions = Object::new(ctx.clone())?;
+  versions.set("node", crate::identity::NODE_VERSION)?;
   versions.set(identity.name.as_str(), identity.version.as_str())?;
   versions.set("ferrijs", env!("CARGO_PKG_VERSION"))?;
   versions.set("quickjs", crate::identity::quickjs_version())?;

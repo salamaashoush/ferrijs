@@ -806,9 +806,9 @@ struct SyncNodeVersion(napi_node_version);
 unsafe impl Sync for SyncNodeVersion {}
 
 static NODE_VERSION: SyncNodeVersion = SyncNodeVersion(napi_node_version {
-  major: 22,
-  minor: 0,
-  patch: 0,
+  major: ferrijs_std::identity::NODE_RELEASE[0],
+  minor: ferrijs_std::identity::NODE_RELEASE[1],
+  patch: ferrijs_std::identity::NODE_RELEASE[2],
   release: c"node".as_ptr(),
 });
 

@@ -25,7 +25,7 @@ fn val(o: &Run<serde_json::Value>) -> &serde_json::Value {
 async fn env_is_empty_by_default_and_inert_identity_is_present() {
   let o = run(
     "return { keys: Object.keys(process.env), os: typeof process.platform, \
-       arch: typeof process.arch, ver: process.version, hasNode: 'node' in process.versions };",
+       arch: typeof process.arch, ver: process.version, node: process.versions.node };",
     Permissions::none(),
   )
   .await;
@@ -35,13 +35,13 @@ async fn env_is_empty_by_default_and_inert_identity_is_present() {
   assert_eq!(v["arch"], serde_json::json!("string"));
   assert_eq!(
     v["ver"],
-    serde_json::json!("v24.0.0"),
+    serde_json::json!("v27.0.0"),
     "the Node release followed, for version gates"
   );
   assert_eq!(
-    v["hasNode"],
-    serde_json::json!(false),
-    "process.versions.node never present"
+    v["node"],
+    serde_json::json!("27.0.0"),
+    "the same release, where libraries split it"
   );
 }
 
