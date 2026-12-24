@@ -79,8 +79,12 @@ fn main() {
 
 async fn run(workload: String, iters: u64) {
   {
+    let mut permissions = ferrijs::Permissions::all();
+    if std::env::var_os("PROFILE_NO_FFI").is_some() {
+      permissions.ffi = ferrijs::permissions::Allow::None;
+    }
     let realm = Runtime::builder()
-      .permissions(ferrijs::Permissions::all())
+      .permissions(permissions)
       .build()
       .await
       .expect("realm");

@@ -395,27 +395,48 @@ pub(crate) async fn drive_vm_loop(
 pub(crate) fn spawn_vm_loop_with_capacity(
   ctx: &AsyncContext,
   capacity: usize,
-  pin_thread: bool,
+  may_load_addons: bool,
 ) -> (VmHandle, VmShutdown) {
   let (handle, shutdown, rx, shutdown_rx) = vm_channel_pair(capacity);
-  let loop_ctx = ctx.clone();
-  // Node-API guarantees a realm's `napi_env` stays on one OS thread for its
-  // entire lifetime (`napi-rs` v3 keeps promise slots in `thread_local!` and
-  // checks `ThreadId` on deferred drops). On a multi-thread Tokio runtime,
-  // pin FFI-capable realms via `spawn_blocking` + `Handle::block_on` so the
-  // VM loop never migrates across worker threads while still using the
-  // caller's Tokio runtime for timers and I/O.
-  if pin_thread
-    && let Ok(rt_handle) = tokio::runtime::Handle::try_current()
-    && rt_handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+  let vm_loop = drive_vm_loop(ctx.clone(), rx, shutdown_rx);
+  #[cfg(feature = "napi")]
+  if may_load_addons && tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
   {
-    tokio::task::spawn_blocking(move || {
-      rt_handle.block_on(drive_vm_loop(loop_ctx, rx, shutdown_rx));
-    });
-  } else {
-    tokio::spawn(drive_vm_loop(loop_ctx, rx, shutdown_rx));
+    tokio::spawn(pin_once_an_addon_loads(vm_loop));
+    return (handle, shutdown);
   }
+  let _ = may_load_addons;
+  tokio::spawn(vm_loop);
   (handle, shutdown)
+}
+
+/// Drive `vm_loop` as an ordinary task until the realm loads its first
+/// native addon, and on that same OS thread from then on.
+///
+/// Node-API guarantees a realm's `napi_env` one thread for its lifetime
+/// (`napi-rs` v3 keeps promise slots in `thread_local!` and checks
+/// `ThreadId` on deferred drops). A thread of its own costs every dispatch
+/// two cross-thread wakeups, about 8 us on macOS against 0.3 us for a task,
+/// so a realm that is merely allowed to load addons does not pay for it.
+///
+/// The environment is created inside a poll of the loop, and the switch
+/// happens before that poll returns, so the loop has no chance to move
+/// between the two.
+#[cfg(feature = "napi")]
+async fn pin_once_an_addon_loads(vm_loop: impl Future<Output = ()> + Send) {
+  let mut vm_loop = std::pin::pin!(vm_loop);
+  std::future::poll_fn(|cx| {
+    // Another realm's leftover: only what this poll creates counts.
+    let _ = ferrijs_napi::take_env_created();
+    let progress = vm_loop.as_mut().poll(cx);
+    if progress.is_pending() && ferrijs_napi::take_env_created() {
+      let runtime = tokio::runtime::Handle::current();
+      tokio::task::block_in_place(|| runtime.block_on(vm_loop.as_mut()));
+      return Poll::Ready(());
+    }
+    progress
+  })
+  .await;
 }
 
 /// [`VmHandle::with`] with `async_with!` ergonomics: the body runs on

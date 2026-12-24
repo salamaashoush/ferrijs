@@ -939,10 +939,11 @@ impl Runtime {
       .map_err(|e| ScriptError::internal(format!("rquickjs context init: {e}")))?;
 
       #[cfg(feature = "napi")]
-      let pin_thread = config.napi && !matches!(config.permissions.permissions().ffi, ferrijs_permissions::Allow::None);
+      let may_load_addons =
+        config.napi && !matches!(config.permissions.permissions().ffi, ferrijs_permissions::Allow::None);
       #[cfg(not(feature = "napi"))]
-      let pin_thread = false;
-      let (vm, vm_shutdown) = spawn_vm_loop_with_capacity(&ctx, vm_capacity, pin_thread);
+      let may_load_addons = false;
+      let (vm, vm_shutdown) = spawn_vm_loop_with_capacity(&ctx, vm_capacity, may_load_addons);
       (Some(runtime), vm, vm_shutdown)
     };
 
