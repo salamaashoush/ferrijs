@@ -333,3 +333,54 @@ fn host_path(posix: &str) -> String {
     posix.to_owned()
   }
 }
+
+#[tokio::test]
+async fn a_query_reads_and_writes_as_node_has_it() {
+  let out = ferrijs::Runtime::builder()
+    .build()
+    .await
+    .expect("realm")
+    .eval_script(
+      r"const qs = require('querystring'); const read = (...a) => Object.entries(qs.parse(...a)); const code = (f) => { try { f() } catch (e) { return [e.name, e.code] } };
+        const said = [qs.stringify({ a: 1, b: [2, 'x y', true], c: null, d: NaN, 'e&': 'é' }), read('a=1&b=2&a=3&&c=%C3%A9+%zz&d'), read('foo[]==>bar&&bar=>baz', '&&', '=>'),
+          read('a=1&b=2', null, null, { maxKeys: 1 }), code(() => qs.stringify({ a: '\ud800' }))];
+        qs.escape = (text) => '<' + text + '>'; said.push(qs.stringify({ a: 1 })); return said",
+      &[],
+      ferrijs::RunOptions::default(),
+    )
+    .await
+    .result
+    .expect("run");
+  assert_eq!(
+    out,
+    serde_json::json!([
+      "a=1&b=2&b=x%20y&b=true&c=&d=&e%26=%C3%A9",
+      [["a", ["1", "3"]], ["b", "2"], ["c", "é %zz"], ["d", ""]],
+      [["foo[]==>bar", ""], ["bar", "baz"]],
+      [["a", "1"]],
+      ["URIError", "ERR_INVALID_URI"],
+      "<a>=<1>"
+    ])
+  );
+}
+
+#[tokio::test]
+async fn an_expected_error_may_hold_patterns() {
+  let out = ferrijs::Runtime::builder()
+    .build()
+    .await
+    .expect("realm")
+    .eval_script(
+      r"const assert = require('assert'); const boom = () => { throw Object.assign(new TypeError('no such file'), { code: 'X' }) };
+        const holds = (expected) => { try { assert.throws(boom, expected); return true } catch (e) { return e.name } };
+        return [holds({ message: /such/, code: 'X' }), holds({ message: /other/ }), holds({ missing: undefined }), holds(new TypeError('no such file')),
+          holds(TypeError), holds(RangeError), holds((e) => e.code === 'X'), holds(() => 1), holds(/^TypeError: no/)]",
+      &[],
+      ferrijs::RunOptions::default(),
+    )
+    .await
+    .result
+    .expect("run");
+  let no = "AssertionError";
+  assert_eq!(out, serde_json::json!([true, no, no, true, true, no, true, no, true]));
+}

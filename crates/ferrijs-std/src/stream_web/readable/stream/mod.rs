@@ -18,7 +18,7 @@ use crate::stream_web::{
   utils::{
     UnwrapOrUndefined, ValueOrUndefined,
     promise::{
-      PromisePrimordials, promise_rejected_catch, promise_rejected_with, promise_rejected_with_constructor,
+      PromisePrimordials, promise_rejected_catch, promise_rejected_locked, promise_rejected_with,
       promise_resolved_with, upon_promise_fulfilment, with_promise_result,
     },
   },
@@ -273,11 +273,7 @@ impl<'js> ReadableStream<'js> {
   fn cancel(ctx: Ctx<'js>, stream: This<OwnedBorrowMut<'js, Self>>, reason: Opt<Value<'js>>) -> Result<Promise<'js>> {
     // If ! IsReadableStreamLocked(this) is true, return a promise rejected with a TypeError exception.
     if stream.is_readable_stream_locked() {
-      return promise_rejected_with_constructor(
-        &stream.constructor_type_error,
-        &stream.promise_primordials,
-        "Cannot cancel a stream that already has a reader",
-      );
+      return promise_rejected_locked(&ctx, &stream.promise_primordials, "ReadableStream");
     }
 
     let objects = ReadableStreamObjects::from_stream(stream.0).refresh_reader();
@@ -319,9 +315,11 @@ impl<'js> ReadableStream<'js> {
   ) -> Result<ReadableStreamClass<'js>> {
     // If ! IsReadableStreamLocked(this) is true, throw a TypeError exception.
     if stream.is_readable_stream_locked() {
-      return Err(Exception::throw_type(
+      return Err(crate::node::coded(
         &ctx,
-        "ReadableStream.prototype.pipeThrough cannot be used on a locked ReadableStream",
+        "TypeError",
+        "ERR_INVALID_STATE",
+        "Invalid state: The ReadableStream is locked",
       ));
     }
 
@@ -379,11 +377,7 @@ impl<'js> ReadableStream<'js> {
 
       // If ! IsReadableStreamLocked(this) is true, return a promise rejected with a TypeError exception.
       if stream.is_readable_stream_locked() {
-        return promise_rejected_with_constructor(
-          &stream.constructor_type_error,
-          &stream.promise_primordials,
-          "ReadableStream.prototype.pipeTo cannot be used on a locked ReadableStream",
-        );
+        return promise_rejected_locked(&ctx, &stream.promise_primordials, "The ReadableStream");
       }
 
       let destination = WritableStreamOwned::from_class(Class::from_value(&destination).or_throw_type(
@@ -393,11 +387,7 @@ impl<'js> ReadableStream<'js> {
 
       // If ! IsWritableStreamLocked(destination) is true, return a promise rejected with a TypeError exception.
       if destination.is_writable_stream_locked() {
-        return promise_rejected_with_constructor(
-          &stream.constructor_type_error,
-          &stream.promise_primordials,
-          "ReadableStream.prototype.pipeTo cannot be used on a locked WritableStream",
-        );
+        return promise_rejected_locked(&ctx, &stream.promise_primordials, "The WritableStream");
       }
 
       // Let signal be options["signal"] if it exists, or undefined otherwise.

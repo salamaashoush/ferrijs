@@ -1,6 +1,6 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 //! `node:diagnostics_channel`, held to Node: each scenario logs what it
-//! sees, in order, and the log must be what Node 24 logged for the same
+//! sees, in order, and the log must be what Node 27 logged for the same
 //! module.
 //!
 //! Recorded with:

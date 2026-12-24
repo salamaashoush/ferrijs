@@ -1,4 +1,4 @@
-import dc, { channel, hasSubscribers, subscribe, unsubscribe, tracingChannel, Channel } from 'node:diagnostics_channel';
+import dc, { channel, hasSubscribers, subscribe, unsubscribe, tracingChannel, boundedChannel, Channel, BoundedChannel } from 'node:diagnostics_channel';
 const results = [];
 const scenario = async (name, fn) => {
   const log = [];
@@ -100,11 +100,9 @@ await scenario('changes during publish', (log) => {
 await scenario('stores', (log) => {
   const ch = channel('stores');
   const store = (label) => ({
-    run(context, fn, ...rest) {
-      log.push(['run', label, context, rest.length]);
-      const out = fn();
-      log.push(['ran', label]);
-      return out;
+    withScope(context) {
+      log.push(['enter', label, context]);
+      return { [Symbol.dispose]: () => void log.push(['leave', label]) };
     },
   });
   const a = store('a');
@@ -130,7 +128,7 @@ await scenario('stores', (log) => {
 
 await scenario('stores keep the channel active', (log) => {
   const ch = channel('store-only');
-  const store = { run: (ctx, fn) => fn() };
+  const store = { withScope: () => ({ [Symbol.dispose]() {} }) };
   ch.bindStore(store);
   const fn = () => {};
   ch.subscribe(fn);
@@ -144,7 +142,7 @@ await scenario('tracing channel names', (log) => {
   const tc = tracingChannel('names');
   log.push(['start', 'end', 'asyncStart', 'asyncEnd', 'error'].map((k) => tc[k].name));
   log.push(['start', 'end', 'asyncStart', 'asyncEnd', 'error'].map((k) => tc[k] === channel(`tracing:names:${k}`)));
-  log.push(Object.getOwnPropertyDescriptor(tc, 'start').writable, Object.keys(tc));
+  log.push(Object.getOwnPropertyDescriptor(tc, 'error').writable, Object.getOwnPropertyNames(tc), Object.keys(tc));
   log.push(tc.hasSubscribers);
 });
 
@@ -229,6 +227,23 @@ await scenario('traceCallback', async (log) => {
   log.push(caught(() => tc.traceCallback(() => { throw new Error('throws before cb'); }, -1, { id: 4 }, null, () => {})));
   tc.unsubscribe(handlers);
   log.push(['no subscribers', tc.traceCallback((cb) => typeof cb, 0, {}, null, 'not checked')]);
+});
+
+await scenario('bounded channel', (log) => {
+  const bc = boundedChannel('bounded');
+  log.push([bc instanceof BoundedChannel, bc.start.name, bc.end.name, bc.hasSubscribers]);
+  log.push(['nobody', bc.run(undefined, (a) => a, null, 1)]);
+  const handlers = record(log, '');
+  bc.subscribe(handlers);
+  log.push(bc.hasSubscribers);
+  log.push(['ran', bc.run({ id: 1 }, function (a, b) { return [this.t, a, b]; }, { t: 1 }, 2, 3)]);
+  log.push(caught(() => bc.run({ id: 2 }, () => { throw new Error('in run'); })));
+  const scope = bc.withScope({ id: 3 });
+  log.push('inside');
+  scope[Symbol.dispose]();
+  scope[Symbol.dispose]();
+  log.push(['unsubscribed', bc.unsubscribe(handlers), bc.unsubscribe(handlers)]);
+  log.push(caught(() => boundedChannel(1)));
 });
 
 await scenario('partial tracing subscribers', (log) => {

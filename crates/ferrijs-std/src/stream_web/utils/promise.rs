@@ -32,6 +32,18 @@ pub fn promise_rejected_with_constructor<'js, T: From<Error>>(
   Ok(promise_rejected_with(promise_primordials, e)?)
 }
 
+/// The rejection of whatever needs a stream that nothing else has hold of.
+pub fn promise_rejected_locked<'js, T: From<Error>>(
+  ctx: &Ctx<'js>,
+  promise_primordials: &PromisePrimordials<'js>,
+  what: &str,
+) -> std::result::Result<Promise<'js>, T> {
+  let message = format!("Invalid state: {what} is locked");
+  let error = crate::node::coded(ctx, "TypeError", "ERR_INVALID_STATE", &message);
+  let error = crate::utils::native::caught(ctx, error)?;
+  Ok(promise_rejected_with(promise_primordials, error)?)
+}
+
 pub fn promise_resolved_with<'js>(
   ctx: &Ctx<'js>,
   primordials: &PromisePrimordials<'js>,

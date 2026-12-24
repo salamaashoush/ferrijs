@@ -19,9 +19,10 @@ use std::time::Instant;
 use rquickjs::function::{Func, Opt, Rest};
 use rquickjs::{Ctx, Function, Object, Result, Value};
 
-use super::bundled::Bundled;
-
-static PROCESS: Bundled = Bundled::new("ferrijs:process", include_str!("process.js"));
+use super::render::text_of;
+use super::{coded, path::received};
+use crate::utils::bytes::ObjectBytes;
+use crate::utils::native::{Call, Native, getter, methods, native};
 
 /// The names the module re-exports. `process` itself is installed by the
 /// host; anything it does not set simply does not appear.
@@ -129,7 +130,7 @@ pub fn install(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> 
   build(ctx, options)
 }
 
-fn build<'js>(ctx: &Ctx<'js>, options: &ProcessOptions) -> rquickjs::Result<()> {
+fn build(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
   let g = ctx.globals();
   // An EventEmitter, as Node's is: libraries register `process.on('exit')`
   // and `process.addListener(...)` when they load. Nothing here emits
@@ -291,22 +292,245 @@ fn build<'js>(ctx: &Ctx<'js>, options: &ProcessOptions) -> rquickjs::Result<()> 
   freeze(ctx, &permission)?;
   p.set("permission", permission)?;
 
-  let deps = Object::new(ctx.clone())?;
-  deps.set("uptime", Func::from(move || start.elapsed().as_secs_f64()))?;
-  deps.set(
-    "memoryUsage",
-    Function::new(ctx.clone(), memory_usage)?.with_name("memoryUsage")?,
+  let memory = Function::new(ctx.clone(), memory_usage)?.with_name("memoryUsage")?;
+  memory.set(
+    "rss",
+    native(ctx, "rss", 0, &[], |call| memory_usage(call.ctx().clone())?.get("rss"))?,
   )?;
-  // Both only when something needs them.
-  deps.set("stream", Func::from(|ctx| super::stream::stream_namespace(&ctx)))?;
-  deps.set(
-    "Buffer",
-    Func::from(|ctx: Ctx<'js>| ctx.globals().get::<_, Value<'js>>("Buffer")),
+  p.set("title", argv0)?;
+  p.set("execPath", argv0)?;
+  p.set("execArgv", rquickjs::Array::new(ctx.clone())?)?;
+  p.set("exitCode", rquickjs::Undefined)?;
+  let config = Object::new(ctx.clone())?;
+  config.set("target_defaults", Object::new(ctx.clone())?)?;
+  config.set("variables", Object::new(ctx.clone())?)?;
+  p.set("config", config)?;
+  p.set("features", features(ctx)?)?;
+  p.set("stdout", output(ctx, &emitter, "log", 1)?)?;
+  p.set("stderr", output(ctx, &emitter, "error", 2)?)?;
+  p.set("memoryUsage", memory)?;
+  p.set(
+    "uptime",
+    Function::new(ctx.clone(), move || start.elapsed().as_secs_f64())?.with_name("uptime")?,
   )?;
-  let complete: Function<'js> = PROCESS.evaluate(ctx)?.get()?;
-  complete.call::<_, ()>((p.clone(), deps))?;
+  methods(
+    &p,
+    true,
+    &[
+      ("emitWarning", 4, emit_warning),
+      // The real one can only be read by changing it, for every thread of the
+      // host. This is what nearly every system has.
+      ("umask", 1, |call| call.answer(0o022)),
+    ],
+  )?;
+  // Made when it is first read, since that takes `node:stream`.
+  getter(&p, true, "stdin", |call| {
+    let stdin = ended_input(call.ctx())?;
+    if let Some(process) = call.this().as_object() {
+      process.prop(
+        "stdin",
+        rquickjs::object::Property::from(stdin.clone())
+          .configurable()
+          .enumerable(),
+      )?;
+    }
+    call.answer(stdin)
+  })?;
 
   g.set("process", p)
+}
+
+fn features<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+  let features = Object::new(ctx.clone())?;
+  for (name, has) in [("inspector", false), ("debug", false), ("uv", false), ("ipv6", true)] {
+    features.set(name, has)?;
+  }
+  features.set("require_module", true)?;
+  features.set("typescript", "strip")?;
+  Ok(features)
+}
+
+/// Nothing is ever typed at an embedded script: a stream that has ended.
+fn ended_input<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+  let options = Object::new(ctx.clone())?;
+  options.set(
+    "read",
+    native(ctx, "read", 0, &[], |call| {
+      let this: Object<'_> = call.this().get()?;
+      let push: Function<'_> = this.get("push")?;
+      push.call((rquickjs::function::This(this), rquickjs::Null))
+    })?,
+  )?;
+  let readable: rquickjs::function::Constructor<'js> = super::stream::stream_namespace(ctx)?.get("Readable")?;
+  let stdin: Object<'js> = readable.construct((options,))?;
+  stdin.set("fd", 0)?;
+  stdin.set("isTTY", false)?;
+  Ok(stdin)
+}
+
+/// `process.stdout` and `process.stderr`, each an emitter of its own. They
+/// write to the console rather than to a descriptor: what a script prints is
+/// its host's to route.
+fn output<'js>(ctx: &Ctx<'js>, emitter: &Object<'js>, level: &str, fd: i32) -> Result<Object<'js>> {
+  let output = Object::new_proto(ctx.clone(), Some(emitter))?;
+  output.set("fd", fd)?;
+  output.set("isTTY", false)?;
+  output.set("writable", true)?;
+  output.set("writableLength", 0)?;
+  let level = rquickjs::String::from_str(ctx.clone(), level)?.into_value();
+  output.set("write", native(ctx, "write", 3, &[level], write)?)?;
+  methods(&output, true, OUTPUT)?;
+  Ok(output)
+}
+
+const OUTPUT: &[(&str, i32, Native)] = &[
+  ("end", 3, |call| {
+    let (mut chunk, mut callback) = (call.arg(0), call.arg(2));
+    if call.arg(1).is_function() {
+      callback = call.arg(1);
+    }
+    if chunk.is_function() {
+      callback = std::mem::replace(&mut chunk, call.undefined()?);
+    }
+    let this: Object<'_> = call.this().get()?;
+    if !chunk.is_undefined() && !chunk.is_null() {
+      let write: Function<'_> = this.get("write")?;
+      write.call::<_, Value<'_>>((rquickjs::function::This(this.clone()), chunk))?;
+    }
+    if callback.is_function() {
+      next_tick(call.ctx().clone(), callback, Rest(vec![]))?;
+    }
+    call.answer(this)
+  }),
+  ("cork", 0, |call| call.undefined()),
+  ("uncork", 0, |call| call.undefined()),
+  ("getColorDepth", 0, |call| call.answer(1)),
+  ("hasColors", 0, |call| call.answer(false)),
+];
+
+fn write<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
+  let (ctx, chunk) = (call.ctx(), call.arg(0));
+  let mut text = if chunk.is_string() {
+    text_of(&chunk)?
+  } else {
+    let bytes = match chunk.as_object() {
+      Some(object) if object.contains_key("byteOffset")? => ObjectBytes::from_array_buffer(object)?,
+      _ => None,
+    };
+    let Some(bytes) = bytes else {
+      let message = format!(
+        "The \"chunk\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received {}",
+        received(ctx, &chunk)
+      );
+      return Err(coded(ctx, "TypeError", "ERR_INVALID_ARG_TYPE", &message));
+    };
+    String::from_utf8_lossy(bytes.as_bytes_opt().unwrap_or_default()).into_owned()
+  };
+  // The last newline is the console's own to add.
+  if text.ends_with('\n') {
+    text.pop();
+  }
+  let console: Object<'js> = ctx.globals().get("console")?;
+  let print: Function<'js> = console.get(text_of(&call.held(0))?)?;
+  print.call::<_, Value<'js>>((rquickjs::function::This(console), text))?;
+  let callback = if call.arg(1).is_function() {
+    call.arg(1)
+  } else {
+    call.arg(2)
+  };
+  if callback.is_function() {
+    next_tick(ctx.clone(), callback, Rest(vec![Value::new_null(ctx.clone())]))?;
+  }
+  call.answer(true)
+}
+
+/// `process.emitWarning(warning[, type[, code]])`, or with an object of those
+/// and a `detail`.
+fn emit_warning<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
+  let ctx = call.ctx();
+  let nothing = call.undefined()?;
+  let (given, mut kind, mut code, mut detail) = (call.arg(0), call.arg(1), call.arg(2), nothing.clone());
+  if kind.is_function() {
+    kind = nothing.clone();
+    code = nothing.clone();
+  } else if let Some(options) = kind.clone().as_object().filter(|_| !kind.is_array()) {
+    (kind, code, detail) = (options.get("type")?, options.get("code")?, options.get("detail")?);
+  } else if code.is_function() {
+    code = nothing.clone();
+  }
+  let is_text = |value: &Value<'js>, name: &str| {
+    if value.is_undefined() || value.is_string() {
+      return Ok(());
+    }
+    let message = format!(
+      "The \"{name}\" argument must be of type string. Received {}",
+      received(ctx, value)
+    );
+    Err(coded(ctx, "TypeError", "ERR_INVALID_ARG_TYPE", &message))
+  };
+  is_text(&kind, "type")?;
+  is_text(&code, "code")?;
+  let warning = if given.is_string() {
+    let class: rquickjs::function::Constructor<'js> = ctx.globals().get("Error")?;
+    let warning: Object<'js> = class.construct((given,))?;
+    let named = kind.is_string() && !text_of(&kind)?.is_empty();
+    if named {
+      warning.set("name", kind)?;
+    } else {
+      warning.set("name", "Warning")?;
+    }
+    if !code.is_undefined() {
+      warning.set("code", code)?;
+    }
+    if detail.is_string() {
+      warning.set("detail", detail)?;
+    }
+    warning
+  } else if let Some(warning) = given.as_object().filter(|given| given.is_error()) {
+    warning.clone()
+  } else {
+    let message = format!(
+      "The \"warning\" argument must be of type string or an instance of Error. Received {}",
+      received(ctx, &given)
+    );
+    return Err(coded(ctx, "TypeError", "ERR_INVALID_ARG_TYPE", &message));
+  };
+  if text_of(&warning.get("name")?)? == "DeprecationWarning" {
+    let process = process_object(ctx)?;
+    let asks = |name: &str| Ok::<_, rquickjs::Error>(process.get::<_, rquickjs::Coerced<bool>>(name)?.0);
+    if asks("noDeprecation")? {
+      return call.undefined();
+    }
+    if asks("throwDeprecation")? {
+      return Err(ctx.throw(warning.into_value()));
+    }
+  }
+  let tell = native(ctx, "", 0, &[warning.into_value()], |call| {
+    let warning: Object<'_> = call.held_as(0)?;
+    let part = |name: &str| -> Result<Option<String>> {
+      let value: Value<'_> = warning.get(name)?;
+      Ok(if value.is_undefined() {
+        None
+      } else {
+        Some(text_of(&value)?)
+      })
+    };
+    if let Some(console) = call.ctx().globals().get::<_, Option<Object<'_>>>("console")? {
+      let code = part("code")?.map_or_default(|code| format!("[{code}] "));
+      let detail = part("detail")?.map_or_default(|detail| format!("\n{detail}"));
+      let (name, message) = (part("name")?.unwrap_or_default(), part("message")?.unwrap_or_default());
+      let warn: Function<'_> = console.get("warn")?;
+      warn.call::<_, Value<'_>>((
+        rquickjs::function::This(console),
+        format!("{code}{name}: {message}{detail}"),
+      ))?;
+    }
+    let process = process_object(call.ctx())?;
+    let emit: Function<'_> = process.get("emit")?;
+    emit.call((rquickjs::function::This(process), "warning", warning))
+  })?;
+  next_tick(ctx.clone(), tell.into_value(), Rest(vec![]))?;
+  call.undefined()
 }
 
 /// The realm's own memory, never the host's: the engine's account of its heap
@@ -399,13 +623,13 @@ fn exit_code<'js>(ctx: &Ctx<'js>, code: Option<Value<'js>>) -> rquickjs::Result<
     None => code.as_number(),
   };
   let Some(number) = number else {
-    return Err(super::coded(
+    return Err(coded(
       ctx,
       "TypeError",
       "ERR_INVALID_ARG_TYPE",
       &format!(
         "The \"code\" argument must be of type number. Received {}",
-        super::path::received(ctx, &code)
+        received(ctx, &code)
       ),
     ));
   };
@@ -415,7 +639,7 @@ fn exit_code<'js>(ctx: &Ctx<'js>, code: Option<Value<'js>>) -> rquickjs::Result<
       .map_or_else(|_| number.to_string(), |text| text.0)
   };
   if !number.is_finite() || number.fract() != 0.0 {
-    return Err(super::coded(
+    return Err(coded(
       ctx,
       "RangeError",
       "ERR_OUT_OF_RANGE",
@@ -427,7 +651,7 @@ fn exit_code<'js>(ctx: &Ctx<'js>, code: Option<Value<'js>>) -> rquickjs::Result<
   }
   const SAFE: f64 = 9_007_199_254_740_991.0;
   if !(-SAFE..=SAFE).contains(&number) {
-    return Err(super::coded(
+    return Err(coded(
       ctx,
       "RangeError",
       "ERR_OUT_OF_RANGE",

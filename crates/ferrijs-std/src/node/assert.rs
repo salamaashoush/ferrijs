@@ -267,15 +267,23 @@ fn thrown_matches<'js>(ctx: &Ctx<'js>, error: &Value<'js>, expected: &Value<'js>
     return Ok(true);
   };
 
-  if expected.is_function() {
-    let matches: Function<'js> = ctx.eval(
-      "(error, expected) => {
-        if (expected.prototype !== undefined && error instanceof expected) return true;
-        if (Object.prototype.isPrototypeOf.call(Error, expected)) return false;
-        return expected.call({}, error) === true;
-      }",
-    )?;
-    return matches.call((error.clone(), expected.clone()));
+  if let Some(function) = expected.as_function() {
+    let prototype: Value<'js> = function.get("prototype")?;
+    if !prototype.is_undefined() && is_instance(ctx, error, expected)? {
+      return Ok(true);
+    }
+    // Another class of error is not a function that judges one.
+    let class: Object<'js> = ctx.globals().get("Error")?;
+    let mut line = expected_obj.get_prototype();
+    while let Some(one) = line {
+      if one == class {
+        return Ok(false);
+      }
+      line = one.get_prototype();
+    }
+    let this = Object::new(ctx.clone())?;
+    let judged: Value<'js> = function.call((rquickjs::function::This(this), error.clone()))?;
+    return Ok(judged.as_bool() == Some(true));
   }
 
   if regexp_source_present(expected_obj)? {
@@ -289,15 +297,36 @@ fn thrown_matches<'js>(ctx: &Ctx<'js>, error: &Value<'js>, expected: &Value<'js>
   let Some(error_obj) = error.as_object() else {
     return Ok(false);
   };
-  for key in expected_obj.keys::<String>() {
-    let key = key?;
+  let mut keys = expected_obj.keys::<String>().collect::<Result<Vec<_>>>()?;
+  if expected_obj.is_error() {
+    // Neither is among its own keys.
+    keys.extend(["name".to_string(), "message".to_string()]);
+  }
+  for key in keys {
     let want: Value<'js> = expected_obj.get(key.as_str())?;
     let got: Value<'js> = error_obj.get(key.as_str())?;
-    if !deep_equal(&got, &want, Mode::Strict)? {
+    if got.is_string()
+      && let Some(pattern) = want.as_object()
+      && regexp_source_present(pattern)?
+      && regexp_test(pattern, &got)?
+    {
+      continue;
+    }
+    if !error_obj.contains_key(key.as_str())? || !deep_equal(&got, &want, Mode::Strict)? {
       return Ok(false);
     }
   }
   Ok(true)
+}
+
+/// `value instanceof class`.
+#[allow(unsafe_code)]
+fn is_instance<'js>(ctx: &Ctx<'js>, value: &Value<'js>, class: &Value<'js>) -> Result<bool> {
+  // SAFETY: two live values of this context, borrowed for the call.
+  match unsafe { rquickjs::qjs::JS_IsInstanceOf(ctx.as_raw().as_ptr(), value.as_raw(), class.as_raw()) } {
+    -1 => Err(rquickjs::Error::Exception),
+    is => Ok(is != 0),
+  }
 }
 
 fn regexp_source_present(object: &Object<'_>) -> Result<bool> {

@@ -169,9 +169,11 @@ impl<'js> WritableStreamDefaultWriter<'js> {
   ) -> Result<(WritableStreamOwned<'js>, Class<'js, Self>)> {
     // If ! IsWritableStreamLocked(stream) is true, throw a TypeError exception.
     if stream.is_writable_stream_locked() {
-      return Err(Exception::throw_type(
+      return Err(crate::node::coded(
         ctx,
-        "This stream has already been locked for exclusive writing by another writer",
+        "TypeError",
+        "ERR_INVALID_STATE",
+        "Invalid state: WritableStream is locked",
       ));
     }
 
