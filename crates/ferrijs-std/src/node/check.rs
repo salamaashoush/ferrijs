@@ -70,11 +70,15 @@ pub(crate) fn number(ctx: &Ctx<'_>, value: &Value<'_>, name: &str, least: f64) -
 
 /// A whole number from `least` to what a double holds exactly.
 pub(crate) fn integer(ctx: &Ctx<'_>, value: &Value<'_>, name: &str, least: f64) -> Result<f64> {
-  const MOST: f64 = 9_007_199_254_740_991.0;
+  between(ctx, value, name, least, 9_007_199_254_740_991.0)
+}
+
+/// A whole number from `least` to `most`.
+pub(crate) fn between(ctx: &Ctx<'_>, value: &Value<'_>, name: &str, least: f64, most: f64) -> Result<f64> {
   match value.as_number() {
     Some(number) if number.fract() != 0.0 || !number.is_finite() => Err(out_of_range(ctx, name, "an integer", value)),
-    Some(number) if (least..=MOST).contains(&number) => Ok(number),
-    Some(_) => Err(out_of_range(ctx, name, &format!(">= {least} && <= {MOST}"), value)),
+    Some(number) if (least..=most).contains(&number) => Ok(number),
+    Some(_) => Err(out_of_range(ctx, name, &format!(">= {least} && <= {most}"), value)),
     None => Err(invalid_type(ctx, name, "of type number", value)),
   }
 }

@@ -166,7 +166,7 @@ fn blocked(ip: IpAddr) -> io::Result<()> {
 }
 
 /// Look a name up away from the event loop.
-async fn resolve(host: String) -> io::Result<Vec<IpAddr>> {
+pub(super) async fn resolve(host: String) -> io::Result<Vec<IpAddr>> {
   if let Ok(ip) = host.parse() {
     return Ok(vec![ip]);
   }

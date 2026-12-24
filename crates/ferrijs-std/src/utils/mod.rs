@@ -5,6 +5,7 @@ pub(crate) mod any_of;
 pub(crate) mod array_buffer;
 pub mod bytes;
 pub(crate) mod class;
+#[cfg(feature = "crypto")]
 pub(crate) mod error;
 pub(crate) mod error_messages;
 pub(crate) mod fs;

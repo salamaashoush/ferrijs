@@ -178,3 +178,40 @@ async fn a_store_follows_callbacks_and_never_leaks() {
     json!(["timer", "then", [1, 2, 3], "resource", [2, 1], "nothing", "nothing"])
   );
 }
+
+#[tokio::test]
+async fn a_resolver_refuses_what_nodes_does() {
+  let realm = ferrijs::Runtime::builder()
+    .permissions(ferrijs::Permissions::all())
+    .build()
+    .await
+    .expect("realm");
+  let source = r"const dns = require('dns'); const said = []; const noop = () => {};
+    const thrown = (run) => { try { run(); return 'fine' } catch (e) { return [e.code, e.message] } };
+    const r = new dns.Resolver(); r.setServers(['[::1]:55', '1.1.1.1:0', '::2']);
+    said.push(r.getServers(), thrown(() => r.setServers(['x'])), thrown(() => dns.lookup('', noop)), thrown(() => dns.resolve('a', 'HI', noop)),
+      thrown(() => dns.promises.resolveNs([])), thrown(() => dns.resolve4('a\0b', noop)), thrown(() => dns.reverse('bad', noop)), thrown(() => r.setLocalAddress('::1', '::1')));
+    said.push(await dns.promises.reverse('bad').catch((e) => e.code), await dns.promises.lookup('127.0.0.1'), await dns.promises.lookup('::1', { all: true }));
+    said.push(await require('util').promisify(dns.lookup)('127.0.0.1')); return said";
+  let run = realm.eval_script(source, &[], ferrijs::RunOptions::default()).await;
+  assert_eq!(
+    run.result.expect("run"),
+    serde_json::json!([
+      ["[::1]:55", "1.1.1.1", "::2"],
+      ["ERR_INVALID_IP_ADDRESS", "Invalid IP address: x"],
+      ["ERR_INVALID_ARG_VALUE", "The argument 'hostname' must be a non-empty string. Received ''"],
+      ["ERR_INVALID_ARG_VALUE", "The argument 'rrtype' is invalid. Received 'HI'"],
+      ["ERR_INVALID_ARG_TYPE", "The \"name\" argument must be of type string. Received an instance of Array"],
+      [
+        "ERR_INVALID_ARG_VALUE",
+        "The argument 'name' must be a string without null bytes. Received 'a\\x00b'"
+      ],
+      ["EINVAL", "getHostByAddr EINVAL bad"],
+      ["ERR_INVALID_ARG_VALUE", "Cannot specify two IPv6 addresses."],
+      "EINVAL",
+      { "address": "127.0.0.1", "family": 4 },
+      [{ "address": "::1", "family": 6 }],
+      { "address": "127.0.0.1", "family": 4 }
+    ])
+  );
+}

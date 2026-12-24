@@ -282,18 +282,18 @@ One engine behaviour shapes all of these numbers. quickjs-ng frees a
 allocating in a size class nothing else in the realm uses builds and
 frees an arena every time. That added 1,700 to 6,000 instructions to a
 short script, depending on whether mimalloc also returned the page to
-the OS. Which class pays depends on unrelated realm contents. A realm
-now keeps one block alive in every class. Object-heavy work can still
-move by up to 17% with what a realm installs, beyond what that block
-covers. That is why `DOMException` and the fetch classes still install
-at build: deferring them saved realm build time and cost object-heavy
-scripts more.
+the OS. Which class pays depends on everything in the heap, a host's
+own bindings included, so no fixed choice can cover it. The realm's
+allocator therefore watches for arenas that are freed soon after they
+were made, and the realm holds one open in any size class that keeps
+losing them (`crates/ferrijs/src/arena.rs`): at most 256 KiB, and
+nothing where it does not happen. `RealmOptions::pin_arenas` turns it
+off.
 
-The rest of that 17% is the same arena behaviour on runs that need
-more than one arena per class: each one is built and freed every run,
-and what mimalloc charges for the page under it depends on what else
-the realm holds. With mimalloc purging immediately
-(`MIMALLOC_PURGE_DELAY=0`) the 1,000-object script costs 23% more.
+`DOMException` and the fetch classes still install at build. Deferring
+them was measured before that, when it saved realm build time and cost
+object-heavy scripts up to 17%. The figures below are from an engine
+patch tried for the same problem.
 `patches/rquickjs-sys-0.14.0-keep-empty-arenas.patch` keeps an emptied
 arena on a list of its own, while empties are fewer than the arenas in
 use, and releases them on a GC or a failed allocation; the allocation
@@ -311,8 +311,8 @@ the workloads in the table above:
 | `json_to_js` then `value_to_json`, 1,000 rows | 10,321,785 | 10,275,881 | 10,300,439 |
 
 Deferring both is then a 14% cheaper realm for 0.4% more on a script
-that converts its argument. It waits on the patch reaching a published
-engine, since a `paths` override reaches no one who installs ferrijs.
+that converts its argument. That has not been measured again since the
+realm began to hold its own arenas.
 
 For many scripts from the command line, `ferrijs batch` runs each file
 in a realm of its own inside one process. On 196 small files it took

@@ -389,7 +389,7 @@ fn atom_value<'js>(ctx: &Ctx<'js>, atom: qjs::JSAtom) -> Value<'js> {
 
 /// Put a string in the quotes that need the least escaping, and escape the
 /// rest.
-fn quote(bytes: &[u8]) -> String {
+pub(crate) fn quote(bytes: &[u8]) -> String {
   let has = |wanted: &[u8]| bytes.windows(wanted.len()).any(|found| found == wanted);
   let quote = if !has(b"'") {
     '\''
