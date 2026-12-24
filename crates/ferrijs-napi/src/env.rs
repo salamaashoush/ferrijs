@@ -6,8 +6,9 @@
 use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
 use std::ffi::{CString, c_void};
+use std::marker::PhantomPinned;
 use std::ptr::{self, NonNull};
-use std::rc::Weak;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak as SyncWeak};
 
@@ -17,10 +18,13 @@ use tokio::sync::mpsc;
 use crate::async_work::{NapiAsyncWork, NapiTsfn};
 use crate::sys::{
   self, Status, napi_async_cleanup_hook, napi_cleanup_hook, napi_env, napi_extended_error_info, napi_finalize,
-  napi_status, napi_type_tag, napi_value, node_api_basic_finalize,
+  napi_status, napi_type_tag, napi_value,
 };
+use crate::wrap::NapiRef;
 
 const HANDLE_CHUNK_SIZE: usize = 256;
+/// How many dead objects a script that never yields may leave unfinalized.
+const MAX_DUE_FINALIZERS: usize = 1024;
 
 #[inline]
 pub(crate) const fn js_undefined() -> qjs::JSValue {
@@ -137,84 +141,162 @@ impl HandleArena {
   }
 }
 
-/// A finalizer entry attached via `napi_wrap` or `napi_add_finalizer`.
+/// A `napi_finalize` waiting for what it is attached to to die.
 pub(crate) struct FinalizerEntry {
   pub(crate) data: *mut c_void,
   pub(crate) finalize_cb: napi_finalize,
   pub(crate) finalize_hint: *mut c_void,
 }
 
-/// Per-object N-API metadata (wrap pointer, finalizers, type tag, weak refs).
+/// Names one entry of a [`FinalizerTable`], and nothing once it has run or
+/// was cancelled, even after its slot is reused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FinalizerId {
+  index: u32,
+  generation: u32,
+}
+
+/// Every finalizer an environment still owes a call.
+///
+/// They live here rather than on the objects, because three things can end
+/// one: its object dying, its reference being deleted (which cancels it),
+/// and the environment ending, which runs what is left while the addon can
+/// still be called.
+#[derive(Default)]
+pub(crate) struct FinalizerTable {
+  slots: Vec<FinalizerSlot>,
+  free: Vec<u32>,
+  added: u64,
+}
+
+struct FinalizerSlot {
+  generation: u32,
+  order: u64,
+  entry: Option<FinalizerEntry>,
+}
+
+impl FinalizerTable {
+  fn insert(&mut self, entry: FinalizerEntry) -> FinalizerId {
+    self.added += 1;
+    if let Some(index) = self.free.pop() {
+      let slot = &mut self.slots[index as usize];
+      slot.order = self.added;
+      slot.entry = Some(entry);
+      return FinalizerId {
+        index,
+        generation: slot.generation,
+      };
+    }
+    let index = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
+    self.slots.push(FinalizerSlot {
+      generation: 0,
+      order: self.added,
+      entry: Some(entry),
+    });
+    FinalizerId { index, generation: 0 }
+  }
+
+  fn take(&mut self, id: FinalizerId) -> Option<FinalizerEntry> {
+    let slot = self.slots.get_mut(id.index as usize)?;
+    if slot.generation != id.generation {
+      return None;
+    }
+    let entry = slot.entry.take()?;
+    slot.generation = slot.generation.wrapping_add(1);
+    self.free.push(id.index);
+    Some(entry)
+  }
+
+  /// The live entries, newest first.
+  fn newest_first(&self) -> Vec<FinalizerId> {
+    let mut live: Vec<(u64, FinalizerId)> = (0u32..)
+      .zip(&self.slots)
+      .filter(|(_, slot)| slot.entry.is_some())
+      .map(|(index, slot)| {
+        (
+          slot.order,
+          FinalizerId {
+            index,
+            generation: slot.generation,
+          },
+        )
+      })
+      .collect();
+    live.sort_unstable_by_key(|(order, _)| std::cmp::Reverse(*order));
+    live.into_iter().map(|(_, id)| id).collect()
+  }
+}
+
+/// Native data tied to a JS object by one addon, and the finalizer that
+/// addon gave for it.
+pub(crate) struct Attached {
+  pub(crate) env: Arc<NapiEnvBox>,
+  pub(crate) data: *mut c_void,
+  pub(crate) finalizer: Option<FinalizerId>,
+}
+
+impl Attached {
+  /// The JS side is gone: the finalizer is due.
+  pub(crate) fn died(&self) {
+    if let Some(id) = self.finalizer {
+      // SAFETY: JS objects die on the realm's thread, or once the realm is
+      // over and its table is empty.
+      unsafe { self.env.get_mut() }.finalizer_due(id);
+    }
+  }
+}
+
+impl Attached {
+  /// [`Self::died`] for a buffer, whose finalizer waits for the loop
+  /// whatever the addon was built for, as Node's does.
+  pub(crate) fn buffer_died(&self) {
+    if let Some(id) = self.finalizer
+      && !self.env.is_torn_down()
+    {
+      // SAFETY: as for `died`.
+      unsafe { self.env.get_mut() }.schedule_finalizer(id);
+    }
+  }
+}
+
+/// Per-object N-API metadata (wrap pointer, finalizers, type tag, liveness).
 ///
 /// Stored directly as the QuickJS opaque pointer on `NapiWrappedObject`
-/// instances (created by `napi_define_class`), and via `env.meta_weakmap` for
-/// arbitrary plain JS objects.
+/// instances (created by `napi_define_class`), and through the realm's
+/// `WeakMap` for arbitrary plain JS objects.
 pub(crate) struct NapiObjectMeta {
-  pub(crate) env: Arc<NapiEnvBox>,
-  pub(crate) wrap: Option<FinalizerEntry>,
-  pub(crate) finalizers: Vec<FinalizerEntry>,
+  pub(crate) wrap: Option<Attached>,
+  pub(crate) finalizers: Vec<Attached>,
   pub(crate) type_tag: Option<napi_type_tag>,
-  pub(crate) weak_refs: Vec<Weak<Cell<bool>>>,
+  /// Cleared when the object dies; every weak reference to it shares this.
+  pub(crate) alive: Rc<Cell<bool>>,
 }
 
 impl NapiObjectMeta {
-  pub(crate) fn new(env: Arc<NapiEnvBox>) -> Self {
+  fn new() -> Self {
     Self {
-      env,
       wrap: None,
       finalizers: Vec::new(),
       type_tag: None,
-      weak_refs: Vec::new(),
+      alive: Rc::new(Cell::new(true)),
     }
   }
 
-  /// Mark all weak `napi_ref`s dead and run attached finalizers.
-  pub(crate) unsafe fn finalize_and_drop(mut this: Self) {
-    for weak in this.weak_refs.drain(..) {
-      if let Some(alive) = weak.upgrade() {
-        alive.set(false);
-      }
-    }
-    let env_ptr = this.env.as_napi_env();
-    if let Some(entry) = this.wrap.take()
-      && let Some(cb) = entry.finalize_cb
-    {
-      unsafe { cb(env_ptr, entry.data, entry.finalize_hint) };
-    }
-    for entry in this.finalizers.drain(..) {
-      if let Some(cb) = entry.finalize_cb {
-        unsafe { cb(env_ptr, entry.data, entry.finalize_hint) };
-      }
+  fn died(&self) {
+    self.alive.set(false);
+    for attached in self.wrap.iter().chain(&self.finalizers) {
+      attached.died();
     }
   }
-}
-
-/// Payload for `napi_create_external`.
-pub(crate) struct NapiExternalData {
-  pub(crate) env: Arc<NapiEnvBox>,
-  pub(crate) data: *mut c_void,
-  pub(crate) finalize_cb: napi_finalize,
-  pub(crate) finalize_hint: *mut c_void,
 }
 
 /// Event pushed from background threads (AsyncWork / ThreadsafeFunction / post_finalizer)
 /// onto the realm's VM event loop.
 pub(crate) enum NapiLoopEvent {
-  AsyncWorkComplete {
-    work: *mut NapiAsyncWork,
-    status: napi_status,
-  },
+  AsyncWorkComplete { id: u64, status: napi_status },
   TsfnDrain(Arc<NapiTsfn>),
-  PostFinalizer {
-    finalize_cb: node_api_basic_finalize,
-    data: *mut c_void,
-    hint: *mut c_void,
-  },
+  RunFinalizers,
 }
-
-// SAFETY: `NapiLoopEvent` only carries thread-safe handles (`Arc<NapiTsfn>`) or
-// raw addon pointers explicitly sent back to the VM thread per Node-API rules.
-unsafe impl Send for NapiLoopEvent {}
 
 pub(crate) struct CleanupHook {
   pub(crate) fun: napi_cleanup_hook,
@@ -240,6 +322,7 @@ pub(crate) struct CachedBuiltins {
   pub(crate) range_error_ctor: qjs::JSValue,
   pub(crate) syntax_error_ctor: qjs::JSValue,
   pub(crate) dataview_ctor: qjs::JSValue,
+  pub(crate) shared_buffer_ctor: qjs::JSValue,
   pub(crate) buffer_ctor: qjs::JSValue,
   pub(crate) buffer_proto: qjs::JSValue,
   pub(crate) bigint_ctor: qjs::JSValue,
@@ -257,6 +340,7 @@ impl Default for CachedBuiltins {
       range_error_ctor: js_undefined(),
       syntax_error_ctor: js_undefined(),
       dataview_ctor: js_undefined(),
+      shared_buffer_ctor: js_undefined(),
       buffer_ctor: js_undefined(),
       buffer_proto: js_undefined(),
       bigint_ctor: js_undefined(),
@@ -276,6 +360,7 @@ impl CachedBuiltins {
       &mut self.range_error_ctor,
       &mut self.syntax_error_ctor,
       &mut self.dataview_ctor,
+      &mut self.shared_buffer_ctor,
       &mut self.buffer_ctor,
       &mut self.buffer_proto,
       &mut self.bigint_ctor,
@@ -291,7 +376,33 @@ impl CachedBuiltins {
   }
 }
 
-/// The per-realm Node-API environment.
+/// The class ids every environment of a runtime uses, so that an external or
+/// a wrap one addon made is recognised by another, as in Node.
+#[derive(Clone, Copy)]
+struct ClassIds {
+  callable: qjs::JSClassID,
+  wrapped: qjs::JSClassID,
+  external: qjs::JSClassID,
+  meta: qjs::JSClassID,
+}
+
+/// What a realm's addons share. Each addon has a [`NapiEnv`] of its own over
+/// it, since instance data, cleanup hooks and the last error are per addon.
+struct NapiRealm {
+  ctx: *mut qjs::JSContext,
+  rt: *mut qjs::JSRuntime,
+  classes: ClassIds,
+  /// The `WeakMap` that finds the metadata of a plain object.
+  metadata: CachedBuiltins,
+  envs: Vec<Arc<NapiEnvBox>>,
+  /// Exports by canonical path.
+  loaded: rustc_hash::FxHashMap<std::path::PathBuf, qjs::JSValue>,
+  /// The canonical path each path asked for resolved to.
+  canonical: rustc_hash::FxHashMap<std::path::PathBuf, std::path::PathBuf>,
+  torn_down: bool,
+}
+
+/// One addon's Node-API environment in one realm.
 pub(crate) struct NapiEnv {
   pub(crate) ctx: *mut qjs::JSContext,
   pub(crate) rt: *mut qjs::JSRuntime,
@@ -311,8 +422,12 @@ pub(crate) struct NapiEnv {
   pub(crate) wrapped_class_id: qjs::JSClassID,
   pub(crate) external_class_id: qjs::JSClassID,
   pub(crate) meta_class_id: qjs::JSClassID,
+  /// `SharedArrayBuffer`'s class id, which the engine does not name.
+  pub(crate) shared_buffer_class_id: Option<qjs::JSClassID>,
   /// Cached built-ins and WeakMap for plain-object metadata.
   pub(crate) builtins: CachedBuiltins,
+  /// The Node-API version the addon was built for.
+  pub(crate) api_version: i32,
   /// Per-env instance data (`napi_set_instance_data`).
   pub(crate) instance_data: Option<FinalizerEntry>,
   /// Cleanup hooks (run in LIFO order at teardown).
@@ -323,16 +438,28 @@ pub(crate) struct NapiEnv {
   pub(crate) tsfns: Vec<SyncWeak<NapiTsfn>>,
   /// Channel back to the VM event loop for AsyncWork / TSFN / post_finalizer.
   pub(crate) loop_tx: mpsc::UnboundedSender<NapiLoopEvent>,
-  /// Active module filename for `node_api_get_module_file_name`.
+  /// The addon's file, for `node_api_get_module_file_name`.
   pub(crate) module_filename: Option<CString>,
-  /// Per-realm cache of loaded `.node` addon exports (canonical path -> exports JSValue).
-  pub(crate) loaded_addons: rustc_hash::FxHashMap<std::path::PathBuf, qjs::JSValue>,
   /// Tracked external memory delta for `napi_adjust_external_memory`.
   pub(crate) external_memory: i64,
-  /// True once `teardown` has started/completed (`ctx` may no longer run JS).
+  /// True once teardown has begun: no more JS runs for this addon.
   pub(crate) torn_down: AtomicBool,
-  /// Deferred finalizers queued while `JS_FreeRuntime` is not active.
-  pub(crate) pending_finalizers: VecDeque<(node_api_basic_finalize, *mut c_void, *mut c_void)>,
+  finalizers: FinalizerTable,
+  /// Finalizers whose object has died, in that order.
+  due: VecDeque<FinalizerId>,
+  /// Whether the loop has been asked to run `due`.
+  due_scheduled: bool,
+  /// Head of the list of every live `napi_ref`.
+  pub(crate) references: *mut NapiRef,
+  /// Async work queued and not yet completed, by id.
+  pub(crate) works: rustc_hash::FxHashMap<u64, *mut NapiAsyncWork>,
+  pub(crate) next_work_id: u64,
+  pub(crate) open_callback_scopes: usize,
+  /// `napi_env` hands out this struct's address, and a callback that calls
+  /// back into Node-API reaches it again while an outer call still holds a
+  /// `&mut`. Being `!Unpin` is what keeps the compiler from assuming that
+  /// reference is the only one.
+  _shared: PhantomPinned,
 }
 
 /// Thread-safe shell around `NapiEnv` so finalizers and TSFNs can hold an `Arc`
@@ -367,22 +494,21 @@ impl NapiEnvBox {
   }
 }
 
-/// Stored in `ctx` userdata so every realm has at most one `NapiEnv`,
-/// created lazily when the first `.node` addon loads.
-struct NapiEnvUd {
-  env: Arc<NapiEnvBox>,
+/// Stored in `ctx` userdata, created when the realm's first addon loads.
+struct NapiRealmUd {
+  realm: Rc<UnsafeCell<NapiRealm>>,
 }
 
-unsafe impl JsLifetime<'_> for NapiEnvUd {
-  type Changed<'to> = NapiEnvUd;
+unsafe impl JsLifetime<'_> for NapiRealmUd {
+  type Changed<'to> = NapiRealmUd;
 }
 
-impl Drop for NapiEnvUd {
+impl Drop for NapiRealmUd {
   fn drop(&mut self) {
     // Fallback teardown if `teardown_env(&ctx)` was not called before context drop.
     // At this point `JS_FreeContext` may already have run while `JSRuntime` is still
     // live inside `RawRuntime::drop` (`opaque.clear()`).
-    unsafe { self.env.get_mut().teardown(false) };
+    unsafe { (*self.realm.get()).teardown(None) };
   }
 }
 
@@ -413,7 +539,7 @@ impl NapiEnv {
   #[inline]
   pub(crate) fn clear_last_error(&mut self) {
     self.last_error.error_code = Status::napi_ok;
-    self.last_error.error_message = c"".as_ptr();
+    self.last_error.error_message = ptr::null();
     self.last_error.engine_error_code = 0;
     self.last_error.engine_reserved = ptr::null_mut();
   }
@@ -425,6 +551,93 @@ impl NapiEnv {
     self.last_error.engine_error_code = 0;
     self.last_error.engine_reserved = ptr::null_mut();
     code
+  }
+
+  /// Why JS may not run for this addon right now, if it may not: an
+  /// exception is waiting to be thrown, or the realm is ending.
+  #[inline]
+  pub(crate) fn js_refusal(&self) -> Option<napi_status> {
+    if self.is_torn_down() {
+      return Some(if self.api_version >= 10 {
+        Status::napi_cannot_run_js
+      } else {
+        Status::napi_pending_exception
+      });
+    }
+    unsafe { qjs::JS_HasException(self.ctx) }.then_some(Status::napi_pending_exception)
+  }
+
+  /// Owe `finalize_cb` a call. `None` when there is nothing to call.
+  pub(crate) fn track_finalizer(
+    &mut self,
+    data: *mut c_void,
+    finalize_cb: napi_finalize,
+    finalize_hint: *mut c_void,
+  ) -> Option<FinalizerId> {
+    finalize_cb?;
+    Some(self.finalizers.insert(FinalizerEntry {
+      data,
+      finalize_cb,
+      finalize_hint,
+    }))
+  }
+
+  pub(crate) fn cancel_finalizer(&mut self, id: FinalizerId) {
+    let _ = self.finalizers.take(id);
+  }
+
+  /// Run `id` when JS next can. An object dies inside the engine's own
+  /// bookkeeping, a reference count reaching zero or a collection, where a
+  /// finalizer that calls back into JS would corrupt it.
+  ///
+  /// An addon built with `NAPI_EXPERIMENTAL` promises finalizers that do not
+  /// touch JS, and gets them at once, as in Node.
+  pub(crate) fn finalizer_due(&mut self, id: FinalizerId) {
+    if self.is_torn_down() {
+      return;
+    }
+    if self.api_version == crate::sys::NAPI_VERSION_EXPERIMENTAL {
+      if let Some(entry) = self.finalizers.take(id)
+        && let Some(cb) = entry.finalize_cb
+      {
+        unsafe { cb(self.as_napi_env(), entry.data, entry.finalize_hint) };
+      }
+      return;
+    }
+    self.schedule_finalizer(id);
+  }
+
+  pub(crate) fn schedule_finalizer(&mut self, id: FinalizerId) {
+    self.due.push_back(id);
+    if !self.due_scheduled {
+      self.due_scheduled = self.loop_tx.send(NapiLoopEvent::RunFinalizers).is_ok();
+    }
+  }
+
+  /// Run the due finalizers. Only where JS may run.
+  pub(crate) unsafe fn run_due_finalizers(&mut self) {
+    self.due_scheduled = false;
+    while let Some(id) = self.due.pop_front() {
+      if let Some(entry) = self.finalizers.take(id) {
+        unsafe { self.run_finalizer(&entry) };
+      }
+    }
+  }
+
+  /// A script that never yields would otherwise keep the native half of
+  /// every object it drops until it ends.
+  #[inline]
+  pub(crate) fn has_finalizer_backlog(&self) -> bool {
+    self.due.len() >= MAX_DUE_FINALIZERS
+  }
+
+  unsafe fn run_finalizer(&mut self, entry: &FinalizerEntry) {
+    if let Some(cb) = entry.finalize_cb {
+      unsafe {
+        with_handle_scope(self, |env| cb(env.as_napi_env(), entry.data, entry.finalize_hint));
+        report_uncaught(self.ctx);
+      }
+    }
   }
 
   /// Return `napi_ok` or `napi_pending_exception` if `val` is `JS_EXCEPTION`.
@@ -453,39 +666,6 @@ impl NapiEnv {
     }
   }
 
-  /// Ensure `WeakMap` and its methods are initialized.
-  pub(crate) unsafe fn ensure_weakmap(&mut self) -> Result<(), napi_status> {
-    if unsafe { qjs::JS_VALUE_GET_TAG(self.builtins.weakmap) } != qjs::JS_TAG_UNDEFINED {
-      return Ok(());
-    }
-    let ctx = self.ctx;
-    let global = unsafe { qjs::JS_GetGlobalObject(ctx) };
-    let wm_ctor = unsafe { qjs::JS_GetPropertyStr(ctx, global, c"WeakMap".as_ptr()) };
-    unsafe { qjs::JS_FreeValue(ctx, global) };
-    if js_is_exception(wm_ctor) {
-      return Err(self.set_last_error(Status::napi_pending_exception));
-    }
-    let wm = unsafe { qjs::JS_CallConstructor(ctx, wm_ctor, 0, ptr::null_mut()) };
-    let proto = unsafe { qjs::JS_GetPropertyStr(ctx, wm_ctor, c"prototype".as_ptr()) };
-    unsafe { qjs::JS_FreeValue(ctx, wm_ctor) };
-    if js_is_exception(wm) || js_is_exception(proto) {
-      unsafe {
-        qjs::JS_FreeValue(ctx, wm);
-        qjs::JS_FreeValue(ctx, proto);
-      }
-      return Err(self.set_last_error(Status::napi_pending_exception));
-    }
-    let get_fn = unsafe { qjs::JS_GetPropertyStr(ctx, proto, c"get".as_ptr()) };
-    let set_fn = unsafe { qjs::JS_GetPropertyStr(ctx, proto, c"set".as_ptr()) };
-    let del_fn = unsafe { qjs::JS_GetPropertyStr(ctx, proto, c"delete".as_ptr()) };
-    unsafe { qjs::JS_FreeValue(ctx, proto) };
-    self.builtins.weakmap = wm;
-    self.builtins.weakmap_get = get_fn;
-    self.builtins.weakmap_set = set_fn;
-    self.builtins.weakmap_delete = del_fn;
-    Ok(())
-  }
-
   /// Look up existing `NapiObjectMeta` on `obj` (O(1) pointer load for class instances,
   /// WeakMap fallback for plain objects).
   pub(crate) unsafe fn get_object_meta(
@@ -495,9 +675,6 @@ impl NapiEnv {
     let direct = unsafe { qjs::JS_GetOpaque(obj, self.wrapped_class_id) };
     if !direct.is_null() {
       return Ok(Some(direct.cast::<NapiObjectMeta>()));
-    }
-    if unsafe { qjs::JS_VALUE_GET_TAG(self.builtins.weakmap) } == qjs::JS_TAG_UNDEFINED {
-      return Ok(None);
     }
     let mut args = [obj];
     let found = unsafe {
@@ -534,22 +711,18 @@ impl NapiEnv {
     if let Some(existing) = unsafe { self.get_object_meta(obj)? } {
       return Ok(existing);
     }
-    let Some(env_arc) = self.arc() else {
-      return Err(self.set_last_error(Status::napi_generic_failure));
-    };
     // If `obj` is a NapiWrappedObject whose opaque wasn't populated yet, attach directly.
     if unsafe { qjs::JS_GetClassID(obj) } == self.wrapped_class_id {
-      let raw = Box::into_raw(Box::new(NapiObjectMeta::new(env_arc)));
+      let raw = Box::into_raw(Box::new(NapiObjectMeta::new()));
       unsafe { qjs::JS_SetOpaque(obj, raw.cast()) };
       return Ok(raw);
     }
-    // Plain JS object: allocate a `NapiObjectMeta` holder object in `meta_weakmap`.
-    unsafe { self.ensure_weakmap()? };
+    // Plain JS object: allocate a `NapiObjectMeta` holder object in the `WeakMap`.
     let holder = unsafe { qjs::JS_NewObjectClass(self.ctx, self.meta_class_id) };
     if js_is_exception(holder) {
       return Err(self.set_last_error(Status::napi_pending_exception));
     }
-    let raw = Box::into_raw(Box::new(NapiObjectMeta::new(env_arc)));
+    let raw = Box::into_raw(Box::new(NapiObjectMeta::new()));
     unsafe { qjs::JS_SetOpaque(holder, raw.cast()) };
     let mut args = [obj, holder];
     let res = unsafe {
@@ -614,21 +787,19 @@ impl NapiEnv {
     Ok((ctor, proto))
   }
 
-  /// Run teardown: cleanup hooks, TSFN drain/finalize, instance data finalize, and free all JSValues.
-  pub(crate) unsafe fn teardown(&mut self, ctx_alive: bool) {
-    if self.torn_down.swap(true, Ordering::AcqRel) {
+  /// End the environment: cleanup hooks, thread-safe functions, async work,
+  /// then every finalizer still owed, and last the JS values it held. `ctx`
+  /// is `None` when the context is already gone.
+  unsafe fn teardown(&mut self, ctx: Option<&Ctx<'_>>) {
+    if self.is_torn_down() {
       return;
     }
-    let env_ptr = self.as_napi_env();
 
-    // 1. Run synchronous cleanup hooks in LIFO order (matching Node.js).
     while let Some(hook) = self.cleanup_hooks.pop() {
       if let Some(fun) = hook.fun {
         unsafe { fun(hook.arg) };
       }
     }
-
-    // 2. Run async cleanup hooks in LIFO order.
     let async_hooks: Vec<AsyncCleanupHook> = std::mem::take(&mut self.async_cleanup_hooks);
     for hook in async_hooks.into_iter().rev() {
       if !hook.removed
@@ -644,35 +815,30 @@ impl NapiEnv {
       }
     }
 
-    // 3. Abort & finalize any still-live ThreadsafeFunctions.
+    self.torn_down.store(true, Ordering::Release);
     let tsfns: Vec<SyncWeak<NapiTsfn>> = std::mem::take(&mut self.tsfns);
     for weak in tsfns {
       if let Some(tsfn) = weak.upgrade() {
-        unsafe { tsfn.teardown_on_env_exit(self, ctx_alive) };
+        unsafe { tsfn.teardown_on_env_exit(self) };
       }
     }
+    unsafe { crate::async_work::finish_outstanding(self, ctx) };
 
-    // 4. Run deferred post_finalizer callbacks.
-    while let Some((cb, data, hint)) = self.pending_finalizers.pop_front() {
-      if let Some(fun) = cb {
-        unsafe { fun(env_ptr.cast(), data, hint) };
+    self.due.clear();
+    for id in self.finalizers.newest_first() {
+      // One finalizer may delete the reference another belongs to.
+      if let Some(entry) = self.finalizers.take(id) {
+        unsafe { self.run_finalizer(&entry) };
       }
     }
-
-    // 5. Finalize per-env instance data.
-    if let Some(entry) = self.instance_data.take()
-      && let Some(cb) = entry.finalize_cb
-    {
-      unsafe { cb(env_ptr, entry.data, entry.finalize_hint) };
+    if let Some(entry) = self.instance_data.take() {
+      unsafe { self.run_finalizer(&entry) };
     }
 
-    // 6. Free all JSValues owned directly by `NapiEnv` using `JS_FreeValueRT`
-    // (safe whether or not `JS_FreeContext` has already run).
+    // `JS_FreeValueRT` is safe whether or not `JS_FreeContext` has already run.
     let rt = self.rt;
-    for (_, val) in self.loaded_addons.drain() {
-      unsafe { qjs::JS_FreeValueRT(rt, val) };
-    }
     unsafe {
+      crate::wrap::release_references(self);
       self.builtins.free_all(rt);
       self.arena.rewind(
         rt,
@@ -685,14 +851,28 @@ impl NapiEnv {
   }
 }
 
+impl NapiRealm {
+  unsafe fn teardown(&mut self, ctx: Option<&Ctx<'_>>) {
+    if std::mem::replace(&mut self.torn_down, true) {
+      return;
+    }
+    for env in std::mem::take(&mut self.envs).into_iter().rev() {
+      unsafe { env.get_mut().teardown(ctx) };
+    }
+    for (_, exports) in self.loaded.drain() {
+      unsafe { qjs::JS_FreeValueRT(self.rt, exports) };
+    }
+    unsafe { self.metadata.free_all(self.rt) };
+  }
+}
+
 /// QuickJS class finalizer for `NapiWrappedObject` and `NapiObjectMeta`.
 unsafe extern "C" fn meta_object_finalizer(_rt: *mut qjs::JSRuntime, val: qjs::JSValue) {
   let class_id = unsafe { qjs::JS_GetClassID(val) };
   let ptr = unsafe { qjs::JS_GetOpaque(val, class_id) };
   if !ptr.is_null() {
     unsafe { qjs::JS_SetOpaque(val, ptr::null_mut()) };
-    let meta = unsafe { Box::from_raw(ptr.cast::<NapiObjectMeta>()) };
-    unsafe { NapiObjectMeta::finalize_and_drop(*meta) };
+    unsafe { Box::from_raw(ptr.cast::<NapiObjectMeta>()) }.died();
   }
 }
 
@@ -702,11 +882,7 @@ unsafe extern "C" fn external_object_finalizer(_rt: *mut qjs::JSRuntime, val: qj
   let ptr = unsafe { qjs::JS_GetOpaque(val, class_id) };
   if !ptr.is_null() {
     unsafe { qjs::JS_SetOpaque(val, ptr::null_mut()) };
-    let ext = unsafe { Box::from_raw(ptr.cast::<NapiExternalData>()) };
-    let env_ptr = ext.env.as_napi_env();
-    if let Some(cb) = ext.finalize_cb {
-      unsafe { cb(env_ptr, ext.data, ext.finalize_hint) };
-    }
+    unsafe { Box::from_raw(ptr.cast::<Attached>()) }.died();
   }
 }
 
@@ -729,34 +905,132 @@ fn register_class(
   id
 }
 
-/// Get or lazily create the realm's `NapiEnv`.
-pub(crate) fn get_or_init_env(ctx: &Ctx<'_>) -> Arc<NapiEnvBox> {
-  if let Some(ud) = ctx.userdata::<NapiEnvUd>() {
-    return Arc::clone(&ud.env);
-  }
+thread_local! {
+  static ENV_CREATED: Cell<bool> = const { Cell::new(false) };
+}
 
+/// Whether a realm created its Node-API environment on this thread since
+/// the last call. The VM loop asks after each poll: an environment belongs
+/// to the thread that made it, so that is when the loop has to stop moving.
+#[must_use]
+pub fn take_env_created() -> bool {
+  ENV_CREATED.replace(false)
+}
+
+/// The realm's Node-API state, created on the first use.
+fn realm_of(ctx: &Ctx<'_>) -> rquickjs::Result<Rc<UnsafeCell<NapiRealm>>> {
+  if let Some(ud) = ctx.userdata::<NapiRealmUd>() {
+    return Ok(Rc::clone(&ud.realm));
+  }
   let raw_ctx = ctx.as_raw().as_ptr();
   let rt = unsafe { qjs::JS_GetRuntime(raw_ctx) };
-
-  let callable_class_id = register_class(
-    rt,
-    c"NapiFunction",
-    Some(crate::function::napi_callable_finalizer),
-    Some(crate::function::napi_callable_call),
-  );
-  let wrapped_class_id = register_class(rt, c"NapiObject", Some(meta_object_finalizer), None);
-  let external_class_id = register_class(rt, c"NapiExternal", Some(external_object_finalizer), None);
-  let meta_class_id = register_class(rt, c"NapiMeta", Some(meta_object_finalizer), None);
-
+  let classes = ClassIds {
+    callable: register_class(
+      rt,
+      c"NapiFunction",
+      Some(crate::function::napi_callable_finalizer),
+      Some(crate::function::napi_callable_call),
+    ),
+    wrapped: register_class(rt, c"NapiObject", Some(meta_object_finalizer), None),
+    external: register_class(rt, c"NapiExternal", Some(external_object_finalizer), None),
+    meta: register_class(rt, c"NapiMeta", Some(meta_object_finalizer), None),
+  };
   // Give `NapiFunction` instances `Function.prototype` so `typeof`, `.call`, `.apply`, `.bind`,
   // `instanceof Function` work natively.
   unsafe {
     let fn_proto = qjs::JS_GetFunctionProto(raw_ctx);
-    qjs::JS_SetClassProto(raw_ctx, callable_class_id, fn_proto);
+    qjs::JS_SetClassProto(raw_ctx, classes.callable, fn_proto);
   }
 
-  let (loop_tx, mut loop_rx) = mpsc::unbounded_channel::<NapiLoopEvent>();
+  // Held as raw values the teardown frees; `Object` only reads them out.
+  let weakmap_ctor: rquickjs::function::Constructor<'_> = ctx.globals().get("WeakMap")?;
+  let proto: rquickjs::Object<'_> = weakmap_ctor.get("prototype")?;
+  let weakmap: rquickjs::Value<'_> = weakmap_ctor.construct(())?;
+  let take = |value: rquickjs::Value<'_>| unsafe { qjs::JS_DupValue(raw_ctx, value.as_raw()) };
+  let metadata = CachedBuiltins {
+    weakmap: take(weakmap),
+    weakmap_get: take(proto.get("get")?),
+    weakmap_set: take(proto.get("set")?),
+    ..CachedBuiltins::default()
+  };
+  let realm = Rc::new(UnsafeCell::new(NapiRealm {
+    ctx: raw_ctx,
+    rt,
+    classes,
+    metadata,
+    envs: Vec::new(),
+    loaded: rustc_hash::FxHashMap::default(),
+    canonical: rustc_hash::FxHashMap::default(),
+    torn_down: false,
+  }));
+  let _ = ctx.store_userdata(NapiRealmUd {
+    realm: Rc::clone(&realm),
+  });
+  ENV_CREATED.set(true);
+  Ok(realm)
+}
 
+/// The canonical form of `path`, remembered for the realm's life as Node
+/// remembers what a specifier resolved to.
+pub(crate) fn canonical_path(ctx: &Ctx<'_>, path: &std::path::Path) -> rquickjs::Result<std::path::PathBuf> {
+  let realm = realm_of(ctx)?;
+  // SAFETY: one thread, and nothing below runs JS while the borrow lasts.
+  let known = unsafe { &mut (*realm.get()).canonical };
+  if let Some(found) = known.get(path) {
+    return Ok(found.clone());
+  }
+  let canonical = std::fs::canonicalize(path).map_err(|e| {
+    rquickjs::Exception::throw_message(ctx, &format!("cannot resolve native addon {}: {e}", path.display()))
+  })?;
+  if path.is_absolute() {
+    known.insert(path.to_path_buf(), canonical.clone());
+  }
+  Ok(canonical)
+}
+
+/// The exports of the addon at `canonical`, when this realm has loaded it.
+pub(crate) fn loaded_exports<'js>(
+  ctx: &Ctx<'js>,
+  canonical: &std::path::Path,
+) -> rquickjs::Result<Option<rquickjs::Value<'js>>> {
+  let realm = realm_of(ctx)?;
+  let found = unsafe { (*realm.get()).loaded.get(canonical).copied() };
+  Ok(found.map(|exports| unsafe {
+    let dup = qjs::JS_DupValue(ctx.as_raw().as_ptr(), exports);
+    rquickjs::Value::from_raw(ctx.clone(), dup)
+  }))
+}
+
+pub(crate) fn remember_exports<'js>(
+  ctx: &Ctx<'js>,
+  canonical: std::path::PathBuf,
+  exports: &rquickjs::Value<'js>,
+) -> rquickjs::Result<()> {
+  let realm = realm_of(ctx)?;
+  let dup = unsafe { qjs::JS_DupValue(ctx.as_raw().as_ptr(), exports.as_raw()) };
+  let replaced = unsafe { (*realm.get()).loaded.insert(canonical, dup) };
+  if let Some(old) = replaced {
+    unsafe { qjs::JS_FreeValue(ctx.as_raw().as_ptr(), old) };
+  }
+  Ok(())
+}
+
+/// Create the environment for one load of the addon at `file`.
+pub(crate) fn new_env(ctx: &Ctx<'_>, file: &std::path::Path, api_version: i32) -> rquickjs::Result<Arc<NapiEnvBox>> {
+  let realm = realm_of(ctx)?;
+  let (raw_ctx, rt, classes) = unsafe { ((*realm.get()).ctx, (*realm.get()).rt, (*realm.get()).classes) };
+  let shared = |value: qjs::JSValue| unsafe { qjs::JS_DupValue(raw_ctx, value) };
+  let builtins = {
+    let metadata = unsafe { &(*realm.get()).metadata };
+    CachedBuiltins {
+      weakmap: shared(metadata.weakmap),
+      weakmap_get: shared(metadata.weakmap_get),
+      weakmap_set: shared(metadata.weakmap_set),
+      ..CachedBuiltins::default()
+    }
+  };
+
+  let (loop_tx, mut loop_rx) = mpsc::unbounded_channel::<NapiLoopEvent>();
   let env_arc = Arc::new_cyclic(|weak| NapiEnvBox {
     inner: UnsafeCell::new(NapiEnv {
       ctx: raw_ctx,
@@ -769,32 +1043,42 @@ pub(crate) fn get_or_init_env(ctx: &Ctx<'_>) -> Arc<NapiEnvBox> {
       arena: HandleArena::new(),
       open_handle_scopes: 0,
       last_error: napi_extended_error_info {
-        error_message: c"".as_ptr(),
+        error_message: ptr::null(),
         engine_reserved: ptr::null_mut(),
         engine_error_code: 0,
         error_code: Status::napi_ok,
       },
-      callable_class_id,
-      wrapped_class_id,
-      external_class_id,
-      meta_class_id,
-      builtins: CachedBuiltins::default(),
+      callable_class_id: classes.callable,
+      wrapped_class_id: classes.wrapped,
+      external_class_id: classes.external,
+      meta_class_id: classes.meta,
+      shared_buffer_class_id: None,
+      builtins,
+      api_version,
       instance_data: None,
       cleanup_hooks: Vec::new(),
       async_cleanup_hooks: Vec::new(),
       next_async_cleanup_id: 1,
       tsfns: Vec::new(),
       loop_tx,
-      module_filename: None,
-      loaded_addons: rustc_hash::FxHashMap::default(),
+      module_filename: url::Url::from_file_path(file)
+        .ok()
+        .and_then(|url| CString::new(url.as_str()).ok()),
       external_memory: 0,
       torn_down: AtomicBool::new(false),
-      pending_finalizers: VecDeque::new(),
+      finalizers: FinalizerTable::default(),
+      due: VecDeque::new(),
+      due_scheduled: false,
+      references: ptr::null_mut(),
+      works: rustc_hash::FxHashMap::default(),
+      next_work_id: 0,
+      open_callback_scopes: 0,
+      _shared: PhantomPinned,
     }),
   });
 
   // Start one lightweight persistent pump on the realm's VM loop to handle
-  // AsyncWork completions, ThreadsafeFunction calls, and posted finalizers.
+  // AsyncWork completions, ThreadsafeFunction calls, and due finalizers.
   let pump_env = Arc::clone(&env_arc);
   let pump_ctx = ctx.clone();
   ctx.spawn(async move {
@@ -820,43 +1104,43 @@ pub(crate) fn get_or_init_env(ctx: &Ctx<'_>) -> Arc<NapiEnvBox> {
     }
   });
 
-  let _ = ctx.store_userdata(NapiEnvUd {
-    env: Arc::clone(&env_arc),
-  });
-  env_arc
+  unsafe { (*realm.get()).envs.push(Arc::clone(&env_arc)) };
+  Ok(env_arc)
 }
 
 fn process_loop_event(ctx: &Ctx<'_>, env_box: &Arc<NapiEnvBox>, event: NapiLoopEvent) {
   let env = unsafe { env_box.get_mut() };
   match event {
-    NapiLoopEvent::AsyncWorkComplete { work, status } => {
-      unsafe { crate::async_work::complete_async_work(ctx, env, work, status) };
+    NapiLoopEvent::AsyncWorkComplete { id, status } => {
+      if let Some(work) = env.works.remove(&id) {
+        unsafe { crate::async_work::complete_async_work(ctx, env, work, status) };
+      }
     },
     NapiLoopEvent::TsfnDrain(tsfn) => {
       unsafe { tsfn.drain_on_js_thread(ctx, env) };
     },
-    NapiLoopEvent::PostFinalizer {
-      finalize_cb,
-      data,
-      hint,
-    } => {
-      if let Some(cb) = finalize_cb {
-        let env_ptr = env.as_napi_env().cast::<sys::node_api_basic_env__>();
-        unsafe { cb(env_ptr, data, hint) };
-      }
-    },
+    NapiLoopEvent::RunFinalizers => unsafe { env.run_due_finalizers() },
   }
 }
 
-/// Tear down the realm's `NapiEnv` (if one was created) while `ctx` is still live.
+/// Tear down the environments of the realm's addons while `ctx` is still live.
 ///
 /// Called by the VM loop right before `AsyncContext` drops so `napi_add_env_cleanup_hook`
-/// callbacks and finalizers run while JS execution is still valid.
+/// callbacks and finalizers run while the engine is still valid.
 pub fn teardown_env(ctx: &Ctx<'_>) {
-  if let Some(ud) = ctx.userdata::<NapiEnvUd>() {
-    let env = Arc::clone(&ud.env);
-    drop(ud);
-    unsafe { env.get_mut().teardown(true) };
+  let realm = ctx.userdata::<NapiRealmUd>().map(|ud| Rc::clone(&ud.realm));
+  if let Some(realm) = realm {
+    unsafe { (*realm.get()).teardown(Some(ctx)) };
+  }
+}
+
+/// [`report_pending_exception`] for code that has only the raw context.
+unsafe fn report_uncaught(raw_ctx: *mut qjs::JSContext) {
+  if unsafe { qjs::JS_HasException(raw_ctx) }
+    && let Some(live) = NonNull::new(raw_ctx)
+  {
+    let ctx = unsafe { Ctx::from_raw(live) };
+    unsafe { report_pending_exception(&ctx, raw_ctx) };
   }
 }
 
@@ -897,6 +1181,23 @@ macro_rules! check_env {
   }};
 }
 pub(crate) use check_env;
+
+/// [`check_env`] for an entry point that can run JS, which Node refuses
+/// while an exception is pending or the environment is ending. The last
+/// error is left alone then, bar the refusal itself.
+macro_rules! preamble {
+  ($env:expr) => {{
+    let Some(e) = (unsafe { $crate::env::NapiEnv::from_raw($env) }) else {
+      return $crate::sys::Status::napi_invalid_arg;
+    };
+    if let Some(refusal) = e.js_refusal() {
+      return e.set_last_error(refusal);
+    }
+    e.clear_last_error();
+    e
+  }};
+}
+pub(crate) use preamble;
 
 macro_rules! check_arg {
   ($env:expr, $ptr:expr) => {{

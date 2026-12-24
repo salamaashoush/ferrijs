@@ -32,5 +32,5 @@ pub mod sys;
 pub mod value;
 pub mod wrap;
 
-pub use env::teardown_env;
+pub use env::{take_env_created, teardown_env};
 pub use loader::{declare_addon_module, dlopen, ensure_symbols_exported, load_addon, load_addon_value};

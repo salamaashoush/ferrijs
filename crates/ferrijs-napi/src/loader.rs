@@ -4,7 +4,7 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
-use std::ffi::{CStr, CString, c_char, c_int};
+use std::ffi::{CStr, c_char, c_int};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -13,7 +13,7 @@ use rquickjs::module::Declared;
 use rquickjs::{Ctx, Exception, Module, Object, Value, qjs};
 use rustc_hash::FxHashMap;
 
-use crate::env::{NapiEnv, get_or_init_env, js_is_exception, with_handle_scope};
+use crate::env::{canonical_path, js_is_exception, loaded_exports, new_env, remember_exports, with_handle_scope};
 use crate::sys::{napi_addon_register_func, napi_module};
 
 thread_local! {
@@ -36,6 +36,7 @@ struct LoadedAddon {
   /// `ctor` constructors on a second open anyway.
   _library: libloading::Library,
   register: unsafe extern "C" fn(crate::sys::napi_env, crate::sys::napi_value) -> crate::sys::napi_value,
+  api_version: i32,
 }
 
 // SAFETY: `libloading::Library` handles and function pointers are immutable process-wide
@@ -48,6 +49,22 @@ static DLOPEN_MUTEX: Mutex<()> = Mutex::new(());
 
 fn addon_cache() -> &'static RwLock<FxHashMap<PathBuf, Arc<LoadedAddon>>> {
   LOADED_ADDONS.get_or_init(|| RwLock::new(FxHashMap::default()))
+}
+
+/// Open a library with every symbol it needs bound now. Bound on first use,
+/// a function this host does not have (libuv's, or V8's) is a jump to
+/// address zero in the middle of a script; bound here, it is an error that
+/// names the function.
+unsafe fn open_library(path: &Path) -> Result<libloading::Library, libloading::Error> {
+  #[cfg(unix)]
+  {
+    use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
+    unsafe { Library::open(Some(path), RTLD_NOW | RTLD_LOCAL) }.map(Into::into)
+  }
+  #[cfg(not(unix))]
+  unsafe {
+    libloading::Library::new(path)
+  }
 }
 
 fn open_addon_library(canonical: &Path) -> Result<Arc<LoadedAddon>, String> {
@@ -70,8 +87,12 @@ fn open_addon_library(canonical: &Path) -> Result<Arc<LoadedAddon>, String> {
   }
 
   PENDING_REGISTER.with(|slot| slot.set(None));
-  let library = unsafe { libloading::Library::new(canonical) }
-    .map_err(|e| format!("failed to load native addon {}: {e}", canonical.display()))?;
+  let library = unsafe { open_library(canonical) }.map_err(|e| {
+    // The library names what went wrong, a missing function say, only as
+    // the error's source.
+    let cause = std::error::Error::source(&e).map_or_else(|| e.to_string(), ToString::to_string);
+    format!("failed to load native addon {}: {cause}", canonical.display())
+  })?;
 
   // 1. Check whether `ctor` / `NAPI_MODULE` invoked `napi_module_register` during dlopen.
   let register = if let Some(reg) = PENDING_REGISTER.with(|slot| slot.replace(None)) {
@@ -91,9 +112,13 @@ fn open_addon_library(canonical: &Path) -> Result<Arc<LoadedAddon>, String> {
     *sym
   };
 
+  let api_version = unsafe { library.get::<unsafe extern "C" fn() -> i32>(b"node_api_module_get_api_version_v1\0") }
+    .map_or(crate::sys::NAPI_VERSION_DEFAULT, |version| unsafe { version() });
+
   let loaded = Arc::new(LoadedAddon {
     _library: library,
     register,
+    api_version,
   });
   addon_cache()
     .write()
@@ -102,35 +127,32 @@ fn open_addon_library(canonical: &Path) -> Result<Arc<LoadedAddon>, String> {
   Ok(loaded)
 }
 
-unsafe fn run_addon_init(
-  env: &mut NapiEnv,
+/// Run the addon's initializer in an environment of its own.
+fn initialize<'js>(
+  ctx: &Ctx<'js>,
   canonical: &Path,
   addon: &LoadedAddon,
-  initial_exports: qjs::JSValue,
-) -> Result<qjs::JSValue, String> {
-  let fname = canonical.to_string_lossy();
-  env.module_filename = CString::new(fname.as_bytes()).ok();
-
+  exports: &Value<'js>,
+) -> rquickjs::Result<Value<'js>> {
+  let env_box = new_env(ctx, canonical, addon.api_version)?;
+  let env = unsafe { env_box.get_mut() };
   let raw_ctx = env.ctx;
-  let result = unsafe {
+  let returned = unsafe {
     with_handle_scope(env, |env| {
-      let dup_exports = qjs::JS_DupValue(raw_ctx, initial_exports);
-      let exports_handle = env.push_value(dup_exports);
-      let env_ptr = env.as_napi_env();
-      let ret = (addon.register)(env_ptr, exports_handle);
+      let exports_handle = env.push_value(qjs::JS_DupValue(raw_ctx, exports.as_raw()));
+      let returned = (addon.register)(env.as_napi_env(), exports_handle);
       if qjs::JS_HasException(raw_ctx) {
-        return Err(());
+        return None;
       }
-      if ret.is_null() {
-        Ok(qjs::JS_DupValue(raw_ctx, initial_exports))
+      Some(if returned.is_null() {
+        exports.clone()
       } else {
-        let ret_val = *ret.cast::<qjs::JSValue>();
-        Ok(qjs::JS_DupValue(raw_ctx, ret_val))
-      }
+        let value = *returned.cast::<qjs::JSValue>();
+        Value::from_raw(ctx.clone(), qjs::JS_DupValue(raw_ctx, value))
+      })
     })
   };
-
-  result.map_err(|()| String::new())
+  returned.ok_or(rquickjs::Error::Exception)
 }
 
 /// Load a native `.node` addon into `ctx`'s realm (caching per-realm by canonical path)
@@ -144,33 +166,14 @@ unsafe fn run_addon_init(
 /// the file cannot be opened or its initializer fails.
 pub fn load_addon_value<'js>(ctx: &Ctx<'js>, path: &Path) -> rquickjs::Result<Value<'js>> {
   ferrijs_std::permissions::check_ffi(ctx, path)?;
-  let canonical = std::fs::canonicalize(path)
-    .map_err(|e| Exception::throw_message(ctx, &format!("cannot resolve native addon {}: {e}", path.display())))?;
-
-  let env_box = get_or_init_env(ctx);
-  let env = unsafe { env_box.get_mut() };
-
-  if let Some(&cached) = env.loaded_addons.get(&canonical) {
-    let dup = unsafe { qjs::JS_DupValue(env.ctx, cached) };
-    return Ok(unsafe { Value::from_raw(ctx.clone(), dup) });
+  let canonical = canonical_path(ctx, path)?;
+  if let Some(exports) = loaded_exports(ctx, &canonical)? {
+    return Ok(exports);
   }
-
   let addon = open_addon_library(&canonical).map_err(|msg| Exception::throw_message(ctx, &msg))?;
-  let initial_exports = unsafe { qjs::JS_NewObject(env.ctx) };
-  if js_is_exception(initial_exports) {
-    return Err(rquickjs::Error::Exception);
-  }
-  let res = unsafe { run_addon_init(env, &canonical, &addon, initial_exports) };
-  unsafe { qjs::JS_FreeValue(env.ctx, initial_exports) };
-  match res {
-    Ok(exports_val) => {
-      let cached = unsafe { qjs::JS_DupValue(env.ctx, exports_val) };
-      env.loaded_addons.insert(canonical, cached);
-      Ok(unsafe { Value::from_raw(ctx.clone(), exports_val) })
-    },
-    Err(msg) if msg.is_empty() => Err(rquickjs::Error::Exception),
-    Err(msg) => Err(Exception::throw_message(ctx, &msg)),
-  }
+  let exports = initialize(ctx, &canonical, &addon, &Object::new(ctx.clone())?.into_value())?;
+  remember_exports(ctx, canonical, &exports)?;
+  Ok(exports)
 }
 
 /// Load a native `.node` addon and return its exports as an [`Object`].
@@ -198,36 +201,16 @@ pub fn load_addon<'js>(ctx: &Ctx<'js>, path: &Path) -> rquickjs::Result<Object<'
 /// Propagates permission refusals, load failures, and addon exceptions.
 pub fn dlopen<'js>(ctx: &Ctx<'js>, module: &Object<'js>, path: &Path, _flags: i32) -> rquickjs::Result<()> {
   ferrijs_std::permissions::check_ffi(ctx, path)?;
-  let canonical = std::fs::canonicalize(path)
-    .map_err(|e| Exception::throw_message(ctx, &format!("cannot resolve native addon {}: {e}", path.display())))?;
-
-  let env_box = get_or_init_env(ctx);
-  let env = unsafe { env_box.get_mut() };
+  let canonical = canonical_path(ctx, path)?;
   let addon = open_addon_library(&canonical).map_err(|msg| Exception::throw_message(ctx, &msg))?;
-
-  let exports_prop: Value<'js> = module
-    .get("exports")
-    .unwrap_or_else(|_| Value::new_undefined(ctx.clone()));
-  let initial_exports = if exports_prop.is_object() {
-    unsafe { qjs::JS_DupValue(env.ctx, exports_prop.as_raw()) }
+  let given: Value<'js> = module.get("exports")?;
+  let exports = if given.is_object() {
+    given
   } else {
-    unsafe { qjs::JS_NewObject(env.ctx) }
+    Object::new(ctx.clone())?.into_value()
   };
-  if js_is_exception(initial_exports) {
-    return Err(rquickjs::Error::Exception);
-  }
-
-  let res = unsafe { run_addon_init(env, &canonical, &addon, initial_exports) };
-  unsafe { qjs::JS_FreeValue(env.ctx, initial_exports) };
-  match res {
-    Ok(exports_val) => {
-      let val = unsafe { Value::from_raw(ctx.clone(), exports_val) };
-      module.set("exports", val)?;
-      Ok(())
-    },
-    Err(msg) if msg.is_empty() => Err(rquickjs::Error::Exception),
-    Err(msg) => Err(Exception::throw_message(ctx, &msg)),
-  }
+  let exports = initialize(ctx, &canonical, &addon, &exports)?;
+  module.set("exports", exports)
 }
 
 // --- Native ES Module wrapper for `import addon, { foo } from './addon.node'` ---
@@ -461,6 +444,7 @@ define_napi_exports!(
   napi_is_array,
   napi_get_array_length,
   napi_get_prototype,
+  node_api_set_prototype,
   napi_get_property_names,
   napi_get_all_property_names,
   napi_set_property,
@@ -512,6 +496,9 @@ define_napi_exports!(
   napi_escape_handle,
   // Buffers, ArrayBuffers, TypedArrays, DataViews
   napi_is_arraybuffer,
+  node_api_is_sharedarraybuffer,
+  node_api_create_sharedarraybuffer,
+  node_api_create_external_sharedarraybuffer,
   napi_create_arraybuffer,
   napi_create_external_arraybuffer,
   napi_get_arraybuffer_info,

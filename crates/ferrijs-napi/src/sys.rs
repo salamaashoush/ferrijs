@@ -8,6 +8,7 @@
 #![allow(non_camel_case_types, non_upper_case_globals, non_snake_case, dead_code)]
 
 use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::ptr;
 
 #[repr(C)]
 pub struct napi_env__ {
@@ -137,6 +138,7 @@ pub mod TypedarrayType {
   pub const float64_array: i32 = 8;
   pub const bigint64_array: i32 = 9;
   pub const biguint64_array: i32 = 10;
+  pub const float16_array: i32 = 11;
 }
 
 pub type napi_status = i32;
@@ -206,6 +208,7 @@ pub type napi_finalize =
   Option<unsafe extern "C" fn(env: napi_env, finalize_data: *mut c_void, finalize_hint: *mut c_void)>;
 pub type node_api_basic_finalize =
   Option<unsafe extern "C" fn(env: node_api_basic_env, finalize_data: *mut c_void, finalize_hint: *mut c_void)>;
+pub type node_api_noenv_finalize = Option<unsafe extern "C" fn(data: *mut c_void, hint: *mut c_void)>;
 pub type napi_async_execute_callback = Option<unsafe extern "C" fn(env: napi_env, data: *mut c_void)>;
 pub type napi_async_complete_callback =
   Option<unsafe extern "C" fn(env: napi_env, status: napi_status, data: *mut c_void)>;
@@ -268,10 +271,14 @@ pub struct napi_module {
 
 pub const NAPI_AUTO_LENGTH: usize = usize::MAX;
 pub const NAPI_VERSION: u32 = 10;
+/// What `NAPI_EXPERIMENTAL` makes an addon report.
+pub const NAPI_VERSION_EXPERIMENTAL: i32 = i32::MAX;
+/// What an addon that reports no version was built for.
+pub const NAPI_VERSION_DEFAULT: i32 = 8;
 
 pub fn status_message(code: napi_status) -> *const c_char {
   match code {
-    Status::napi_ok => c"".as_ptr(),
+    Status::napi_ok => ptr::null(),
     Status::napi_invalid_arg => c"Invalid argument".as_ptr(),
     Status::napi_object_expected => c"An object was expected".as_ptr(),
     Status::napi_string_expected => c"A string was expected".as_ptr(),

@@ -7,7 +7,7 @@ use std::ptr;
 
 use rquickjs::qjs;
 
-use crate::env::{CachedBuiltins, NapiEnv, check_arg, check_env, js_is_exception, read_val};
+use crate::env::{CachedBuiltins, NapiEnv, check_arg, check_env, js_is_exception, preamble, read_val};
 use crate::sys::{Status, napi_env, napi_extended_error_info, napi_status, napi_value};
 
 unsafe fn create_error_with_ctor(
@@ -155,7 +155,7 @@ pub unsafe extern "C" fn node_api_create_syntax_error(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_throw(env: napi_env, error: napi_value) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   let val = read_val!(env, error);
   unsafe { qjs::JS_Throw(env.ctx, qjs::JS_DupValue(env.ctx, val)) };
   Status::napi_ok
@@ -163,19 +163,19 @@ pub unsafe extern "C" fn napi_throw(env: napi_env, error: napi_value) -> napi_st
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_throw_error(env: napi_env, code: *const c_char, msg: *const c_char) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   unsafe { throw_error_with_ctor(env, |b| &mut b.error_ctor, c"Error", code, msg) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_throw_type_error(env: napi_env, code: *const c_char, msg: *const c_char) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   unsafe { throw_error_with_ctor(env, |b| &mut b.type_error_ctor, c"TypeError", code, msg) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_throw_range_error(env: napi_env, code: *const c_char, msg: *const c_char) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   unsafe { throw_error_with_ctor(env, |b| &mut b.range_error_ctor, c"RangeError", code, msg) }
 }
 
@@ -185,7 +185,7 @@ pub unsafe extern "C" fn node_api_throw_syntax_error(
   code: *const c_char,
   msg: *const c_char,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   unsafe { throw_error_with_ctor(env, |b| &mut b.syntax_error_ctor, c"SyntaxError", code, msg) }
 }
 
@@ -230,7 +230,7 @@ pub unsafe extern "C" fn napi_get_and_clear_last_exception(env: napi_env, result
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_fatal_exception(env: napi_env, err: napi_value) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   let val = read_val!(env, err);
   if let Some(non_null) = ptr::NonNull::new(env.ctx) {
     let ctx = unsafe { rquickjs::Ctx::from_raw(non_null) };

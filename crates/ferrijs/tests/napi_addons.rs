@@ -754,3 +754,42 @@ async fn ffi_permission_and_without_napi_gate_native_addon_loading() {
     serde_json::json!({ "hasDlopen": false, "hasNapiVer": false, "reqThrew": true })
   );
 }
+
+/// Node-API gives an environment one thread for its life, while the realm's
+/// callers come from any worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_realm_stays_on_the_thread_that_loaded_its_first_addon() {
+  let addon = compiled_c_addon();
+  let dir = addon.parent().expect("parent");
+  let rt = std::sync::Arc::new(
+    Runtime::builder()
+      .permissions(Permissions::none().allow_ffi([dir]).allow_read([dir]))
+      .build()
+      .await
+      .expect("runtime"),
+  );
+  let run = rt
+    .eval_script(
+      "globalThis.addon = require(args[0]); return addon.add(1, 2)",
+      &[serde_json::json!(addon)],
+      RunOptions::default(),
+    )
+    .await;
+  assert_eq!(run.result.expect("load"), 3);
+
+  let home = rt.with_sync(|_| std::thread::current().id()).await.expect("home");
+  let callers = (0..200).map(|_| {
+    let rt = std::sync::Arc::clone(&rt);
+    tokio::spawn(async move {
+      tokio::task::yield_now().await;
+      rt.with_sync(|_| std::thread::current().id()).await.expect("dispatch")
+    })
+  });
+  for thread in futures_util::future::join_all(callers).await {
+    assert_eq!(thread.expect("caller"), home);
+  }
+  let squared = rt
+    .eval_script("return await addon.asyncSquare(12)", &[], RunOptions::default())
+    .await;
+  assert_eq!(squared.result.expect("async work"), 144);
+}

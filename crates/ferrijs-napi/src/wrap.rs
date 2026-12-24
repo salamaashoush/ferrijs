@@ -10,7 +10,7 @@ use std::rc::Rc;
 use rquickjs::qjs;
 
 use crate::env::{
-  FinalizerEntry, NapiEnv, NapiExternalData, NapiLoopEvent, ScopeMark, check_arg, check_env, js_is_exception, read_val,
+  Attached, FinalizerId, NapiEnv, ScopeMark, check_arg, check_env, js_is_exception, preamble, read_val,
 };
 use crate::object::is_object_like;
 use crate::sys::{
@@ -121,24 +121,89 @@ pub unsafe extern "C" fn napi_escape_handle(
 
 // --- Strong & Weak References (`napi_ref`) ---
 
-struct NapiRef {
-  /// Raw `JSValue`. Owned (refcount incremented) iff `refcount > 0`;
-  /// non-owning weak pointer while `refcount == 0` and `alive.get() == true`.
+pub(crate) struct NapiRef {
   value: qjs::JSValue,
+  /// Whether `value` holds a count of its own. A weak reference to an object
+  /// does not, and reads `value` only while `alive` is set.
+  owned: bool,
   refcount: u32,
-  /// Shared with the target object's `NapiObjectMeta::weak_refs` so GC marks
-  /// this `false` when the target object is collected.
   alive: Option<Rc<Cell<bool>>>,
+  /// The finalizer this reference came with, which deleting it cancels.
+  finalizer: Option<FinalizerId>,
+  prev: *mut NapiRef,
+  next: *mut NapiRef,
 }
 
-unsafe fn attach_weak_tracker(env: &mut NapiEnv, val: qjs::JSValue) -> Result<Option<Rc<Cell<bool>>>, napi_status> {
-  if !is_object_like(val) {
-    return Ok(None);
+impl NapiRef {
+  /// The value, unless nothing kept it alive.
+  fn get(&self) -> Option<qjs::JSValue> {
+    let live = self.owned || self.alive.as_ref().is_some_and(|alive| alive.get());
+    live.then_some(self.value)
   }
-  let meta_ptr = unsafe { env.get_or_create_object_meta(val)? };
-  let alive = Rc::new(Cell::new(true));
-  unsafe { (*meta_ptr).weak_refs.push(Rc::downgrade(&alive)) };
-  Ok(Some(alive))
+
+  /// Give up the count held on the value. An object or a symbol is then
+  /// tracked until it dies, bar a symbol from `Symbol.for`, which never does.
+  /// Any other primitive is gone, as in Node.
+  unsafe fn weaken(&mut self, env: &mut NapiEnv) -> Result<(), napi_status> {
+    let is_symbol = unsafe { qjs::JS_VALUE_GET_NORM_TAG(self.value) } == qjs::JS_TAG_SYMBOL;
+    if (is_object_like(self.value) || is_symbol) && self.alive.is_none() {
+      match unsafe { env.get_or_create_object_meta(self.value) } {
+        Ok(meta) => self.alive = Some(Rc::clone(unsafe { &(*meta).alive })),
+        Err(_) if is_symbol => {
+          // The engine throws at a registered symbol for a `WeakMap` key.
+          unsafe { qjs::JS_FreeValue(env.ctx, qjs::JS_GetException(env.ctx)) };
+          env.clear_last_error();
+          return Ok(());
+        },
+        Err(status) => return Err(status),
+      }
+    }
+    self.owned = false;
+    unsafe { qjs::JS_FreeValueRT(env.rt, self.value) };
+    Ok(())
+  }
+}
+
+unsafe fn new_reference(
+  env: &mut NapiEnv,
+  value: qjs::JSValue,
+  refcount: u32,
+  finalizer: Option<FinalizerId>,
+) -> Result<napi_ref, napi_status> {
+  let mut reference = Box::new(NapiRef {
+    value: unsafe { qjs::JS_DupValue(env.ctx, value) },
+    owned: true,
+    refcount,
+    alive: None,
+    finalizer,
+    prev: ptr::null_mut(),
+    next: env.references,
+  });
+  if refcount == 0
+    && let Err(status) = unsafe { reference.weaken(env) }
+  {
+    unsafe { qjs::JS_FreeValueRT(env.rt, reference.value) };
+    return Err(status);
+  }
+  let raw = Box::into_raw(reference);
+  if let Some(next) = unsafe { env.references.as_mut() } {
+    next.prev = raw;
+  }
+  env.references = raw;
+  Ok(raw.cast())
+}
+
+/// Drop what the references the addon never deleted still hold, leaving the
+/// references themselves for it to delete.
+pub(crate) unsafe fn release_references(env: &mut NapiEnv) {
+  let mut at = env.references;
+  while let Some(reference) = unsafe { at.as_mut() } {
+    at = reference.next;
+    reference.alive = None;
+    if std::mem::take(&mut reference.owned) {
+      unsafe { qjs::JS_FreeValueRT(env.rt, reference.value) };
+    }
+  }
 }
 
 #[unsafe(no_mangle)]
@@ -151,32 +216,36 @@ pub unsafe extern "C" fn napi_create_reference(
   let env = check_env!(env);
   check_arg!(env, result);
   let val = read_val!(env, value);
-  let (stored, alive) = if initial_refcount > 0 {
-    let dup = unsafe { qjs::JS_DupValue(env.ctx, val) };
-    (dup, None)
-  } else {
-    let tracker = match unsafe { attach_weak_tracker(env, val) } {
-      Ok(t) => t,
-      Err(s) => return s,
-    };
-    (val, tracker)
-  };
-  let r = Box::into_raw(Box::new(NapiRef {
-    value: stored,
-    refcount: initial_refcount,
-    alive,
-  }));
-  unsafe { *result = r.cast() };
-  Status::napi_ok
+  let tag = unsafe { qjs::JS_VALUE_GET_NORM_TAG(val) };
+  if env.api_version < 10 && tag != qjs::JS_TAG_OBJECT && tag != qjs::JS_TAG_SYMBOL {
+    return env.set_last_error(Status::napi_invalid_arg);
+  }
+  match unsafe { new_reference(env, val, initial_refcount, None) } {
+    Ok(reference) => {
+      unsafe { *result = reference };
+      Status::napi_ok
+    },
+    Err(status) => status,
+  }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_delete_reference(env: napi_env, ref_: napi_ref) -> napi_status {
   let env = check_env!(env);
   check_arg!(env, ref_);
-  let r = unsafe { Box::from_raw(ref_.cast::<NapiRef>()) };
-  if r.refcount > 0 {
-    unsafe { qjs::JS_FreeValueRT(env.rt, r.value) };
+  let reference = unsafe { Box::from_raw(ref_.cast::<NapiRef>()) };
+  match unsafe { reference.prev.as_mut() } {
+    Some(prev) => prev.next = reference.next,
+    None => env.references = reference.next,
+  }
+  if let Some(next) = unsafe { reference.next.as_mut() } {
+    next.prev = reference.prev;
+  }
+  if let Some(finalizer) = reference.finalizer {
+    env.cancel_finalizer(finalizer);
+  }
+  if reference.owned {
+    unsafe { qjs::JS_FreeValueRT(env.rt, reference.value) };
   }
   Status::napi_ok
 }
@@ -185,19 +254,17 @@ pub unsafe extern "C" fn napi_delete_reference(env: napi_env, ref_: napi_ref) ->
 pub unsafe extern "C" fn napi_reference_ref(env: napi_env, ref_: napi_ref, result: *mut u32) -> napi_status {
   let env = check_env!(env);
   check_arg!(env, ref_);
-  let r = unsafe { &mut *ref_.cast::<NapiRef>() };
-  if r.refcount == 0 {
-    let still_alive = match &r.alive {
-      Some(flag) => flag.get(),
-      None => !is_object_like(r.value),
-    };
-    if still_alive {
-      r.value = unsafe { qjs::JS_DupValue(env.ctx, r.value) };
+  let reference = unsafe { &mut *ref_.cast::<NapiRef>() };
+  // Nothing brings a dead value back: the count stays at zero.
+  if let Some(value) = reference.get() {
+    if !reference.owned {
+      reference.value = unsafe { qjs::JS_DupValue(env.ctx, value) };
+      reference.owned = true;
     }
+    reference.refcount = reference.refcount.saturating_add(1);
   }
-  r.refcount = r.refcount.saturating_add(1);
   if !result.is_null() {
-    unsafe { *result = r.refcount };
+    unsafe { *result = reference.refcount };
   }
   Status::napi_ok
 }
@@ -206,25 +273,19 @@ pub unsafe extern "C" fn napi_reference_ref(env: napi_env, ref_: napi_ref, resul
 pub unsafe extern "C" fn napi_reference_unref(env: napi_env, ref_: napi_ref, result: *mut u32) -> napi_status {
   let env = check_env!(env);
   check_arg!(env, ref_);
-  let r = unsafe { &mut *ref_.cast::<NapiRef>() };
-  if r.refcount == 0 {
+  let reference = unsafe { &mut *ref_.cast::<NapiRef>() };
+  if reference.refcount == 0 {
     return env.set_last_error(Status::napi_generic_failure);
   }
-  r.refcount -= 1;
-  if r.refcount == 0 {
-    if r.alive.is_none() && is_object_like(r.value) {
-      match unsafe { attach_weak_tracker(env, r.value) } {
-        Ok(t) => r.alive = t,
-        Err(s) => {
-          r.refcount = 1;
-          return s;
-        },
-      }
-    }
-    unsafe { qjs::JS_FreeValueRT(env.rt, r.value) };
+  if reference.refcount == 1
+    && reference.owned
+    && let Err(status) = unsafe { reference.weaken(env) }
+  {
+    return status;
   }
+  reference.refcount -= 1;
   if !result.is_null() {
-    unsafe { *result = r.refcount };
+    unsafe { *result = reference.refcount };
   }
   Status::napi_ok
 }
@@ -238,23 +299,52 @@ pub unsafe extern "C" fn napi_get_reference_value(
   let env = check_env!(env);
   check_arg!(env, ref_);
   check_arg!(env, result);
-  let r = unsafe { &*ref_.cast::<NapiRef>() };
-  if r.refcount == 0 {
-    let alive = match &r.alive {
-      Some(flag) => flag.get(),
-      None => !is_object_like(r.value),
+  let reference = unsafe { &*ref_.cast::<NapiRef>() };
+  unsafe {
+    *result = match reference.get() {
+      Some(value) => {
+        let dup = qjs::JS_DupValue(env.ctx, value);
+        env.push_value(dup)
+      },
+      None => ptr::null_mut(),
     };
-    if !alive {
-      unsafe { *result = ptr::null_mut() };
-      return Status::napi_ok;
-    }
   }
-  let dup = unsafe { qjs::JS_DupValue(env.ctx, r.value) };
-  unsafe { *result = env.push_value(dup) };
   Status::napi_ok
 }
 
 // --- Wrap / Unwrap / RemoveWrap / Finalizers ---
+
+/// Tie `data` to `obj` with its finalizer, and hand back a weak reference
+/// when the addon asked for one.
+unsafe fn attach(
+  env: &mut NapiEnv,
+  obj: qjs::JSValue,
+  data: *mut c_void,
+  finalize_cb: napi_finalize,
+  finalize_hint: *mut c_void,
+  result: *mut napi_ref,
+) -> Result<Attached, napi_status> {
+  let Some(env_arc) = env.arc() else {
+    return Err(env.set_last_error(Status::napi_generic_failure));
+  };
+  let finalizer = env.track_finalizer(data, finalize_cb, finalize_hint);
+  if !result.is_null() {
+    match unsafe { new_reference(env, obj, 0, finalizer) } {
+      Ok(reference) => unsafe { *result = reference },
+      Err(status) => {
+        if let Some(id) = finalizer {
+          env.cancel_finalizer(id);
+        }
+        return Err(status);
+      },
+    }
+  }
+  Ok(Attached {
+    env: env_arc,
+    data,
+    finalizer,
+  })
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_wrap(
@@ -265,28 +355,25 @@ pub unsafe extern "C" fn napi_wrap(
   finalize_hint: *mut c_void,
   result: *mut napi_ref,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   let obj = read_val!(env, js_object);
   if !is_object_like(obj) {
     return env.set_last_error(Status::napi_object_expected);
   }
-  let meta_ptr = match unsafe { env.get_or_create_object_meta(obj) } {
+  let meta = match unsafe { env.get_or_create_object_meta(obj) } {
     Ok(p) => p,
     Err(s) => return s,
   };
-  let meta = unsafe { &mut *meta_ptr };
-  if meta.wrap.is_some() {
+  if unsafe { (*meta).wrap.is_some() } {
     return env.set_last_error(Status::napi_invalid_arg);
   }
-  meta.wrap = Some(FinalizerEntry {
-    data: native_object,
-    finalize_cb,
-    finalize_hint,
-  });
-  if !result.is_null() {
-    return unsafe { napi_create_reference(env.as_napi_env(), js_object, 0, result) };
+  match unsafe { attach(env, obj, native_object, finalize_cb, finalize_hint, result) } {
+    Ok(attached) => {
+      unsafe { (*meta).wrap = Some(attached) };
+      Status::napi_ok
+    },
+    Err(status) => status,
   }
-  Status::napi_ok
 }
 
 #[unsafe(no_mangle)]
@@ -341,6 +428,9 @@ pub unsafe extern "C" fn napi_remove_wrap(
   let Some(entry) = (unsafe { (*meta_ptr).wrap.take() }) else {
     return env.set_last_error(Status::napi_invalid_arg);
   };
+  if let Some(id) = entry.finalizer {
+    unsafe { entry.env.get_mut() }.cancel_finalizer(id);
+  }
   if !result.is_null() {
     unsafe { *result = entry.data };
   }
@@ -361,21 +451,20 @@ pub unsafe extern "C" fn napi_add_finalizer(
   if !is_object_like(obj) {
     return env.set_last_error(Status::napi_object_expected);
   }
-  let meta_ptr = match unsafe { env.get_or_create_object_meta(obj) } {
+  if finalize_cb.is_none() {
+    return env.set_last_error(Status::napi_invalid_arg);
+  }
+  let meta = match unsafe { env.get_or_create_object_meta(obj) } {
     Ok(p) => p,
     Err(s) => return s,
   };
-  unsafe {
-    (*meta_ptr).finalizers.push(FinalizerEntry {
-      data: finalize_data,
-      finalize_cb,
-      finalize_hint,
-    });
+  match unsafe { attach(env, obj, finalize_data, finalize_cb, finalize_hint, result) } {
+    Ok(attached) => {
+      unsafe { (*meta).finalizers.push(attached) };
+      Status::napi_ok
+    },
+    Err(status) => status,
   }
-  if !result.is_null() {
-    return unsafe { napi_create_reference(env.as_napi_env(), js_object, 0, result) };
-  }
-  Status::napi_ok
 }
 
 #[unsafe(no_mangle)]
@@ -393,11 +482,11 @@ pub unsafe extern "C" fn node_api_post_finalizer(
     unsafe { cb(env.as_napi_env().cast(), finalize_data, finalize_hint) };
     return Status::napi_ok;
   }
-  let _ = env.loop_tx.send(NapiLoopEvent::PostFinalizer {
-    finalize_cb: Some(cb),
-    data: finalize_data,
-    hint: finalize_hint,
-  });
+  // The two finalizer types differ only in the name of the same pointer.
+  let finalize_cb: napi_finalize = unsafe { std::mem::transmute(finalize_cb) };
+  if let Some(id) = env.track_finalizer(finalize_data, finalize_cb, finalize_hint) {
+    env.schedule_finalizer(id);
+  }
   Status::napi_ok
 }
 
@@ -420,11 +509,10 @@ pub unsafe extern "C" fn napi_create_external(
   if js_is_exception(obj) {
     return env.set_last_error(Status::napi_pending_exception);
   }
-  let payload = Box::into_raw(Box::new(NapiExternalData {
+  let payload = Box::into_raw(Box::new(Attached {
     env: env_arc,
     data,
-    finalize_cb,
-    finalize_hint,
+    finalizer: env.track_finalizer(data, finalize_cb, finalize_hint),
   }));
   unsafe { qjs::JS_SetOpaque(obj, payload.cast()) };
   unsafe { *result = env.push_value(obj) };
@@ -444,6 +532,6 @@ pub unsafe extern "C" fn napi_get_value_external(
   if ptr.is_null() {
     return env.set_last_error(Status::napi_invalid_arg);
   }
-  unsafe { *result = (*ptr.cast::<NapiExternalData>()).data };
+  unsafe { *result = (*ptr.cast::<Attached>()).data };
   Status::napi_ok
 }

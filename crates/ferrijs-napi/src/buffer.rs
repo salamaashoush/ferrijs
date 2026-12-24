@@ -2,21 +2,17 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::c_void;
-use std::ptr::{self, NonNull};
-use std::sync::Arc;
+use std::ffi::{CStr, CString, c_void};
+use std::ptr;
 
 use rquickjs::qjs;
 
-use crate::env::{NapiEnv, NapiEnvBox, check_arg, check_env, js_is_exception, read_val};
-use crate::sys::{Status, TypedarrayType, napi_env, napi_finalize, napi_status, napi_typedarray_type, napi_value};
-
-struct ExternalAbFinalizer {
-  env: Arc<NapiEnvBox>,
-  original_data: *mut c_void,
-  finalize_cb: napi_finalize,
-  finalize_hint: *mut c_void,
-}
+use crate::env::{Attached, NapiEnv, check_arg, check_env, js_is_exception, preamble, read_val};
+use crate::error::napi_throw_range_error;
+use crate::sys::{
+  Status, TypedarrayType, napi_env, napi_finalize, napi_status, napi_typedarray_type, napi_value,
+  node_api_noenv_finalize,
+};
 
 /// QuickJS `JSReallocArrayBufferDataFunc` bridging external ArrayBuffer teardown to `napi_finalize`.
 unsafe extern "C" fn external_ab_realloc(
@@ -30,11 +26,7 @@ unsafe extern "C" fn external_ab_realloc(
     return ptr::null_mut();
   }
   if !opaque.is_null() {
-    let fin = unsafe { Box::from_raw(opaque.cast::<ExternalAbFinalizer>()) };
-    if let Some(cb) = fin.finalize_cb {
-      let env_ptr = fin.env.as_napi_env();
-      unsafe { cb(env_ptr, fin.original_data, fin.finalize_hint) };
-    }
+    unsafe { Box::from_raw(opaque.cast::<Attached>()) }.buffer_died();
   }
   ptr::null_mut()
 }
@@ -58,12 +50,7 @@ unsafe fn alloc_owned_arraybuffer(env: &mut NapiEnv, byte_length: usize) -> Resu
   if js_is_exception(ctor) {
     return Err(env.set_last_error(Status::napi_pending_exception));
   }
-  let len_val = if let Ok(i) = i32::try_from(byte_length) {
-    qjs::JS_MKVAL(qjs::JS_TAG_INT, i)
-  } else {
-    #[allow(clippy::cast_precision_loss)]
-    qjs::JS_NewFloat64(byte_length as f64)
-  };
+  let len_val = size_value(byte_length);
   let mut args = [len_val];
   let ab = unsafe { qjs::JS_CallConstructor(env.ctx, ctor, 1, args.as_mut_ptr()) };
   unsafe { qjs::JS_FreeValue(env.ctx, ctor) };
@@ -78,18 +65,8 @@ unsafe fn wrap_arraybuffer_as_buffer(
   byte_length: usize,
 ) -> Result<qjs::JSValue, napi_status> {
   let (_, buffer_proto) = unsafe { env.ensure_buffer_builtin()? };
-  let off_val = if let Ok(i) = i32::try_from(byte_offset) {
-    qjs::JS_MKVAL(qjs::JS_TAG_INT, i)
-  } else {
-    #[allow(clippy::cast_precision_loss)]
-    qjs::JS_NewFloat64(byte_offset as f64)
-  };
-  let len_val = if let Ok(i) = i32::try_from(byte_length) {
-    qjs::JS_MKVAL(qjs::JS_TAG_INT, i)
-  } else {
-    #[allow(clippy::cast_precision_loss)]
-    qjs::JS_NewFloat64(byte_length as f64)
-  };
+  let off_val = size_value(byte_offset);
+  let len_val = size_value(byte_length);
   let mut args = [ab, off_val, len_val];
   let ta = unsafe {
     qjs::JS_NewTypedArray(
@@ -111,6 +88,66 @@ unsafe fn wrap_arraybuffer_as_buffer(
   Ok(ta)
 }
 
+/// Whether `val` is a `SharedArrayBuffer`.
+unsafe fn is_shared_buffer(env: &mut NapiEnv, val: qjs::JSValue) -> Result<bool, napi_status> {
+  let class = if let Some(class) = env.shared_buffer_class_id {
+    class
+  } else {
+    let sample = unsafe { new_shared_buffer(env, 0)? };
+    let class = unsafe { qjs::JS_GetClassID(sample) };
+    unsafe { qjs::JS_FreeValue(env.ctx, sample) };
+    env.shared_buffer_class_id = Some(class);
+    class
+  };
+  Ok(unsafe { qjs::JS_GetClassID(val) } == class)
+}
+
+unsafe fn new_shared_buffer(env: &mut NapiEnv, byte_length: usize) -> Result<qjs::JSValue, napi_status> {
+  let ctor = unsafe { env.get_builtin_ctor(|b| &mut b.shared_buffer_ctor, c"SharedArrayBuffer")? };
+  let mut args = [size_value(byte_length)];
+  let buffer = unsafe { qjs::JS_CallConstructor(env.ctx, ctor, 1, args.as_mut_ptr()) };
+  env.check_js(buffer)
+}
+
+/// Whether a typed array or a `DataView` can be made over `val`.
+unsafe fn is_any_buffer(env: &mut NapiEnv, val: qjs::JSValue) -> Result<bool, napi_status> {
+  Ok(unsafe { qjs::JS_IsArrayBuffer(val) || is_shared_buffer(env, val)? })
+}
+
+fn size_value(size: usize) -> qjs::JSValue {
+  if let Ok(small) = i32::try_from(size) {
+    qjs::JS_MKVAL(qjs::JS_TAG_INT, small)
+  } else {
+    #[allow(clippy::cast_precision_loss)] // Past 2^53 the engine refuses the length anyway.
+    qjs::JS_NewFloat64(size as f64)
+  }
+}
+
+/// Whether `length` bytes from `offset` lie within `buffer`.
+unsafe fn fits(env: &NapiEnv, buffer: qjs::JSValue, offset: usize, length: Option<usize>) -> bool {
+  let mut size: qjs::size_t = 0;
+  let data = unsafe { qjs::JS_GetArrayBuffer(env.ctx, &raw mut size, buffer) };
+  if data.is_null() && unsafe { qjs::JS_HasException(env.ctx) } {
+    // Detached: there are no bytes, and that is not an error yet.
+    unsafe { qjs::JS_FreeValue(env.ctx, qjs::JS_GetException(env.ctx)) };
+    size = 0;
+  }
+  length
+    .and_then(|length| length.checked_add(offset))
+    .is_some_and(|end| end as u64 <= size as u64)
+}
+
+unsafe fn throw_range(env: &mut NapiEnv, code: &CStr, message: &str) -> napi_status {
+  let Ok(message) = CString::new(message) else {
+    return env.set_last_error(Status::napi_generic_failure);
+  };
+  let thrown = unsafe { napi_throw_range_error(env.as_napi_env(), code.as_ptr(), message.as_ptr()) };
+  if thrown != Status::napi_ok {
+    return thrown;
+  }
+  env.set_last_error(Status::napi_pending_exception)
+}
+
 fn napi_to_qjs_typedarray(ty: napi_typedarray_type) -> Option<(qjs::JSTypedArrayEnum, usize)> {
   match ty {
     TypedarrayType::int8_array => Some((qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_INT8, 1)),
@@ -124,6 +161,7 @@ fn napi_to_qjs_typedarray(ty: napi_typedarray_type) -> Option<(qjs::JSTypedArray
     TypedarrayType::float64_array => Some((qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_FLOAT64, 8)),
     TypedarrayType::bigint64_array => Some((qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_BIG_INT64, 8)),
     TypedarrayType::biguint64_array => Some((qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_BIG_UINT64, 8)),
+    TypedarrayType::float16_array => Some((qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_FLOAT16, 2)),
     _ => None,
   }
 }
@@ -151,6 +189,8 @@ fn qjs_to_napi_typedarray(ty: i32) -> Option<napi_typedarray_type> {
     Some(TypedarrayType::bigint64_array)
   } else if ty == qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_BIG_UINT64 as i32 {
     Some(TypedarrayType::biguint64_array)
+  } else if ty == qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_FLOAT16 as i32 {
+    Some(TypedarrayType::float16_array)
   } else {
     None
   }
@@ -174,7 +214,7 @@ pub unsafe extern "C" fn napi_create_arraybuffer(
   data: *mut *mut c_void,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let ab = match unsafe { alloc_owned_arraybuffer(env, byte_length) } {
     Ok(v) => v,
@@ -200,25 +240,34 @@ pub unsafe extern "C" fn napi_create_external_arraybuffer(
 ) -> napi_status {
   let env = check_env!(env);
   check_arg!(env, result);
+  if external_data.is_null() {
+    // Memory that is not there makes a detached buffer, as in Node, and its
+    // finalizer has nothing to wait for.
+    let empty = match unsafe { alloc_owned_arraybuffer(env, 0) } {
+      Ok(empty) => empty,
+      Err(status) => return status,
+    };
+    unsafe { qjs::JS_DetachArrayBuffer(env.ctx, empty) };
+    if let Some(id) = env.track_finalizer(external_data, finalize_cb, finalize_hint) {
+      env.schedule_finalizer(id);
+    }
+    unsafe { *result = env.push_value(empty) };
+    return Status::napi_ok;
+  }
   let Some(env_arc) = env.arc() else {
     return env.set_last_error(Status::napi_generic_failure);
   };
   let (realloc_fn, opaque): (qjs::JSReallocArrayBufferDataFunc, *mut c_void) = if finalize_cb.is_some() {
-    let fin = Box::into_raw(Box::new(ExternalAbFinalizer {
+    let fin = Box::into_raw(Box::new(Attached {
       env: env_arc,
-      original_data: external_data,
-      finalize_cb,
-      finalize_hint,
+      data: external_data,
+      finalizer: env.track_finalizer(external_data, finalize_cb, finalize_hint),
     }));
     (Some(external_ab_realloc), fin.cast())
   } else {
     (None, ptr::null_mut())
   };
-  let buf_ptr = if external_data.is_null() && byte_length == 0 {
-    NonNull::<u8>::dangling().as_ptr()
-  } else {
-    external_data.cast::<u8>()
-  };
+  let buf_ptr = external_data.cast::<u8>();
   let ab = unsafe {
     qjs::JS_NewArrayBuffer(
       env.ctx,
@@ -232,11 +281,118 @@ pub unsafe extern "C" fn napi_create_external_arraybuffer(
   };
   if js_is_exception(ab) {
     if !opaque.is_null() {
-      drop(unsafe { Box::from_raw(opaque.cast::<ExternalAbFinalizer>()) });
+      let attached = unsafe { Box::from_raw(opaque.cast::<Attached>()) };
+      if let Some(id) = attached.finalizer {
+        env.cancel_finalizer(id);
+      }
     }
     return env.set_last_error(Status::napi_pending_exception);
   }
   unsafe { *result = env.push_value(ab) };
+  Status::napi_ok
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn node_api_is_sharedarraybuffer(
+  env: napi_env,
+  value: napi_value,
+  result: *mut bool,
+) -> napi_status {
+  let env = check_env!(env);
+  check_arg!(env, result);
+  let val = read_val!(env, value);
+  match unsafe { is_shared_buffer(env, val) } {
+    Ok(shared) => {
+      unsafe { *result = shared };
+      Status::napi_ok
+    },
+    Err(status) => status,
+  }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn node_api_create_sharedarraybuffer(
+  env: napi_env,
+  byte_length: usize,
+  data: *mut *mut c_void,
+  result: *mut napi_value,
+) -> napi_status {
+  let env = preamble!(env);
+  check_arg!(env, result);
+  let buffer = match unsafe { new_shared_buffer(env, byte_length) } {
+    Ok(buffer) => buffer,
+    Err(status) => return status,
+  };
+  if !data.is_null() {
+    let mut size: qjs::size_t = 0;
+    unsafe { *data = qjs::JS_GetArrayBuffer(env.ctx, &raw mut size, buffer).cast() };
+  }
+  unsafe { *result = env.push_value(buffer) };
+  Status::napi_ok
+}
+
+struct SharedMemory {
+  data: *mut c_void,
+  finalize_cb: node_api_noenv_finalize,
+  finalize_hint: *mut c_void,
+}
+
+impl SharedMemory {
+  /// The finalizer of shared memory is given no environment, so it can run
+  /// wherever the buffer dies.
+  unsafe fn release(self) {
+    if let Some(cb) = self.finalize_cb {
+      unsafe { cb(self.data, self.finalize_hint) };
+    }
+  }
+}
+
+unsafe extern "C" fn external_shared_realloc(
+  _rt: *mut qjs::JSRuntime,
+  opaque: *mut c_void,
+  _ptr: *mut c_void,
+  size: qjs::size_t,
+) -> *mut c_void {
+  if size == 0 && !opaque.is_null() {
+    unsafe { Box::from_raw(opaque.cast::<SharedMemory>()).release() };
+  }
+  ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn node_api_create_external_sharedarraybuffer(
+  env: napi_env,
+  external_data: *mut c_void,
+  byte_length: usize,
+  finalize_cb: node_api_noenv_finalize,
+  finalize_hint: *mut c_void,
+  result: *mut napi_value,
+) -> napi_status {
+  let env = preamble!(env);
+  check_arg!(env, external_data);
+  check_arg!(env, finalize_cb.map_or(ptr::null(), |cb| cb as *const ()));
+  check_arg!(env, result);
+  let memory = Box::into_raw(Box::new(SharedMemory {
+    data: external_data,
+    finalize_cb,
+    finalize_hint,
+  }));
+  let buffer = unsafe {
+    qjs::JS_NewArrayBuffer(
+      env.ctx,
+      external_data.cast(),
+      byte_length as qjs::size_t,
+      0,
+      Some(external_shared_realloc),
+      memory.cast(),
+      true,
+    )
+  };
+  if js_is_exception(buffer) {
+    drop(unsafe { Box::from_raw(memory) });
+    return env.set_last_error(Status::napi_pending_exception);
+  }
+  unsafe { *result = env.push_value(buffer) };
   Status::napi_ok
 }
 
@@ -249,8 +405,10 @@ pub unsafe extern "C" fn napi_get_arraybuffer_info(
 ) -> napi_status {
   let env = check_env!(env);
   let val = read_val!(env, arraybuffer);
-  if !unsafe { qjs::JS_IsArrayBuffer(val) } {
-    return env.set_last_error(Status::napi_arraybuffer_expected);
+  match unsafe { is_any_buffer(env, val) } {
+    Ok(true) => {},
+    Ok(false) => return env.set_last_error(Status::napi_invalid_arg),
+    Err(status) => return status,
   }
   let mut size: qjs::size_t = 0;
   let ptr = unsafe { qjs::JS_GetArrayBuffer(env.ctx, &raw mut size, val) };
@@ -320,7 +478,7 @@ pub unsafe extern "C" fn napi_create_buffer(
   data: *mut *mut c_void,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let ab = match unsafe { alloc_owned_arraybuffer(env, size) } {
     Ok(v) => v,
@@ -351,7 +509,7 @@ pub unsafe extern "C" fn napi_create_buffer_copy(
   result_data: *mut *mut c_void,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   if length > 0 && data.is_null() {
     return env.set_last_error(Status::napi_invalid_arg);
@@ -386,7 +544,7 @@ pub unsafe extern "C" fn napi_create_external_buffer(
   finalize_hint: *mut c_void,
   result: *mut napi_value,
 ) -> napi_status {
-  let env_ref = check_env!(env);
+  let env_ref = preamble!(env);
   check_arg!(env_ref, result);
   let mut ab_handle: napi_value = ptr::null_mut();
   let st =
@@ -411,11 +569,13 @@ pub unsafe extern "C" fn node_api_create_buffer_from_arraybuffer(
   byte_length: usize,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let ab = read_val!(env, arraybuffer);
-  if !unsafe { qjs::JS_IsArrayBuffer(ab) } {
-    return env.set_last_error(Status::napi_arraybuffer_expected);
+  match unsafe { is_any_buffer(env, ab) } {
+    Ok(true) => {},
+    Ok(false) => return env.set_last_error(Status::napi_arraybuffer_expected),
+    Err(status) => return status,
   }
   let buf = match unsafe { wrap_arraybuffer_as_buffer(env, ab, byte_offset, byte_length) } {
     Ok(b) => b,
@@ -506,27 +666,31 @@ pub unsafe extern "C" fn napi_create_typedarray(
   byte_offset: usize,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let ab = read_val!(env, arraybuffer);
-  if !unsafe { qjs::JS_IsArrayBuffer(ab) } {
-    return env.set_last_error(Status::napi_arraybuffer_expected);
+  match unsafe { is_any_buffer(env, ab) } {
+    Ok(true) => {},
+    Ok(false) => return env.set_last_error(Status::napi_invalid_arg),
+    Err(status) => return status,
   }
-  let Some((qjs_type, _bpe)) = napi_to_qjs_typedarray(type_) else {
+  let Some((qjs_type, element)) = napi_to_qjs_typedarray(type_) else {
     return env.set_last_error(Status::napi_invalid_arg);
   };
-  let off_val = if let Ok(i) = i32::try_from(byte_offset) {
-    qjs::JS_MKVAL(qjs::JS_TAG_INT, i)
-  } else {
-    #[allow(clippy::cast_precision_loss)]
-    qjs::JS_NewFloat64(byte_offset as f64)
-  };
-  let len_val = if let Ok(i) = i32::try_from(length) {
-    qjs::JS_MKVAL(qjs::JS_TAG_INT, i)
-  } else {
-    #[allow(clippy::cast_precision_loss)]
-    qjs::JS_NewFloat64(length as f64)
-  };
+  if !byte_offset.is_multiple_of(element) {
+    return unsafe {
+      throw_range(
+        env,
+        c"ERR_NAPI_INVALID_TYPEDARRAY_ALIGNMENT",
+        &format!("start offset of typed array should be a multiple of {element}"),
+      )
+    };
+  }
+  if !unsafe { fits(env, ab, byte_offset, length.checked_mul(element)) } {
+    return unsafe { throw_range(env, c"ERR_NAPI_INVALID_TYPEDARRAY_LENGTH", "Invalid typed array length") };
+  }
+  let off_val = size_value(byte_offset);
+  let len_val = size_value(length);
   let mut args = [ab, off_val, len_val];
   let ta = unsafe { qjs::JS_NewTypedArray(env.ctx, 3, args.as_mut_ptr(), qjs_type) };
   match env.check_js(ta) {
@@ -613,28 +777,29 @@ pub unsafe extern "C" fn napi_create_dataview(
   byte_offset: usize,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let ab = read_val!(env, arraybuffer);
-  if !unsafe { qjs::JS_IsArrayBuffer(ab) } {
-    return env.set_last_error(Status::napi_arraybuffer_expected);
+  match unsafe { is_any_buffer(env, ab) } {
+    Ok(true) => {},
+    Ok(false) => return env.set_last_error(Status::napi_invalid_arg),
+    Err(status) => return status,
+  }
+  if !unsafe { fits(env, ab, byte_offset, Some(byte_length)) } {
+    return unsafe {
+      throw_range(
+        env,
+        c"ERR_NAPI_INVALID_DATAVIEW_ARGS",
+        "byte_offset + byte_length should be less than or equal to the size in bytes of the array passed in",
+      )
+    };
   }
   let ctor = match unsafe { env.get_builtin_ctor(|b| &mut b.dataview_ctor, c"DataView") } {
     Ok(c) => c,
     Err(s) => return s,
   };
-  let off_val = if let Ok(i) = i32::try_from(byte_offset) {
-    qjs::JS_MKVAL(qjs::JS_TAG_INT, i)
-  } else {
-    #[allow(clippy::cast_precision_loss)]
-    qjs::JS_NewFloat64(byte_offset as f64)
-  };
-  let len_val = if let Ok(i) = i32::try_from(byte_length) {
-    qjs::JS_MKVAL(qjs::JS_TAG_INT, i)
-  } else {
-    #[allow(clippy::cast_precision_loss)]
-    qjs::JS_NewFloat64(byte_length as f64)
-  };
+  let off_val = size_value(byte_offset);
+  let len_val = size_value(byte_length);
   let mut args = [ab, off_val, len_val];
   let dv = unsafe { qjs::JS_CallConstructor(env.ctx, ctor, 3, args.as_mut_ptr()) };
   match env.check_js(dv) {

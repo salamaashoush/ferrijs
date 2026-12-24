@@ -6,14 +6,14 @@ use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use rquickjs::{Ctx, qjs};
 use tokio::sync::mpsc;
 
 use crate::env::{
   AsyncCleanupHandle, AsyncCleanupHook, CleanupHook, FinalizerEntry, NapiEnv, NapiEnvBox, NapiLoopEvent, check_arg,
-  check_env, js_is_exception, js_undefined, read_val, report_pending_exception, with_handle_scope,
+  check_env, js_is_exception, js_undefined, preamble, read_val, report_pending_exception, with_handle_scope,
 };
 use crate::sys::{
   NAPI_VERSION, Status, ThreadsafeFunctionCallMode, ThreadsafeFunctionReleaseMode, napi_async_cleanup_hook,
@@ -36,7 +36,7 @@ pub unsafe extern "C" fn napi_create_promise(
   deferred: *mut napi_deferred,
   promise: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, deferred);
   check_arg!(env, promise);
   let mut resolving = [js_undefined(); 2];
@@ -112,49 +112,92 @@ pub unsafe extern "C" fn napi_is_promise(env: napi_env, value: napi_value, is_pr
 
 // --- AsyncWork ---
 
-const WORK_CREATED: u8 = 0;
+const WORK_IDLE: u8 = 0;
 const WORK_QUEUED: u8 = 1;
 const WORK_RUNNING: u8 = 2;
 const WORK_CANCELLED: u8 = 3;
-const WORK_COMPLETED: u8 = 4;
+
+/// The half of a work item its worker thread uses. The addon may delete the
+/// item as soon as it completes, or is cancelled, while the worker is still
+/// on its way in or out, so the worker holds this rather than the item.
+struct WorkProgress {
+  state: AtomicU8,
+  finished: Mutex<bool>,
+  done: Condvar,
+}
 
 pub(crate) struct NapiAsyncWork {
-  env: Arc<NapiEnvBox>,
-  loop_tx: mpsc::UnboundedSender<NapiLoopEvent>,
+  id: u64,
   execute: napi_async_execute_callback,
   complete: napi_async_complete_callback,
   data: *mut c_void,
-  state: AtomicU8,
+  progress: Arc<WorkProgress>,
 }
 
-// SAFETY: `NapiAsyncWork` is specifically designed to run `execute` on a worker thread
-// and `complete` back on the JS event-loop thread, per the Node-API AsyncWork contract.
-unsafe impl Send for NapiAsyncWork {}
-unsafe impl Sync for NapiAsyncWork {}
+/// What `execute` is called with, sent to a worker thread.
+struct Execution {
+  execute: napi_async_execute_callback,
+  env: Arc<NapiEnvBox>,
+  data: *mut c_void,
+}
 
-struct WorkPtr(*mut NapiAsyncWork);
-unsafe impl Send for WorkPtr {}
+// SAFETY: Node-API hands `data` to a worker thread for `execute` by contract,
+// and `env` only as an opaque pointer `execute` may not call JS through.
+unsafe impl Send for Execution {}
+
+impl Execution {
+  unsafe fn run(self) {
+    if let Some(execute) = self.execute {
+      unsafe { execute(self.env.as_napi_env(), self.data) };
+    }
+  }
+}
 
 pub(crate) unsafe fn complete_async_work(
   ctx: &Ctx<'_>,
   env: &mut NapiEnv,
-  work_ptr: *mut NapiAsyncWork,
+  work: *mut NapiAsyncWork,
   status: napi_status,
 ) {
-  if work_ptr.is_null() {
-    return;
-  }
-  let complete = unsafe { (*work_ptr).complete };
-  let data = unsafe { (*work_ptr).data };
-  unsafe { (*work_ptr).state.store(WORK_COMPLETED, Ordering::Release) };
+  // Read out first: `complete` usually deletes the item.
+  let (complete, data) = {
+    let item = unsafe { &*work };
+    item.progress.state.store(WORK_IDLE, Ordering::Release);
+    (item.complete, item.data)
+  };
   if let Some(cb) = complete {
     let raw_ctx = env.ctx;
     unsafe {
-      with_handle_scope(env, |env| {
-        let env_ptr = env.as_napi_env();
-        cb(env_ptr, status, data);
-      });
+      with_handle_scope(env, |env| cb(env.as_napi_env(), status, data));
       report_pending_exception(ctx, raw_ctx);
+    }
+  }
+}
+
+/// Cancel the work no thread has started, wait for the rest, and complete it
+/// all: a worker still running owns data the finalizers are about to free.
+pub(crate) unsafe fn finish_outstanding(env: &mut NapiEnv, ctx: Option<&Ctx<'_>>) {
+  let mut works: Vec<(u64, *mut NapiAsyncWork)> = env.works.drain().collect();
+  works.sort_unstable_by_key(|(id, _)| *id);
+  for (_, work) in works {
+    let progress = Arc::clone(&unsafe { &*work }.progress);
+    let cancelled = progress
+      .state
+      .compare_exchange(WORK_QUEUED, WORK_CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+      .map_or_else(|state| state == WORK_CANCELLED, |_| true);
+    if !cancelled {
+      let mut finished = progress.finished.lock().unwrap_or_else(PoisonError::into_inner);
+      while !*finished {
+        finished = progress.done.wait(finished).unwrap_or_else(PoisonError::into_inner);
+      }
+    }
+    if let Some(ctx) = ctx {
+      let status = if cancelled {
+        Status::napi_cancelled
+      } else {
+        Status::napi_ok
+      };
+      unsafe { complete_async_work(ctx, env, work, status) };
     }
   }
 }
@@ -172,19 +215,20 @@ pub unsafe extern "C" fn napi_create_async_work(
   let env = check_env!(env);
   check_arg!(env, async_resource_name);
   check_arg!(env, result);
-  if execute.is_none() || complete.is_none() {
+  // `complete` may be null: the work is then only a thread to run on.
+  if execute.is_none() {
     return env.set_last_error(Status::napi_invalid_arg);
   }
-  let Some(env_arc) = env.arc() else {
-    return env.set_last_error(Status::napi_generic_failure);
-  };
   let work = Box::into_raw(Box::new(NapiAsyncWork {
-    env: env_arc,
-    loop_tx: env.loop_tx.clone(),
+    id: 0,
     execute,
     complete,
     data,
-    state: AtomicU8::new(WORK_CREATED),
+    progress: Arc::new(WorkProgress {
+      state: AtomicU8::new(WORK_IDLE),
+      finished: Mutex::new(false),
+      done: Condvar::new(),
+    }),
   }));
   unsafe { *result = work.cast() };
   Status::napi_ok
@@ -194,7 +238,8 @@ pub unsafe extern "C" fn napi_create_async_work(
 pub unsafe extern "C" fn napi_delete_async_work(env: napi_env, work: napi_async_work) -> napi_status {
   let env = check_env!(env);
   check_arg!(env, work);
-  drop(unsafe { Box::from_raw(work.cast::<NapiAsyncWork>()) });
+  let work = unsafe { Box::from_raw(work.cast::<NapiAsyncWork>()) };
+  env.works.remove(&work.id);
   Status::napi_ok
 }
 
@@ -202,27 +247,43 @@ pub unsafe extern "C" fn napi_delete_async_work(env: napi_env, work: napi_async_
 pub unsafe extern "C" fn napi_queue_async_work(env: napi_env, work: napi_async_work) -> napi_status {
   let env = check_env!(env);
   check_arg!(env, work);
-  let w = unsafe { &*work.cast::<NapiAsyncWork>() };
-  w.state.store(WORK_QUEUED, Ordering::Release);
-  let work_ptr = WorkPtr(work.cast());
+  let Some(env_arc) = env.arc() else {
+    return env.set_last_error(Status::napi_generic_failure);
+  };
+  env.next_work_id += 1;
+  let id = env.next_work_id;
+  let item = unsafe { &mut *work.cast::<NapiAsyncWork>() };
+  // A completed item may be queued again, and the last run's thread may not
+  // have let go of its progress yet.
+  item.id = id;
+  item.progress = Arc::new(WorkProgress {
+    state: AtomicU8::new(WORK_QUEUED),
+    finished: Mutex::new(false),
+    done: Condvar::new(),
+  });
+  env.works.insert(id, work.cast());
 
+  let progress = Arc::clone(&item.progress);
+  let loop_tx = env.loop_tx.clone();
+  let execution = Execution {
+    execute: item.execute,
+    env: env_arc,
+    data: item.data,
+  };
   let run = move || {
-    let work_ptr = work_ptr;
-    let w = unsafe { &*work_ptr.0 };
-    if w
+    if progress
       .state
       .compare_exchange(WORK_QUEUED, WORK_RUNNING, Ordering::AcqRel, Ordering::Acquire)
       .is_err()
     {
-      // Cancelled before worker started: `napi_cancel_async_work` already scheduled completion.
+      // Cancelled first, and whoever cancelled it completes it.
       return;
     }
-    if let Some(exec) = w.execute {
-      let env_ptr = w.env.as_napi_env();
-      unsafe { exec(env_ptr, w.data) };
-    }
-    let _ = w.loop_tx.send(NapiLoopEvent::AsyncWorkComplete {
-      work: work_ptr.0,
+    unsafe { execution.run() };
+    *progress.finished.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    progress.done.notify_all();
+    let _ = loop_tx.send(NapiLoopEvent::AsyncWorkComplete {
+      id,
       status: Status::napi_ok,
     });
   };
@@ -239,20 +300,20 @@ pub unsafe extern "C" fn napi_queue_async_work(env: napi_env, work: napi_async_w
 pub unsafe extern "C" fn napi_cancel_async_work(env: napi_env, work: napi_async_work) -> napi_status {
   let env = check_env!(env);
   check_arg!(env, work);
-  let w = unsafe { &*work.cast::<NapiAsyncWork>() };
-  if w
+  let item = unsafe { &*work.cast::<NapiAsyncWork>() };
+  if item
+    .progress
     .state
     .compare_exchange(WORK_QUEUED, WORK_CANCELLED, Ordering::AcqRel, Ordering::Acquire)
-    .is_ok()
+    .is_err()
   {
-    let _ = w.loop_tx.send(NapiLoopEvent::AsyncWorkComplete {
-      work: work.cast(),
-      status: Status::napi_cancelled,
-    });
-    Status::napi_ok
-  } else {
-    env.set_last_error(Status::napi_generic_failure)
+    return env.set_last_error(Status::napi_generic_failure);
   }
+  let _ = env.loop_tx.send(NapiLoopEvent::AsyncWorkComplete {
+    id: item.id,
+    status: Status::napi_cancelled,
+  });
+  Status::napi_ok
 }
 
 // --- ThreadsafeFunction (`napi_threadsafe_function`) ---
@@ -269,7 +330,6 @@ struct TsfnState {
 unsafe impl Send for TsfnState {}
 
 pub(crate) struct NapiTsfn {
-  env: Arc<NapiEnvBox>,
   loop_tx: mpsc::UnboundedSender<NapiLoopEvent>,
   max_queue_size: usize,
   /// Strong `JSValue` when `func` was provided; freed on VM thread at finalize.
@@ -281,18 +341,50 @@ pub(crate) struct NapiTsfn {
   state: Mutex<TsfnState>,
   cv: Condvar,
   reffed: AtomicBool,
-  /// Keeps the self-`Arc` alive until finalized (released via `Arc::from_raw` on finalize).
-  self_ptr: Mutex<Option<*const NapiTsfn>>,
+  /// The count the addon's handle stands for. Given up once the function is
+  /// finalized and no thread it was given to can still use the handle.
+  handle: Mutex<Option<Arc<NapiTsfn>>>,
 }
 
 unsafe impl Send for NapiTsfn {}
 unsafe impl Sync for NapiTsfn {}
 
+/// Borrow the function behind a handle the addon holds, keeping it alive for
+/// the call even if another thread gives up the last use meanwhile.
+unsafe fn borrow_tsfn(func: napi_threadsafe_function) -> Arc<NapiTsfn> {
+  unsafe {
+    Arc::increment_strong_count(func.cast::<NapiTsfn>());
+    Arc::from_raw(func.cast::<NapiTsfn>())
+  }
+}
+
 impl NapiTsfn {
+  fn lock(&self) -> MutexGuard<'_, TsfnState> {
+    self.state.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  /// Drop the handle's own count when nothing can use the handle any more.
+  /// The caller holds another.
+  fn release_handle_if_unused(&self, state: &TsfnState) {
+    if state.finalized && state.thread_count == 0 {
+      drop(self.handle.lock().unwrap_or_else(PoisonError::into_inner).take());
+    }
+  }
+
+  /// One thread is told the function is closing, which ends its use of it.
+  fn refuse_closing(&self, state: &mut TsfnState) -> napi_status {
+    if state.thread_count == 0 {
+      return Status::napi_invalid_arg;
+    }
+    state.thread_count -= 1;
+    self.release_handle_if_unused(state);
+    Status::napi_closing
+  }
+
   pub(crate) unsafe fn drain_on_js_thread(self: &Arc<Self>, ctx: &Ctx<'_>, env: &mut NapiEnv) {
     loop {
       let (batch, aborted, should_finalize) = {
-        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let items: Vec<*mut c_void> = st.queue.drain(..).collect();
         if !items.is_empty() && self.max_queue_size > 0 {
           self.cv.notify_all();
@@ -312,13 +404,13 @@ impl NapiTsfn {
       }
 
       if should_finalize {
-        unsafe { self.run_finalize(env, true) };
+        unsafe { self.run_finalize(env, Some(ctx)) };
         return;
       }
 
       // Check if more items arrived while invoking JS.
       let more = {
-        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !st.queue.is_empty() || (st.closing && !st.finalized) {
           true
         } else {
@@ -340,7 +432,7 @@ impl NapiTsfn {
       }
       return;
     }
-    let js_func = *self.func.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let js_func = *self.func.lock().unwrap_or_else(PoisonError::into_inner);
     unsafe {
       with_handle_scope(env, |env| {
         let env_ptr = env.as_napi_env();
@@ -364,48 +456,40 @@ impl NapiTsfn {
     }
   }
 
-  unsafe fn run_finalize(&self, env: &mut NapiEnv, _ctx_alive: bool) {
-    let func_val = self
-      .func
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .take();
-    if let Some(f) = func_val {
-      unsafe { qjs::JS_FreeValueRT(env.rt, f) };
+  unsafe fn run_finalize(&self, env: &mut NapiEnv, ctx: Option<&Ctx<'_>>) {
+    let func = self.func.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(func) = func {
+      unsafe { qjs::JS_FreeValueRT(env.rt, func) };
     }
-    if let Some(fcb) = self.finalize_cb {
-      let env_ptr = env.as_napi_env();
-      unsafe { fcb(env_ptr, self.finalize_data, self.context) };
+    if let Some(finalize) = self.finalize_cb {
+      unsafe {
+        with_handle_scope(env, |env| finalize(env.as_napi_env(), self.finalize_data, self.context));
+        if let Some(ctx) = ctx {
+          report_pending_exception(ctx, env.ctx);
+        }
+      }
     }
-    // Release the owning `Arc` created in `napi_create_threadsafe_function`.
-    let raw = self
-      .self_ptr
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .take();
-    if let Some(p) = raw {
-      drop(unsafe { Arc::from_raw(p) });
-    }
+    self.release_handle_if_unused(&self.lock());
   }
 
-  pub(crate) unsafe fn teardown_on_env_exit(&self, env: &mut NapiEnv, ctx_alive: bool) {
-    let (remaining, should_finalize) = {
-      let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+  /// Close the function under every thread still using it. Their next call
+  /// is told so; what they had queued is handed back with no environment.
+  pub(crate) unsafe fn teardown_on_env_exit(&self, env: &mut NapiEnv) {
+    let (remaining, finalize) = {
+      let mut st = self.lock();
       st.closing = true;
       st.aborted = true;
       self.cv.notify_all();
       let items: Vec<*mut c_void> = st.queue.drain(..).collect();
-      let fin = !st.finalized;
-      st.finalized = true;
-      (items, fin)
+      (items, !std::mem::replace(&mut st.finalized, true))
     };
     for data in remaining {
       if let Some(cb) = self.call_js_cb {
         unsafe { cb(ptr::null_mut(), ptr::null_mut(), self.context, data) };
       }
     }
-    if should_finalize {
-      unsafe { self.run_finalize(env, ctx_alive) };
+    if finalize {
+      unsafe { self.run_finalize(env, None) };
     }
   }
 }
@@ -444,14 +528,7 @@ pub unsafe extern "C" fn napi_create_threadsafe_function(
     }
     Some(unsafe { qjs::JS_DupValue(env.ctx, f) })
   };
-  let Some(env_arc) = env.arc() else {
-    if let Some(f) = func_val {
-      unsafe { qjs::JS_FreeValue(env.ctx, f) };
-    }
-    return env.set_last_error(Status::napi_generic_failure);
-  };
   let tsfn = Arc::new(NapiTsfn {
-    env: env_arc,
     loop_tx: env.loop_tx.clone(),
     max_queue_size,
     func: Mutex::new(func_val),
@@ -469,17 +546,11 @@ pub unsafe extern "C" fn napi_create_threadsafe_function(
     }),
     cv: Condvar::new(),
     reffed: AtomicBool::new(true),
-    self_ptr: Mutex::new(None),
+    handle: Mutex::new(None),
   });
   env.tsfns.push(Arc::downgrade(&tsfn));
-  let raw = Arc::into_raw(tsfn);
-  unsafe {
-    *(*raw)
-      .self_ptr
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(raw);
-    *result = raw.cast_mut().cast();
-  }
+  *tsfn.handle.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&tsfn));
+  unsafe { *result = Arc::as_ptr(&tsfn).cast_mut().cast() };
   Status::napi_ok
 }
 
@@ -505,33 +576,26 @@ pub unsafe extern "C" fn napi_call_threadsafe_function(
   if func.is_null() {
     return Status::napi_invalid_arg;
   }
-  // Borrow without decrementing the strong count.
-  let tsfn_ref = unsafe { &*func.cast::<NapiTsfn>() };
-  if tsfn_ref.env.is_torn_down() {
-    return Status::napi_closing;
-  }
-  let mut st = tsfn_ref.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+  let tsfn = unsafe { borrow_tsfn(func) };
+  let mut st = tsfn.lock();
   loop {
     if st.closing || st.aborted {
-      return Status::napi_closing;
+      return tsfn.refuse_closing(&mut st);
     }
-    if tsfn_ref.max_queue_size > 0 && st.queue.len() >= tsfn_ref.max_queue_size {
-      if is_blocking == ThreadsafeFunctionCallMode::nonblocking {
-        return Status::napi_queue_full;
-      }
-      st = tsfn_ref.cv.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
-      continue;
+    if tsfn.max_queue_size == 0 || st.queue.len() < tsfn.max_queue_size {
+      break;
     }
-    break;
+    if is_blocking == ThreadsafeFunctionCallMode::nonblocking {
+      return Status::napi_queue_full;
+    }
+    st = tsfn.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
   }
   st.queue.push_back(data);
   if !st.scheduled {
-    st.scheduled = true;
-    unsafe { Arc::increment_strong_count(func.cast::<NapiTsfn>()) };
-    let arc = unsafe { Arc::from_raw(func.cast::<NapiTsfn>()) };
-    if tsfn_ref.loop_tx.send(NapiLoopEvent::TsfnDrain(arc)).is_err() {
-      st.scheduled = false;
-      return Status::napi_closing;
+    st.scheduled = tsfn.loop_tx.send(NapiLoopEvent::TsfnDrain(Arc::clone(&tsfn))).is_ok();
+    if !st.scheduled {
+      st.queue.pop_back();
+      return tsfn.refuse_closing(&mut st);
     }
   }
   Status::napi_ok
@@ -542,8 +606,8 @@ pub unsafe extern "C" fn napi_acquire_threadsafe_function(func: napi_threadsafe_
   if func.is_null() {
     return Status::napi_invalid_arg;
   }
-  let tsfn = unsafe { &*func.cast::<NapiTsfn>() };
-  let mut st = tsfn.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+  let tsfn = unsafe { borrow_tsfn(func) };
+  let mut st = tsfn.lock();
   if st.closing || st.aborted {
     return Status::napi_closing;
   }
@@ -559,27 +623,23 @@ pub unsafe extern "C" fn napi_release_threadsafe_function(
   if func.is_null() {
     return Status::napi_invalid_arg;
   }
-  let tsfn = unsafe { &*func.cast::<NapiTsfn>() };
-  let mut st = tsfn.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+  let tsfn = unsafe { borrow_tsfn(func) };
+  let mut st = tsfn.lock();
   if st.thread_count == 0 {
     return Status::napi_invalid_arg;
   }
   st.thread_count -= 1;
   if mode == ThreadsafeFunctionReleaseMode::abort {
-    st.closing = true;
     st.aborted = true;
-    tsfn.cv.notify_all();
   }
-  if st.thread_count == 0 {
+  if st.thread_count == 0 || st.aborted {
     st.closing = true;
     tsfn.cv.notify_all();
   }
-  if (st.closing || st.aborted) && !st.scheduled && !st.finalized {
-    st.scheduled = true;
-    unsafe { Arc::increment_strong_count(func.cast::<NapiTsfn>()) };
-    let arc = unsafe { Arc::from_raw(func.cast::<NapiTsfn>()) };
-    let _ = tsfn.loop_tx.send(NapiLoopEvent::TsfnDrain(arc));
+  if st.closing && !st.scheduled && !st.finalized {
+    st.scheduled = tsfn.loop_tx.send(NapiLoopEvent::TsfnDrain(Arc::clone(&tsfn))).is_ok();
   }
+  tsfn.release_handle_if_unused(&st);
   Status::napi_ok
 }
 
@@ -690,12 +750,7 @@ pub unsafe extern "C" fn napi_set_instance_data(
   finalize_hint: *mut c_void,
 ) -> napi_status {
   let env = check_env!(env);
-  if let Some(prev) = env.instance_data.take()
-    && let Some(cb) = prev.finalize_cb
-  {
-    let env_ptr = env.as_napi_env();
-    unsafe { cb(env_ptr, prev.data, prev.finalize_hint) };
-  }
+  // Replacing it does not finalize what was there: the addon still has it.
   env.instance_data = Some(FinalizerEntry {
     data,
     finalize_cb,

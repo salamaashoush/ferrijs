@@ -14,7 +14,9 @@ use std::sync::Arc;
 use rquickjs::atom::PredefinedAtom;
 use rquickjs::qjs;
 
-use crate::env::{NapiEnv, NapiEnvBox, check_arg, check_env, js_exception, js_is_exception, js_undefined, read_val};
+use crate::env::{
+  NapiEnv, NapiEnvBox, check_arg, check_env, js_exception, js_is_exception, js_undefined, preamble, read_val,
+};
 use crate::object::define_properties_impl;
 use crate::sys::{
   NAPI_AUTO_LENGTH, Status, napi_async_context, napi_callback, napi_callback_info, napi_callback_scope, napi_env,
@@ -110,6 +112,7 @@ pub(crate) unsafe extern "C" fn napi_callable_call(
     data: callable.data,
   };
 
+  env.clear_last_error();
   let mark = env.arena.mark();
   env.open_handle_scopes += 1;
   let env_ptr = env.as_napi_env();
@@ -143,6 +146,10 @@ pub(crate) unsafe extern "C" fn napi_callable_call(
   unsafe { env.arena.rewind(env.rt, mark) };
   if is_ctor {
     unsafe { qjs::JS_FreeValue(ctx, constructed_instance) };
+  }
+  // Out of every native frame and with nothing being thrown, JS may run.
+  if env.has_finalizer_backlog() && env.open_handle_scopes == 0 && !has_exc {
+    unsafe { env.run_due_finalizers() };
   }
   js_ret
 }
@@ -195,6 +202,18 @@ pub(crate) unsafe fn create_napi_function(
   Ok(func)
 }
 
+/// Give `func` the `prototype` object a JS function has, so that `new` and
+/// `extends` take it.
+pub(crate) unsafe fn give_prototype(ctx: *mut qjs::JSContext, func: qjs::JSValue) {
+  let proto = unsafe { qjs::JS_NewObject(ctx) };
+  if !js_is_exception(proto) {
+    unsafe {
+      qjs::JS_SetConstructor(ctx, func, proto);
+      qjs::JS_FreeValue(ctx, proto);
+    }
+  }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_function(
   env: napi_env,
@@ -204,7 +223,7 @@ pub unsafe extern "C" fn napi_create_function(
   data: *mut c_void,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let Some(cb) = cb else {
     return env.set_last_error(Status::napi_invalid_arg);
@@ -213,12 +232,7 @@ pub unsafe extern "C" fn napi_create_function(
     Ok(f) => f,
     Err(s) => return s,
   };
-  // Standard functions get a default `.prototype` object (so `new fn()` works).
-  let proto = unsafe { qjs::JS_NewObject(env.ctx) };
-  if !js_is_exception(proto) {
-    unsafe { qjs::JS_SetConstructor(env.ctx, func, proto) };
-    unsafe { qjs::JS_FreeValue(env.ctx, proto) };
-  }
+  unsafe { give_prototype(env.ctx, func) };
   unsafe { *result = env.push_value(func) };
   Status::napi_ok
 }
@@ -234,8 +248,9 @@ pub unsafe extern "C" fn napi_define_class(
   properties: *const napi_property_descriptor,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
+  check_arg!(env, utf8name);
   let Some(ctor_cb) = constructor else {
     return env.set_last_error(Status::napi_invalid_arg);
   };
@@ -379,7 +394,7 @@ pub unsafe extern "C" fn napi_call_function(
   argv: *const napi_value,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   let f = read_val!(env, func);
   if !unsafe { qjs::JS_IsFunction(env.ctx, f) } {
     return env.set_last_error(Status::napi_function_expected);
@@ -413,7 +428,7 @@ pub unsafe extern "C" fn napi_new_instance(
   argv: *const napi_value,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let ctor = read_val!(env, constructor);
   if !unsafe { qjs::JS_IsConstructor(env.ctx, ctor) } {
@@ -492,7 +507,8 @@ pub unsafe extern "C" fn napi_open_callback_scope(
 ) -> napi_status {
   let env = check_env!(env);
   check_arg!(env, result);
-  // Use a non-null sentinel pointer (callback scopes are paired FIFO).
+  // A scope is only counted: the loop drains microtasks after each event.
+  env.open_callback_scopes += 1;
   unsafe { *result = std::ptr::dangling_mut() };
   Status::napi_ok
 }
@@ -501,5 +517,9 @@ pub unsafe extern "C" fn napi_open_callback_scope(
 pub unsafe extern "C" fn napi_close_callback_scope(env: napi_env, scope: napi_callback_scope) -> napi_status {
   let env = check_env!(env);
   check_arg!(env, scope);
+  if env.open_callback_scopes == 0 {
+    return Status::napi_callback_scope_mismatch;
+  }
+  env.open_callback_scopes -= 1;
   Status::napi_ok
 }

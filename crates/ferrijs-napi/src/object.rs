@@ -9,8 +9,8 @@ use rquickjs::atom::PredefinedAtom;
 use rquickjs::qjs;
 use rustc_hash::FxHashSet;
 
-use crate::env::{NapiEnv, check_arg, check_env, js_is_exception, js_undefined, read_val};
-use crate::function::create_napi_function;
+use crate::env::{NapiEnv, check_arg, check_env, js_is_exception, js_undefined, preamble, read_val};
+use crate::function::{create_napi_function, give_prototype};
 use crate::sys::{
   KeyCollectionMode, KeyConversion, KeyFilter, PropertyAttributes, Status, napi_env, napi_key_collection_mode,
   napi_key_conversion, napi_key_filter, napi_property_descriptor, napi_status, napi_type_tag, napi_value,
@@ -88,6 +88,10 @@ pub(crate) unsafe fn define_properties_impl(
           return s;
         },
       };
+      // A class's own methods are not constructors anyone extends.
+      if filter_static.is_none() {
+        unsafe { give_prototype(ctx, fn_val) };
+      }
       unsafe { qjs::JS_DefinePropertyValue(ctx, target, atom, fn_val, flags) }
     } else if desc.getter.is_some() || desc.setter.is_some() {
       let getter = if let Some(g) = desc.getter {
@@ -230,13 +234,11 @@ pub unsafe extern "C" fn napi_create_array_with_length(
   if js_is_exception(arr) {
     return env.set_last_error(Status::napi_pending_exception);
   }
+  // Node narrows the length to an `int` and takes a negative one for zero.
+  #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+  let length = length as i32;
   if length > 0 {
-    let len_val = if let Ok(i) = i32::try_from(length) {
-      qjs::JS_MKVAL(qjs::JS_TAG_INT, i)
-    } else {
-      #[allow(clippy::cast_precision_loss)]
-      qjs::JS_NewFloat64(length as f64)
-    };
+    let len_val = qjs::JS_MKVAL(qjs::JS_TAG_INT, length);
     if unsafe { qjs::JS_SetProperty(env.ctx, arr, PredefinedAtom::Length as qjs::JSAtom, len_val) } < 0 {
       unsafe { qjs::JS_FreeValue(env.ctx, arr) };
       return env.set_last_error(Status::napi_pending_exception);
@@ -257,7 +259,7 @@ pub unsafe extern "C" fn napi_is_array(env: napi_env, value: napi_value, result:
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_array_length(env: napi_env, value: napi_value, result: *mut u32) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let val = read_val!(env, value);
   if !unsafe { qjs::JS_IsArray(val) } {
@@ -279,7 +281,7 @@ pub unsafe extern "C" fn napi_get_array_length(env: napi_env, value: napi_value,
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_prototype(env: napi_env, object: napi_value, result: *mut napi_value) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let obj = read_val!(env, object);
   if !is_object_like(obj) {
@@ -293,6 +295,20 @@ pub unsafe extern "C" fn napi_get_prototype(env: napi_env, object: napi_value, r
     },
     Err(s) => s,
   }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn node_api_set_prototype(env: napi_env, object: napi_value, value: napi_value) -> napi_status {
+  let env = preamble!(env);
+  let proto = read_val!(env, value);
+  let obj = read_val!(env, object);
+  if !is_object_like(obj) {
+    return env.set_last_error(Status::napi_object_expected);
+  }
+  if unsafe { qjs::JS_SetPrototype(env.ctx, obj, proto) } < 0 {
+    return env.set_last_error(Status::napi_pending_exception);
+  }
+  Status::napi_ok
 }
 
 #[unsafe(no_mangle)]
@@ -322,7 +338,7 @@ pub unsafe extern "C" fn napi_get_all_property_names(
   key_conversion: napi_key_conversion,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let obj = read_val!(env, object);
   if !is_object_like(obj) {
@@ -462,7 +478,7 @@ pub unsafe extern "C" fn napi_set_property(
   key: napi_value,
   value: napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   let obj = read_val!(env, object);
   if !is_object_like(obj) {
     return env.set_last_error(Status::napi_object_expected);
@@ -488,7 +504,7 @@ pub unsafe extern "C" fn napi_has_property(
   key: napi_value,
   result: *mut bool,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let obj = read_val!(env, object);
   if !is_object_like(obj) {
@@ -514,7 +530,7 @@ pub unsafe extern "C" fn napi_get_property(
   key: napi_value,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let obj = read_val!(env, object);
   if !is_object_like(obj) {
@@ -542,7 +558,7 @@ pub unsafe extern "C" fn napi_delete_property(
   key: napi_value,
   result: *mut bool,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   let obj = read_val!(env, object);
   if !is_object_like(obj) {
     return env.set_last_error(Status::napi_object_expected);
@@ -569,7 +585,7 @@ pub unsafe extern "C" fn napi_has_own_property(
   key: napi_value,
   result: *mut bool,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let obj = read_val!(env, object);
   if !is_object_like(obj) {
@@ -599,7 +615,7 @@ pub unsafe extern "C" fn napi_set_named_property(
   utf8name: *const c_char,
   value: napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, utf8name);
   let obj = read_val!(env, object);
   if !is_object_like(obj) {
@@ -620,7 +636,7 @@ pub unsafe extern "C" fn napi_has_named_property(
   utf8name: *const c_char,
   result: *mut bool,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, utf8name);
   check_arg!(env, result);
   let obj = read_val!(env, object);
@@ -647,7 +663,7 @@ pub unsafe extern "C" fn napi_get_named_property(
   utf8name: *const c_char,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, utf8name);
   check_arg!(env, result);
   let obj = read_val!(env, object);
@@ -671,7 +687,7 @@ pub unsafe extern "C" fn napi_set_element(
   index: u32,
   value: napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   let obj = read_val!(env, object);
   if !is_object_like(obj) {
     return env.set_last_error(Status::napi_object_expected);
@@ -691,7 +707,7 @@ pub unsafe extern "C" fn napi_has_element(
   index: u32,
   result: *mut bool,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let obj = read_val!(env, object);
   if !is_object_like(obj) {
@@ -717,7 +733,7 @@ pub unsafe extern "C" fn napi_get_element(
   index: u32,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let obj = read_val!(env, object);
   if !is_object_like(obj) {
@@ -740,7 +756,7 @@ pub unsafe extern "C" fn napi_delete_element(
   index: u32,
   result: *mut bool,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   let obj = read_val!(env, object);
   if !is_object_like(obj) {
     return env.set_last_error(Status::napi_object_expected);
@@ -767,7 +783,7 @@ pub unsafe extern "C" fn napi_define_properties(
   property_count: usize,
   properties: *const napi_property_descriptor,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   if property_count == 0 {
     return Status::napi_ok;
   }
@@ -782,7 +798,7 @@ pub unsafe extern "C" fn napi_define_properties(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_object_freeze(env: napi_env, object: napi_value) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   let obj = read_val!(env, object);
   if !is_object_like(obj) {
     return env.set_last_error(Status::napi_object_expected);
@@ -795,7 +811,7 @@ pub unsafe extern "C" fn napi_object_freeze(env: napi_env, object: napi_value) -
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_object_seal(env: napi_env, object: napi_value) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   let obj = read_val!(env, object);
   if !is_object_like(obj) {
     return env.set_last_error(Status::napi_object_expected);
@@ -812,7 +828,7 @@ pub unsafe extern "C" fn napi_type_tag_object(
   js_object: napi_value,
   type_tag: *const napi_type_tag,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, type_tag);
   let obj = read_val!(env, js_object);
   if !is_object_like(obj) {
@@ -837,7 +853,7 @@ pub unsafe extern "C" fn napi_check_object_type_tag(
   type_tag: *const napi_type_tag,
   result: *mut bool,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, type_tag);
   check_arg!(env, result);
   let obj = read_val!(env, js_object);

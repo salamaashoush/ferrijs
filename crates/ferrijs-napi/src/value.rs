@@ -3,15 +3,20 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{c_char, c_void};
+use std::fmt::Write as _;
 use std::ptr;
 
 use rquickjs::qjs;
 
-use crate::env::{check_arg, check_env, js_is_exception, read_val};
+use crate::env::{check_arg, check_env, js_is_exception, js_undefined, preamble, read_val};
 use crate::sys::{
   NAPI_AUTO_LENGTH, Status, ValueType, napi_env, napi_finalize, napi_status, napi_value, napi_valuetype,
   node_api_basic_finalize,
 };
+
+/// The longest `BigInt` V8 makes, 2^30 bits. An addon's count is not to be
+/// trusted with the size of an allocation either.
+const MAX_BIGINT_WORDS: usize = 1 << 24;
 
 /// Fast SWAR check whether all bytes in `bytes` are pure ASCII (< 0x80).
 #[inline]
@@ -542,6 +547,9 @@ pub unsafe extern "C" fn napi_get_value_string_utf8(
   if !unsafe { qjs::JS_IsString(val) } {
     return env.set_last_error(Status::napi_string_expected);
   }
+  if buf.is_null() {
+    check_arg!(env, result);
+  }
   let mut len: qjs::size_t = 0;
   let cstr = unsafe { qjs::JS_ToCStringLen2(env.ctx, &raw mut len, val, false) };
   if cstr.is_null() {
@@ -594,6 +602,9 @@ pub unsafe extern "C" fn napi_get_value_string_utf16(
   if !unsafe { qjs::JS_IsString(val) } {
     return env.set_last_error(Status::napi_string_expected);
   }
+  if buf.is_null() {
+    check_arg!(env, result);
+  }
   let mut len: qjs::size_t = 0;
   let ptr16 = unsafe { qjs::JS_ToCStringLenUTF16(env.ctx, &raw mut len, val) };
   if ptr16.is_null() {
@@ -639,6 +650,9 @@ pub unsafe extern "C" fn napi_get_value_string_latin1(
   if !unsafe { qjs::JS_IsString(val) } {
     return env.set_last_error(Status::napi_string_expected);
   }
+  if buf.is_null() {
+    check_arg!(env, result);
+  }
   let mut len: qjs::size_t = 0;
   let ptr16 = unsafe { qjs::JS_ToCStringLenUTF16(env.ctx, &raw mut len, val) };
   if ptr16.is_null() {
@@ -680,7 +694,7 @@ pub unsafe extern "C" fn napi_get_value_string_latin1(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_coerce_to_bool(env: napi_env, value: napi_value, result: *mut napi_value) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let val = read_val!(env, value);
   let b = unsafe { qjs::JS_ToBool(env.ctx, val) };
@@ -702,7 +716,7 @@ pub unsafe extern "C" fn napi_coerce_to_number(
   value: napi_value,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let val = read_val!(env, value);
   let num = unsafe { qjs::JS_ToNumber(env.ctx, val) };
@@ -721,7 +735,7 @@ pub unsafe extern "C" fn napi_coerce_to_object(
   value: napi_value,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let val = read_val!(env, value);
   let obj = unsafe { qjs::JS_ToObject(env.ctx, val) };
@@ -740,7 +754,7 @@ pub unsafe extern "C" fn napi_coerce_to_string(
   value: napi_value,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let val = read_val!(env, value);
   let s = unsafe { qjs::JS_ToString(env.ctx, val) };
@@ -760,7 +774,7 @@ pub unsafe extern "C" fn napi_strict_equals(
   rhs: napi_value,
   result: *mut bool,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let a = read_val!(env, lhs);
   let b = read_val!(env, rhs);
@@ -775,7 +789,7 @@ pub unsafe extern "C" fn napi_instanceof(
   constructor: napi_value,
   result: *mut bool,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let obj = read_val!(env, object);
   let ctor = read_val!(env, constructor);
@@ -791,7 +805,7 @@ pub unsafe extern "C" fn napi_instanceof(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_create_date(env: napi_env, time: f64, result: *mut napi_value) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let d = unsafe { qjs::JS_NewDate(env.ctx, time) };
   match env.check_js(d) {
@@ -814,7 +828,7 @@ pub unsafe extern "C" fn napi_is_date(env: napi_env, value: napi_value, is_date:
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_get_date_value(env: napi_env, value: napi_value, result: *mut f64) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let val = read_val!(env, value);
   if !unsafe { qjs::JS_IsDate(val) } {
@@ -883,10 +897,20 @@ pub unsafe extern "C" fn napi_create_bigint_words(
   words: *const u64,
   result: *mut napi_value,
 ) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
-  if word_count > 0 && words.is_null() {
+  if (word_count > 0 && words.is_null()) || i32::try_from(word_count).is_err() {
     return env.set_last_error(Status::napi_invalid_arg);
+  }
+  if word_count > MAX_BIGINT_WORDS {
+    let thrown = unsafe {
+      crate::error::napi_throw_range_error(env.as_napi_env(), ptr::null(), c"Maximum BigInt size exceeded".as_ptr())
+    };
+    return if thrown == Status::napi_ok {
+      env.set_last_error(Status::napi_pending_exception)
+    } else {
+      thrown
+    };
   }
   let slice = if word_count == 0 {
     &[][..]
@@ -933,54 +957,49 @@ pub unsafe extern "C" fn napi_create_bigint_words(
       Err(s) => s,
     };
   }
-  // General multi-word BigInt: format hex string and call `BigInt("0x...")`, negating if sign_bit != 0.
-  let mut hex = String::with_capacity(top * 16 + 3);
-  hex.push_str("0x");
-  for (i, &w) in slice[..top].iter().rev().enumerate() {
-    use std::fmt::Write as _;
-    if i == 0 {
-      let _ = write!(hex, "{w:x}");
-    } else {
-      let _ = write!(hex, "{w:016x}");
+  // The engine makes no BigInt from words, but the constructor reads any
+  // length of hex. That has no sign, so a negative goes in as the two's
+  // complement a word wider and `BigInt.asIntN` reads it back.
+  let mut words = slice[..top].to_vec();
+  if sign_bit != 0 {
+    words.push(0);
+    let mut carry = true;
+    for word in &mut words {
+      (*word, carry) = (!*word).overflowing_add(u64::from(carry));
     }
+  }
+  let mut hex = String::with_capacity(words.len() * 16 + 2);
+  hex.push_str("0x");
+  for word in words.iter().rev() {
+    let _ = write!(hex, "{word:016x}");
   }
   let ctor = match unsafe { env.get_builtin_ctor(|b| &mut b.bigint_ctor, c"BigInt") } {
     Ok(c) => c,
     Err(s) => return s,
   };
-  let s_val = unsafe { qjs::JS_NewStringLen(env.ctx, hex.as_ptr().cast(), hex.len() as qjs::size_t) };
-  if js_is_exception(s_val) {
-    return env.set_last_error(Status::napi_pending_exception);
-  }
-  let mut args = [s_val];
-  let mut big = unsafe { qjs::JS_Call(env.ctx, ctor, env.v_undefined, 1, args.as_mut_ptr()) };
-  unsafe { qjs::JS_FreeValue(env.ctx, s_val) };
-  if js_is_exception(big) {
-    return env.set_last_error(Status::napi_pending_exception);
-  }
-  if sign_bit != 0 {
-    // Negate via `0n - big` or a quick helper; simplest: `eval("-0x...")`!
-    // Wait: we can negate directly by evaluating `-0x...n`!
-    unsafe { qjs::JS_FreeValue(env.ctx, big) };
-    let mut expr = String::with_capacity(hex.len() + 2);
-    expr.push('-');
-    expr.push_str(&hex);
-    expr.push('n');
-    big = unsafe {
-      qjs::JS_Eval(
-        env.ctx,
-        expr.as_ptr().cast(),
-        expr.len() as qjs::size_t,
-        c"<napi:bigint>".as_ptr(),
-        qjs::JS_EVAL_TYPE_GLOBAL as i32,
-      )
-    };
-    if js_is_exception(big) {
-      return env.set_last_error(Status::napi_pending_exception);
+  let ctx = env.ctx;
+  let text = unsafe { qjs::JS_NewStringLen(ctx, hex.as_ptr().cast(), hex.len() as qjs::size_t) };
+  let mut args = [text];
+  let mut big = unsafe { qjs::JS_Call(ctx, ctor, js_undefined(), 1, args.as_mut_ptr()) };
+  unsafe { qjs::JS_FreeValue(ctx, text) };
+  if sign_bit != 0 && !js_is_exception(big) {
+    let bits = i32::try_from(words.len() * 64).unwrap_or(i32::MAX);
+    let mut args = [qjs::JS_MKVAL(qjs::JS_TAG_INT, bits), big];
+    let unsigned = big;
+    unsafe {
+      let as_int = qjs::JS_GetPropertyStr(ctx, ctor, c"asIntN".as_ptr());
+      big = qjs::JS_Call(ctx, as_int, ctor, 2, args.as_mut_ptr());
+      qjs::JS_FreeValue(ctx, as_int);
+      qjs::JS_FreeValue(ctx, unsigned);
     }
   }
-  unsafe { *result = env.push_value(big) };
-  Status::napi_ok
+  match env.check_js(big) {
+    Ok(big) => {
+      unsafe { *result = env.push_value(big) };
+      Status::napi_ok
+    },
+    Err(status) => status,
+  }
 }
 
 /// Parse a QuickJS BigInt into `(negative, little_endian_u64_words)` via `.toString(16)`.
@@ -1148,7 +1167,7 @@ pub unsafe extern "C" fn napi_get_value_bigint_words(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_run_script(env: napi_env, script: napi_value, result: *mut napi_value) -> napi_status {
-  let env = check_env!(env);
+  let env = preamble!(env);
   check_arg!(env, result);
   let val = read_val!(env, script);
   if !unsafe { qjs::JS_IsString(val) } {
