@@ -9,8 +9,10 @@ use rquickjs::{Array, Class, Ctx, Function, JsLifetime, Object, Promise, Result,
 
 use super::emitter::invoke;
 use super::method;
+use crate::events::event_target::follow_abort;
 use crate::node::check;
 use crate::utils::native::{Call, Native, caught, native};
+use crate::utils::raw::Ref;
 
 fn text<'js>(ctx: &Ctx<'js>, text: &str) -> Result<Value<'js>> {
   Ok(rquickjs::String::from_str(ctx.clone(), text)?.into_value())
@@ -68,21 +70,21 @@ pub(super) fn add_abort_listener<'js>(call: Call<'_, 'js>) -> Result<Value<'js>>
   let aborted = check::is_aborted(check::abort_signal(ctx, &signal, "signal")?.as_ref())?;
   check::function(ctx, &listener, "listener")?;
   let scope = Object::new(ctx.clone())?;
-  let held = if aborted {
+  let held: Vec<Value<'js>> = if aborted {
     let run = native(ctx, "", 0, std::slice::from_ref(&listener), |call| {
       crate::utils::native::apply(&call.held(0), &call.undefined()?, &[])
     })?;
     crate::node::process::next_tick(ctx.clone(), run.into_value(), rquickjs::function::Rest(vec![]))?;
     vec![]
   } else {
-    listen(&signal, &text(ctx, "abort")?, &listener, true)?;
+    follow_abort(&signal.get()?, &listener, true)?;
     vec![signal, listener]
   };
   let body: Native = if held.is_empty() {
     |call| call.undefined()
   } else {
     |call| {
-      unlisten(&call.held(0), &text(call.ctx(), "abort")?, &call.held(1))?;
+      follow_abort(&call.held_as(0)?, &call.held(1), false)?;
       call.undefined()
     }
   };
@@ -130,8 +132,8 @@ fn over<'js>(call: &Call<'_, 'js>) -> Result<Option<[Value<'js>; PARTS]>> {
     unlisten(target, &text(ctx, "error")?, failed)?;
   }
   unlisten(target, name, resolver)?;
-  if signal.is_object() {
-    unlisten(signal, &text(ctx, "abort")?, aborted)?;
+  if let Some(signal) = signal.as_object() {
+    follow_abort(signal, aborted, false)?;
   }
   Ok(Some(parts))
 }
@@ -175,7 +177,7 @@ fn wait_once<'js>(call: &Call<'_, 'js>, resolve: Function<'js>, reject: &Functio
   let error = text(ctx, "error")?;
   let nothing = call.undefined()?;
   // An `EventTarget` has no such meaning for `error`.
-  let watches = name != error && method(&target, "once")?.is_some();
+  let watches = !Ref::of(&name).is(Ref::of(&error)) && method(&target, "once")?.is_some();
   let signal = signal.map_or_else(|| nothing.clone(), Object::into_value);
   let parts = [
     target.clone(),
@@ -194,8 +196,8 @@ fn wait_once<'js>(call: &Call<'_, 'js>, resolve: Function<'js>, reject: &Functio
   if watches {
     invoke(&target, "once", &[error, failed])?;
   }
-  if signal.is_object() {
-    listen(&signal, &text(ctx, "abort")?, &aborted, true)?;
+  if let Some(signal) = signal.as_object() {
+    follow_abort(signal, &aborted, true)?;
   }
   Ok(())
 }
@@ -212,6 +214,7 @@ struct Walk<'js> {
   failure: Option<Value<'js>>,
   /// What it listens to, for what, and with what.
   listening: Vec<(Value<'js>, Value<'js>, Value<'js>)>,
+  signal: Option<(Object<'js>, Value<'js>)>,
   finished: bool,
   paused: bool,
   low: f64,
@@ -248,6 +251,10 @@ fn close<'js>(ctx: &Ctx<'js>, walk: &Class<'js, Walk<'js>>) -> Result<Value<'js>
   let listening = std::mem::take(&mut walk.borrow_mut().listening);
   for (target, name, listener) in listening.iter().rev() {
     unlisten(target, name, listener)?;
+  }
+  let signal = walk.borrow_mut().signal.take();
+  if let Some((signal, aborted)) = signal {
+    follow_abort(&signal, &aborted, false)?;
   }
   let waiting = {
     let mut walk = walk.borrow_mut();
@@ -373,6 +380,7 @@ pub(super) fn on<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
       waiting: VecDeque::new(),
       failure: None,
       listening: Vec::new(),
+      signal: None,
       finished: false,
       paused: false,
       low,
@@ -388,7 +396,7 @@ pub(super) fn on<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
   let closed = make("closeHandler", |call| close(call.ctx(), &self::walk(&call)?))?;
   let error = text(ctx, "error")?;
   let mut wanted = vec![(target.clone(), name.clone(), make("", take)?)];
-  if name != error && method(&target, "on")?.is_some() {
+  if !Ref::of(&name).is(Ref::of(&error)) && method(&target, "on")?.is_some() {
     wanted.push((target.clone(), error, failed));
   }
   if let Some(options) = &options
@@ -409,9 +417,8 @@ pub(super) fn on<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
       call.undefined()
     })?
     .into_value();
-    let abort = text(ctx, "abort")?;
-    listen(&signal, &abort, &aborted, true)?;
-    wanted.push((signal, abort, aborted));
+    follow_abort(&signal.get()?, &aborted, true)?;
+    walk.borrow_mut().signal = Some((signal.get()?, aborted));
   }
   walk.borrow_mut().listening = wanted;
 

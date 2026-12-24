@@ -124,3 +124,22 @@ pub(crate) fn truthy(value: &Value<'_>) -> Result<bool> {
     None => Ok(value.get::<rquickjs::Coerced<bool>>()?.0),
   }
 }
+
+/// `ERR_MISSING_ARGS`.
+pub(crate) fn missing(ctx: &Ctx<'_>, names: &[&str]) -> rquickjs::Error {
+  let quoted: Vec<String> = names.iter().map(|name| format!("\"{name}\"")).collect();
+  let (last, rest) = quoted
+    .split_last()
+    .map_or(("", &[][..]), |(last, rest)| (last.as_str(), rest));
+  let (list, noun) = match rest.len() {
+    0 => (last.to_owned(), "argument"),
+    1 => (format!("{} and {last}", rest[0]), "arguments"),
+    _ => (format!("{}, and {last}", rest.join(", ")), "arguments"),
+  };
+  coded(
+    ctx,
+    "TypeError",
+    "ERR_MISSING_ARGS",
+    &format!("The {list} {noun} must be specified"),
+  )
+}

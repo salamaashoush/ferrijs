@@ -1,8 +1,8 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
-use crate::events::{Emitter, EventEmitter, EventList};
+use crate::events::{Event, Listeners, Wanted};
 use crate::exceptions::{DOMException, DOMExceptionName};
 use crate::utils::mc_oneshot;
 use rquickjs::{
@@ -16,7 +16,7 @@ use rquickjs::{
 #[derive(Clone)]
 #[rquickjs::class]
 pub struct AbortSignal<'js> {
-  emitter: EventEmitter<'js>,
+  listeners: Listeners<'js>,
   pub aborted: bool,
   reason: Option<Value<'js>>,
   pub sender: mc_oneshot::Sender<Value<'js>>,
@@ -35,14 +35,25 @@ impl<'js> Trace<'js> for AbortSignal<'js> {
     if let Some(reason) = &self.reason {
       tracer.mark(reason);
     }
-    self.emitter.trace(tracer);
+    self.listeners.trace(tracer);
     self.sender.trace(tracer);
   }
 }
 
-impl<'js> Emitter<'js> for AbortSignal<'js> {
-  fn get_event_list(&self) -> Arc<RwLock<EventList<'js>>> {
-    self.emitter.get_event_list()
+impl<'js> AbortSignal<'js> {
+  #[must_use]
+  pub fn listeners(&self) -> Listeners<'js> {
+    self.listeners.clone()
+  }
+
+  /// Have `callback` called, once, when it aborts.
+  pub fn on_abort(&self, callback: Function<'js>) {
+    let once = Wanted {
+      once: true,
+      always: true,
+      ..Wanted::default()
+    };
+    self.listeners.add("abort", callback.into_value(), once);
   }
 }
 
@@ -53,7 +64,7 @@ impl<'js> AbortSignal<'js> {
   pub fn new() -> Self {
     let (sender, _) = mc_oneshot::channel::<Value<'js>>();
     Self {
-      emitter: EventEmitter::new(),
+      listeners: Listeners::default(),
       aborted: false,
       reason: None,
       sender,
@@ -75,21 +86,15 @@ impl<'js> AbortSignal<'js> {
     rx
   }
 
-  #[qjs(get, rename = "onabort")]
+  #[qjs(get, rename = "onabort", enumerable)]
   #[must_use]
-  pub fn get_on_abort(&self) -> Option<Function<'js>> {
-    Self::get_listeners_str(self, "abort").first().cloned()
+  pub fn get_on_abort(&self, ctx: Ctx<'js>) -> Value<'js> {
+    self.listeners.handler("abort").unwrap_or_else(|| Value::new_null(ctx))
   }
 
   #[qjs(set, rename = "onabort")]
-  pub fn set_on_abort(this: This<Class<'js, Self>>, ctx: Ctx<'js>, listener: Function<'js>) -> Result<()> {
-    Self::add_event_listener_str(this.0, &ctx, "abort", listener, false, false)?;
-    Ok(())
-  }
-
-  pub fn remove_on_abort(this: This<Class<'js, Self>>, ctx: Ctx<'js>, listener: Function<'js>) -> Result<()> {
-    Self::remove_event_listener_str(this.0, &ctx, "abort", listener)?;
-    Ok(())
+  pub fn set_on_abort(&self, listener: Value<'js>) {
+    self.listeners.set_handler("abort", listener);
   }
 
   pub fn throw_if_aborted(&self, ctx: Ctx<'js>) -> Result<()> {
@@ -123,25 +128,18 @@ impl<'js> AbortSignal<'js> {
     let new_signal_instance = Class::instance(ctx.clone(), new_signal)?;
     for signal in signal_instances {
       let signal_instance_2 = new_signal_instance.clone();
-      Self::add_event_listener_str(
-        signal,
-        &ctx,
-        "abort",
-        Function::new(
-          ctx.clone(),
-          OnceFn::from(|ctx, signal| {
-            struct Args<'js>(Ctx<'js>, This<Class<'js, AbortSignal<'js>>>);
-            let Args(ctx, signal) = Args(ctx, signal);
-            let mut borrow = signal_instance_2.borrow_mut();
-            borrow.aborted = true;
-            borrow.reason.clone_from(&signal.borrow().reason);
-            drop(borrow);
-            Self::send_aborted(This(signal_instance_2), ctx)
-          }),
-        )?,
-        false,
-        true,
-      )?;
+      let held = [signal_instance_2.into_value()];
+      let follow = crate::utils::native::native(&ctx, "", 1, &held, |call| {
+        let source: This<Class<'_, AbortSignal<'_>>> = This(Class::from_value(&call.this())?);
+        let follower: Class<'_, AbortSignal<'_>> = Class::from_value(&call.held(0))?;
+        if !follower.borrow().aborted {
+          let reason = source.borrow().reason();
+          follower.borrow_mut().reason = reason;
+          AbortSignal::send_aborted(This(follower), call.ctx().clone())?;
+        }
+        call.undefined()
+      })?;
+      signal.borrow().on_abort(follow);
     }
 
     Ok(new_signal_instance)
@@ -184,8 +182,9 @@ impl<'js> AbortSignal<'js> {
       let _ = tx.send(true);
     }
     drop(borrow);
-    Self::emit_str(this.0, &ctx, "abort", vec![], false)?;
-    Ok(())
+    let event = Class::instance(ctx.clone(), Event::trusted("abort"))?;
+    let listeners = this.borrow().listeners();
+    listeners.dispatch(&ctx, this.0.as_value(), &event)
   }
 
   #[qjs(static)]

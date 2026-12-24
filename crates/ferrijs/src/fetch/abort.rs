@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ferrijs_std::abort::AbortSignal;
-use ferrijs_std::events::Emitter;
 use ferrijs_std::exceptions::{DOMException, DOMExceptionName};
 use rquickjs::function::{Opt, This};
 use rquickjs::{Class, Ctx, Function, Value};
@@ -104,7 +103,7 @@ pub fn native_channel<'js>(ctx: &Ctx<'js>, signal: &Class<'js, AbortSignal<'js>>
       .and_then(|s| s.borrow().reason());
     sink.mark(reason_message(reason.as_ref()));
   })?;
-  AbortSignal::add_event_listener_str(signal.clone(), ctx, "abort", cb, false, true)?;
+  signal.borrow().on_abort(cb);
   Ok(inner)
 }
 

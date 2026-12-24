@@ -130,6 +130,29 @@ impl<'js> Call<'_, 'js> {
     Ok(Value::new_undefined(self.ctx.clone()))
   }
 
+  /// `super(...)` with this call's own arguments, for a class named `name` whose
+  /// base makes the object. It takes `new`.
+  #[allow(unsafe_code)]
+  pub fn construct(&self, base: &Value<'js>, name: &str) -> Result<Object<'js>> {
+    if !self.this_ref().is_function() {
+      let message = format!("Class constructor {name} cannot be invoked without 'new'");
+      return Err(rquickjs::Exception::throw_type(&self.ctx, &message));
+    }
+    let count = i32::try_from(self.args.len()).unwrap_or(i32::MAX);
+    // SAFETY: under `new` the engine passes the class asked for as `this`. The
+    // call borrows all it is given.
+    let made = unsafe {
+      let raw = self.ctx.as_raw().as_ptr();
+      let args = self.args.as_ptr().cast_mut();
+      let made = qjs::JS_CallConstructor2(raw, base.as_raw(), self.this, count, args);
+      if qjs::JS_IsException(made) {
+        return Err(rquickjs::Error::Exception);
+      }
+      Value::from_raw(self.ctx.clone(), made)
+    };
+    made.get()
+  }
+
   /// The object a constructor is to fill in: a new one under `new`, whichever
   /// class that was for, and `this` for a caller that brought its own, as
   /// `Base.call(this)` does. `None` when it was called as a plain function.

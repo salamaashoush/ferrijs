@@ -4,9 +4,7 @@
 //! there is one scheduler, and it is the host's. The promise forms are
 //! built on those same globals.
 
-use rquickjs::{Ctx, Function, Object, Result, Value};
-
-use super::bundled::Bundled;
+use rquickjs::{Ctx, Object, Result, Value};
 
 pub const TIMERS_MEMBERS: &[&str] = &[
   "clearImmediate",
@@ -38,8 +36,6 @@ pub fn timers_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   Ok(timers)
 }
 
-static PROMISES: Bundled = Bundled::new("ferrijs:timers/promises", include_str!("timers_promises.js"));
-
 #[derive(rquickjs::JsLifetime)]
 struct Instance<'js>(Object<'js>);
 
@@ -52,8 +48,7 @@ pub fn timers_promises_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   if let Some(instance) = ctx.userdata::<Instance<'js>>() {
     return Ok(instance.0.clone());
   }
-  let load: Function<'js> = PROMISES.evaluate(ctx)?.get()?;
-  let promises: Object<'js> = load.call(())?;
+  let promises = super::timers_promises::build(ctx)?;
   let _ = ctx.store_userdata(Instance(promises.clone()));
   Ok(promises)
 }

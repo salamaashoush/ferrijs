@@ -196,7 +196,7 @@ impl<'js> ReadableStream<'js> {
         .insert(Function::new(ctx.clone(), OnceFn::new(abort_algorithm))?);
 
       // Add abortAlgorithm to signal.
-      AbortSignal::set_on_abort(This(signal.clone()), ctx.clone(), abort_callback.clone())?;
+      signal.borrow().on_abort(abort_callback.clone());
     }
 
     // In parallel but not really; see #905, using reader and writer, read all chunks from source and write them to dest.
@@ -496,9 +496,9 @@ impl<'js> PipeTo<'js> {
       let pipe_to = self.clone();
       move |ctx: Ctx<'js>| -> Result<()> {
         let action_promise = action(ctx.clone())?;
-        upon_promise(ctx, action_promise, move |ctx, result| match result {
-          Ok(()) => pipe_to.finalize(ctx, original_error),
-          Err(new_error) => pipe_to.finalize(ctx, Some(new_error)),
+        upon_promise(ctx, action_promise, move |_, result| match result {
+          Ok(()) => pipe_to.finalize(original_error),
+          Err(new_error) => pipe_to.finalize(Some(new_error)),
         })?;
         Ok(())
       }
@@ -534,9 +534,9 @@ impl<'js> PipeTo<'js> {
     if writable {
       let wait_promise = Self::wait_for_writes_to_finish(ctx.clone(), self.current_write.clone())?;
       let pipe_to = self.clone();
-      upon_promise_fulfilment(ctx, wait_promise, move |ctx, ()| pipe_to.finalize(ctx, error))?;
+      upon_promise_fulfilment(ctx, wait_promise, move |_, ()| pipe_to.finalize(error))?;
     } else {
-      self.finalize(ctx, error)?;
+      self.finalize(error)?;
     }
     Ok(())
   }
@@ -557,7 +557,7 @@ impl<'js> PipeTo<'js> {
     )
   }
 
-  fn finalize(&self, ctx: Ctx<'js>, error: Option<Value<'js>>) -> Result<()> {
+  fn finalize(&self, error: Option<Value<'js>>) -> Result<()> {
     let source_objects = ReadableStreamObjects::from_class(self.source_objects.clone());
     let dest_objects = WritableStreamObjects::from_class(self.dest_objects.clone());
 
@@ -565,7 +565,8 @@ impl<'js> PipeTo<'js> {
     ReadableStreamDefaultReader::readable_stream_default_reader_release(source_objects)?;
 
     if let (Some(signal), Some(abort_callback)) = (&self.signal, &self.abort_callback) {
-      AbortSignal::remove_on_abort(This(signal.clone()), ctx.clone(), abort_callback.clone())?;
+      let listeners = signal.borrow().listeners();
+      listeners.remove("abort", abort_callback.as_value(), false)?;
     }
 
     if let Some(error) = error {

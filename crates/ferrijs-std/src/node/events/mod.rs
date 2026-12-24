@@ -31,6 +31,46 @@ fn target_listeners<'js>(target: &Value<'js>, name: &Value<'js>) -> Result<Optio
   Ok(is_target.then(Vec::new))
 }
 
+/// The most listeners a target should have; `None` where it does not matter.
+pub(crate) fn most_for_target<'js>(ctx: &Ctx<'js>, target: &Value<'js>) -> Result<Option<f64>> {
+  let is_signal = target
+    .as_object()
+    .is_some_and(|target| rquickjs::Class::<crate::abort::AbortSignal<'js>>::from_object(target).is_some());
+  // Until the module is loaded nothing can have asked for another number.
+  let Some(emitters) = emitter::loaded(ctx) else {
+    return Ok((!is_signal).then_some(DEFAULT_MOST));
+  };
+  if let Some(target) = target.as_object()
+    && let Some(own) = target.get::<_, Value<'js>>(emitters.target_most.atom())?.as_number()
+  {
+    return Ok(Some(own));
+  }
+  Ok((!is_signal).then(|| emitters.default_most.get()))
+}
+
+const DEFAULT_MOST: f64 = 10.0;
+
+/// Warn, once, of a target with more than that.
+pub(crate) fn warn_for_target<'js>(
+  ctx: &Ctx<'js>,
+  target: &Value<'js>,
+  kind: &str,
+  count: usize,
+  most: f64,
+) -> Result<()> {
+  namespace(ctx)?;
+  let emitters = emitters(ctx)?;
+  let Some(object) = target.as_object() else {
+    return Ok(());
+  };
+  if object.contains_key(emitters.target_warned.atom())? {
+    return Ok(());
+  }
+  object.prop(emitters.target_warned.atom(), true)?;
+  let kind = rquickjs::String::from_str(ctx.clone(), kind)?.into_value();
+  emitter::warn(object, &kind, count, most, &emitter::EVENT_TARGET)
+}
+
 /// `value[name]` where it is a function.
 fn method<'js>(value: &Value<'js>, name: &str) -> Result<Option<Value<'js>>> {
   let Some(object) = value.as_object() else {

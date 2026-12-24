@@ -7,7 +7,7 @@ pub mod async_context;
 pub mod buffer;
 pub(crate) mod bundled;
 pub mod bytes;
-mod check;
+pub(crate) mod check;
 pub mod child_process;
 #[cfg(feature = "crypto")]
 pub mod crypto;
@@ -28,12 +28,13 @@ pub mod net;
 pub mod path;
 pub mod process;
 pub mod querystring;
-mod render;
+pub(crate) mod render;
 pub mod require_resolve;
 pub mod stream;
 pub mod stream_consumers;
 pub mod system_error;
 pub mod timers;
+mod timers_promises;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod util;

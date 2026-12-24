@@ -14,4 +14,9 @@ try { for await (const value of EE.on(e, 'v', { signal: stop.signal })) values.p
 said.push(await EE.once(e, 'never', { signal: AbortSignal.abort() }).catch((error) => error.name));
 const target = new EventTarget(); target.addEventListener('t', a); said.push(EE.getEventListeners(target, 't').length, EE.getMaxListeners(target)); EE.setMaxListeners(3, target); said.push(EE.getMaxListeners(target));
 const named = new EE.EventEmitterAsyncResource({ name: 'Q' }); named.on('n', () => said.push(require('async_hooks').executionAsyncId() === named.asyncId)); named.emit('n');
+const failing = EE.once(e, 'error'); said.push(e.listenerCount('error')); e.emit('error', 'given'); said.push(await failing);
+const quiet = new AbortController(); quiet.signal.addEventListener('abort', (event) => { said.push([event.type, event.target === quiet.signal, event.isTrusted, event instanceof Event]); event.stopImmediatePropagation() });
+const waiting = EE.once(new EventTarget(), 'x', { signal: quiet.signal }).catch((error) => error.name); quiet.abort(); said.push(await waiting);
+const custom = new CustomEvent('c', { detail: 1, cancelable: true }); const order = []; const place = new EventTarget(); place.addEventListener('c', { handleEvent(event) { order.push(this !== place, event.currentTarget === place, event.eventPhase); event.preventDefault() } }); place.addEventListener('c', a); place.addEventListener('c', a); place.removeEventListener('c', a);
+said.push(place.dispatchEvent(custom), custom.defaultPrevented, custom.detail, custom instanceof Event, custom.eventPhase, order);
 return said

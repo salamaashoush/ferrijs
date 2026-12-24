@@ -93,6 +93,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   exceptions::init(ctx)?;
   call_site::install(ctx)?;
   events::init(ctx)?;
+  events::init_custom(ctx)?;
   abort::init(ctx)?;
   stream_web::init(ctx)?;
   buffer::init(ctx)?;
@@ -134,6 +135,10 @@ pub const LAZY_GROUPS: &[LazyGroup] = &[
       "TransformStreamDefaultController",
     ],
     install: stream_web::init,
+  },
+  LazyGroup {
+    names: &["CustomEvent"],
+    install: events::init_custom,
   },
   LazyGroup {
     names: &["Buffer", "Blob", "File"],

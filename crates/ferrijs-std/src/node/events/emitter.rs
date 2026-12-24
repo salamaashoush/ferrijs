@@ -34,6 +34,7 @@ pub(super) struct Emitters<'js> {
   pub(super) rejection: Value<'js>,
   /// Where an `EventTarget` keeps the most listeners it should have.
   pub(super) target_most: Name<'js>,
+  pub(super) target_warned: Name<'js>,
   pub(super) default_most: Cell<f64>,
   pub(super) prototype: Object<'js>,
 }
@@ -41,11 +42,12 @@ pub(super) struct Emitters<'js> {
 #[derive(JsLifetime)]
 struct Loaded<'js>(Rc<Emitters<'js>>);
 
+pub(super) fn loaded<'js>(ctx: &Ctx<'js>) -> Option<Rc<Emitters<'js>>> {
+  ctx.userdata::<Loaded<'js>>().map(|loaded| Rc::clone(&loaded.0))
+}
+
 pub(super) fn emitters<'js>(ctx: &Ctx<'js>) -> Result<Rc<Emitters<'js>>> {
-  ctx
-    .userdata::<Loaded<'js>>()
-    .map(|loaded| Rc::clone(&loaded.0))
-    .ok_or_else(|| rquickjs::Exception::throw_internal(ctx, "events is not loaded"))
+  loaded(ctx).ok_or_else(|| rquickjs::Exception::throw_internal(ctx, "events is not loaded"))
 }
 
 fn instance<'js>(call: &Call<'_, 'js>) -> Result<Object<'js>> {
@@ -246,7 +248,7 @@ impl<'js> Emitters<'js> {
     if most > 0.0 && f64::from(count) > most && !list.get(self.warned.id())?.by_ref().is_true() {
       list.set(self.warned.id(), engine.bool(true))?;
       let target: Object<'js> = target.to_value(ctx).get()?;
-      return self.warn_of_leak(&target, &kind.to_value(ctx), count);
+      return warn(&target, &kind.to_value(ctx), count as usize, most, &EMITTER);
     }
     Ok(())
   }
@@ -265,34 +267,6 @@ impl<'js> Emitters<'js> {
   /// around it.
   fn is_kept(&self, found: Ref<'_, '_>, listener: Ref<'_, '_>) -> Result<bool> {
     Ok(found.is(listener) || found.get(self.listener.id())?.by_ref().is(listener))
-  }
-
-  /// Warn of more listeners than there should be.
-  fn warn_of_leak(&self, target: &Object<'js>, kind: &Value<'js>, count: u32) -> Result<()> {
-    let most = self.most(target)?;
-    let ctx = target.ctx();
-    let shallow = Object::new(ctx.clone())?;
-    shallow.set("depth", -1)?;
-    let shown: String = inspect_function(ctx)?.call((target.clone(), shallow))?;
-    let name = match kind.as_symbol() {
-      Some(symbol) => symbol_text(symbol)?,
-      None => text_of(kind)?,
-    };
-    let message = format!(
-      "Possible EventEmitter memory leak detected. {count} {name} listeners added to {shown}. MaxListeners is {}. Use emitter.setMaxListeners() to increase limit",
-      text_of(&most)?
-    );
-    let error: rquickjs::function::Constructor<'js> = ctx.globals().get("Error")?;
-    let warning: Object<'js> = error.construct((message,))?;
-    warning.set("name", "MaxListenersExceededWarning")?;
-    warning.set("emitter", target.clone())?;
-    warning.set("type", kind.clone())?;
-    warning.set("count", count)?;
-    let Ok(process) = process_object(ctx) else {
-      return Ok(());
-    };
-    let warn: Function<'js> = process.get("emitWarning")?;
-    warn.call((rquickjs::function::This(process), warning))
   }
 
   /// Take a name whose last listener goes out of the table.
@@ -397,6 +371,56 @@ impl<'js> Emitters<'js> {
     Ref::of(wrapper.as_value()).define(self.listener.id(), call.arg_ref(1).to_own())?;
     Ok(wrapper)
   }
+}
+
+/// How a warning names what has too many listeners.
+pub(super) struct Named {
+  class: &'static str,
+  property: &'static str,
+  remedy: &'static str,
+}
+
+const EMITTER: Named = Named {
+  class: "EventEmitter",
+  property: "emitter",
+  remedy: "emitter.setMaxListeners()",
+};
+
+pub(super) const EVENT_TARGET: Named = Named {
+  class: "EventTarget",
+  property: "target",
+  remedy: "events.setMaxListeners()",
+};
+
+/// Warn of more listeners than there should be.
+pub(super) fn warn<'js>(target: &Object<'js>, kind: &Value<'js>, count: usize, most: f64, named: &Named) -> Result<()> {
+  let ctx = target.ctx();
+  let shallow = Object::new(ctx.clone())?;
+  shallow.set("depth", -1)?;
+  let shown: String = inspect_function(ctx)?.call((target.clone(), shallow))?;
+  let name = match kind.as_symbol() {
+    Some(symbol) => symbol_text(symbol)?,
+    None => text_of(kind)?,
+  };
+  let Named {
+    class,
+    property,
+    remedy,
+  } = named;
+  let message = format!(
+    "Possible {class} memory leak detected. {count} {name} listeners added to {shown}. MaxListeners is {most}. Use {remedy} to increase limit"
+  );
+  let error: rquickjs::function::Constructor<'js> = ctx.globals().get("Error")?;
+  let warning: Object<'js> = error.construct((message,))?;
+  warning.set("name", "MaxListenersExceededWarning")?;
+  warning.set(*property, target.clone())?;
+  warning.set("type", kind.clone())?;
+  warning.set("count", count)?;
+  let Ok(process) = process_object(ctx) else {
+    return Ok(());
+  };
+  let warn: Function<'js> = process.get("emitWarning")?;
+  warn.call((rquickjs::function::This(process), warning))
 }
 
 fn symbol_text(symbol: &rquickjs::Symbol<'_>) -> Result<String> {
@@ -684,6 +708,7 @@ pub(super) fn build<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
     monitor,
     rejection: global.call(("nodejs.rejection",))?,
     target_most: key("events.maxEventTargetListeners")?,
+    target_warned: key("events.maxEventTargetListenersWarned")?,
     default_most: Cell::new(10.0),
     prototype: prototype.clone(),
   };
