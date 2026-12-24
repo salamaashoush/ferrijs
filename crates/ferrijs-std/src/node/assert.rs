@@ -13,7 +13,7 @@ use super::inspect::Inspector;
 
 fn render(value: &Value<'_>) -> String {
   let mut out = String::new();
-  if Inspector::new(false).quoted().value(&mut out, value, 0).is_err() {
+  if Inspector::verbatim(false).quoted().value(&mut out, value, 0).is_err() {
     out.push_str("<unrenderable>");
   }
   out

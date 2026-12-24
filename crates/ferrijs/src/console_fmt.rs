@@ -24,7 +24,7 @@ use rquickjs::function::{Func, Rest};
 use rquickjs::{Ctx, Object, Value};
 use rustc_hash::FxHashMap;
 
-use ferrijs_std::node::inspect::{Inspector, MAX_DIR_DEPTH};
+use ferrijs_std::node::inspect::{Inspector, MAX_DEPTH};
 
 use crate::console::{ConsoleCapture, strip_ansi};
 use crate::result::ConsoleLevel;
@@ -525,19 +525,17 @@ pub fn install_console_slot(ctx: &Ctx<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs:
       "dir",
       Func::from(
         move |value: Value<'_>, options: rquickjs::function::Opt<Value<'_>>| -> rquickjs::Result<()> {
-          // `{ depth: null }` means unlimited in Node; we cap it so a huge
-          // graph cannot hang the VM inside a log call.
-          let depth = options
-            .0
-            .as_ref()
-            .and_then(Value::as_object)
-            .map_or(Some(2), |o| match o.get::<_, Value<'_>>("depth") {
-              Ok(v) if v.is_null() => None,
-              Ok(v) => v.as_number().map(|n| n as usize),
-              Err(_) => Some(2),
-            })
-            .unwrap_or(MAX_DIR_DEPTH)
-            .min(MAX_DIR_DEPTH);
+          // `{ depth: null }` means all of it, which the renderer bounds.
+          let depth =
+            options
+              .0
+              .as_ref()
+              .and_then(Value::as_object)
+              .map_or(MAX_DEPTH, |o| match o.get::<_, Value<'_>>("depth") {
+                Ok(v) if v.is_null() => usize::MAX,
+                Ok(v) => v.as_number().map_or(MAX_DEPTH, |n| n as usize),
+                Err(_) => MAX_DEPTH,
+              });
           // Node's `dir` defaults `colors: false` — unlike `log`, which
           // colours whenever the stream is a terminal.
           let colors = options

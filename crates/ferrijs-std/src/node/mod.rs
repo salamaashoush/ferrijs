@@ -16,6 +16,7 @@ pub mod inspect;
 pub mod path;
 pub mod process;
 pub mod querystring;
+mod render;
 pub mod require_resolve;
 pub mod stream;
 pub mod stream_consumers;

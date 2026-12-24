@@ -13,7 +13,8 @@ use rquickjs::{Ctx, Function, Object, Result, Value};
 
 use super::bundled::Bundled;
 use super::deep_equal::{Mode, deep_equal};
-use super::inspect::{Inspector, MAX_DIR_DEPTH};
+use super::inspect::Inspector;
+use super::render::{Options, Printer};
 use super::system_error;
 
 static UTIL: Bundled = Bundled::new("ferrijs:util", include_str!("util.js"));
@@ -25,37 +26,32 @@ fn options_of<'js>(options: &Opt<Value<'js>>) -> Option<Object<'js>> {
   options.0.as_ref().and_then(|v| v.as_object().cloned())
 }
 
-/// `depth` from an options bag, with Node's `null` meaning "as deep as it
-/// goes" (bounded, so a huge graph cannot wedge the renderer).
-fn depth_of(options: Option<&Object<'_>>) -> usize {
-  let Some(options) = options else {
-    return 2;
-  };
-  match options.get::<_, Value<'_>>("depth") {
-    Ok(v) if v.is_null() => MAX_DIR_DEPTH,
-    Ok(v) => v.as_number().map_or(2, |n| n.max(0.0) as usize),
-    Err(_) => 2,
-  }
-}
-
 fn colors_of(options: Option<&Object<'_>>) -> bool {
   options.and_then(|o| o.get::<_, bool>("colors").ok()).unwrap_or(false)
 }
 
 fn format_args(args: &[Value<'_>], colors: bool) -> Result<String> {
   let mut out = String::new();
-  Inspector::new(colors).args(&mut out, args)?;
+  Inspector::verbatim(colors).args(&mut out, args)?;
   Ok(out)
 }
 
-fn inspect<'js>(value: Value<'js>, options: Opt<Value<'js>>) -> Result<String> {
-  let options = options_of(&options);
-  let mut out = String::new();
-  Inspector::new(colors_of(options.as_ref()))
-    .with_depth(depth_of(options.as_ref()))
-    .quoted()
-    .value(&mut out, &value, 0)?;
-  Ok(out)
+/// `inspect(value, options)`, or the older `inspect(value, showHidden, depth,
+/// colors)`.
+fn inspect<'js>(ctx: Ctx<'js>, value: Value<'js>, options: Opt<Value<'js>>, rest: Rest<Value<'js>>) -> Result<String> {
+  let options = if let Some(options) = options_of(&options) {
+    Options::read(&options)?
+  } else {
+    let older = Object::new(ctx.clone())?;
+    for (name, given) in ["showHidden", "depth", "colors"]
+      .into_iter()
+      .zip(options.0.into_iter().chain(rest.0))
+    {
+      older.set(name, given)?;
+    }
+    Options::read(&older)?
+  };
+  Printer::new(&ctx, options).print(&value, 0)
 }
 
 fn is_deep_strict_equal<'js>(a: Value<'js>, b: Value<'js>) -> Result<bool> {
@@ -207,8 +203,7 @@ fn natives<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 
   let inspect_fn = inspect_function(ctx)?;
   // `util.inspect.custom` — the symbol a class implements to control how it
-  // renders. Exposed so third-party code can read it; the renderer does not
-  // call it yet.
+  // renders.
   let symbol: Object<'js> = ctx.globals().get("Symbol")?;
   let symbol_for: Function<'js> = symbol.get("for")?;
   let custom: Value<'js> = symbol_for.call(("nodejs.util.inspect.custom",))?;
