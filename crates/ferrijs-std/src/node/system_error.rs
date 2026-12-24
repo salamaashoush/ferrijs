@@ -2,6 +2,8 @@ use std::fmt::Write as _;
 use std::io;
 
 use rquickjs::{Array, Ctx, Exception, Result};
+#[cfg(feature = "net")]
+use rquickjs::{IntoJs as _, Value};
 
 /// Node's name for an operating system error, and what libuv says of it.
 const ERRORS: &[(i32, &str, &str)] = &[
@@ -23,6 +25,17 @@ const ERRORS: &[(i32, &str, &str)] = &[
   (libc::ENAMETOOLONG, "ENAMETOOLONG", "name too long"),
   (libc::EIO, "EIO", "i/o error"),
   (libc::ENOMEM, "ENOMEM", "not enough memory"),
+  (libc::ECONNREFUSED, "ECONNREFUSED", "connection refused"),
+  (libc::ECONNRESET, "ECONNRESET", "connection reset by peer"),
+  (libc::ECONNABORTED, "ECONNABORTED", "software caused connection abort"),
+  (libc::EADDRINUSE, "EADDRINUSE", "address already in use"),
+  (libc::EADDRNOTAVAIL, "EADDRNOTAVAIL", "address not available"),
+  (libc::EAFNOSUPPORT, "EAFNOSUPPORT", "address family not supported"),
+  (libc::EHOSTUNREACH, "EHOSTUNREACH", "host is unreachable"),
+  (libc::ENETUNREACH, "ENETUNREACH", "network is unreachable"),
+  (libc::ENOTCONN, "ENOTCONN", "socket is not connected"),
+  (libc::EPIPE, "EPIPE", "broken pipe"),
+  (libc::ETIMEDOUT, "ETIMEDOUT", "connection timed out"),
 ];
 
 /// `[-errno, [name, message]]` for each error known by name, as
@@ -107,4 +120,67 @@ fn build(ctx: &Ctx<'_>, error: &io::Error, syscall: &str, path: Option<&str>, de
     Ok(exception) => ctx.throw(exception.into_value()),
     Err(error) => error,
   }
+}
+
+#[cfg(feature = "net")]
+fn failed<'js>(
+  ctx: &Ctx<'js>,
+  message: &str,
+  errno: i32,
+  code: &str,
+  syscall: &str,
+  more: &[(&str, Value<'js>)],
+) -> Result<Value<'js>> {
+  let exception = Exception::from_message(ctx.clone(), message)?;
+  exception.set("errno", errno)?;
+  exception.set("code", code)?;
+  exception.set("syscall", syscall)?;
+  for (name, value) in more {
+    exception.set(*name, value.clone())?;
+  }
+  Ok(exception.into_value())
+}
+
+/// The error of a call on a connected socket, as a value.
+#[cfg(feature = "net")]
+pub(crate) fn call<'js>(ctx: &Ctx<'js>, error: &io::Error, syscall: &str) -> Result<Value<'js>> {
+  let (code, _) = describe(error);
+  let errno = -error.raw_os_error().unwrap_or_default();
+  failed(ctx, &format!("{syscall} {code}"), errno, code, syscall, &[])
+}
+
+/// The error of connecting to an address or listening on one.
+#[cfg(feature = "net")]
+pub(crate) fn connection<'js>(
+  ctx: &Ctx<'js>,
+  error: &io::Error,
+  syscall: &str,
+  address: std::net::SocketAddr,
+) -> Result<Value<'js>> {
+  let (code, reason) = describe(error);
+  let errno = -error.raw_os_error().unwrap_or_default();
+  let ip = address.ip().to_string();
+  let port = address.port();
+  let message = if syscall == "listen" {
+    format!("listen {code}: {reason} {ip}:{port}")
+  } else {
+    format!("{syscall} {code} {ip}:{port}")
+  };
+  let more = [("address", ip.into_js(ctx)?), ("port", i32::from(port).into_js(ctx)?)];
+  failed(ctx, &message, errno, code, syscall, &more)
+}
+
+/// The error of a name that has no address.
+#[cfg(feature = "net")]
+pub(crate) fn not_found<'js>(ctx: &Ctx<'js>, host: &str) -> Result<Value<'js>> {
+  // libuv's own number: the system has none for this.
+  const ENOTFOUND: i32 = -3008;
+  failed(
+    ctx,
+    &format!("getaddrinfo ENOTFOUND {host}"),
+    ENOTFOUND,
+    "ENOTFOUND",
+    "getaddrinfo",
+    &[("hostname", host.into_js(ctx)?)],
+  )
 }

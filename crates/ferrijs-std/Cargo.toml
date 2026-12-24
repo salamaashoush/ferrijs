@@ -11,7 +11,7 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["brotli", "crypto", "urlpattern", "zstd"]
+default = ["brotli", "crypto", "net", "urlpattern", "zstd"]
 # `node:crypto` and the WebCrypto globals. Without it neither exists.
 crypto = [
   "dep:aes-gcm",
@@ -37,6 +37,8 @@ crypto = [
 # serves gzip and deflate, and the functions of the other are absent.
 brotli = ["dep:brotli"]
 zstd = ["dep:zstd"]
+# `node:net`: TCP connections and servers, under the `net` grant.
+net = ["tokio/net"]
 # The `URLPattern` global.
 urlpattern = ["dep:urlpattern"]
 

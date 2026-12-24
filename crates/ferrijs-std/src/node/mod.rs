@@ -13,6 +13,8 @@ pub mod deep_equal;
 pub mod diagnostics_channel;
 pub mod events;
 pub mod inspect;
+#[cfg(feature = "net")]
+pub mod net;
 pub mod path;
 pub mod process;
 pub mod querystring;

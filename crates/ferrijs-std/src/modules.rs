@@ -593,6 +593,12 @@ pub fn modules() -> Vec<NodeModule> {
       namespace: stream_web_namespace,
     },
   ];
+  #[cfg(feature = "net")]
+  modules.push(NodeModule {
+    specifiers: &["net", "node:net"],
+    declare: declare_fn::<crate::node::net::NetModule>(),
+    namespace: crate::node::net::namespace,
+  });
   #[cfg(feature = "crypto")]
   modules.push(NodeModule {
     specifiers: &["crypto", "node:crypto"],
