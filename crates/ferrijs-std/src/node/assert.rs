@@ -260,7 +260,7 @@ fn does_not_match<'js>(ctx: Ctx<'js>, subject: Value<'js>, regexp: Value<'js>, m
 }
 
 /// Does a thrown value satisfy the expectation Node accepts: a `RegExp`
-/// against its message, a constructor via `instanceof`, or an object whose
+/// against its string form, a constructor via `instanceof`, or an object whose
 /// listed properties must deep-strict-match.
 fn thrown_matches<'js>(ctx: &Ctx<'js>, error: &Value<'js>, expected: &Value<'js>) -> Result<bool> {
   let Some(expected_obj) = expected.as_object() else {
@@ -279,10 +279,10 @@ fn thrown_matches<'js>(ctx: &Ctx<'js>, error: &Value<'js>, expected: &Value<'js>
   }
 
   if regexp_source_present(expected_obj)? {
-    let message: Value<'js> = error
-      .as_object()
-      .map_or_else(|| Ok(error.clone()), |o| o.get::<_, Value<'js>>("message"))?;
-    return regexp_test(expected_obj, &message);
+    // `String(error)`, which names the error's class before its message.
+    let to_string: Function<'js> = ctx.globals().get("String")?;
+    let text: Value<'js> = to_string.call((error.clone(),))?;
+    return regexp_test(expected_obj, &text);
   }
 
   // A plain object: every listed property must deep-strict-match.

@@ -47,6 +47,7 @@ pub fn strict_equal<'js>(a: &Value<'js>, b: &Value<'js>) -> bool {
       .eq(&b.as_string().and_then(|s| s.to_string().ok())),
     Type::Bool => a.as_bool() == b.as_bool(),
     Type::Undefined | Type::Null | Type::Uninitialized => true,
+    Type::BigInt => same_bigint(a, b),
     _ => a == b,
   }
 }
@@ -63,6 +64,13 @@ pub fn loose_equal<'js>(a: &Value<'js>, b: &Value<'js>) -> bool {
     };
   }
   loose_primitive_eq(a, b)
+}
+
+/// A large `BigInt` is a heap value of its own each time one is made, so
+/// identity says nothing about whether two are equal.
+fn same_bigint(a: &Value<'_>, b: &Value<'_>) -> bool {
+  // SAFETY: both values belong to the live context they are read through.
+  unsafe { rquickjs::qjs::JS_IsStrictEqual(a.ctx().as_raw().as_ptr(), a.as_raw(), b.as_raw()) }
 }
 
 fn equal_at<'js>(a: &Value<'js>, b: &Value<'js>, mode: Mode, depth: usize) -> rquickjs::Result<bool> {
@@ -85,6 +93,7 @@ fn equal_at<'js>(a: &Value<'js>, b: &Value<'js>, mode: Mode, depth: usize) -> rq
     Type::Symbol => Ok(a.as_symbol() == b.as_symbol()),
     Type::Array => array_eq(a, b, mode, depth),
     Type::Object | Type::Exception => object_eq(a, b, mode, depth),
+    Type::BigInt => Ok(same_bigint(a, b)),
     // Functions, constructors and everything else compare by identity.
     _ => Ok(a == b),
   }
