@@ -4,9 +4,10 @@ use rquickjs::{Ctx, Object, Value};
 
 pub mod assert;
 pub mod buffer;
-mod bundled;
+pub(crate) mod bundled;
 pub mod bytes;
 pub mod child_process;
+#[cfg(feature = "crypto")]
 pub mod crypto;
 pub mod deep_equal;
 pub mod diagnostics_channel;
@@ -14,8 +15,10 @@ pub mod events;
 pub mod inspect;
 pub mod path;
 pub mod process;
+pub mod querystring;
 pub mod require_resolve;
 pub mod stream;
+pub mod stream_consumers;
 pub mod system_error;
 pub mod timers;
 pub mod util;

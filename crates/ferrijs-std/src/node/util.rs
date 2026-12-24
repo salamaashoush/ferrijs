@@ -69,17 +69,18 @@ fn inspect<'js>(value: Value<'js>, options: Opt<Value<'js>>) -> Result<String> {
 fn settle_promise<'js>(
   resolve: Function<'js>,
   reject: Function<'js>,
-  err: Value<'js>,
+  // `callback()` is how a Node API with nothing to say reports success.
+  err: Opt<Value<'js>>,
   rest: Rest<Value<'js>>,
 ) -> Result<()> {
-  if err.is_null() || err.is_undefined() {
-    let value = rest.0.into_iter().next();
-    match value {
-      Some(v) => resolve.call::<_, ()>((v,)),
-      None => resolve.call::<_, ()>(()),
-    }
-  } else {
-    reject.call::<_, ()>((err,))
+  if let Some(err) = err.0
+    && err.get::<rquickjs::Coerced<bool>>()?.0
+  {
+    return reject.call::<_, ()>((err,));
+  }
+  match rest.0.into_iter().next() {
+    Some(value) => resolve.call::<_, ()>((value,)),
+    None => resolve.call::<_, ()>(()),
   }
 }
 
@@ -241,24 +242,31 @@ fn tag_of(value: &Value<'_>) -> Result<String> {
   to_string.call((This(value.clone()),))
 }
 
-const TYPED_ARRAY_TAGS: &[&str] = &[
-  "[object Int8Array]",
-  "[object Uint8Array]",
-  "[object Uint8ClampedArray]",
-  "[object Int16Array]",
-  "[object Uint16Array]",
-  "[object Int32Array]",
-  "[object Uint32Array]",
-  "[object Float16Array]",
-  "[object Float32Array]",
-  "[object Float64Array]",
-  "[object BigInt64Array]",
-  "[object BigUint64Array]",
+const TYPED_ARRAYS: &[(&str, &str)] = &[
+  ("isInt8Array", "[object Int8Array]"),
+  ("isUint8Array", "[object Uint8Array]"),
+  ("isUint8ClampedArray", "[object Uint8ClampedArray]"),
+  ("isInt16Array", "[object Int16Array]"),
+  ("isUint16Array", "[object Uint16Array]"),
+  ("isInt32Array", "[object Int32Array]"),
+  ("isUint32Array", "[object Uint32Array]"),
+  ("isFloat16Array", "[object Float16Array]"),
+  ("isFloat32Array", "[object Float32Array]"),
+  ("isFloat64Array", "[object Float64Array]"),
+  ("isBigInt64Array", "[object BigInt64Array]"),
+  ("isBigUint64Array", "[object BigUint64Array]"),
 ];
+
+fn is_typed_array_tag(tag: &str) -> bool {
+  TYPED_ARRAYS.iter().any(|(_, known)| *known == tag)
+}
 
 fn types_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let types = Object::new(ctx.clone())?;
   let tagged = |tag: &'static str| Func::from(move |value: Value<'_>| -> Result<bool> { Ok(tag_of(&value)? == tag) });
+  let boxed = |tag: &'static str| {
+    Func::from(move |value: Value<'_>| -> Result<bool> { Ok(value.is_object() && tag_of(&value)? == tag) })
+  };
   types.set("isDate", tagged("[object Date]"))?;
   types.set("isRegExp", tagged("[object RegExp]"))?;
   types.set("isMap", tagged("[object Map]"))?;
@@ -274,9 +282,36 @@ fn types_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   types.set("isGeneratorFunction", tagged("[object GeneratorFunction]"))?;
   types.set("isGeneratorObject", tagged("[object Generator]"))?;
   types.set("isArgumentsObject", tagged("[object Arguments]"))?;
+  for (name, tag) in TYPED_ARRAYS {
+    types.set(*name, tagged(tag))?;
+  }
+  types.set("isBigIntObject", boxed("[object BigInt]"))?;
+  types.set("isBooleanObject", boxed("[object Boolean]"))?;
+  types.set("isNumberObject", boxed("[object Number]"))?;
+  types.set("isStringObject", boxed("[object String]"))?;
+  types.set("isSymbolObject", boxed("[object Symbol]"))?;
+  types.set("isMapIterator", tagged("[object Map Iterator]"))?;
+  types.set("isSetIterator", tagged("[object Set Iterator]"))?;
+  types.set("isModuleNamespaceObject", tagged("[object Module]"))?;
+  types.set(
+    "isAnyArrayBuffer",
+    Func::from(|value: Value<'_>| -> Result<bool> {
+      Ok(matches!(
+        tag_of(&value)?.as_str(),
+        "[object ArrayBuffer]" | "[object SharedArrayBuffer]"
+      ))
+    }),
+  )?;
+  types.set(
+    "isArrayBufferView",
+    Func::from(|value: Value<'_>| -> Result<bool> {
+      let tag = tag_of(&value)?;
+      Ok(tag == "[object DataView]" || is_typed_array_tag(&tag))
+    }),
+  )?;
   types.set(
     "isTypedArray",
-    Func::from(|value: Value<'_>| -> Result<bool> { Ok(TYPED_ARRAY_TAGS.contains(&tag_of(&value)?.as_str())) }),
+    Func::from(|value: Value<'_>| -> Result<bool> { Ok(is_typed_array_tag(&tag_of(&value)?)) }),
   )?;
   types.set(
     "isBoxedPrimitive",
@@ -360,4 +395,47 @@ pub const UTIL_MEMBERS: &[&str] = &[
   "isDeepStrictEqual",
   "promisify",
   "types",
+];
+
+/// The names `util.types` carries, for `node:util/types`.
+pub const TYPES_MEMBERS: &[&str] = &[
+  "isAnyArrayBuffer",
+  "isArgumentsObject",
+  "isArrayBuffer",
+  "isArrayBufferView",
+  "isAsyncFunction",
+  "isBigInt64Array",
+  "isBigIntObject",
+  "isBigUint64Array",
+  "isBooleanObject",
+  "isBoxedPrimitive",
+  "isDataView",
+  "isDate",
+  "isFloat16Array",
+  "isFloat32Array",
+  "isFloat64Array",
+  "isGeneratorFunction",
+  "isGeneratorObject",
+  "isInt16Array",
+  "isInt32Array",
+  "isInt8Array",
+  "isMap",
+  "isMapIterator",
+  "isModuleNamespaceObject",
+  "isNativeError",
+  "isNumberObject",
+  "isPromise",
+  "isRegExp",
+  "isSet",
+  "isSetIterator",
+  "isSharedArrayBuffer",
+  "isStringObject",
+  "isSymbolObject",
+  "isTypedArray",
+  "isUint16Array",
+  "isUint32Array",
+  "isUint8Array",
+  "isUint8ClampedArray",
+  "isWeakMap",
+  "isWeakSet",
 ];

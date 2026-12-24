@@ -10,8 +10,11 @@ pub mod blob_bytes;
 pub mod compression;
 pub mod form_data;
 pub mod js_iterator;
+pub mod messaging;
 pub mod performance;
 pub mod timers;
+#[cfg(feature = "urlpattern")]
+pub mod url_pattern;
 
 use base64::Engine as _;
 use base64::engine::GeneralPurpose;
@@ -20,8 +23,9 @@ use rquickjs::function::{Constructor, Func, This};
 use rquickjs::object::Property;
 use rquickjs::{Class, Ctx, Filter, Object, TypedArray, Value};
 
-/// Install `atob`, `btoa`, `structuredClone`, `performance`, `FormData`
-/// and `CompressionStream` / `DecompressionStream`.
+/// Install `atob`, `btoa`, `structuredClone`, `reportError`, `performance`,
+/// `FormData`, `CompressionStream` / `DecompressionStream`, `MessageChannel`
+/// with the message and error events, and `URLPattern`.
 ///
 /// # Errors
 ///
@@ -30,11 +34,15 @@ pub fn init(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   init_base(ctx)?;
   performance::init(ctx)?;
   init_form_data(ctx)?;
-  compression::install(ctx)
+  compression::install(ctx)?;
+  messaging::install(ctx)?;
+  #[cfg(feature = "urlpattern")]
+  url_pattern::install(ctx)?;
+  Ok(())
 }
 
-/// `atob`, `btoa` and `structuredClone`: the part of [`init`] that is
-/// three functions, which a lazy realm installs eagerly.
+/// `atob`, `btoa`, `structuredClone` and `reportError`: the part of [`init`]
+/// that is four functions, which a lazy realm installs eagerly.
 ///
 /// # Errors
 ///
@@ -78,6 +86,7 @@ pub fn init_base(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   )?;
 
   globals.set("structuredClone", Func::from(structured_clone))?;
+  globals.set("reportError", Func::from(messaging::report_error))?;
   Ok(())
 }
 

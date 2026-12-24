@@ -39,6 +39,41 @@ the process the script runs as passes `Builder::on_exit(|code| ...)`:
 the hook hears the code, and the script then stops with an error no
 `try` catches.
 
+## The Tokio runtime under it
+
+A dispatch into a realm is a message to the task that owns it, so what a
+short call costs is mostly how that task is woken:
+
+- On a multi-thread runtime a caller that is itself a task usually has the
+  realm run on its own worker, a fraction of a microsecond. A caller inside
+  `block_on` parks an OS thread instead, some microseconds a call: `spawn`
+  the work rather than driving it from `main`.
+- A realm that loads a native addon keeps to one OS thread from then on,
+  as Node-API requires, and each call into it crosses threads both ways.
+  Allowing `ffi` costs nothing until an addon loads. Calls that belong
+  together belong in one `Runtime::with`.
+- A current-thread runtime polls the OS for I/O every 61 task polls. If
+  profiles show `kevent` or `epoll_wait` under short calls, raise it with
+  `tokio::runtime::Builder::event_interval`, at the price of noticing I/O
+  later while the thread is busy.
+
+A builder given no `ModulePolicy` checks the working directory on every
+build. Naming the root (`.modules(ModulePolicy::new(root))`) skips that.
+
+## What to link
+
+`default-features = false` builds a realm without the parts below, and each
+is absent from it rather than present and refusing:
+
+| Feature | Adds |
+| --- | --- |
+| `crypto` | `node:crypto`, `crypto`, `CryptoKey`, `SubtleCrypto` |
+| `brotli`, `zstd` | those codecs in `node:zlib`; gzip and deflate are always there |
+| `urlpattern` | `URLPattern` |
+| `fetch` | `fetch`, `Headers`, `Request`, `Response` |
+| `napi` | native addons, still under the `ffi` grant |
+| `intl` | `Intl`, with the locale data in the binary; not on by default |
+
 ## An extension
 
 ```rust

@@ -105,6 +105,7 @@ impl ModuleDef for PathWin32Module {
 /// `import { createHash } from 'node:crypto'` — the crypto
 /// module. `require('crypto')` reads the same members off the `crypto`
 /// global the runtime installs.
+#[cfg(feature = "crypto")]
 pub use crate::node::crypto::CryptoModule;
 
 /// `import { Buffer } from 'node:buffer'` — the `Buffer`,
@@ -207,6 +208,106 @@ impl ModuleDef for UtilModule {
   fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> rquickjs::Result<()> {
     let object = crate::node::util::util_object(ctx)?;
     export_node_module(ctx, exports, &object, crate::node::util::UTIL_MEMBERS)
+  }
+}
+
+/// `import { isDate } from 'node:util/types'`: `util.types` on its own.
+pub struct UtilTypesModule;
+
+fn util_types_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+  crate::node::util::util_object(ctx)?.get("types")
+}
+
+impl ModuleDef for UtilTypesModule {
+  fn declare(decl: &Declarations<'_>) -> rquickjs::Result<()> {
+    decl.declare("default")?;
+    declare_all(decl, crate::node::util::TYPES_MEMBERS)
+  }
+
+  fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> rquickjs::Result<()> {
+    export_node_module(
+      ctx,
+      exports,
+      &util_types_namespace(ctx)?,
+      crate::node::util::TYPES_MEMBERS,
+    )
+  }
+}
+
+/// `import console from 'node:console'`: the global one.
+pub struct ConsoleModule;
+
+const CONSOLE_MEMBERS: &[&str] = &[
+  "assert",
+  "clear",
+  "count",
+  "countReset",
+  "debug",
+  "dir",
+  "dirxml",
+  "error",
+  "group",
+  "groupCollapsed",
+  "groupEnd",
+  "info",
+  "log",
+  "profile",
+  "profileEnd",
+  "table",
+  "time",
+  "timeEnd",
+  "timeLog",
+  "timeStamp",
+  "trace",
+  "warn",
+];
+
+fn console_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+  ctx.globals().get("console")
+}
+
+impl ModuleDef for ConsoleModule {
+  fn declare(decl: &Declarations<'_>) -> rquickjs::Result<()> {
+    decl.declare("default")?;
+    declare_all(decl, CONSOLE_MEMBERS)
+  }
+
+  fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> rquickjs::Result<()> {
+    export_node_module(ctx, exports, &console_namespace(ctx)?, CONSOLE_MEMBERS)
+  }
+}
+
+/// `require('constants')`: the constants of `os` and `fs` on one object, as
+/// Node merges them. Which names exist is the platform's, so the ES form has
+/// only a default export.
+pub struct ConstantsModule;
+
+fn constants_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+  let out = Object::new(ctx.clone())?;
+  let os: Object<'js> = os_namespace(ctx)?.get("constants")?;
+  let mut groups = Vec::new();
+  for name in ["dlopen", "errno", "priority", "signals"] {
+    groups.extend(os.get::<_, Option<Object<'js>>>(name)?);
+  }
+  groups.push(crate::fs::fs_object(ctx)?.get("constants")?);
+  for group in groups {
+    for entry in group.props::<String, Value<'js>>() {
+      let (name, value) = entry?;
+      out.set(name, value)?;
+    }
+  }
+  Ok(out)
+}
+
+impl ModuleDef for ConstantsModule {
+  fn declare(decl: &Declarations<'_>) -> rquickjs::Result<()> {
+    decl.declare("default")?;
+    Ok(())
+  }
+
+  fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> rquickjs::Result<()> {
+    exports.export("default", constants_namespace(ctx)?)?;
+    Ok(())
   }
 }
 
@@ -390,7 +491,8 @@ fn declare_fn<D: ModuleDef>() -> DeclareFn {
 /// read this one place.
 #[must_use]
 pub fn modules() -> Vec<NodeModule> {
-  vec![
+  #[cfg_attr(not(feature = "crypto"), allow(unused_mut))] // The only push is behind the feature.
+  let mut modules = vec![
     NodeModule {
       specifiers: &["path", "node:path"],
       declare: declare_fn::<PathModule>(),
@@ -437,6 +539,31 @@ pub fn modules() -> Vec<NodeModule> {
       namespace: |ctx| crate::node::util::util_object(ctx),
     },
     NodeModule {
+      specifiers: &["util/types", "node:util/types"],
+      declare: declare_fn::<UtilTypesModule>(),
+      namespace: util_types_namespace,
+    },
+    NodeModule {
+      specifiers: &["console", "node:console"],
+      declare: declare_fn::<ConsoleModule>(),
+      namespace: console_namespace,
+    },
+    NodeModule {
+      specifiers: &["constants", "node:constants"],
+      declare: declare_fn::<ConstantsModule>(),
+      namespace: constants_namespace,
+    },
+    NodeModule {
+      specifiers: &["querystring", "node:querystring"],
+      declare: declare_fn::<crate::node::querystring::QuerystringModule>(),
+      namespace: crate::node::querystring::namespace,
+    },
+    NodeModule {
+      specifiers: &["stream/consumers", "node:stream/consumers"],
+      declare: declare_fn::<crate::node::stream_consumers::StreamConsumersModule>(),
+      namespace: crate::node::stream_consumers::namespace,
+    },
+    NodeModule {
       specifiers: &["events", "node:events"],
       declare: declare_fn::<EventsModule>(),
       namespace: events_namespace,
@@ -470,11 +597,6 @@ pub fn modules() -> Vec<NodeModule> {
       specifiers: &["timers/promises", "node:timers/promises"],
       declare: declare_fn::<TimersPromisesModule>(),
       namespace: |ctx| crate::node::timers::timers_promises_object(ctx),
-    },
-    NodeModule {
-      specifiers: &["crypto", "node:crypto"],
-      declare: declare_fn::<crate::node::crypto::CryptoModule>(),
-      namespace: crate::node::crypto::namespace,
     },
     NodeModule {
       specifiers: &["zlib", "node:zlib"],
@@ -520,7 +642,14 @@ pub fn modules() -> Vec<NodeModule> {
       declare: declare_fn::<StreamWebModule>(),
       namespace: stream_web_namespace,
     },
-  ]
+  ];
+  #[cfg(feature = "crypto")]
+  modules.push(NodeModule {
+    specifiers: &["crypto", "node:crypto"],
+    declare: declare_fn::<crate::node::crypto::CryptoModule>(),
+    namespace: crate::node::crypto::namespace,
+  });
+  modules
 }
 
 /// `zlib`'s members, read back off the module's own default export so
@@ -538,13 +667,21 @@ const ZLIB_MEMBERS: &[&str] = &[
   "inflateRawSync",
   "gunzip",
   "gunzipSync",
+  #[cfg(feature = "brotli")]
   "brotliCompress",
+  #[cfg(feature = "brotli")]
   "brotliCompressSync",
+  #[cfg(feature = "brotli")]
   "brotliDecompress",
+  #[cfg(feature = "brotli")]
   "brotliDecompressSync",
+  #[cfg(feature = "zstd")]
   "zstdCompress",
+  #[cfg(feature = "zstd")]
   "zstdCompressSync",
+  #[cfg(feature = "zstd")]
   "zstdDecompress",
+  #[cfg(feature = "zstd")]
   "zstdDecompressSync",
 ];
 

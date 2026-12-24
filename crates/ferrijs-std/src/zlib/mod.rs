@@ -7,8 +7,10 @@ use rquickjs::{
   module::{Declarations, Exports, ModuleDef},
 };
 
+#[cfg(feature = "brotli")]
 mod brotli;
 mod codec;
+#[cfg(feature = "zstd")]
 mod zstd;
 
 use std::io::Read;
@@ -57,11 +59,13 @@ pub(crate) fn read_to_end_limited<R: Read>(
   Ok(dst)
 }
 
+#[cfg(feature = "brotli")]
 use self::brotli::{br_comp, br_comp_sync, br_decomp, br_decomp_sync};
 use self::codec::{
   deflate, deflate_raw, deflate_raw_sync, deflate_sync, gunzip, gunzip_sync, gzip, gzip_sync, inflate, inflate_raw,
   inflate_raw_sync, inflate_sync,
 };
+#[cfg(feature = "zstd")]
 use self::zstd::{zstd_comp, zstd_comp_sync, zstd_decomp, zstd_decomp_sync};
 
 #[macro_export]
@@ -136,16 +140,24 @@ impl ModuleDef for ZlibModule {
     declare.declare("gunzip")?;
     declare.declare("gunzipSync")?;
 
+    #[cfg(feature = "brotli")]
     declare.declare("brotliCompress")?;
+    #[cfg(feature = "brotli")]
     declare.declare("brotliCompressSync")?;
 
+    #[cfg(feature = "brotli")]
     declare.declare("brotliDecompress")?;
+    #[cfg(feature = "brotli")]
     declare.declare("brotliDecompressSync")?;
 
+    #[cfg(feature = "zstd")]
     declare.declare("zstdCompress")?;
+    #[cfg(feature = "zstd")]
     declare.declare("zstdCompressSync")?;
 
+    #[cfg(feature = "zstd")]
     declare.declare("zstdDecompress")?;
+    #[cfg(feature = "zstd")]
     declare.declare("zstdDecompressSync")?;
 
     declare.declare("default")?;
@@ -172,16 +184,24 @@ impl ModuleDef for ZlibModule {
       default.set("gunzip", Func::from(gunzip))?;
       default.set("gunzipSync", Func::from(gunzip_sync))?;
 
+      #[cfg(feature = "brotli")]
       default.set("brotliCompress", Func::from(br_comp))?;
+      #[cfg(feature = "brotli")]
       default.set("brotliCompressSync", Func::from(br_comp_sync))?;
 
+      #[cfg(feature = "brotli")]
       default.set("brotliDecompress", Func::from(br_decomp))?;
+      #[cfg(feature = "brotli")]
       default.set("brotliDecompressSync", Func::from(br_decomp_sync))?;
 
+      #[cfg(feature = "zstd")]
       default.set("zstdCompress", Func::from(zstd_comp))?;
+      #[cfg(feature = "zstd")]
       default.set("zstdCompressSync", Func::from(zstd_comp_sync))?;
 
+      #[cfg(feature = "zstd")]
       default.set("zstdDecompress", Func::from(zstd_decomp))?;
+      #[cfg(feature = "zstd")]
       default.set("zstdDecompressSync", Func::from(zstd_decomp_sync))?;
 
       Ok(())

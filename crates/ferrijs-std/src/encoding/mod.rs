@@ -254,6 +254,7 @@ fn bytes_from_b64_node(bytes: &[u8]) -> Vec<u8> {
   out
 }
 
+#[cfg(feature = "crypto")]
 pub fn bytes_from_b64<'a, T: Into<Cow<'a, [u8]>>>(base64_bytes: T) -> Result<Vec<u8>, String> {
   let bytes: Cow<'a, [u8]> = base64_bytes.into();
 
@@ -286,6 +287,7 @@ pub fn bytes_to_b64_url_safe_string(bytes: &[u8]) -> String {
   base64_simd::URL_SAFE_NO_PAD.encode_to_string(bytes)
 }
 
+#[cfg(feature = "crypto")]
 pub fn bytes_from_b64_url_safe(bytes: &[u8]) -> Result<Vec<u8>, String> {
   base64_simd::URL_SAFE_NO_PAD
     .decode_to_vec(bytes)

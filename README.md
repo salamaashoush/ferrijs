@@ -29,14 +29,15 @@ println!("{:?} in {}ms", run.result, run.duration_ms);
 - **The web platform**: `fetch`, `Headers`, `Request`, `Response`, the
   Streams API, `URL`, `URLSearchParams`, `TextEncoder` / `TextDecoder`,
   `crypto` (WebCrypto with ML-DSA, ML-KEM, SHA-3 and the classics),
-  `AbortController`, `Event` / `EventTarget`, `Blob`, `File`,
-  `FormData`, `structuredClone`, `atob` / `btoa`, `performance`, the
-  compression streams, the timers, `queueMicrotask`, `console`.
+  `AbortController`, `Event` / `EventTarget`, `MessageChannel`,
+  `URLPattern`, `Blob`, `File`, `FormData`, `structuredClone`, `atob` /
+  `btoa`, `performance`, the compression streams, the timers,
+  `queueMicrotask`, `reportError`, `console`.
 - **The Node modules**, under the names Node serves them: `node:fs`
   (and `fs/promises`), `path`, `buffer`, `crypto`, `events`, `util`,
   `assert`, `url`, `os`, `zlib`, `child_process` (under the `run`
-  grant), `stream` (and `stream/promises`),
-  `stream/web`, `string_decoder`, `timers`, `perf_hooks`, `tty`,
+  grant), `stream` (and `stream/promises`, `stream/consumers`),
+  `stream/web`, `querystring`, `util/types`, `constants`, `string_decoder`, `timers`, `perf_hooks`, `tty`,
   `diagnostics_channel`, `process`; `require()` for the CommonJS
   spelling; `process` with `env`, `cwd()`, `hrtime`, `nextTick`,
   `permission.has()` and `permission.drop()`.

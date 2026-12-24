@@ -145,6 +145,7 @@ jobs:
       # `js-dump-leaks` is excluded: it is a debug flag compiled into the
       # QuickJS runtime, not a surface a consumer selects.
       - run: cargo hack check -p ferrijs --each-feature --no-dev-deps --exclude-features js-dump-leaks
+      - run: cargo hack check -p ferrijs-std --each-feature --no-dev-deps
       - run: cargo hack check -p ferrijs-permissions --each-feature --no-dev-deps
       # A host may bring its own TLS library, or want no client at all.
       - run: cargo hack check -p ferrijs-fetch --each-feature --no-dev-deps

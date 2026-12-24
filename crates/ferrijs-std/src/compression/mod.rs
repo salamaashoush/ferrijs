@@ -1,6 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(feature = "zstd")]
 pub mod zstd {
   use std::io::{BufReader, Read, Result};
 
@@ -61,6 +62,7 @@ pub mod zlib {
   }
 }
 
+#[cfg(feature = "brotli")]
 pub mod brotli {
   use std::io::Read;
 

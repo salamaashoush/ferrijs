@@ -40,6 +40,7 @@ pub mod buffer;
 /// Codec back-ends behind `zlib`.
 mod compression;
 pub mod context;
+#[cfg(feature = "crypto")]
 mod crypto;
 mod encoding;
 pub mod events;
@@ -92,6 +93,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   abort::init(ctx)?;
   stream_web::init(ctx)?;
   buffer::init(ctx)?;
+  #[cfg(feature = "crypto")]
   crypto::init(ctx)?;
   text::init(ctx)?;
   url::init(ctx)?;
@@ -134,6 +136,7 @@ pub const LAZY_GROUPS: &[LazyGroup] = &[
     names: &["Buffer", "Blob", "File"],
     install: buffer::init,
   },
+  #[cfg(feature = "crypto")]
   LazyGroup {
     names: &["Crypto", "SubtleCrypto", "CryptoKey", "crypto"],
     install: crypto::init,
@@ -163,6 +166,15 @@ pub const LAZY_GROUPS: &[LazyGroup] = &[
   LazyGroup {
     names: &["CompressionStream", "DecompressionStream"],
     install: web::compression::install,
+  },
+  LazyGroup {
+    names: web::messaging::NAMES,
+    install: web::messaging::install,
+  },
+  #[cfg(feature = "urlpattern")]
+  LazyGroup {
+    names: &["URLPattern"],
+    install: web::url_pattern::install,
   },
 ];
 
