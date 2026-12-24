@@ -527,6 +527,12 @@ const ARENA_BLOCK_SIZES: [usize; 31] = [
 /// bytes into one engine block of exactly its length, so a buffer of the
 /// class size less the header keeps that class's arena alive. About
 /// 10 KiB a realm, plus an arena for any class nothing else was using.
+///
+/// A live arena is not enough when it is full: the next block opens a second
+/// one, and a run that frees that block again pays for an arena each time
+/// round (10,000 instructions an `await`, measured). So each pin is taken
+/// after [`arena_slack`] blocks that are then given back. Either those came
+/// out of arenas that had the room, or the pin is what holds a new one open.
 struct ArenaPins<'js>(#[allow(dead_code)] [Value<'js>; 31]);
 
 // SAFETY: the buffers belong to the context the userdata is stored on;
@@ -535,6 +541,15 @@ struct ArenaPins<'js>(#[allow(dead_code)] [Value<'js>; 31]);
 unsafe impl<'js> rquickjs::JsLifetime<'js> for ArenaPins<'js> {
   type Changed<'to> = ArenaPins<'to>;
 }
+
+/// The free blocks a size class has when a realm is ready. Every object takes
+/// one of 80 bytes, and the globals installed on first read take dozens before
+/// a script's own do, so that class gets an arena's worth.
+const fn arena_slack(block: usize) -> usize {
+  if block == 80 { MAX_ARENA_SLACK } else { 8 }
+}
+
+const MAX_ARENA_SLACK: usize = 64;
 
 #[allow(unsafe_code)]
 fn pin_arena_classes(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
@@ -545,7 +560,15 @@ fn pin_arena_classes(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   let mut pins: [std::mem::MaybeUninit<Value<'_>>; 31] = [const { std::mem::MaybeUninit::uninit() }; 31];
   while i < ARENA_BLOCK_SIZES.len() {
     let len = ARENA_BLOCK_SIZES[i] - HEADER;
+    // SAFETY: each block is freed below through the context it came from, and
+    // freeing the null of a failed allocation does nothing.
+    let mut slack = [std::ptr::null_mut(); MAX_ARENA_SLACK];
+    let slack = &mut slack[..arena_slack(ARENA_BLOCK_SIZES[i])];
+    slack.fill_with(|| unsafe { rquickjs::qjs::js_malloc(raw_ctx, len as _) });
     let raw = unsafe { rquickjs::qjs::JS_NewArrayBufferCopy(raw_ctx, zeros.as_ptr(), len as _) };
+    for block in slack {
+      unsafe { rquickjs::qjs::js_free(raw_ctx, *block) };
+    }
     if unsafe { rquickjs::qjs::JS_VALUE_GET_NORM_TAG(raw) } == rquickjs::qjs::JS_TAG_EXCEPTION {
       for slot in &mut pins[..i] {
         unsafe { slot.assume_init_drop() };
@@ -576,6 +599,20 @@ fn install_process_dlopen(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   let process: rquickjs::Object<'_> = ctx.globals().get("process")?;
   let dlopen = rquickjs::Function::new(ctx.clone(), process_dlopen)?.with_name("dlopen")?;
   process.set("dlopen", dlopen)
+}
+
+/// `process.getBuiltinModule`, over the modules this realm serves.
+fn install_builtin_lookup(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+  let process: rquickjs::Object<'_> = ctx.globals().get("process")?;
+  let lookup = rquickjs::Function::new(ctx.clone(), builtin_module)?.with_name("getBuiltinModule")?;
+  process.set("getBuiltinModule", lookup)
+}
+
+fn builtin_module(ctx: Ctx<'_>, id: String) -> rquickjs::Result<Value<'_>> {
+  Ok(
+    crate::modules::require::builtin(&ctx, &id)?
+      .map_or_else(|| Value::new_undefined(ctx), rquickjs::Object::into_value),
+  )
 }
 
 /// The realm's event-loop handle, stashed as context userdata so a
@@ -1037,11 +1074,19 @@ impl Runtime {
         crate::timers::install(&ctx).map_err(|e| fail("timers", e))?;
       }
       if install_process {
-        ferrijs_std::node::process::install(&ctx, &process).map_err(|e| fail("process", e))?;
-        #[cfg(feature = "napi")]
-        if napi_enabled {
-          install_process_dlopen(&ctx).map_err(|e| fail("process.dlopen", e))?;
+        let finish = move |ctx: &Ctx<'_>| {
+          #[cfg(feature = "napi")]
+          if napi_enabled {
+            install_process_dlopen(ctx)?;
+          }
+          install_builtin_lookup(ctx)
+        };
+        if realm.lazy_globals {
+          ferrijs_std::node::process::install_lazy(&ctx, process, finish)
+        } else {
+          ferrijs_std::node::process::install(&ctx, &process).and_then(|()| finish(&ctx))
         }
+        .map_err(|e| fail("process", e))?;
       }
       if fs_global {
         ferrijs_std::fs::init(&ctx).map_err(|e| fail("fs", e))?;
@@ -1082,9 +1127,6 @@ impl Runtime {
         install_console_slot(&ctx, &install_slot)
       }
       .map_err(|e| fail("console", e))?;
-      if realm.pin_arenas {
-        pin_arena_classes(&ctx).map_err(|e| fail("the arena pins", e))?;
-      }
 
       for extension in &extensions {
         extension
@@ -1114,6 +1156,10 @@ impl Runtime {
         ferrijs_std::lazy::ensure_all(&ctx).map_err(|e| fail("the lazy globals", e))?;
       }
       crate::realm::lockdown(&ctx, &realm).map_err(|e| fail("the realm lockdown", e))?;
+      // Last, so that what the extensions installed is counted.
+      if realm.pin_arenas {
+        pin_arena_classes(&ctx).map_err(|e| fail("the arena pins", e))?;
+      }
       Ok(())
     })
     .await;

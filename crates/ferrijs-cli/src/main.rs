@@ -184,12 +184,12 @@ impl Grants {
   }
 
   async fn runtime(&self, root: PathBuf) -> Result<Runtime, String> {
-    self.runtime_with(root, true).await
+    self.runtime_with(root, Vec::new(), true).await
   }
 
   /// A realm whose console streams to the terminal, or, for a batch whose
   /// files would interleave their output, keeps it with the run.
-  async fn runtime_with(&self, root: PathBuf, stream: bool) -> Result<Runtime, String> {
+  async fn runtime_with(&self, root: PathBuf, argv: Vec<String>, stream: bool) -> Result<Runtime, String> {
     let mut modules = ModulePolicy::new(root);
     if self.no_builtins {
       modules = modules.no_builtins();
@@ -208,6 +208,10 @@ impl Grants {
         ..RealmOptions::default()
       })
       .modules(modules)
+      .process(ferrijs::ProcessOptions {
+        argv,
+        ..ferrijs::ProcessOptions::default()
+      })
       .console(ferrijs::ConsoleOptions {
         sink: stream.then(|| Arc::new(Stdio { json: self.json }) as Arc<dyn ConsoleSink>),
         ..ferrijs::ConsoleOptions::default()
@@ -273,7 +277,10 @@ async fn run_file_with(
 ) -> Result<ferrijs::Run<serde_json::Value>, String> {
   let file = std::fs::canonicalize(&file).map_err(|e| format!("{}: {e}", file.display()))?;
   let root = file.parent().map_or_default(PathBuf::from);
-  let rt = grants.runtime_with(root.clone(), stream).await?;
+  let command_line = std::iter::once(file.to_string_lossy().into_owned())
+    .chain(args.iter().cloned())
+    .collect();
+  let rt = grants.runtime_with(root.clone(), command_line, stream).await?;
   let source = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
   let args = parse_args(&args);
   let needs_bundle = ferrijs_bundle::is_typescript_path(&file) || ferrijs_bundle::source_is_es_module(&source);

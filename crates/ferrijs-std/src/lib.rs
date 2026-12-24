@@ -37,6 +37,7 @@
 
 pub mod abort;
 pub mod buffer;
+mod call_site;
 /// Codec back-ends behind `zlib`.
 mod compression;
 pub mod context;
@@ -89,6 +90,7 @@ use rquickjs::{Ctx, Result};
 /// has none; [`fs::init`] is the opt-in).
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   exceptions::init(ctx)?;
+  call_site::install(ctx)?;
   events::init(ctx)?;
   abort::init(ctx)?;
   stream_web::init(ctx)?;
@@ -193,6 +195,7 @@ pub const LAZY_GROUPS: &[LazyGroup] = &[
 /// Propagates the installs and the accessor definitions.
 pub fn init_lazy(ctx: &Ctx<'_>) -> Result<()> {
   exceptions::init(ctx)?;
+  call_site::install(ctx)?;
   events::init(ctx)?;
   abort::init(ctx)?;
   web::init_base(ctx)?;

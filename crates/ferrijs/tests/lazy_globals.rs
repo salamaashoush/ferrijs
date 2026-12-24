@@ -31,12 +31,12 @@ async fn eval(rt: &Runtime, source: &str, args: &[serde_json::Value]) -> serde_j
 }
 
 /// Every name the realm installs on first read: the standard library's
-/// groups, `console`, `fetch` where enabled, and `Intl` where the realm has one.
+/// groups, `console`, `process`, `fetch` where enabled, and `Intl` where the realm has one.
 fn lazy_names() -> Vec<&'static str> {
   let names = ferrijs::std::LAZY_GROUPS
     .iter()
     .flat_map(|group| group.names.iter().copied())
-    .chain(["console"]);
+    .chain(["console", "process"]);
   #[cfg(feature = "fetch")]
   let names = names.chain(["fetch", "Headers", "Request", "Response"]);
   #[cfg(feature = "intl")]

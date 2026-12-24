@@ -416,58 +416,8 @@ impl ModuleDef for TimersPromisesModule {
   }
 }
 
-/// `import { EventEmitter } from 'node:events'` — the
-/// emitter, which the `EventTarget` globals already share.
-pub struct EventsModule;
-
-/// Key under which the per-context `EventEmitter` constructor is
-/// remembered. A symbol on `globalThis`, so it stays out of
-/// `Object.keys` and cannot collide with a suite's own globals.
-const EVENT_EMITTER_KEY: &str = "ferrijs.node.events.EventEmitter";
-
-pub(crate) fn events_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
-  use crate::events::{Emitter as _, EventEmitter};
-
-  let symbol: Object<'js> = ctx.globals().get("Symbol")?;
-  let symbol_for: rquickjs::Function<'js> = symbol.get("for")?;
-  let key: Value<'js> = symbol_for.call((EVENT_EMITTER_KEY,))?;
-
-  // One constructor per context, whichever path asks first: a second
-  // `create_constructor` hands back a different function object, and
-  // `require('events') === (await import('events')).EventEmitter` — plus
-  // every `instanceof` across the two — would be false.
-  if let Ok(existing) = ctx.globals().get::<_, Object<'js>>(key.clone()) {
-    return Ok(existing);
-  }
-
-  let ctor = rquickjs::Class::<EventEmitter<'js>>::create_constructor(ctx)?
-    .ok_or_else(|| rquickjs::Error::new_loading("events"))?;
-  EventEmitter::add_event_emitter_prototype(ctx)?;
-  let ctor = ctor
-    .as_object()
-    .cloned()
-    .ok_or_else(|| rquickjs::Error::new_loading("events"))?;
-
-  // Node's `module.exports` for this module IS the class, with the named
-  // export hanging off it — so `require('events')` can be extended.
-  ctor.set("EventEmitter", ctor.clone())?;
-  crate::node::events::install(ctx, &ctor)?;
-  ctx.globals().set(key, ctor.clone())?;
-  Ok(ctor)
-}
-
-impl ModuleDef for EventsModule {
-  fn declare(decl: &Declarations<'_>) -> rquickjs::Result<()> {
-    decl.declare("default")?;
-    decl.declare("EventEmitter")?;
-    Ok(())
-  }
-
-  fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> rquickjs::Result<()> {
-    let object = events_namespace(ctx)?;
-    export_node_module(ctx, exports, &object, &["EventEmitter"])
-  }
-}
+pub use crate::node::events::EventsModule;
+pub(crate) use crate::node::events::namespace as events_namespace;
 
 /// How a host declares one of these modules to the ES loader.
 pub type DeclareFn = for<'js> fn(Ctx<'js>, Vec<u8>) -> rquickjs::Result<Module<'js>>;

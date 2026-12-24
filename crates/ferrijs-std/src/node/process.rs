@@ -19,23 +19,38 @@ use std::time::Instant;
 use rquickjs::function::{Func, Opt, Rest};
 use rquickjs::{Ctx, Function, Object, Result, Value};
 
+use super::bundled::Bundled;
+
+static PROCESS: Bundled = Bundled::new("ferrijs:process", include_str!("process.js"));
+
 /// The names the module re-exports. `process` itself is installed by the
 /// host; anything it does not set simply does not appear.
 pub const PROCESS_MEMBERS: &[&str] = &[
+  "arch",
   "argv",
   "argv0",
-  "arch",
+  "config",
   "cwd",
+  "emitWarning",
   "env",
+  "execArgv",
+  "execPath",
   "exit",
+  "exitCode",
+  "features",
   "hrtime",
+  "memoryUsage",
   "nextTick",
   "permission",
   "pid",
   "platform",
   "release",
   "stderr",
+  "stdin",
   "stdout",
+  "title",
+  "umask",
+  "uptime",
   "version",
   "versions",
 ];
@@ -110,14 +125,18 @@ pub fn process_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 ///
 /// Propagates the property writes.
 pub fn install(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
-  use crate::events::{Emitter as _, EventEmitter};
+  prepare(ctx, options)?;
+  build(ctx, options)
+}
 
+fn build<'js>(ctx: &Ctx<'js>, options: &ProcessOptions) -> rquickjs::Result<()> {
   let g = ctx.globals();
   // An EventEmitter, as Node's is: libraries register `process.on('exit')`
   // and `process.addListener(...)` when they load. Nothing here emits
   // `exit`; an embedded realm ends without the host process exiting.
-  EventEmitter::add_event_emitter_prototype(ctx)?;
-  let p = rquickjs::Class::instance(ctx.clone(), EventEmitter::new())?.into_inner();
+  let emitter: Object<'_> = crate::modules::events_namespace(ctx)?.get("prototype")?;
+  let p = Object::new(ctx.clone())?;
+  p.set_prototype(Some(&emitter))?;
   let identity = crate::identity::get(ctx);
 
   // -- env: the only sensitive surface, default-deny ----------------
@@ -169,7 +188,6 @@ pub fn install(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> 
   // cwd(): the sandbox root, never the real process cwd (no path leak).
   // `node:path` reads the same value straight from the realm rather
   // than calling back through here on every `resolve`.
-  crate::node::path::set_cwd(ctx, &options.cwd);
   let root = options.cwd.clone();
   p.set("cwd", Func::from(move || root.clone()))?;
 
@@ -177,33 +195,6 @@ pub fn install(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> 
   // the host installs and which carries its callback policy. Native, so a
   // realm build compiles no source for it.
   p.set("nextTick", Function::new(ctx.clone(), next_tick)?.with_length(1)?)?;
-
-  // stdout/stderr: only `.write(chunk)` — routed into the same console
-  // capture the `console` global feeds (so output surfaces in
-  // `ScriptResult.console[]`), one trailing newline trimmed so a
-  // `write("x\n")` is one line, not a line + blank. Returns `true`
-  // (Node's "not backpressured"). No fd, not a TTY.
-  for (name, level) in [("stdout", "log"), ("stderr", "error")] {
-    let stream = Object::new(ctx.clone())?;
-    let f = rquickjs::Function::new(
-      ctx.clone(),
-      move |c: Ctx<'_>, chunk: Value<'_>| -> rquickjs::Result<bool> {
-        let s = chunk
-          .as_string()
-          .and_then(|v| v.to_string().ok())
-          .or_else(|| chunk.as_number().map(|n| n.to_string()))
-          .unwrap_or_default();
-        let s = s.strip_suffix('\n').unwrap_or(&s).to_string();
-        let console: Object<'_> = c.globals().get("console")?;
-        let sink: rquickjs::Function<'_> = console.get(level)?;
-        sink.call::<_, ()>((s,))?;
-        Ok(true)
-      },
-    )?;
-    stream.set("write", f)?;
-    stream.set("isTTY", false)?;
-    p.set(name, stream)?;
-  }
 
   // hrtime([prev]) -> [seconds, nanos], monotonic from session start;
   // hrtime.bigint() -> BigInt nanoseconds (Node parity).
@@ -299,11 +290,70 @@ pub fn install(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> 
   freeze(ctx, &permission)?;
   p.set("permission", permission)?;
 
-  g.set("process", p)?;
+  let deps = Object::new(ctx.clone())?;
+  deps.set("uptime", Func::from(move || start.elapsed().as_secs_f64()))?;
+  deps.set(
+    "memoryUsage",
+    Function::new(ctx.clone(), memory_usage)?.with_name("memoryUsage")?,
+  )?;
+  // Both only when something needs them.
+  deps.set("stream", Func::from(|ctx| super::stream::stream_namespace(&ctx)))?;
+  deps.set(
+    "Buffer",
+    Func::from(|ctx: Ctx<'js>| ctx.globals().get::<_, Value<'js>>("Buffer")),
+  )?;
+  let complete: Function<'js> = PROCESS.evaluate(ctx)?.get()?;
+  complete.call::<_, ()>((p.clone(), deps))?;
+
+  g.set("process", p)
+}
+
+/// The realm's own memory, never the host's: the engine's account of its heap
+/// in every field Node has one for.
+fn memory_usage(ctx: Ctx<'_>) -> Result<Object<'_>> {
+  // SAFETY: the runtime is the live context's own, and the struct is plain
+  // counters that the call fills in.
+  #[allow(unsafe_code)]
+  let usage = unsafe {
+    let mut usage = std::mem::zeroed();
+    let runtime = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+    rquickjs::qjs::JS_ComputeMemoryUsage(runtime, &raw mut usage);
+    usage
+  };
+  let memory = Object::new(ctx)?;
+  memory.set("rss", usage.malloc_size)?;
+  memory.set("heapTotal", usage.malloc_size)?;
+  memory.set("heapUsed", usage.memory_used_size)?;
+  memory.set("external", usage.binary_object_size)?;
+  memory.set("arrayBuffers", usage.binary_object_size)?;
+  Ok(memory)
+}
+
+/// What a realm needs of [`install`] before anything reads `process`.
+fn prepare(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
+  crate::node::path::set_cwd(ctx, &options.cwd);
   // Node's own name for the global object, which older libraries and
   // polyfills (`setimmediate`, `util.inherits`-era code) still read.
-  g.set("global", g.clone())?;
-  Ok(())
+  let globals = ctx.globals();
+  globals.set("global", globals.clone())
+}
+
+/// [`install`], put off until something reads `process`. `finish` is what the
+/// host adds to it.
+///
+/// # Errors
+///
+/// Propagates the property writes.
+pub fn install_lazy(
+  ctx: &Ctx<'_>,
+  options: ProcessOptions,
+  finish: impl FnOnce(&Ctx<'_>) -> Result<()> + 'static,
+) -> Result<()> {
+  prepare(ctx, &options)?;
+  crate::lazy::define(ctx, &["process"], move |ctx| {
+    build(ctx, &options)?;
+    finish(ctx)
+  })
 }
 
 /// `process.exit` with the host's hook installed.

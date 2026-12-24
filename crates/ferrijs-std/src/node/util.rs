@@ -4,28 +4,22 @@
 //! one [`Inspector`](super::inspect) the `console` global uses,
 //! so a value prints the same wherever it is printed.
 //!
-//! The wrappers (`promisify`, `callbackify`, `deprecate`) hold their target
-//! through `Function.prototype.bind` rather than a Rust closure: a native
-//! closure that captured a JS value would form a GC cycle the runtime
-//! cannot trace, which aborts at teardown.
+//! The rest is `util.js`, handed the native half: wrappers that hold a script's
+//! function are JavaScript because a native closure over one forms a cycle the
+//! collector cannot see, which aborts at teardown.
 
 use rquickjs::function::{Func, Opt, Rest, This};
-use rquickjs::{Ctx, Function, Object, Promise, Result, Value};
+use rquickjs::{Ctx, Function, Object, Result, Value};
 
+use super::bundled::Bundled;
 use super::deep_equal::{Mode, deep_equal};
 use super::inspect::{Inspector, MAX_DIR_DEPTH};
+use super::system_error;
 
-/// `Function.prototype.bind`, with `this` left undefined.
-fn bind<'js>(ctx: &Ctx<'js>, target: &Function<'js>, args: Vec<Value<'js>>) -> Result<Function<'js>> {
-  let bind_fn: Function<'js> = target.get("bind")?;
-  let mut call_args = rquickjs::function::Args::new(ctx.clone(), args.len() + 1);
-  call_args.this(target.clone())?;
-  call_args.push_arg(Value::new_undefined(ctx.clone()))?;
-  for arg in args {
-    call_args.push_arg(arg)?;
-  }
-  call_args.apply(&bind_fn)
-}
+static UTIL: Bundled = Bundled::new("ferrijs:util", include_str!("util.js"));
+
+#[derive(rquickjs::JsLifetime)]
+struct Instance<'js>(Object<'js>);
 
 fn options_of<'js>(options: &Opt<Value<'js>>) -> Option<Object<'js>> {
   options.0.as_ref().and_then(|v| v.as_object().cloned())
@@ -64,173 +58,8 @@ fn inspect<'js>(value: Value<'js>, options: Opt<Value<'js>>) -> Result<String> {
   Ok(out)
 }
 
-/// The callback half of a promisified call: `(resolve, reject, err, value)`,
-/// with the first two bound in.
-fn settle_promise<'js>(
-  resolve: Function<'js>,
-  reject: Function<'js>,
-  // `callback()` is how a Node API with nothing to say reports success.
-  err: Opt<Value<'js>>,
-  rest: Rest<Value<'js>>,
-) -> Result<()> {
-  if let Some(err) = err.0
-    && err.get::<rquickjs::Coerced<bool>>()?.0
-  {
-    return reject.call::<_, ()>((err,));
-  }
-  match rest.0.into_iter().next() {
-    Some(value) => resolve.call::<_, ()>((value,)),
-    None => resolve.call::<_, ()>(()),
-  }
-}
-
-/// The body of a promisified function: `(original, ...args)` with the
-/// original bound in.
-fn promisified<'js>(
-  ctx: Ctx<'js>,
-  this: This<Value<'js>>,
-  original: Function<'js>,
-  args: Rest<Value<'js>>,
-) -> Result<Promise<'js>> {
-  let (promise, resolve, reject) = ctx.promise()?;
-  let settle = Function::new(ctx.clone(), settle_promise)?;
-  let callback = bind(&ctx, &settle, vec![resolve.into_value(), reject.into_value()])?;
-
-  let mut call = rquickjs::function::Args::new(ctx.clone(), args.0.len() + 1);
-  call.this(this.0)?;
-  for arg in args.0 {
-    call.push_arg(arg)?;
-  }
-  call.push_arg(callback)?;
-  call.apply::<()>(&original)?;
-  Ok(promise)
-}
-
-fn promisify<'js>(ctx: Ctx<'js>, original: Function<'js>) -> Result<Function<'js>> {
-  // Node honours a `util.promisify.custom` implementation on the target
-  // (`child_process.exec` resolves to `{ stdout, stderr }` through one);
-  // `__promisify__` is the older spelling some libraries still set.
-  let symbol: Object<'js> = ctx.globals().get("Symbol")?;
-  let symbol_for: Function<'js> = symbol.get("for")?;
-  let custom_key: Value<'js> = symbol_for.call(("nodejs.util.promisify.custom",))?;
-  if let Ok(custom) = original.get::<_, Function<'js>>(custom_key) {
-    return Ok(custom);
-  }
-  if let Ok(custom) = original.get::<_, Function<'js>>("__promisify__") {
-    return Ok(custom);
-  }
-  let body = Function::new(ctx.clone(), promisified)?;
-  bind(&ctx, &body, vec![original.into_value()])
-}
-
-/// The settle half of a callbackified call: `(callback, is_error, value)`,
-/// with the first two bound in.
-fn settle_callback<'js>(callback: Function<'js>, is_error: bool, value: Value<'js>) -> Result<()> {
-  if is_error {
-    callback.call::<_, ()>((value,))
-  } else {
-    let ctx = callback.ctx().clone();
-    callback.call::<_, ()>((Value::new_null(ctx), value))
-  }
-}
-
-/// The body of a callbackified function: `(original, ...args, callback)`
-/// with the original bound in.
-fn callbackified<'js>(
-  ctx: Ctx<'js>,
-  this: This<Value<'js>>,
-  original: Function<'js>,
-  args: Rest<Value<'js>>,
-) -> Result<()> {
-  let mut args = args.0;
-  let callback: Function<'js> = match args.pop().and_then(|v| v.as_function().cloned()) {
-    Some(f) => f,
-    None => {
-      return Err(rquickjs::Exception::throw_type(
-        &ctx,
-        "The last argument must be of type function",
-      ));
-    },
-  };
-
-  let mut call = rquickjs::function::Args::new(ctx.clone(), args.len());
-  call.this(this.0)?;
-  for arg in args {
-    call.push_arg(arg)?;
-  }
-  let promise: Promise<'js> = call.apply(&original)?;
-
-  let settle = Function::new(ctx.clone(), settle_callback)?;
-  let on_ok = bind(
-    &ctx,
-    &settle,
-    vec![callback.clone().into_value(), Value::new_bool(ctx.clone(), false)],
-  )?;
-  let on_err = bind(
-    &ctx,
-    &settle,
-    vec![callback.into_value(), Value::new_bool(ctx.clone(), true)],
-  )?;
-  let then: Function<'js> = promise.get("then")?;
-  then.call::<_, ()>((This(promise), on_ok, on_err))
-}
-
-fn callbackify<'js>(ctx: Ctx<'js>, original: Function<'js>) -> Result<Function<'js>> {
-  let body = Function::new(ctx.clone(), callbackified)?;
-  bind(&ctx, &body, vec![original.into_value()])
-}
-
-/// The body of a deprecated function: `(original, message, ...args)` with
-/// the first two bound in. The warning fires once per wrapped function, as
-/// Node's does.
-fn deprecated<'js>(
-  ctx: Ctx<'js>,
-  this: This<Value<'js>>,
-  original: Function<'js>,
-  message: String,
-  args: Rest<Value<'js>>,
-) -> Result<Value<'js>> {
-  if original.get::<_, bool>("__deprecation_warned__").unwrap_or(false) {
-    // already warned
-  } else {
-    original.set("__deprecation_warned__", true)?;
-    if let Ok(console) = ctx.globals().get::<_, Object<'js>>("console")
-      && let Ok(warn) = console.get::<_, Function<'js>>("warn")
-    {
-      warn.call::<_, ()>((format!("DeprecationWarning: {message}"),))?;
-    }
-  }
-  let mut call = rquickjs::function::Args::new(ctx.clone(), args.0.len());
-  call.this(this.0)?;
-  for arg in args.0 {
-    call.push_arg(arg)?;
-  }
-  call.apply(&original)
-}
-
-fn deprecate<'js>(ctx: Ctx<'js>, original: Function<'js>, message: String) -> Result<Function<'js>> {
-  let body = Function::new(ctx.clone(), deprecated)?;
-  bind(
-    &ctx,
-    &body,
-    vec![
-      original.into_value(),
-      rquickjs::String::from_str(ctx.clone(), &message)?.into_value(),
-    ],
-  )
-}
-
 fn is_deep_strict_equal<'js>(a: Value<'js>, b: Value<'js>) -> Result<bool> {
   deep_equal(&a, &b, Mode::Strict)
-}
-
-/// `util.inherits`: point one constructor's prototype chain at another's.
-fn inherits<'js>(ctor: Function<'js>, super_ctor: Function<'js>) -> Result<()> {
-  let super_proto: Object<'js> = super_ctor.get("prototype")?;
-  let proto: Object<'js> = ctor.get("prototype")?;
-  proto.set_prototype(Some(&super_proto))?;
-  ctor.set("super_", super_ctor)?;
-  Ok(())
 }
 
 /// `Object.prototype.toString.call(value)`, the tag every `util.types`
@@ -294,6 +123,12 @@ fn types_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   types.set("isSetIterator", tagged("[object Set Iterator]"))?;
   types.set("isModuleNamespaceObject", tagged("[object Module]"))?;
   types.set(
+    "isProxy",
+    // SAFETY: only reads the class of a live value.
+    #[allow(unsafe_code)]
+    Func::from(|value: Value<'_>| unsafe { rquickjs::qjs::JS_IsProxy(value.as_raw()) }),
+  )?;
+  types.set(
     "isAnyArrayBuffer",
     Func::from(|value: Value<'_>| -> Result<bool> {
       Ok(matches!(
@@ -329,6 +164,10 @@ fn types_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   Ok(types)
 }
 
+pub(crate) fn inspect_function<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
+  Function::new(ctx.clone(), inspect)?.with_name("inspect")
+}
+
 /// Every `util` export on one object, for both the ES module and the
 /// `require` namespace.
 ///
@@ -336,6 +175,23 @@ fn types_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 ///
 /// Propagates the property writes and the global reads it makes.
 pub fn util_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+  if let Some(instance) = ctx.userdata::<Instance<'js>>() {
+    return Ok(instance.0.clone());
+  }
+  let natives = natives(ctx)?;
+  let deps = Object::new(ctx.clone())?;
+  deps.set(
+    "timers",
+    Func::from(|ctx: Ctx<'js>| super::timers::timers_promises_object(&ctx)),
+  )?;
+  deps.set("errorNames", system_error::names(ctx)?)?;
+  let extend: Function<'js> = UTIL.evaluate(ctx)?.get()?;
+  let util: Object<'js> = extend.call((natives, deps))?;
+  let _ = ctx.store_userdata(Instance(util.clone()));
+  Ok(util)
+}
+
+fn natives<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let util = Object::new(ctx.clone())?;
 
   util.set(
@@ -349,7 +205,7 @@ pub fn util_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     }),
   )?;
 
-  let inspect_fn = Function::new(ctx.clone(), inspect)?.with_name("inspect")?;
+  let inspect_fn = inspect_function(ctx)?;
   // `util.inspect.custom` — the symbol a class implements to control how it
   // renders. Exposed so third-party code can read it; the renderer does not
   // call it yet.
@@ -359,13 +215,6 @@ pub fn util_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   inspect_fn.set("custom", custom)?;
   util.set("inspect", inspect_fn)?;
 
-  let promisify_fn = Function::new(ctx.clone(), promisify)?.with_name("promisify")?;
-  let promisify_custom: Value<'js> = symbol_for.call(("nodejs.util.promisify.custom",))?;
-  promisify_fn.set("custom", promisify_custom)?;
-  util.set("promisify", promisify_fn)?;
-  util.set("callbackify", Func::from(callbackify))?;
-  util.set("deprecate", Func::from(deprecate))?;
-  util.set("inherits", Func::from(inherits))?;
   util.set("types", types_object(ctx)?)?;
   util.set("isDeepStrictEqual", Func::from(is_deep_strict_equal))?;
 
@@ -386,14 +235,27 @@ pub fn util_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 pub const UTIL_MEMBERS: &[&str] = &[
   "TextDecoder",
   "TextEncoder",
+  "aborted",
   "callbackify",
+  "debug",
+  "debuglog",
   "deprecate",
   "format",
   "formatWithOptions",
+  "getCallSites",
+  "getSystemErrorMap",
+  "getSystemErrorMessage",
+  "getSystemErrorName",
   "inherits",
   "inspect",
+  "isArray",
   "isDeepStrictEqual",
+  "parseArgs",
+  "parseEnv",
   "promisify",
+  "stripVTControlCharacters",
+  "styleText",
+  "toUSVString",
   "types",
 ];
 
@@ -410,7 +272,9 @@ pub const TYPES_MEMBERS: &[&str] = &[
   "isBooleanObject",
   "isBoxedPrimitive",
   "isDataView",
+  "isCryptoKey",
   "isDate",
+  "isExternal",
   "isFloat16Array",
   "isFloat32Array",
   "isFloat64Array",
@@ -425,6 +289,7 @@ pub const TYPES_MEMBERS: &[&str] = &[
   "isNativeError",
   "isNumberObject",
   "isPromise",
+  "isProxy",
   "isRegExp",
   "isSet",
   "isSetIterator",
