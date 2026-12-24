@@ -1,5 +1,5 @@
 //! Exceptions nothing caught: a throw from a timer callback or from a
-//! queued one (`queueMicrotask`, `process.nextTick`, `setImmediate`).
+//! queued one (`queueMicrotask`, `process.nextTick`).
 //!
 //! The engine drops both: a timer's throw ends in the timer's own future
 //! and a failed job is discarded by the job loop. Each is reported here
