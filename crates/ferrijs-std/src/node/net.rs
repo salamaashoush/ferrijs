@@ -35,20 +35,25 @@ const CHUNK: usize = 64 * 1024;
 
 /// What the handle a script holds and the futures behind it share.
 #[derive(Default)]
-struct Shared {
+pub(super) struct Shared {
   /// Whether the realm waits for it.
   referenced: Cell<bool>,
-  closed: Cell<bool>,
+  pub closed: Cell<bool>,
   /// Whether the script wants what arrives. Nothing is read otherwise, so a
   /// slow reader holds the sender back.
-  reading: Cell<bool>,
+  pub reading: Cell<bool>,
+  /// Whether it waits for a first byte before it keeps the realm busy, as a
+  /// connection to an `unref`'d server does.
+  untried: Cell<bool>,
+  /// Whether the other side has finished sending.
+  ended: Cell<bool>,
   /// Whether a handshake has the stream to itself.
   securing: Cell<bool>,
   /// The connection, once there is one.
-  stream: RefCell<Option<Stream>>,
+  pub stream: RefCell<Option<Stream>>,
   /// Orders given and not yet carried out.
-  queued: Cell<usize>,
-  changed: Notify,
+  pub queued: Cell<usize>,
+  pub changed: Notify,
 }
 
 impl Shared {
@@ -64,11 +69,27 @@ impl Shared {
     }
   }
 
-  fn close(&self) {
+  /// One order fewer to carry out.
+  pub(super) fn carried_out(&self) {
+    self.queued.set(self.queued.get() - 1);
+    if self.ended.get() {
+      self.changed.notify_waiters();
+    }
+  }
+
+  pub(super) fn close(&self) {
     self.set(&self.closed, true);
   }
 
-  async fn until(&self, done: impl Fn(&Self) -> bool) {
+  /// Something came: the connection is in use.
+  pub(super) fn tried(self: &Rc<Self>, ctx: &Ctx<'_>) {
+    if self.untried.replace(false) {
+      self.referenced.set(true);
+      keep_busy(ctx, self);
+    }
+  }
+
+  pub(super) async fn until(&self, done: impl Fn(&Self) -> bool) {
     loop {
       let changed = self.changed.notified();
       if done(self) {
@@ -79,10 +100,15 @@ impl Shared {
   }
 }
 
-/// Keep the realm busy until the handle is closed or `unref`'d.
+/// Keep the realm busy until the handle is closed or `unref`'d, or has nothing
+/// more to hear and nothing to send: Node does not wait for such a socket.
 fn keep_busy(ctx: &Ctx<'_>, shared: &Rc<Shared>) {
   let shared = Rc::clone(shared);
-  ctx.spawn(async move { shared.until(|s| s.closed.get() || !s.referenced.get()).await });
+  ctx.spawn(async move {
+    shared
+      .until(|s| s.closed.get() || !s.referenced.get() || (s.ended.get() && s.queued.get() == 0))
+      .await;
+  });
 }
 
 fn lifetime_methods<'js>(ctx: &Ctx<'js>, handle: &Object<'js>, shared: &Rc<Shared>) -> Result<()> {
@@ -90,6 +116,7 @@ fn lifetime_methods<'js>(ctx: &Ctx<'js>, handle: &Object<'js>, shared: &Rc<Share
   handle.set(
     "ref",
     Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      of.untried.set(false);
       if !of.closed.get() && !of.referenced.get() {
         of.set(&of.referenced, true);
         keep_busy(&ctx, &of);
@@ -99,7 +126,10 @@ fn lifetime_methods<'js>(ctx: &Ctx<'js>, handle: &Object<'js>, shared: &Rc<Share
   let of = Rc::clone(shared);
   handle.set(
     "unref",
-    Function::new(ctx.clone(), move || of.set(&of.referenced, false))?,
+    Function::new(ctx.clone(), move || {
+      of.untried.set(false);
+      of.set(&of.referenced, false);
+    })?,
   )?;
   let of = Rc::clone(shared);
   handle.set("hasRef", Function::new(ctx.clone(), move || of.referenced.get())?)?;
@@ -108,7 +138,7 @@ fn lifetime_methods<'js>(ctx: &Ctx<'js>, handle: &Object<'js>, shared: &Rc<Share
 }
 
 /// Tell the script, and report what its listener throws.
-fn tell<'js>(on_event: &Function<'js>, name: &str, detail: impl IntoJs<'js>) {
+pub(super) fn tell<'js>(on_event: &Function<'js>, name: &str, detail: impl IntoJs<'js>) {
   let ctx = on_event.ctx();
   let told = detail
     .into_js(ctx)
@@ -245,7 +275,8 @@ fn connect<'js>(ctx: Ctx<'js>, options: Object<'js>, on_event: Function<'js>) ->
     match dialled {
       Ok(stream) => {
         stream_slot.replace(stream.local_addr().ok().zip(stream.peer_addr().ok()));
-        run(stream, shared, writes, on_event, true).await;
+        tell(&on_event, "connect", ());
+        run(stream, shared, writes, on_event, Vec::new()).await;
       },
       Err(failure) => {
         let error = match failure {
@@ -262,7 +293,7 @@ fn connect<'js>(ctx: Ctx<'js>, options: Object<'js>, on_event: Function<'js>) ->
   Ok(handle)
 }
 
-enum Order<'js> {
+pub(super) enum Order<'js> {
   /// Go on in TLS.
   #[cfg(feature = "tls")]
   Secure(super::tls::Setup),
@@ -277,8 +308,8 @@ enum Order<'js> {
 
 type Ends = Rc<RefCell<Option<(SocketAddr, SocketAddr)>>>;
 
-struct Orders<'js> {
-  queue: mpsc::UnboundedReceiver<Order<'js>>,
+pub(super) struct Orders<'js> {
+  pub queue: mpsc::UnboundedReceiver<Order<'js>>,
   stream: Ends,
 }
 
@@ -377,14 +408,14 @@ fn socket_handle<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> Result<(Object<'js
 }
 
 /// A connection, plain or in TLS.
-enum Stream {
+pub(super) enum Stream {
   Plain(TcpStream),
   #[cfg(feature = "tls")]
   Tls(Box<tokio_rustls::TlsStream<TcpStream>>),
 }
 
 impl Stream {
-  fn tcp(&self) -> &TcpStream {
+  pub(super) fn tcp(&self) -> &TcpStream {
     match self {
       Self::Plain(stream) => stream,
       #[cfg(feature = "tls")]
@@ -392,7 +423,7 @@ impl Stream {
     }
   }
 
-  fn poll_read(&mut self, cx: &mut Context<'_>, into: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+  pub(super) fn poll_read(&mut self, cx: &mut Context<'_>, into: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
     match self {
       Self::Plain(stream) => Pin::new(stream).poll_read(cx, into),
       #[cfg(feature = "tls")]
@@ -420,7 +451,7 @@ impl Stream {
     }
   }
 
-  fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+  pub(super) fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     match self {
       Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
       #[cfg(feature = "tls")]
@@ -437,7 +468,7 @@ impl Shared {
 
   /// Write without waiting: how much went, and whether all of that is out of
   /// this program's hands. A failure is for the queued write to meet.
-  fn try_write(&self, bytes: &[u8]) -> (usize, bool) {
+  pub(super) fn try_write(&self, bytes: &[u8]) -> (usize, bool) {
     if !self.is_clear() {
       return (0, true);
     }
@@ -470,7 +501,7 @@ impl Shared {
 
   /// Poll the stream. It is borrowed for the poll alone, so that reading,
   /// writing and the script's own writes take turns at it.
-  async fn stream<R>(
+  pub(super) async fn stream<R>(
     &self,
     mut poll: impl FnMut(&mut Stream, &mut Context<'_>) -> Poll<io::Result<R>>,
   ) -> io::Result<R> {
@@ -481,7 +512,7 @@ impl Shared {
     .await
   }
 
-  async fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
+  pub(super) async fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
     let mut sent = 0;
     while sent < bytes.len() {
       sent += match self.stream(|stream, cx| stream.poll_write(cx, &bytes[sent..])).await? {
@@ -497,14 +528,20 @@ impl Shared {
 async fn run<'js>(
   stream: TcpStream,
   shared: Rc<Shared>,
-  mut orders: Orders<'js>,
+  orders: Orders<'js>,
   on_event: Function<'js>,
-  announce: bool,
+  arrived: Vec<u8>,
 ) {
-  let ctx = on_event.ctx().clone();
   shared.stream.replace(Some(Stream::Plain(stream)));
-  if announce {
-    tell(&on_event, "connect", ());
+  relay(shared, orders, on_event, arrived).await;
+}
+
+/// The same for a stream already in its place, of which `arrived` has been
+/// read.
+pub(super) async fn relay<'js>(shared: Rc<Shared>, mut orders: Orders<'js>, on_event: Function<'js>, arrived: Vec<u8>) {
+  let ctx = on_event.ctx().clone();
+  if !arrived.is_empty() {
+    tell(&on_event, "data", Buffer(arrived));
   }
   let reads = async {
     let mut chunk = vec![0; CHUNK];
@@ -527,10 +564,14 @@ async fn run<'js>(
       match read.await {
         None => {},
         Some(Ok(0)) => {
+          shared.set(&shared.ended, true);
           tell(&on_event, "end", ());
           return;
         },
-        Some(Ok(count)) => tell(&on_event, "data", Buffer(chunk[..count].to_vec())),
+        Some(Ok(count)) => {
+          shared.tried(&ctx);
+          tell(&on_event, "data", Buffer(chunk[..count].to_vec()));
+        },
         Some(Err(error)) => {
           if let Ok(error) = system_error::call(&ctx, &error, "read") {
             tell(&on_event, "error", error);
@@ -548,21 +589,21 @@ async fn run<'js>(
         Order::Flush => {
           // The next write meets what is wrong, if anything is.
           let _ = shared.stream(Stream::poll_flush).await;
-          shared.queued.set(shared.queued.get() - 1);
+          shared.carried_out();
           continue;
         },
         Order::NoDelay(on) => {
           if let Some(stream) = &*shared.stream.borrow() {
             let _ = stream.tcp().set_nodelay(on);
           }
-          shared.queued.set(shared.queued.get() - 1);
+          shared.carried_out();
           continue;
         },
         Order::KeepAlive(on, delay) => {
           if let Some(stream) = &*shared.stream.borrow() {
             keep_alive(stream.tcp(), on, delay);
           }
-          shared.queued.set(shared.queued.get() - 1);
+          shared.carried_out();
           continue;
         },
         #[cfg(feature = "tls")]
@@ -574,7 +615,7 @@ async fn run<'js>(
             Ok((secured, how)) => {
               shared.stream.replace(Some(Stream::Tls(Box::new(secured))));
               shared.set(&shared.securing, false);
-              shared.queued.set(shared.queued.get() - 1);
+              shared.carried_out();
               match how.into_js(&ctx) {
                 Ok(how) => tell(&on_event, "secure", how),
                 Err(error) => crate::uncaught::report_error(&ctx, &error),
@@ -590,7 +631,7 @@ async fn run<'js>(
           }
         },
       };
-      shared.queued.set(shared.queued.get() - 1);
+      shared.carried_out();
       let error = match outcome {
         Ok(()) => Value::new_null(ctx.clone()),
         Err(error) => system_error::call(&ctx, &error, syscall).unwrap_or_else(|_| Value::new_undefined(ctx.clone())),
@@ -624,7 +665,7 @@ async fn run<'js>(
 }
 
 #[cfg(unix)]
-fn keep_alive(stream: &TcpStream, on: bool, delay: Duration) {
+pub(super) fn keep_alive(stream: &TcpStream, on: bool, delay: Duration) {
   use std::os::fd::AsRawFd as _;
 
   #[cfg(target_vendor = "apple")]
@@ -655,7 +696,7 @@ fn keep_alive(stream: &TcpStream, on: bool, delay: Duration) {
   }
 }
 #[cfg(not(unix))]
-fn keep_alive(_stream: &TcpStream, _on: bool, _delay: Duration) {}
+pub(super) fn keep_alive(_stream: &TcpStream, _on: bool, _delay: Duration) {}
 
 /// `listen(host, port, backlog, onEvent)`: bound at once, or a throw; then a
 /// `connection` with a socket's handle for each.
@@ -697,7 +738,7 @@ fn listen<'js>(ctx: Ctx<'js>, host: String, port: u16, backlog: u32, on_event: F
       };
       match accepted {
         Ok((stream, _)) => {
-          if let Err(error) = accept(&ctx, stream, &on_event) {
+          if let Err(error) = accept(&ctx, stream, &on_event, shared.referenced.get()) {
             crate::uncaught::report_error(&ctx, &error);
           }
           let _ = ctx.drain_jobs();
@@ -711,17 +752,25 @@ fn listen<'js>(ctx: Ctx<'js>, host: String, port: u16, backlog: u32, on_event: F
 }
 
 /// Hand a connection to the script, which answers with what hears its events.
-fn accept<'js>(ctx: &Ctx<'js>, stream: TcpStream, on_event: &Function<'js>) -> Result<()> {
+fn accept<'js>(ctx: &Ctx<'js>, stream: TcpStream, on_event: &Function<'js>, awaited: bool) -> Result<()> {
   let shared = Shared::open();
+  shared.referenced.set(awaited);
+  shared.untried.set(!awaited);
   let (handle, orders) = socket_handle(ctx, &shared)?;
   orders
     .stream
     .replace(stream.local_addr().ok().zip(stream.peer_addr().ok()));
-  let Some(listener) = on_event.call::<_, Option<Function<'js>>>(("connection", handle))? else {
-    return Ok(());
-  };
-  keep_busy(ctx, &shared);
-  crate::background::spawn(ctx, run(stream, shared, orders, listener, false));
+  let heard: Value<'js> = on_event.call(("connection", handle.clone()))?;
+  if let Some(listener) = heard.as_function() {
+    keep_busy(ctx, &shared);
+    crate::background::spawn(ctx, run(stream, shared, orders, listener.clone(), Vec::new()));
+  } else if let Some(plan) = heard.as_object() {
+    // `node:http` has the connection to itself.
+    keep_busy(ctx, &shared);
+    shared.stream.replace(Some(Stream::Plain(stream)));
+    let talk = super::http_server::Talk::open(ctx, plan, handle, &shared)?;
+    crate::background::spawn(ctx, talk.go_on(shared, orders));
+  }
   Ok(())
 }
 
@@ -756,13 +805,10 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   made.get(0)
 }
 
-/// The parts of `net.js` that `tls.js` builds on and no script sees.
+/// The parts of `net.js` that `tls.js` and `http.js` build on and no script sees.
 #[derive(rquickjs::JsLifetime)]
-struct Inner<'js>(
-  #[cfg_attr(not(feature = "tls"), expect(dead_code, reason = "only `node:tls` reads it"))] Object<'js>,
-);
+struct Inner<'js>(Object<'js>);
 
-#[cfg(feature = "tls")]
 pub(super) fn inner<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   namespace(ctx)?;
   ctx

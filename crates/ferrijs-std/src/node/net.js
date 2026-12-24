@@ -579,5 +579,5 @@ export default function load(native, { stream, events, Buffer }) {
     isIPv4: (text) => isIP(text) === 4,
     isIPv6: (text) => isIP(text) === 6,
   };
-  return [module, { adopt, coded, normalize }];
+  return [module, { adopt, coded, normalize, hears }];
 }

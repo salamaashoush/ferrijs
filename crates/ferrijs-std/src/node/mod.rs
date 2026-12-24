@@ -18,6 +18,8 @@ pub mod events;
 #[cfg(feature = "net")]
 pub mod http;
 #[cfg(feature = "net")]
+mod http_server;
+#[cfg(feature = "net")]
 mod http_wire;
 pub mod inspect;
 #[cfg(feature = "net")]

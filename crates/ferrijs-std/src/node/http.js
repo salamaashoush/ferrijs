@@ -3,7 +3,7 @@
 // there, for a request as for any other connection.
 export default function load({ net, stream, events, Buffer, native }) {
   const { Readable } = stream;
-  const { HttpReader, HttpHeaders, METHODS, gather, frame, checkName, checkValue } = native;
+  const { HttpReader, HttpHeaders, METHODS, gather, frame, checkName, checkValue, STATUS_CODES, hears } = native;
   const { EventEmitter } = events;
   const MAX_HEADER = 16 * 1024;
   const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -11,23 +11,6 @@ export default function load({ net, stream, events, Buffer, native }) {
   const [HEAD, BODY, END, TAKEN_OVER, FAULT] = [1, 2, 3, 4, 5];
   const EMPTY = Buffer.alloc(0);
   const LAST_CHUNK = Buffer.from("0\r\n\r\n");
-
-  const STATUS_CODES = {
-    100: "Continue", 101: "Switching Protocols", 102: "Processing", 103: "Early Hints", 200: "OK", 201: "Created",
-    202: "Accepted", 203: "Non-Authoritative Information", 204: "No Content", 205: "Reset Content", 206: "Partial Content",
-    207: "Multi-Status", 208: "Already Reported", 226: "IM Used", 300: "Multiple Choices", 301: "Moved Permanently",
-    302: "Found", 303: "See Other", 304: "Not Modified", 305: "Use Proxy", 307: "Temporary Redirect",
-    308: "Permanent Redirect", 400: "Bad Request", 401: "Unauthorized", 402: "Payment Required", 403: "Forbidden",
-    404: "Not Found", 405: "Method Not Allowed", 406: "Not Acceptable", 407: "Proxy Authentication Required",
-    408: "Request Timeout", 409: "Conflict", 410: "Gone", 411: "Length Required", 412: "Precondition Failed",
-    413: "Payload Too Large", 414: "URI Too Long", 415: "Unsupported Media Type", 416: "Range Not Satisfiable",
-    417: "Expectation Failed", 418: "I'm a Teapot", 421: "Misdirected Request", 422: "Unprocessable Entity", 423: "Locked",
-    424: "Failed Dependency", 425: "Too Early", 426: "Upgrade Required", 428: "Precondition Required",
-    429: "Too Many Requests", 431: "Request Header Fields Too Large", 451: "Unavailable For Legal Reasons",
-    500: "Internal Server Error", 501: "Not Implemented", 502: "Bad Gateway", 503: "Service Unavailable",
-    504: "Gateway Timeout", 505: "HTTP Version Not Supported", 506: "Variant Also Negotiates", 507: "Insufficient Storage",
-    508: "Loop Detected", 509: "Bandwidth Limit Exceeded", 510: "Not Extended", 511: "Network Authentication Required",
-  };
 
   function coded(Base, code, message) {
     const error = new Base(message);
@@ -48,6 +31,97 @@ export default function load({ net, stream, events, Buffer, native }) {
 
   // ---- messages
 
+  // A server's connection as its messages have it, held by `http_server.rs`:
+  // as much of a socket as they use. The socket itself is made for whoever
+  // asks for one.
+  function Link() {}
+  Object.assign(Link.prototype, {
+    connecting: false,
+    readable: true,
+    writableLength: 0,
+    writableEnded: false,
+    writableCorked: 0,
+    writableHighWaterMark: 65536,
+    readableHighWaterMark: 65536,
+    _bytesDispatched: 0,
+    _real: null,
+    _paused: false,
+    _active() {},
+    cork() {},
+    uncork() {},
+    write(bytes, callback) {
+      this._handle.write(bytes, callback ?? (() => {}));
+      return false;
+    },
+    pause() {
+      this._paused = true;
+      this._handle.read(false);
+    },
+    resume() {
+      this._paused = false;
+      this._handle.read(true);
+    },
+    isPaused() {
+      return this._paused;
+    },
+    destroy(error) {
+      if (this._real) this._real.destroy(error);
+      else this._handle.close();
+    },
+    setTimeout(ms, message) {
+      const socket = real(this);
+      (this._timed ??= new Set()).add(message);
+      socket.setTimeout(ms);
+    },
+  });
+  Object.defineProperties(Link.prototype, {
+    destroyed: { get() { return native.standing(this)[2]; } },
+    writable: { get() { return !native.standing(this)[2]; } },
+    _idle: { get() { return native.standing(this)[0]; } },
+    _requests: { get() { return Number(native.standing(this)[1]); } },
+  });
+  function real(link) {
+    if (link._real) return link._real;
+    const server = link._server;
+    const socket = (link._real = server._socket({ handle: link._handle, allowHalfOpen: true }));
+    link._hears = hears(socket);
+    socket._names = link._handle.names();
+    if (link._over) socket.destroy();
+    else socket.server = socket._server = server;
+    socket.on("error", () => {});
+    socket.on("timeout", () => {
+      let heard = false;
+      for (const message of link._timed ?? []) if (!message.writableFinished) heard = message.emit("timeout", socket) || heard;
+      heard = server.emit("timeout", socket) || heard;
+      if (!heard && socket.listenerCount("timeout") === 1) socket.destroy();
+    });
+    return socket;
+  }
+  const settle = (response) => {
+    response.destroyed = response._closed = true;
+    if (response._events !== undefined) queueMicrotask(() => response.emit("close"));
+    native.settle(response._socket, response.shouldKeepAlive);
+  };
+  const FIELDS = {
+    socket: {
+      configurable: true,
+      enumerable: true,
+      get() {
+        const socket = this._socket;
+        return socket instanceof Link ? real(socket) : socket;
+      },
+      set(value) {
+        this._socket = value;
+      },
+    },
+    _fields: {
+      configurable: true,
+      get() {
+        return (this._own ??= new HttpHeaders());
+      },
+    },
+  };
+
   const STARTED = Symbol("started");
   // A stream only once something asks for what a stream does: most requests
   // have no body, and their handlers never look.
@@ -55,7 +129,7 @@ export default function load({ net, stream, events, Buffer, native }) {
     if (message[STARTED]) return;
     message[STARTED] = true;
     const { _events, _eventsCount, _early } = message;
-    Readable.call(message, { autoDestroy: true, highWaterMark: message.socket?.readableHighWaterMark });
+    Readable.call(message, { autoDestroy: true, highWaterMark: message._socket?.readableHighWaterMark });
     if (_eventsCount) {
       message._events = _events;
       message._eventsCount = _eventsCount;
@@ -67,9 +141,7 @@ export default function load({ net, stream, events, Buffer, native }) {
 
   function IncomingMessage(socket) {
     if (!(this instanceof IncomingMessage)) return new IncomingMessage(socket);
-    this.socket = socket;
-    this.rawHeaders = [];
-    this.rawTrailers = [];
+    this._socket = socket;
     this.url = "";
     this.method = null;
     this.complete = false;
@@ -86,6 +158,10 @@ export default function load({ net, stream, events, Buffer, native }) {
     statusCode: null,
     statusMessage: null,
     _consumed: false,
+    _socket: null,
+    complete: false,
+    rawTrailers: Object.freeze([]),
+    shouldKeepAlive: true,
     _dumped: false,
     _early: null,
   });
@@ -119,7 +195,7 @@ export default function load({ net, stream, events, Buffer, native }) {
     return headers;
   }
   for (const [name, raw, make] of [
-    ["headers", "rawHeaders", (message, raw) => gather(raw, message.joinDuplicateHeaders)],
+    ["headers", null, (message) => (native.isNative(message) ? native.headers(message) : gather(message.rawHeaders, message.joinDuplicateHeaders))],
     ["trailers", "rawTrailers", (message, raw) => gather(raw, message.joinDuplicateHeaders)],
     ["headersDistinct", "rawHeaders", (_, list) => distinct(list)],
     ["trailersDistinct", "rawTrailers", (_, list) => distinct(list)],
@@ -129,13 +205,27 @@ export default function load({ net, stream, events, Buffer, native }) {
       configurable: true,
       enumerable: true,
       get() {
-        return (this[kept] ??= make(this, this[raw]));
+        return (this[kept] ??= make(this, raw && this[raw]));
       },
       set(value) {
         this[kept] = value;
       },
     });
   }
+  const RAW = Symbol("rawHeaders");
+  Object.defineProperties(IncomingMessage.prototype, {
+    ...FIELDS,
+    rawHeaders: {
+      configurable: true,
+      enumerable: true,
+      get() {
+        return (this[RAW] ??= native.isNative(this) ? native.rawHeaders(this) : []);
+      },
+      set(value) {
+        this[RAW] = value;
+      },
+    },
+  });
   Object.defineProperty(IncomingMessage.prototype, "connection", {
     configurable: true,
     get() {
@@ -148,7 +238,7 @@ export default function load({ net, stream, events, Buffer, native }) {
   Object.assign(IncomingMessage.prototype, {
     _read() {
       this._consumed = true;
-      if (this.socket?.readable && this.socket.isPaused?.()) this.socket.resume();
+      if (this._socket?.readable && this._socket.isPaused?.()) this._socket.resume();
     },
     destroy(error) {
       if (!this[STARTED]) {
@@ -163,7 +253,7 @@ export default function load({ net, stream, events, Buffer, native }) {
         this.aborted = true;
         this.emit("aborted");
       }
-      if (this.socket && !this.socket.destroyed && this.aborted) this.socket.destroy(error);
+      if (this._socket && !this._socket.destroyed && this.aborted) this._socket.destroy(error);
       if (!error && !this.complete) error = coded(Error, "ECONNRESET", "aborted");
       // Without a listener it would end the program, and the script may have
       // no interest in a body it never read.
@@ -179,7 +269,7 @@ export default function load({ net, stream, events, Buffer, native }) {
     },
     setTimeout(ms, callback) {
       if (callback) this.on("timeout", callback);
-      this.socket.setTimeout(ms);
+      this._socket.setTimeout(ms, this);
       return this;
     },
   });
@@ -197,30 +287,30 @@ export default function load({ net, stream, events, Buffer, native }) {
   function take(message, part) {
     if (message._dumped) return;
     if (message[STARTED]) {
-      if (!message.push(part)) message.socket?.pause();
+      if (!message.push(part)) message._socket?.pause();
       return;
     }
     // Kept for whoever asks, up to what a stream would hold back at.
     (message._early ??= []).push(part);
     message._earlySize = (message._earlySize ?? 0) + part.length;
-    if (message._earlySize >= 65536) message.socket?.pause();
+    if (message._earlySize >= 65536) message._socket?.pause();
   }
   function finished(message, trailers) {
     if (trailers) message.rawTrailers = trailers;
     message.complete = true;
     if (message[STARTED]) message.push(null);
-    const { socket } = message;
+    const socket = message._socket;
     if (socket?.isPaused()) socket.resume();
   }
 
   // Not a `Writable`: a message is mostly one `end(body)`, which goes out with
   // its head in a single write.
   function OutgoingMessage() {
-    this._fields = new HttpHeaders();
-    this.socket = null;
+    this._socket = null;
   }
   inherit(OutgoingMessage, stream.Stream);
   Object.assign(OutgoingMessage.prototype, {
+    _own: undefined,
     _header: null,
     _headerSent: false,
     finished: false,
@@ -271,11 +361,7 @@ export default function load({ net, stream, events, Buffer, native }) {
   const sizeOf = (chunk) => (typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength);
 
   Object.assign(OutgoingMessage.prototype, {
-    setHeader(name, value) {
-      once(this, "set");
-      this._fields.set(name, value);
-      return this;
-    },
+    setHeader: native.setHeader,
     setHeaders(headers) {
       once(this, "set");
       if (typeof headers?.[Symbol.iterator] !== "function" || Array.isArray(headers)) {
@@ -335,7 +421,7 @@ export default function load({ net, stream, events, Buffer, native }) {
           chunks: this.useChunkedEncodingByDefault,
           date: this.sendDate,
           keepAlive: this.shouldKeepAlive,
-          idle: this._keepAliveTimeout,
+          idle: this._keepAliveTimeout || this._socket?._idles || 0,
           closes: this._endsWithSocket === true,
         },
         whole,
@@ -355,7 +441,7 @@ export default function load({ net, stream, events, Buffer, native }) {
     // To the socket, or kept until there is one to send on. Answers whether
     // there is room for more.
     _raw(bytes, callback) {
-      const { socket } = this;
+      const socket = this._socket;
       if (socket === null || this._waiting !== null) {
         (this._waiting ??= []).push([bytes, callback]);
         return false;
@@ -430,7 +516,8 @@ export default function load({ net, stream, events, Buffer, native }) {
         `Response body's content-length of ${this._sent} byte(s) does not match the content-length of ${this._announced} byte(s) set in header`,
       );
     },
-    end(chunk, encoding, callback) {
+    end: native.end,
+    _end(chunk, encoding, callback) {
       if (typeof chunk === "function") [chunk, encoding, callback] = [undefined, undefined, chunk];
       else if (typeof encoding === "function") [encoding, callback] = [undefined, encoding];
       if (this.finished) {
@@ -473,16 +560,17 @@ export default function load({ net, stream, events, Buffer, native }) {
       // One turn for both, and none of it where nobody listens.
       queueMicrotask(() => {
         if (this._events !== undefined) this.emit("finish");
-        this._onDone?.();
+        if (this._onDone !== null) this._onDone();
+        else if (this._socket instanceof Link) settle(this);
       });
     },
     cork() {
       this.writableCorked++;
-      this.socket?.cork();
+      this._socket?.cork();
     },
     uncork() {
       if (this.writableCorked > 0) this.writableCorked--;
-      this.socket?.uncork();
+      this._socket?.uncork();
     },
     pipe() {
       this.emit("error", coded(Error, "ERR_STREAM_CANNOT_PIPE", "Cannot pipe, not readable"));
@@ -492,7 +580,7 @@ export default function load({ net, stream, events, Buffer, native }) {
     },
     setTimeout(ms, callback) {
       if (callback) this.on("timeout", callback);
-      if (this.socket) this.socket.setTimeout(ms);
+      if (this._socket) this._socket.setTimeout(ms, this);
       else this.once("socket", (socket) => socket.setTimeout(ms));
       return this;
     },
@@ -500,7 +588,7 @@ export default function load({ net, stream, events, Buffer, native }) {
       if (this.destroyed) return this;
       this.destroyed = true;
       this.errored = error ?? null;
-      if (this.socket) this.socket.destroy(error);
+      if (this._socket) this._socket.destroy(error);
       else this.once("socket", (socket) => socket.destroy(error));
       return this;
     },
@@ -512,12 +600,13 @@ export default function load({ net, stream, events, Buffer, native }) {
   Object.defineProperties(OutgoingMessage.prototype, {
     writableEnded: { configurable: true, get() { return this.finished; } },
     writableLength: { configurable: true, get() { return this._pending; } },
-    writableHighWaterMark: { configurable: true, get() { return this.socket?.writableHighWaterMark ?? 65536; } },
+    writableHighWaterMark: { configurable: true, get() { return this._socket?.writableHighWaterMark ?? 65536; } },
     writableObjectMode: { configurable: true, get() { return false; } },
     writableNeedDrain: { configurable: true, get() { return !this.destroyed && !this.finished && this._needsDrain; } },
     closed: { configurable: true, get() { return this._closed === true; } },
     headersSent: { configurable: true, enumerable: true, get() { return this._header !== null; } },
     connection: { configurable: true, get() { return this.socket; }, set(value) { this.socket = value; } },
+    ...FIELDS,
     _headers: { configurable: true, get() { return this.getHeaders(); } },
   });
 
@@ -525,8 +614,7 @@ export default function load({ net, stream, events, Buffer, native }) {
 
   function ServerResponse(request, options) {
     if (!(this instanceof ServerResponse)) return new ServerResponse(request, options);
-    this._fields = new HttpHeaders();
-    this.socket = null;
+    this._socket = null;
     this.req = request;
     if (request.method === "HEAD") this._hasBody = false;
     if (request.httpVersionMinor === 0) {
@@ -590,12 +678,73 @@ export default function load({ net, stream, events, Buffer, native }) {
       this._information(`${status} ${STATUS_CODES[status] ?? "unknown"}`, headers, callback);
     },
     assignSocket(socket) {
-      this.socket = socket;
+      this._socket = socket;
       if (this._events !== undefined) this.emit("socket", socket);
       if (this._waiting !== null || this._needsDrain) this._flush();
     },
     detachSocket() {
-      this.socket = null;
+      this._socket = null;
+    },
+  });
+
+  native.ownHead(ServerResponse.prototype.writeHead);
+
+  const isUsual = (server) =>
+    !server.timeout &&
+    !server.maxRequestsPerSocket &&
+    server.maxConnections === undefined &&
+    server._IncomingMessage === IncomingMessage &&
+    server._ServerResponse === ServerResponse &&
+    server.requireHostHeader &&
+    !server.joinDuplicateHeaders &&
+    !server.strictContentLength &&
+    server.listenerCount("connection") === 1 &&
+    server.listenerCount("timeout") === 0;
+
+  // The client went, or what it sent made no sense: nobody will be answered.
+  function leave(request, response) {
+    if (request && (request._events !== undefined || !request.complete)) request.destroy(coded(Error, "ECONNRESET", "aborted"));
+    if (response && !response.writableFinished) {
+      response.destroyed = response._closed = true;
+      if (response._events !== undefined) response.emit("close");
+    }
+  }
+
+  const makePlan = (server) => ({
+    server,
+    link: Link.prototype,
+    message: IncomingMessage.prototype,
+    response: ServerResponse.prototype,
+    most: server.maxHeaderSize || MAX_HEADER,
+    open(link) {
+      link._server = server;
+      link._idles = server.keepAliveTimeout;
+      server._sockets.add(link);
+    },
+    hand(link, late) {
+      server._sockets.delete(link);
+      const { refuse } = serve(server, real(link));
+      if (late) refuse(coded(Error, "ERR_HTTP_REQUEST_TIMEOUT", "Request timeout"));
+      return link._hears;
+    },
+    take,
+    finished,
+    dump: (request) => request._dump(),
+    fault(link, about, request, response) {
+      const { refuse } = serve(server, real(link));
+      refuse(faulty(about), response?._headerSent);
+      leave(request, response);
+    },
+    gone(link, request, response, error) {
+      if (error && server.listenerCount("clientError") > 0) server.emit("clientError", error, real(link));
+      leave(request, response);
+    },
+    over(link) {
+      link._over = true;
+      server._sockets.delete(link);
+      if (link._real) return void link._real.destroy();
+      server._connections--;
+      server._closeIfDone();
     },
   });
 
@@ -615,12 +764,12 @@ export default function load({ net, stream, events, Buffer, native }) {
     };
     const next = () => {
       const response = queue[0];
-      if (response && response.socket === null) response.assignSocket(socket);
+      if (response && response._socket === null) response.assignSocket(socket);
     };
-    const refuse = (error) => {
+    const refuse = (error, begun = queue[0]?._headerSent) => {
       error.rawPacket ??= undefined;
       if (!server.emit("clientError", error, socket)) {
-        if (socket.writable && !queue[0]?._headerSent) {
+        if (socket.writable && !begun) {
           const status = error.code === "HPE_HEADER_OVERFLOW" ? 431 : error.code === "ERR_HTTP_REQUEST_TIMEOUT" ? 408 : 400;
           socket.write(`HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\n\r\n`);
         }
@@ -722,9 +871,9 @@ export default function load({ net, stream, events, Buffer, native }) {
     };
     const end = () => {
       if (parser.finish() !== 0) return refuse(coded(Error, "HPE_INVALID_EOF_STATE", "Parse Error: Invalid EOF state"));
+      // Node takes a client that has finished sending for one that left.
       last = true;
-      if (queue.length) queue.at(-1).shouldKeepAlive = false;
-      else socket.end();
+      socket.end();
     };
     const fail = (error) => {
       if (!server.emit("clientError", error, socket)) socket.destroy(error);
@@ -754,6 +903,7 @@ export default function load({ net, stream, events, Buffer, native }) {
     socket._tap = data;
     socket.on("end", end).on("error", fail).on("timeout", timeout).on("close", close);
     socket.resume();
+    return { refuse };
   }
 
   function Server(options, listener) {
@@ -801,7 +951,16 @@ export default function load({ net, stream, events, Buffer, native }) {
       return this;
     },
   };
-  Object.assign(Server.prototype, serving);
+  Object.assign(Server.prototype, serving, {
+    _accept(handle) {
+      if (!isUsual(this)) return net.Server.prototype._accept.call(this, handle);
+      this._connections++;
+      const { noDelay, keepAlive, keepAliveInitialDelay } = this._options;
+      if (noDelay) handle.setNoDelay(true);
+      if (keepAlive) handle.setKeepAlive(true, Number(keepAliveInitialDelay) || 0);
+      return makePlan(this);
+    },
+  });
 
   // ---- the client
 

@@ -151,3 +151,51 @@ async fn an_optional_buffer_argument_may_be_undefined() {
   .await;
   assert_eq!(out, json!([2, "ello", 4, 2, 5, 5, 104]));
 }
+
+#[tokio::test]
+async fn a_connection_serves_on_through_every_kind_of_answer() {
+  let out = eval(
+    loopback(),
+    r"let handled = 0; const server = await serve(async (request, response) => { handled++;
+         if (request.url === '/socket') return response.end(request.socket.remoteAddress + request.socket.encrypted);
+         if (request.url === '/events') { const said = []; response.on('finish', () => said.push('finish')).on('close', () => { said.push('close'); server.said = said }); return response.end('e') }
+         if (request.url === '/head') { response.writeHead(201, 'Fine', { a: 1 }); return response.end('h') }
+         if (request.url === '/parts') { response.write('a'); await null; return response.end('b') }
+         if (request.url === '/late') return setTimeout(() => response.end('l'), 2);
+         if (request.url === '/own') { const { writeHead } = response; response.writeHead = function (...args) { this.setHeader('own', 1); return writeHead.apply(this, args) }; return response.end('o') }
+         response.end(await text(request)) });
+       const agent = new http.Agent({ keepAlive: true, maxSockets: 1 }); const answers = [];
+       for (const path of ['/socket', '/events', '/head', '/parts', '/late', '/own']) { const [status, body, answer] = await ask(server, { path, agent }); answers.push([status, body, answer.headers.own ?? answer.headers.a ?? null]) }
+       answers.push((await ask(server, { method: 'POST', agent }, 'x'.repeat(200000)))[1].length); agent.destroy(); server.close(); return [answers, server.said, handled]",
+  )
+  .await;
+  assert_eq!(
+    out,
+    json!([
+      [
+        [200, "127.0.0.1undefined", null],
+        [200, "e", null],
+        [201, "h", "1"],
+        [200, "ab", null],
+        [200, "l", null],
+        [200, "o", "1"],
+        200_000
+      ],
+      ["finish", "close"],
+      7
+    ])
+  );
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_aborts_its_request() {
+  let out = eval(
+    loopback(),
+    r"const said = []; let heard; const over = new Promise((done) => (heard = done));
+       const server = await serve((request, response) => { request.on('aborted', () => said.push('aborted')); response.on('close', () => { said.push('close'); heard() }) });
+       const socket = net.connect(server.address().port, '127.0.0.1'); socket.write('GET / HTTP/1.1\r\nHost: a\r\n\r\n'); setTimeout(() => socket.destroy(), 10);
+       await over; server.close(); return said",
+  )
+  .await;
+  assert_eq!(out, json!(["aborted", "close"]));
+}

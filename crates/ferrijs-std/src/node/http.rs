@@ -19,6 +19,13 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   deps.set("Buffer", ctx.globals().get::<_, Value<'js>>("Buffer")?)?;
   let native = Object::new(ctx.clone())?;
   http_wire::natives(&native)?;
+  super::http_server::natives(ctx, &native)?;
+  let codes = Object::new(ctx.clone())?;
+  for (code, reason) in http_wire::REASONS {
+    codes.set(*code, *reason)?;
+  }
+  native.set("STATUS_CODES", codes)?;
+  native.set("hears", super::net::inner(ctx)?.get::<_, Value<'js>>("hears")?)?;
   native.set("METHODS", http_wire::METHODS.to_vec())?;
   native.set("gather", Func::from(http_wire::gather))?;
   native.set("frame", Func::from(http_wire::frame))?;
