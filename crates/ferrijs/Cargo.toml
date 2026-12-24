@@ -20,7 +20,7 @@ default = ["brotli", "crypto", "fetch", "napi", "net", "urlpattern", "zstd"]
 crypto = ["ferrijs-std/crypto"]
 brotli = ["ferrijs-std/brotli"]
 zstd = ["ferrijs-std/zstd"]
-# `node:net`: TCP connections and servers, under the `net` grant.
+# `node:net` and `node:http`, clients and servers, under the `net` grant.
 net = ["ferrijs-std/net"]
 # The `URLPattern` global.
 urlpattern = ["ferrijs-std/urlpattern"]

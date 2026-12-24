@@ -1,0 +1,153 @@
+#![cfg(feature = "net")]
+#![allow(clippy::expect_used, clippy::panic)]
+//! `node:http` against itself on loopback. The expected answers are Node 27's.
+
+use std::time::Duration;
+
+use ferrijs::{Permissions, RunOptions, Runtime};
+use serde_json::json;
+
+const START: &str = r"const http = require('http'); const net = require('net'); const { once } = require('events');
+  const serve = async (heard, options = {}) => { const server = http.createServer(options, heard).listen(0, '127.0.0.1'); await once(server, 'listening'); return server };
+  const text = async (stream) => { let all = ''; for await (const part of stream) all += part; return all };
+  const ask = (server, options = {}, body) => new Promise((resolve, reject) => http.request({ port: server.address().port, host: '127.0.0.1', ...options },
+    async (answer) => { try { resolve([answer.statusCode, await text(answer), answer]) } catch (e) { reject(e) } }).on('error', reject).end(body));
+  const raw = (server, sent) => new Promise((resolve) => { const socket = net.connect(server.address().port, '127.0.0.1'); let all = '';
+    socket.on('data', (part) => (all += part)).on('close', () => resolve(all)).on('error', () => {}); socket.write(sent) }); ";
+
+async fn eval(permissions: Permissions, source: &str) -> serde_json::Value {
+  let rt = Runtime::builder()
+    .permissions(permissions)
+    .build()
+    .await
+    .expect("realm");
+  let options = RunOptions {
+    timeout: Some(Duration::from_secs(20)),
+    ..RunOptions::default().until_idle()
+  };
+  let run = rt.eval_script(&format!("{START}{source}"), &[], options).await;
+  run.result.unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn loopback() -> Permissions {
+  Permissions::none().allow_net(["127.0.0.1"]).expect("rule")
+}
+
+#[tokio::test]
+async fn a_request_is_answered_with_its_headers_and_body() {
+  let out = eval(
+    loopback(),
+    "const server = await serve(async (request, response) => { response.setHeader('Set-Cookie', ['a=1', 'b=2']); response.statusCode = 201;
+       response.end(`${request.method} ${request.url} ${await text(request)}`) });
+     const [status, body, answer] = await ask(server, { method: 'POST', path: '/x?y=1' }, 'sent'); server.close();
+     return [status, body, answer.headers['set-cookie'], answer.headers['content-length'], answer.statusMessage, answer.complete]",
+  )
+  .await;
+  assert_eq!(
+    out,
+    json!([201, "POST /x?y=1 sent", ["a=1", "b=2"], "16", "Created", true])
+  );
+}
+
+#[tokio::test]
+async fn a_body_of_unknown_length_goes_in_chunks() {
+  let out = eval(
+    loopback(),
+    "const server = await serve((request, response) => { response.write('one '); response.addTrailers({ 'X-End': 'yes' }); setTimeout(() => response.end('two'), 2) });
+     const [, body, answer] = await ask(server); server.close(); return [body, answer.headers['transfer-encoding'], answer.trailers]",
+  )
+  .await;
+  assert_eq!(out, json!(["one two", "chunked", { "x-end": "yes" }]));
+}
+
+#[tokio::test]
+async fn an_agent_keeps_connections_and_limits_them() {
+  let out = eval(
+    loopback(),
+    "let made = 0, live = 0, most = 0; const server = await serve((request, response) => {
+       most = Math.max(most, ++live); setTimeout(() => { live--; response.end('k') }, 2) }); server.on('connection', () => made++);
+     const agent = new http.Agent({ keepAlive: true, maxSockets: 2 });
+     await Promise.all([1, 2, 3, 4, 5].map(() => ask(server, { agent }))); agent.destroy(); server.close(); return [made, most]",
+  )
+  .await;
+  assert_eq!(out, json!([2, 2]));
+}
+
+#[tokio::test]
+async fn a_connection_lost_midway_is_an_error() {
+  let out = eval(
+    loopback(),
+    "const failed = (server) => new Promise((resolve) => http.get({ port: server.address().port, host: '127.0.0.1', agent: false },
+       (answer) => answer.resume().on('error', (e) => resolve([e.code, e.message]))).on('error', (e) => resolve([e.code, e.message])));
+     const never = await serve((request) => request.socket.destroy()); const before = await failed(never); never.close();
+     const part = await serve((request, response) => { response.setHeader('content-length', 10); response.write('abc'); setTimeout(() => request.socket.destroy(), 5) });
+     const during = await failed(part); part.close(); return [before, during]",
+  )
+  .await;
+  assert_eq!(
+    out,
+    json!([["ECONNRESET", "socket hang up"], ["ECONNRESET", "aborted"]])
+  );
+}
+
+#[tokio::test]
+async fn an_ambiguous_message_reaches_no_handler() {
+  let out = eval(
+    loopback(),
+    r"const post = 'POST / HTTP/1.1\r\nHost: a\r\n'; const get = 'GET / HTTP/1.1\r\nHost: a\r\n'; const answers = [];
+     for (const message of [post + 'Content-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n', post + 'Content-Length: 3\r\nContent-Length: 4\r\n\r\nabcd',
+       post + 'Content-Length: +3\r\n\r\nabc', post + 'Transfer-Encoding: chunked, gzip\r\n\r\n', get + 'A: b\r\n c\r\n\r\n', get + 'A : b\r\n\r\n',
+       'GET / HTTP/1.1\nHost: a\n\n', 'GET / HTTP/1.1\r\n\r\n', get + 'A: ' + 'x'.repeat(20000) + '\r\n\r\n']) {
+       let heard = 0; const server = await serve((request, response) => { heard++; response.end() });
+       answers.push([heard, (await raw(server, message)).split(' ')[1]]); server.close() }
+     return answers",
+  )
+  .await;
+  let bad = json!([0, "400"]);
+  assert_eq!(out, json!([bad, bad, bad, bad, bad, bad, bad, bad, [0, "431"]]));
+}
+
+#[tokio::test]
+async fn a_script_cannot_write_lines_of_its_own_into_a_head() {
+  let out = eval(
+    loopback(),
+    r"const code = (options) => { try { http.request(options).on('error', () => {}).destroy(); return 'sent' } catch (e) { return e.code } };
+     const server = await serve((request, response) => { let code; try { response.setHeader('a', 'b\r\nc: d') } catch (e) { code = e.code } response.end(code) });
+     const [, answered] = await ask(server); server.close();
+     return [code({ path: '/a\r\nX: 1' }), code({ headers: { a: 'b\r\nc' } }), code({ headers: { 'a b': 1 } }), code({ method: 'G T' }), answered]",
+  )
+  .await;
+  assert_eq!(
+    out,
+    json!([
+      "ERR_UNESCAPED_CHARACTERS",
+      "ERR_INVALID_CHAR",
+      "ERR_INVALID_HTTP_TOKEN",
+      "ERR_INVALID_HTTP_TOKEN",
+      "ERR_INVALID_CHAR"
+    ])
+  );
+}
+
+#[tokio::test]
+async fn a_request_needs_the_net_grant() {
+  let out = eval(
+    loopback(),
+    "const code = (host) => new Promise((resolve) => { try { http.get({ host }).on('error', (e) => resolve(e.code)) } catch (e) { resolve(e.code) } });
+     return [await code('other.test'), await code('169.254.169.254')]",
+  )
+  .await;
+  assert_eq!(out, json!(["ERR_ACCESS_DENIED", "ERR_ACCESS_DENIED"]));
+}
+
+#[tokio::test]
+async fn an_optional_buffer_argument_may_be_undefined() {
+  let out = eval(
+    Permissions::none(),
+    "const none = undefined; const bytes = Buffer.from('hello');
+     return [Buffer.byteLength('\\u00e9', none), bytes.toString(none, 1, none), bytes.subarray(1, none).length, Buffer.alloc(2, none, none).length,
+       bytes.copy(Buffer.alloc(5), none, none, none), Buffer.concat([bytes], none).length, bytes.readUInt8(none)]",
+  )
+  .await;
+  assert_eq!(out, json!([2, "ello", 4, 2, 5, 5, 104]));
+}

@@ -599,6 +599,12 @@ pub fn modules() -> Vec<NodeModule> {
     declare: declare_fn::<crate::node::net::NetModule>(),
     namespace: crate::node::net::namespace,
   });
+  #[cfg(feature = "net")]
+  modules.push(NodeModule {
+    specifiers: &["http", "node:http"],
+    declare: declare_fn::<crate::node::http::HttpModule>(),
+    namespace: crate::node::http::namespace,
+  });
   #[cfg(feature = "crypto")]
   modules.push(NodeModule {
     specifiers: &["crypto", "node:crypto"],

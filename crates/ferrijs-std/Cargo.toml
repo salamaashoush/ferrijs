@@ -37,7 +37,7 @@ crypto = [
 # serves gzip and deflate, and the functions of the other are absent.
 brotli = ["dep:brotli"]
 zstd = ["dep:zstd"]
-# `node:net`: TCP connections and servers, under the `net` grant.
+# `node:net` and `node:http`, clients and servers, under the `net` grant.
 net = ["tokio/net"]
 # The `URLPattern` global.
 urlpattern = ["dep:urlpattern"]

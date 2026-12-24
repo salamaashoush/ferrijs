@@ -389,6 +389,14 @@ async fn run<'js>(
     _ = async { tokio::join!(reads, writes) } => {},
   }
   shared.close();
+  // What was written just before the socket was destroyed still goes, as far
+  // as the system takes it at once: Node would have passed it on already.
+  while let Ok(order) = orders.queue.try_recv() {
+    let Order::Write(bytes, _) = order else { continue };
+    if writer.try_write(&bytes).ok() != Some(bytes.len()) {
+      break;
+    }
+  }
 }
 
 #[cfg(unix)]

@@ -1,5 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
+use crate::utils::given::Given;
 use std::slice;
 
 use crate::encoding::Encoder;
@@ -16,7 +17,7 @@ use crate::utils::{
 use rquickjs::{
   Array, ArrayBuffer, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Result, TypedArray, Value,
   atom::PredefinedAtom,
-  function::{Constructor, Opt},
+  function::Constructor,
   prelude::{Func, Rest, This},
   qjs,
 };
@@ -163,7 +164,7 @@ impl<'js> Buffer {
 }
 
 // Static Methods
-fn alloc<'js>(ctx: Ctx<'js>, length: usize, fill: Opt<Value<'js>>, encoding: Opt<String>) -> Result<Value<'js>> {
+fn alloc<'js>(ctx: Ctx<'js>, length: usize, fill: Given<Value<'js>>, encoding: Given<String>) -> Result<Value<'js>> {
   if let Some(value) = fill.0 {
     if let Some(value) = value.as_string() {
       let string = value.to_string()?;
@@ -210,7 +211,7 @@ fn alloc_unsafe(ctx: Ctx<'_>, size: usize) -> Result<Value<'_>> {
   Buffer(zeroed(&ctx, "size", size)?).into_js(&ctx)
 }
 
-fn byte_length<'js>(ctx: Ctx<'js>, value: Value<'js>, encoding: Opt<String>) -> Result<usize> {
+fn byte_length<'js>(ctx: Ctx<'js>, value: Value<'js>, encoding: Given<String>) -> Result<usize> {
   //slow path
   // Node measures a string by its encoding's arithmetic
   // rather than by decoding it, and measures anything else by its bytes
@@ -264,7 +265,7 @@ fn byte_length<'js>(ctx: Ctx<'js>, value: Value<'js>, encoding: Opt<String>) -> 
   ))
 }
 
-fn concat<'js>(ctx: Ctx<'js>, list: Array<'js>, max_length: Opt<usize>) -> Result<Value<'js>> {
+fn concat<'js>(ctx: Ctx<'js>, list: Array<'js>, max_length: Given<usize>) -> Result<Value<'js>> {
   let mut bytes = Vec::new();
   let mut total_length = 0;
   let mut length;
@@ -297,8 +298,8 @@ fn concat<'js>(ctx: Ctx<'js>, list: Array<'js>, max_length: Opt<usize>) -> Resul
 fn from<'js>(
   ctx: Ctx<'js>,
   value: Value<'js>,
-  offset_or_encoding: Opt<Value<'js>>,
-  length: Opt<usize>,
+  offset_or_encoding: Given<Value<'js>>,
+  length: Given<usize>,
 ) -> Result<Value<'js>> {
   let mut encoding: Option<String> = None;
   let mut offset = 0;
@@ -367,7 +368,7 @@ fn is_encoding(value: Value<'_>) -> Result<bool> {
 }
 
 // Prototype Methods
-fn copy<'js>(this: This<Object<'js>>, ctx: Ctx<'js>, target: Value<'js>, args: Rest<usize>) -> Result<usize> {
+fn copy<'js>(this: This<Object<'js>>, ctx: Ctx<'js>, target: Value<'js>, args: Rest<Option<usize>>) -> Result<usize> {
   let target = target
     .as_object()
     .and_then(|object| ObjectBytes::from_array_buffer(object).transpose())
@@ -381,9 +382,9 @@ fn copy<'js>(this: This<Object<'js>>, ctx: Ctx<'js>, target: Value<'js>, args: R
       )
     })?;
   let mut args_iter = args.0.into_iter();
-  let target_start = args_iter.next().unwrap_or_default();
-  let source_start = args_iter.next().unwrap_or_default();
-  let source_end = args_iter.next().unwrap_or_else(|| this.0.len());
+  let target_start = args_iter.next().flatten().unwrap_or_default();
+  let source_start = args_iter.next().flatten().unwrap_or_default();
+  let source_end = args_iter.next().flatten().unwrap_or_else(|| this.0.len());
 
   let source_bytes = ObjectBytes::from(&ctx, this.0.as_inner())?;
   let source_bytes = source_bytes.as_bytes(&ctx)?;
@@ -418,14 +419,14 @@ fn copy<'js>(this: This<Object<'js>>, ctx: Ctx<'js>, target: Value<'js>, args: R
   Ok(copyable_length)
 }
 
-fn subarray<'js>(this: This<Object<'js>>, ctx: Ctx<'js>, start: Opt<isize>, end: Opt<isize>) -> Result<Value<'js>> {
+fn subarray<'js>(this: This<Object<'js>>, ctx: Ctx<'js>, start: Given<isize>, end: Given<isize>) -> Result<Value<'js>> {
   let view = TypedArray::<u8>::from_object(this.0.clone())?;
 
   let array_buffer = view.arraybuffer()?;
   let view_offset = this.0.get::<_, isize>("byteOffset")?;
   let view_length = this.0.get::<_, isize>("byteLength")?;
 
-  let start_index = start.map_or(0, |s| {
+  let start_index = start.0.map_or(0, |s| {
     if s < 0 {
       (view_length + s).max(0)
     } else {
@@ -433,7 +434,7 @@ fn subarray<'js>(this: This<Object<'js>>, ctx: Ctx<'js>, start: Opt<isize>, end:
     }
   });
 
-  let end_index = end.map_or(view_length, |e| {
+  let end_index = end.0.map_or(view_length, |e| {
     if e < 0 {
       (view_length + e).max(0)
     } else {
@@ -450,9 +451,9 @@ fn subarray<'js>(this: This<Object<'js>>, ctx: Ctx<'js>, start: Opt<isize>, end:
 fn to_string(
   this: This<Object<'_>>,
   ctx: Ctx<'_>,
-  encoding: Opt<String>,
-  start: Opt<i32>,
-  end: Opt<i32>,
+  encoding: Given<String>,
+  start: Given<i32>,
+  end: Given<i32>,
 ) -> Result<String> {
   let typed_array = TypedArray::<u8>::from_object(this.0)?;
   // SAFETY: the slicing and the encoder are pure Rust; nothing here
@@ -463,7 +464,7 @@ fn to_string(
   let end = end.0.map_or(bytes.len(), |e| e.max(0) as usize).min(bytes.len());
   let bytes = &bytes[start..end];
 
-  let encoder = Encoder::from_optional_str(encoding.as_deref()).or_throw(&ctx)?;
+  let encoder = Encoder::from_optional_str(encoding.0.as_deref()).or_throw(&ctx)?;
   encoder.encode_to_string(bytes, true).or_throw(&ctx)
 }
 
@@ -614,7 +615,7 @@ fn write_buf<'js>(
   this: &This<Object<'js>>,
   ctx: &Ctx<'js>,
   value: &Value<'js>,
-  offset: &Opt<usize>,
+  offset: &Given<usize>,
   endian: Endian,
   kind: NumberKind,
 ) -> Result<usize> {
@@ -700,7 +701,7 @@ fn write_buf<'js>(
 fn read_buf<'js>(
   this: &This<Object<'js>>,
   ctx: &Ctx<'js>,
-  offset: &Opt<usize>,
+  offset: &Given<usize>,
   endian: Endian,
   kind: NumberKind,
 ) -> Result<Value<'js>> {
@@ -862,22 +863,22 @@ unsafe extern "C" fn buffer_from_cfunc(
   let val1 = if argc >= 2 && !argv.is_null() {
     let raw = unsafe { *argv.add(1) };
     if unsafe { qjs::JS_VALUE_GET_TAG(raw) } == qjs::JS_TAG_UNDEFINED {
-      Opt(None)
+      Given(None)
     } else {
       let dup = if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(raw) } {
         unsafe { qjs::JS_DupValue(raw_ctx, raw) }
       } else {
         raw
       };
-      Opt(Some(unsafe { Value::from_raw(ctx.clone(), dup) }))
+      Given(Some(unsafe { Value::from_raw(ctx.clone(), dup) }))
     }
   } else {
-    Opt(None)
+    Given(None)
   };
   let val2 = if argc >= 3 && !argv.is_null() {
     let raw = unsafe { *argv.add(2) };
     if unsafe { qjs::JS_VALUE_GET_TAG(raw) } == qjs::JS_TAG_UNDEFINED {
-      Opt(None)
+      Given(None)
     } else {
       let dup = if unsafe { qjs::JS_VALUE_HAS_REF_COUNT(raw) } {
         unsafe { qjs::JS_DupValue(raw_ctx, raw) }
@@ -886,7 +887,7 @@ unsafe extern "C" fn buffer_from_cfunc(
       };
       let v = unsafe { Value::from_raw(ctx.clone(), dup) };
       match rquickjs::FromJs::from_js(&ctx, v) {
-        Ok(n) => Opt(Some(n)),
+        Ok(n) => Given(Some(n)),
         Err(e) => {
           let _ = Exception::throw_type(&ctx, &e.to_string());
           return qjs::JS_EXCEPTION;
@@ -894,7 +895,7 @@ unsafe extern "C" fn buffer_from_cfunc(
       }
     }
   } else {
-    Opt(None)
+    Given(None)
   };
   match from(ctx, val0, val1, val2) {
     Ok(val) => {

@@ -10,6 +10,8 @@ extend-exclude = [
 # `ser` is a real module (`crates/ferrijs-serde/src/ser.rs`), the serde
 # convention for a serializer, not a misspelling of "set".
 [default.extend-words]
+# The prefix of llhttp's error codes, which `node:http` reports.
+HPE = "HPE"
 ser = "ser"
 # `styl` is Stylus's file extension, matched by the bundler alongside
 # `scss` and `sass`.

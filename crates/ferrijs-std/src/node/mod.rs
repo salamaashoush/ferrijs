@@ -12,6 +12,8 @@ pub mod crypto;
 pub mod deep_equal;
 pub mod diagnostics_channel;
 pub mod events;
+#[cfg(feature = "net")]
+pub mod http;
 pub mod inspect;
 #[cfg(feature = "net")]
 pub mod net;

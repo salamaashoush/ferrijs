@@ -134,3 +134,15 @@ async fn the_metadata_address_is_out_of_reach_whatever_the_grant() {
   .await;
   assert_eq!(out, json!(["EACCES", "EACCES", "EACCES"]));
 }
+
+#[tokio::test]
+async fn a_write_just_before_a_destroy_still_arrives() {
+  let out = eval(
+    loopback(),
+    "const server = await serve({}, (socket) => { socket.write('last words'); socket.destroy() }); const heard = [];
+     for (let i = 0; i < 20; i++) heard.push(await text(net.connect(server.address().port, '127.0.0.1'))); server.close();
+     return heard.every((words) => words === 'last words')",
+  )
+  .await;
+  assert_eq!(out, json!(true));
+}
