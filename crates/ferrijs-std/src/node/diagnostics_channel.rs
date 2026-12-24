@@ -13,7 +13,7 @@ use rquickjs::object::Property;
 use rquickjs::{Array, Ctx, Function, JsLifetime, Object, Result, Value};
 
 use super::bundled::bundled_module;
-use super::{coded, path::received};
+use super::check;
 use crate::utils::native::{Call, Native, apply, caught, class, finally, getter, methods, native};
 
 /// The channels of a realm, and the built-ins they need, taken as the module
@@ -158,7 +158,7 @@ impl<'js> Realm<'js> {
     let done = (|| {
       for (store, transform) in self.stores(channel)? {
         let mut value = data.clone();
-        if transform.get::<rquickjs::Coerced<bool>>()?.0 {
+        if check::truthy(&transform)? {
           match apply(
             &transform,
             &Value::new_undefined(ctx.clone()),
@@ -211,27 +211,11 @@ impl<'js> Realm<'js> {
         return value.get();
       }
       let property = format!("nameOrChannels.{name}");
-      return Err(invalid(ctx, &property, "an instance of Channel", &value));
+      return Err(check::invalid_type(ctx, &property, "an instance of Channel", &value));
     }
     let expected = format!("of type string or an instance of {kind} or Object");
-    Err(invalid(ctx, "nameOrChannels", &expected, given))
+    Err(check::invalid_type(ctx, "nameOrChannels", &expected, given))
   }
-}
-
-fn invalid(ctx: &Ctx<'_>, name: &str, expected: &str, value: &Value<'_>) -> rquickjs::Error {
-  let kind = if name.contains('.') { "property" } else { "argument" };
-  let message = format!(
-    "The \"{name}\" {kind} must be {expected}. Received {}",
-    received(ctx, value)
-  );
-  coded(ctx, "TypeError", "ERR_INVALID_ARG_TYPE", &message)
-}
-
-fn must_call(ctx: &Ctx<'_>, name: &str, value: &Value<'_>) -> Result<()> {
-  if value.is_function() {
-    return Ok(());
-  }
-  Err(invalid(ctx, name, "of type function", value))
 }
 
 fn instance<'js>(call: &Call<'_, 'js>) -> Result<Object<'js>> {
@@ -246,7 +230,12 @@ fn channel<'js>(realm: &Realm<'js>, name: &Value<'js>) -> Result<Object<'js>> {
     return Ok(known);
   }
   if !name.is_string() && !name.is_symbol() {
-    return Err(invalid(name.ctx(), "channel", "one of type string or symbol", name));
+    return Err(check::invalid_type(
+      name.ctx(),
+      "channel",
+      "one of type string or symbol",
+      name,
+    ));
   }
   let class: Constructor<'js> = realm.channel.clone().into_value().get()?;
   class.construct((name.clone(),))
@@ -280,7 +269,7 @@ fn plainly(ctx: &Ctx<'_>, name: &str) -> rquickjs::Error {
 }
 
 fn subscribe<'js>(realm: &Realm<'js>, channel: &Object<'js>, listener: Value<'js>) -> Result<()> {
-  must_call(channel.ctx(), "subscription", &listener)?;
+  check::function(channel.ctx(), &listener, "subscription")?;
   realm.activate(channel)?;
   let list = copy(&channel.get("_subscribers")?, None)?;
   list.set(list.len(), listener)?;
@@ -464,7 +453,7 @@ fn listen<'js>(realm: &Realm<'js>, handlers: &Value<'js>, channels: &[(&str, &Ob
   let mut all = true;
   for (name, channel) in channels {
     let handler: Value<'js> = handlers.get(*name)?;
-    if !handler.get::<rquickjs::Coerced<bool>>()?.0 {
+    if !check::truthy(&handler)? {
       continue;
     }
     if on {
@@ -721,12 +710,12 @@ fn trace_callback<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
   let at = (at >= 0.0 && at < count).then_some(at as usize);
   let context = context_of(&call, 2)?;
   let callback = at.map_or_else(|| Value::new_undefined(ctx.clone()), |at| args[at].clone());
-  must_call(ctx, "callback", &callback)?;
+  check::function(ctx, &callback, "callback")?;
   let [start, end] = traced.after.held();
   let held = [context.clone(), traced.error.clone().into_value(), start, end, callback];
   let wrapped = native(ctx, "wrappedCallback", 2, &held, |call| {
     let (realm, context, error) = (loaded(call.ctx())?, call.held(0), call.arg(0));
-    if error.get::<rquickjs::Coerced<bool>>()?.0 {
+    if check::truthy(&error)? {
       put(&context, "error", error)?;
       realm.publish(&call.held_as(1)?, &context)?;
     } else {

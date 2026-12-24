@@ -44,6 +44,8 @@ pub(crate) enum Getters {
 #[derive(Clone)]
 pub(crate) struct Options<'js> {
   pub depth: usize,
+  /// Whether not even the value itself is opened, which a negative depth asks.
+  pub closed: bool,
   pub colors: bool,
   /// Drop the escape sequences in text the script supplied, where it would
   /// reach a terminal as it stands.
@@ -65,6 +67,7 @@ impl Default for Options<'_> {
   fn default() -> Self {
     Self {
       depth: 2,
+      closed: false,
       colors: false,
       sanitize: false,
       custom: true,
@@ -104,6 +107,10 @@ impl<'js> Options<'js> {
       Ok(value.get::<rquickjs::Coerced<bool>>()?.0)
     };
     options.depth = limit("depth", options.depth)?;
+    options.closed = given
+      .get::<_, Value<'js>>("depth")?
+      .as_number()
+      .is_some_and(|depth| depth < 0.0);
     options.max_array = limit("maxArrayLength", options.max_array)?;
     options.max_string = limit("maxStringLength", options.max_string)?;
     options.break_length = limit("breakLength", options.break_length)?;
@@ -145,7 +152,7 @@ impl<'js> Options<'js> {
       }
     };
     object.set("showHidden", self.show_hidden)?;
-    object.set("depth", number(self.depth))?;
+    object.set("depth", if self.closed { -1.0 } else { number(self.depth) })?;
     object.set("colors", self.colors)?;
     object.set("customInspect", self.custom)?;
     object.set("showProxy", self.show_proxy)?;
@@ -553,7 +560,7 @@ impl<'js> Printer<'js> {
   }
 
   fn too_deep(&self, level: usize) -> bool {
-    level > self.options.depth.min(DEEPEST) || self.written > LONGEST
+    self.options.closed || level > self.options.depth.min(DEEPEST) || self.written > LONGEST
   }
 
   pub(crate) fn print(&mut self, value: &Value<'js>, level: usize) -> Result<String> {
@@ -696,7 +703,9 @@ impl<'js> Printer<'js> {
     let inspect: Value<'js> = super::util::util_object(&self.ctx)?.get("inspect")?;
     // Below zero it means the object is deeper than asked for.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_wrap)] // Small, or no limit at all.
-    let left = if self.options.depth == usize::MAX {
+    let left = if self.options.closed {
+      -1.0
+    } else if self.options.depth == usize::MAX {
       f64::INFINITY
     } else {
       self.options.depth as f64 - level as f64

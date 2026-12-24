@@ -499,6 +499,25 @@ fn to_event<'js>(ctx: &Ctx<'js>, event: &str) -> Result<Value<'js>> {
   Ok(event.into_value())
 }
 
+/// What listens to `event` on an `EventTarget` or an `AbortSignal`; `None` for
+/// any other object.
+pub(crate) fn listeners_of<'js>(target: &Object<'js>, event: &Value<'js>) -> Result<Option<Vec<Value<'js>>>> {
+  let ctx = target.ctx();
+  let events = if let Some(target) = Class::<EventTarget<'js>>::from_object(target) {
+    target.borrow().get_event_list()
+  } else if let Some(signal) = Class::<crate::abort::AbortSignal<'js>>::from_object(target) {
+    signal.borrow().get_event_list()
+  } else {
+    return Ok(None);
+  };
+  let key = EventKey::from_value(ctx, event.clone())?;
+  let events = events.read().or_throw(ctx)?;
+  let found = events.iter().find(|(known, _)| *known == key);
+  Ok(Some(found.map_or_else(Vec::new, |(_, items)| {
+    items.iter().map(|item| item.callback.clone().into_value()).collect()
+  })))
+}
+
 pub struct EventsModule;
 
 impl ModuleDef for EventsModule {

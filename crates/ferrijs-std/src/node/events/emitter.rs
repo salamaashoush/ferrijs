@@ -1,0 +1,722 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
+use rquickjs::function::Rest;
+use rquickjs::object::Property;
+use rquickjs::{Array, Atom, Ctx, Function, JsLifetime, Object, Result, Value};
+
+use crate::node::check;
+use crate::node::process::{next_tick, process_object};
+use crate::node::render::text_of;
+use crate::node::{coded, util::inspect_function};
+use crate::utils::native::{Call, Native, apply, caught, class, finally, knowing_itself, methods, native};
+use crate::utils::raw::{Id, Name, Own, Ref};
+
+/// The names and symbols emitters keep their state under. `emit` runs for
+/// everything that happens in a realm, so these are made into atoms once.
+#[derive(JsLifetime)]
+pub(super) struct Emitters<'js> {
+  events: Name<'js>,
+  count: Name<'js>,
+  most: Name<'js>,
+  error: Name<'js>,
+  new_listener: Name<'js>,
+  remove_listener: Name<'js>,
+  prepend_listener: Name<'js>,
+  listener: Name<'js>,
+  warned: Name<'js>,
+  emit: Name<'js>,
+  on: Name<'js>,
+  pub(super) capture: Name<'js>,
+  shape: Name<'js>,
+  watched: Name<'js>,
+  pub(super) monitor: Value<'js>,
+  pub(super) rejection: Value<'js>,
+  /// Where an `EventTarget` keeps the most listeners it should have.
+  pub(super) target_most: Name<'js>,
+  pub(super) default_most: Cell<f64>,
+  pub(super) prototype: Object<'js>,
+}
+
+#[derive(JsLifetime)]
+struct Loaded<'js>(Rc<Emitters<'js>>);
+
+pub(super) fn emitters<'js>(ctx: &Ctx<'js>) -> Result<Rc<Emitters<'js>>> {
+  ctx
+    .userdata::<Loaded<'js>>()
+    .map(|loaded| Rc::clone(&loaded.0))
+    .ok_or_else(|| rquickjs::Exception::throw_internal(ctx, "events is not loaded"))
+}
+
+fn instance<'js>(call: &Call<'_, 'js>) -> Result<Object<'js>> {
+  call
+    .this()
+    .into_object()
+    .ok_or_else(|| rquickjs::Exception::throw_type(call.ctx(), "not an EventEmitter"))
+}
+
+/// `target[name](...args)`.
+pub(super) fn invoke<'js>(target: &Value<'js>, name: &str, args: &[Value<'js>]) -> Result<Value<'js>> {
+  let Some(object) = target.as_object() else {
+    return Err(rquickjs::Exception::throw_type(target.ctx(), "not an object"));
+  };
+  apply(&object.get(name)?, target, args)
+}
+
+impl<'js> Emitters<'js> {
+  fn table(&self, target: &Object<'js>) -> Result<Option<Object<'js>>> {
+    Ok(target.get::<_, Value<'js>>(self.events.atom())?.into_object())
+  }
+
+  fn empty(&self, target: &Object<'js>) -> Result<Object<'js>> {
+    let table = Object::new_proto(target.ctx().clone(), None)?;
+    target.set(self.events.atom(), table.clone())?;
+    target.set(self.count.atom(), 0)?;
+    Ok(table)
+  }
+
+  /// [`Self::init`] with no options, for an object `new` has just made of a
+  /// class whose prototypes hold no state of their own.
+  fn init_fresh(&self, target: Ref<'_, '_>) -> Result<()> {
+    let engine = target.engine();
+    target.define(self.events.id(), engine.table()?)?;
+    target.define(self.count.id(), engine.int(0))?;
+    target.define(self.shape.id(), engine.bool(false))?;
+    target.define(self.most.id(), engine.undefined())?;
+    let capture = Ref::of(self.prototype.as_value()).get(self.capture.id())?;
+    target.define(self.capture.id(), capture)
+  }
+
+  /// What makes any object an emitter.
+  pub(super) fn init(&self, target: &Object<'js>, options: &Value<'js>) -> Result<()> {
+    let known: Value<'js> = target.get(self.events.atom())?;
+    let inherited: Value<'js> = match target.get_prototype() {
+      Some(prototype) => prototype.get(self.events.atom())?,
+      None => Value::new_undefined(target.ctx().clone()),
+    };
+    // Set before this ran, by a subclass that knows its own events.
+    let shaped = !known.is_undefined() && known != inherited;
+    if !shaped {
+      self.empty(target)?;
+    }
+    target.set(self.shape.atom(), shaped)?;
+    let most: Value<'js> = target.get(self.most.atom())?;
+    if check::truthy(&most)? {
+      target.set(self.most.atom(), most)?;
+    } else {
+      target.set(self.most.atom(), rquickjs::Undefined)?;
+    }
+    if let Some(options) = options.as_object() {
+      let capture: Value<'js> = options.get("captureRejections")?;
+      if check::truthy(&capture)? {
+        let capture = check::boolean(target.ctx(), &capture, "options.captureRejections")?;
+        return target.set(self.capture.atom(), capture);
+      }
+    }
+    let default: Value<'js> = self.prototype.get(self.capture.atom())?;
+    target.set(self.capture.atom(), default)
+  }
+
+  pub(super) fn most(&self, target: &Object<'js>) -> Result<Value<'js>> {
+    let own: Value<'js> = target.get(self.most.atom())?;
+    if own.is_undefined() {
+      return Ok(Value::new_number(target.ctx().clone(), self.default_most.get()));
+    }
+    Ok(own)
+  }
+
+  /// A listener that answers with a promise may have it watched.
+  fn watch(&self, target: &Object<'js>, answer: &Value<'js>, call: &Call<'_, 'js>) -> Result<()> {
+    if !check::truthy(&target.get(self.capture.atom())?)? {
+      return Ok(());
+    }
+    let ctx = target.ctx();
+    let watched = (|| {
+      let Some(promise) = answer.as_object() else {
+        return Ok(());
+      };
+      let then: Value<'js> = promise.get("then")?;
+      if !then.is_function() {
+        return Ok(());
+      }
+      let held = [target.clone().into_value(), call.arg(0), rest(call)?.into_value()];
+      let refused = native(ctx, "", 1, &held, |call| {
+        let tell = native(
+          call.ctx(),
+          "",
+          0,
+          &[call.held(0), call.held(1), call.held(2), call.arg(0)],
+          |call| {
+            tell_of_rejection(&call)?;
+            call.undefined()
+          },
+        )?;
+        // On a later tick, so that what comes of it is no rejection of this
+        // promise.
+        next_tick(call.ctx().clone(), tell.into_value(), Rest(vec![]))?;
+        call.undefined()
+      })?;
+      let nothing = Value::new_undefined(ctx.clone());
+      apply(&then, answer, &[nothing, refused.into_value()])?;
+      Ok(())
+    })();
+    match watched {
+      Ok(()) => Ok(()),
+      Err(error) => {
+        let thrown = caught(ctx, error)?;
+        self.tell(target, "error", &[thrown])
+      },
+    }
+  }
+
+  /// `target.emit(name, ...args)`, whichever `emit` it has.
+  fn tell(&self, target: &Object<'js>, name: &str, args: &[Value<'js>]) -> Result<()> {
+    let name = rquickjs::String::from_str(target.ctx().clone(), name)?.into_value();
+    let mut all = vec![name];
+    all.extend_from_slice(args);
+    apply(&target.get(self.emit.atom())?, target.as_value(), &all)?;
+    Ok(())
+  }
+
+  /// What a listener was before `once` wrapped it.
+  fn unwrapped(&self, listener: &Value<'js>) -> Result<Value<'js>> {
+    if let Some(object) = listener.as_object() {
+      let inner: Value<'js> = object.get(self.listener.atom())?;
+      if !inner.is_undefined() && !inner.is_null() {
+        return Ok(inner);
+      }
+    }
+    Ok(listener.clone())
+  }
+
+  fn add(
+    &self,
+    ctx: &Ctx<'js>,
+    target: Ref<'_, '_>,
+    kind: Ref<'_, '_>,
+    listener: Ref<'_, '_>,
+    first: bool,
+  ) -> Result<()> {
+    if !listener.is_function() {
+      return check::function(ctx, &listener.to_value(ctx), "listener");
+    }
+    let engine = target.engine();
+    let mut table = target.get(self.events.id())?;
+    if table.by_ref().is_undefined() {
+      table = engine.table()?;
+      target.set(self.events.id(), table.by_ref().to_own())?;
+      target.set(self.count.id(), engine.int(0))?;
+    } else if !table.by_ref().get(self.new_listener.id())?.by_ref().is_undefined() {
+      // Before it is added, so that one for `newListener` does not hear of
+      // itself. A listener may have put another table in place.
+      let inner = self.inner(listener)?;
+      let name = rquickjs::String::from_str(ctx.clone(), "newListener")?.into_value();
+      target.invoke(self.emit.id(), &[Ref::of(&name), kind, inner.by_ref()])?;
+      table = target.get(self.events.id())?;
+    }
+    let (table, name) = (table.by_ref(), kind.key()?);
+    let known = table.get(name.id())?;
+    let known = known.by_ref();
+    if known.is_undefined() {
+      table.set(name.id(), listener.to_own())?;
+      let count = target.get(self.count.id())?.by_ref().int();
+      return target.set(self.count.id(), engine.int(count + 1));
+    }
+    let made;
+    let (list, count) = if known.is_array() {
+      let end = known.len()?;
+      if first {
+        for at in (0..end).rev() {
+          known.put(at + 1, known.at(at)?)?;
+        }
+      }
+      known.put(if first { 0 } else { end }, listener.to_own())?;
+      (known, end + 1)
+    } else {
+      made = engine.list(&if first { [listener, known] } else { [known, listener] })?;
+      table.set(name.id(), made.by_ref().to_own())?;
+      (made.by_ref(), 2)
+    };
+    let own = target.get(self.most.id())?;
+    let most = if own.by_ref().is_undefined() {
+      self.default_most.get()
+    } else {
+      own.by_ref().to_value(ctx).as_number().unwrap_or(0.0)
+    };
+    if most > 0.0 && f64::from(count) > most && !list.get(self.warned.id())?.by_ref().is_true() {
+      list.set(self.warned.id(), engine.bool(true))?;
+      let target: Object<'js> = target.to_value(ctx).get()?;
+      return self.warn_of_leak(&target, &kind.to_value(ctx), count);
+    }
+    Ok(())
+  }
+
+  /// What a listener was before `once` wrapped it.
+  fn inner<'c>(&self, listener: Ref<'_, 'c>) -> Result<Own<'c>> {
+    let inner = listener.get(self.listener.id())?;
+    Ok(if inner.by_ref().is_nullish() {
+      listener.to_own()
+    } else {
+      inner
+    })
+  }
+
+  /// Whether `found`, as it is kept, is `listener`: itself, or what `once` put
+  /// around it.
+  fn is_kept(&self, found: Ref<'_, '_>, listener: Ref<'_, '_>) -> Result<bool> {
+    Ok(found.is(listener) || found.get(self.listener.id())?.by_ref().is(listener))
+  }
+
+  /// Warn of more listeners than there should be.
+  fn warn_of_leak(&self, target: &Object<'js>, kind: &Value<'js>, count: u32) -> Result<()> {
+    let most = self.most(target)?;
+    let ctx = target.ctx();
+    let shallow = Object::new(ctx.clone())?;
+    shallow.set("depth", -1)?;
+    let shown: String = inspect_function(ctx)?.call((target.clone(), shallow))?;
+    let name = match kind.as_symbol() {
+      Some(symbol) => symbol_text(symbol)?,
+      None => text_of(kind)?,
+    };
+    let message = format!(
+      "Possible EventEmitter memory leak detected. {count} {name} listeners added to {shown}. MaxListeners is {}. Use emitter.setMaxListeners() to increase limit",
+      text_of(&most)?
+    );
+    let error: rquickjs::function::Constructor<'js> = ctx.globals().get("Error")?;
+    let warning: Object<'js> = error.construct((message,))?;
+    warning.set("name", "MaxListenersExceededWarning")?;
+    warning.set("emitter", target.clone())?;
+    warning.set("type", kind.clone())?;
+    warning.set("count", count)?;
+    let Ok(process) = process_object(ctx) else {
+      return Ok(());
+    };
+    let warn: Function<'js> = process.get("emitWarning")?;
+    warn.call((rquickjs::function::This(process), warning))
+  }
+
+  /// Take a name whose last listener goes out of the table.
+  fn forget(&self, target: Ref<'_, '_>, table: Ref<'_, '_>, name: Id) -> Result<()> {
+    let engine = target.engine();
+    let left = target.get(self.count.id())?.by_ref().int() - 1;
+    target.set(self.count.id(), engine.int(left))?;
+    if target.get(self.shape.id())?.by_ref().is_true() {
+      return table.set(name, engine.undefined());
+    }
+    if left == 0 {
+      return target.set(self.events.id(), engine.table()?);
+    }
+    table.remove(name)
+  }
+
+  fn remove(&self, ctx: &Ctx<'js>, target: Ref<'_, '_>, kind: Ref<'_, '_>, listener: Ref<'_, '_>) -> Result<()> {
+    if !listener.is_function() {
+      return check::function(ctx, &listener.to_value(ctx), "listener");
+    }
+    let table = target.get(self.events.id())?;
+    let table = table.by_ref();
+    if table.is_undefined() {
+      return Ok(());
+    }
+    let name = kind.key()?;
+    let known = table.get(name.id())?;
+    let known = known.by_ref();
+    if known.is_undefined() {
+      return Ok(());
+    }
+    let removed = if known.is_array() {
+      let end = known.len()?;
+      let mut place = None;
+      for at in (0..end).rev() {
+        if self.is_kept(known.at(at)?.by_ref(), listener)? {
+          place = Some(at);
+          break;
+        }
+      }
+      let Some(place) = place else {
+        return Ok(());
+      };
+      if end == 2 {
+        table.set(name.id(), known.at(1 - place)?)?;
+      } else {
+        for at in place + 1..end {
+          known.put(at - 1, known.at(at)?)?;
+        }
+        known.cut(end - 1)?;
+      }
+      listener
+    } else {
+      if !self.is_kept(known, listener)? {
+        return Ok(());
+      }
+      self.forget(target, table, name.id())?;
+      known
+    };
+    if table.get(self.remove_listener.id())?.by_ref().is_undefined() {
+      return Ok(());
+    }
+    let event = rquickjs::String::from_str(ctx.clone(), "removeListener")?.into_value();
+    let inner = self.inner(removed)?;
+    target.invoke(self.emit.id(), &[Ref::of(&event), kind, inner.by_ref()])?;
+    Ok(())
+  }
+
+  /// What is kept for a name: nothing, one, or several.
+  fn kept(&self, target: &Object<'js>, kind: &Value<'js>) -> Result<Vec<Value<'js>>> {
+    let Some(table) = self.table(target)? else {
+      return Ok(Vec::new());
+    };
+    let known: Value<'js> = table.get(Atom::from_value(target.ctx().clone(), kind)?)?;
+    if known.is_undefined() {
+      return Ok(Vec::new());
+    }
+    match known.as_array() {
+      Some(list) => list.iter().collect(),
+      None => Ok(vec![known]),
+    }
+  }
+
+  /// A listener that removes itself as it is first called.
+  fn wrap_once(&self, call: &Call<'_, 'js>) -> Result<Function<'js>> {
+    let held = [call.this(), call.arg(0), call.arg(1)];
+    let wrapper = knowing_itself(call.ctx(), "wrapper", 0, &held, |call| {
+      let itself = call.held(3);
+      if itself.is_undefined() {
+        return call.undefined();
+      }
+      call.hold(3, call.undefined()?);
+      let (target, kind, listener) = (call.held(0), call.held(1), call.held(2));
+      let remove = emitters(call.ctx())?.remove_listener.id();
+      Ref::of(&target).invoke(remove, &[Ref::of(&kind), Ref::of(&itself)])?;
+      Ok(
+        call
+          .pass_on(Ref::of(&listener), Ref::of(&target), 0)?
+          .into_value(call.ctx()),
+      )
+    })?;
+    Ref::of(wrapper.as_value()).define(self.listener.id(), call.arg_ref(1).to_own())?;
+    Ok(wrapper)
+  }
+}
+
+fn symbol_text(symbol: &rquickjs::Symbol<'_>) -> Result<String> {
+  let described: Value<'_> = symbol.description()?;
+  let described = if described.is_undefined() {
+    String::new()
+  } else {
+    text_of(&described)?
+  };
+  Ok(format!("Symbol({described})"))
+}
+
+/// What follows the event's name.
+fn rest<'js>(call: &Call<'_, 'js>) -> Result<Array<'js>> {
+  let list = Array::new(call.ctx().clone())?;
+  for (at, value) in call.args(1).into_iter().enumerate() {
+    list.set(at, value)?;
+  }
+  Ok(list)
+}
+
+/// Held: the emitter, the event, what it came with, and the rejection.
+fn tell_of_rejection(call: &Call<'_, '_>) -> Result<()> {
+  let emitters = emitters(call.ctx())?;
+  let target: Object<'_> = call.held_as(0)?;
+  let handler: Value<'_> = target.get(emitters.rejection.clone())?;
+  if handler.is_function() {
+    let mut args = vec![call.held(3), call.held(1)];
+    for value in call.held_as::<Array<'_>>(2)?.iter() {
+      args.push(value?);
+    }
+    apply(&handler, target.as_value(), &args)?;
+    return Ok(());
+  }
+  // Or a listener for `error` that rejects would go round for ever.
+  let before: Value<'_> = target.get(emitters.capture.atom())?;
+  target.set(emitters.capture.atom(), false)?;
+  let told = emitters.tell(&target, "error", &[call.held(3)]);
+  finally(call.ctx(), told, || target.set(emitters.capture.atom(), before))
+}
+
+/// The error of an `error` event that nothing listens for.
+fn unheard(call: &Call<'_, '_>) -> rquickjs::Error {
+  let (ctx, error) = (call.ctx(), call.arg(1));
+  if error.is_error() {
+    return ctx.throw(error);
+  }
+  let shown = inspect_function(ctx)
+    .and_then(|inspect| inspect.call::<_, String>((error.clone(),)))
+    .or_else(|failed| {
+      caught(ctx, failed)?;
+      text_of(&error)
+    });
+  let shown = match shown {
+    Ok(shown) => shown,
+    Err(failed) => return failed,
+  };
+  let thrown = coded(
+    ctx,
+    "Error",
+    "ERR_UNHANDLED_ERROR",
+    &format!("Unhandled error. ({shown})"),
+  );
+  match caught(ctx, thrown) {
+    Ok(thrown) => {
+      if let Some(object) = thrown.as_object()
+        && let Err(failed) = object.set("context", error)
+      {
+        return failed;
+      }
+      ctx.throw(thrown)
+    },
+    Err(failed) => failed,
+  }
+}
+
+fn emit<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
+  let emitters = emitters(call.ctx())?;
+  let this = target(&call)?;
+  let name = call.arg_ref(0).key()?;
+  let is_error = name.id() == emitters.error.id();
+  let table = this.get(emitters.events.id())?;
+  let table = table.by_ref();
+  if table.is_undefined() {
+    return if is_error {
+      Err(unheard(&call))
+    } else {
+      call.answer(false)
+    };
+  }
+  let mut known = table.get(name.id())?;
+  if is_error {
+    if !table.get(emitters.watched.id())?.by_ref().is_undefined() {
+      let mut args = vec![Ref::of(&emitters.monitor)];
+      args.extend((1..call.count()).map(|at| call.arg_ref(at)));
+      this.invoke(emitters.emit.id(), &args)?;
+      known = table.get(name.id())?;
+    }
+    if known.by_ref().is_undefined() {
+      return Err(unheard(&call));
+    }
+  }
+  let known = known.by_ref();
+  if known.is_undefined() {
+    return call.answer(false);
+  }
+  let heard = |listener: Ref<'_, '_>| -> Result<()> {
+    let answer = call.pass_on(listener, this, 1)?;
+    if answer.by_ref().is_nullish() || !this.get(emitters.capture.id())?.by_ref().is_true() {
+      return Ok(());
+    }
+    emitters.watch(&instance(&call)?, &answer.into_value(call.ctx()), &call)
+  };
+  if known.is_array() {
+    // As they are now: one that is added or removed meanwhile changes nothing.
+    let mut listeners = Vec::new();
+    for at in 0..known.len()? {
+      listeners.push(known.at(at)?);
+    }
+    listeners.iter().try_for_each(|listener| heard(listener.by_ref()))?;
+  } else {
+    heard(known)?;
+  }
+  call.answer(true)
+}
+
+fn target<'a>(call: &'a Call<'_, '_>) -> Result<Ref<'a, 'a>> {
+  let this = call.this_ref();
+  if this.is_object() {
+    return Ok(this);
+  }
+  Err(rquickjs::Exception::throw_type(call.ctx(), "not an EventEmitter"))
+}
+
+fn add<'js>(call: &Call<'_, 'js>, first: bool) -> Result<Value<'js>> {
+  let emitters = emitters(call.ctx())?;
+  emitters.add(call.ctx(), target(call)?, call.arg_ref(0), call.arg_ref(1), first)?;
+  Ok(call.this())
+}
+
+fn add_once<'js>(call: &Call<'_, 'js>, first: bool) -> Result<Value<'js>> {
+  let this = target(call)?;
+  if !call.arg_ref(1).is_function() {
+    check::function(call.ctx(), &call.arg(1), "listener")?;
+  }
+  let emitters = emitters(call.ctx())?;
+  let wrapped = emitters.wrap_once(call)?.into_value();
+  let add = if first {
+    &emitters.prepend_listener
+  } else {
+    &emitters.on
+  };
+  this.invoke(add.id(), &[call.arg_ref(0), Ref::of(&wrapped)])?;
+  Ok(call.this())
+}
+
+fn remove_all<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
+  let emitters = emitters(call.ctx())?;
+  let this = instance(&call)?;
+  let Some(table) = emitters.table(&this)? else {
+    return Ok(this.into_value());
+  };
+  let told = !table
+    .get::<_, Value<'js>>(emitters.remove_listener.atom())?
+    .is_undefined();
+  if call.count() == 0 {
+    if told {
+      for key in own_keys(&table)? {
+        if Atom::from_value(call.ctx().clone(), &key)? != emitters.remove_listener.atom() {
+          invoke(this.as_value(), "removeAllListeners", &[key])?;
+        }
+      }
+      let last = rquickjs::String::from_str(call.ctx().clone(), "removeListener")?;
+      invoke(this.as_value(), "removeAllListeners", &[last.into_value()])?;
+    }
+    emitters.empty(&this)?;
+    this.set(emitters.shape.atom(), false)?;
+    return Ok(this.into_value());
+  }
+  let kind = call.arg(0);
+  if told {
+    for listener in emitters.kept(&this, &kind)?.into_iter().rev() {
+      invoke(this.as_value(), "removeListener", &[kind.clone(), listener])?;
+    }
+    return Ok(this.into_value());
+  }
+  let name = Atom::from_value(call.ctx().clone(), &kind)?;
+  this.set(emitters.shape.atom(), false)?;
+  if !table.get::<_, Value<'js>>(name)?.is_undefined() {
+    let key = call.arg_ref(0).key()?;
+    emitters.forget(target(&call)?, Ref::of(table.as_value()), key.id())?;
+  }
+  Ok(this.into_value())
+}
+
+/// `Reflect.ownKeys`.
+fn own_keys<'js>(object: &Object<'js>) -> Result<Vec<Value<'js>>> {
+  object
+    .own_keys(rquickjs::object::Filter::new().string().symbol())
+    .collect()
+}
+
+const PROTOTYPE: &[(&str, i32, Native)] = &[
+  ("setMaxListeners", 1, |call| {
+    let this = instance(&call)?;
+    check::number(call.ctx(), &call.arg(0), "setMaxListeners", 0.0)?;
+    this.set(emitters(call.ctx())?.most.atom(), call.arg(0))?;
+    Ok(this.into_value())
+  }),
+  ("getMaxListeners", 0, |call| {
+    emitters(call.ctx())?.most(&instance(&call)?)
+  }),
+  ("emit", 1, emit),
+  ("addListener", 2, |call| add(&call, false)),
+  ("on", 2, |call| add(&call, false)),
+  ("prependListener", 2, |call| add(&call, true)),
+  ("once", 2, |call| add_once(&call, false)),
+  ("prependOnceListener", 2, |call| add_once(&call, true)),
+  ("removeListener", 2, |call| {
+    let emitters = emitters(call.ctx())?;
+    emitters.remove(call.ctx(), target(&call)?, call.arg_ref(0), call.arg_ref(1))?;
+    Ok(call.this())
+  }),
+  ("off", 2, |call| call.undefined()),
+  ("removeAllListeners", 1, remove_all),
+  ("listeners", 1, |call| {
+    let emitters = emitters(call.ctx())?;
+    let mut kept = emitters.kept(&instance(&call)?, &call.arg(0))?;
+    for listener in &mut kept {
+      *listener = emitters.unwrapped(listener)?;
+    }
+    call.answer(kept)
+  }),
+  ("rawListeners", 1, |call| {
+    call.answer(emitters(call.ctx())?.kept(&instance(&call)?, &call.arg(0))?)
+  }),
+  ("listenerCount", 2, |call| {
+    let emitters = emitters(call.ctx())?;
+    let (kept, wanted) = (emitters.kept(&instance(&call)?, &call.arg(0))?, call.arg(1));
+    if wanted.is_undefined() || wanted.is_null() {
+      return call.answer(kept.len());
+    }
+    let mut count = 0;
+    for listener in &kept {
+      count += i32::from(emitters.is_kept(Ref::of(listener), Ref::of(&wanted))?);
+    }
+    call.answer(count)
+  }),
+  ("eventNames", 0, |call| {
+    let mut names = Vec::new();
+    if let Some(table) = emitters(call.ctx())?.table(&instance(&call)?)? {
+      for key in own_keys(&table)? {
+        // One whose last listener went may be left with nothing.
+        if !table.get::<_, Value<'_>>(key.clone())?.is_undefined() {
+          names.push(key);
+        }
+      }
+    }
+    call.answer(names)
+  }),
+];
+
+pub(super) fn build<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
+  let symbol: Function<'js> = ctx.globals().get("Symbol")?;
+  let key = |name: &str| Name::of(&symbol.call::<_, Value<'js>>((name,))?);
+  let atom = |name: &str| Name::new(ctx, name);
+  let global: Function<'js> = symbol.get("for")?;
+  let monitor: Value<'js> = symbol.call(("events.errorMonitor",))?;
+  let prototype = Object::new(ctx.clone())?;
+  let emitters = Emitters {
+    events: atom("_events")?,
+    count: atom("_eventsCount")?,
+    most: atom("_maxListeners")?,
+    error: atom("error")?,
+    new_listener: atom("newListener")?,
+    remove_listener: atom("removeListener")?,
+    prepend_listener: atom("prependListener")?,
+    listener: atom("listener")?,
+    warned: atom("warned")?,
+    emit: atom("emit")?,
+    on: atom("on")?,
+    capture: key("kCapture")?,
+    shape: key("shapeMode")?,
+    watched: Name::of(&monitor)?,
+    monitor,
+    rejection: global.call(("nodejs.rejection",))?,
+    target_most: key("events.maxEventTargetListeners")?,
+    default_most: Cell::new(10.0),
+    prototype: prototype.clone(),
+  };
+  prototype.prop(emitters.capture.atom(), Property::from(false).writable())?;
+  prototype.set(emitters.events.atom(), rquickjs::Undefined)?;
+  prototype.set(emitters.count.atom(), 0)?;
+  prototype.set(emitters.most.atom(), rquickjs::Undefined)?;
+  let made = class(ctx, "EventEmitter", 1, &prototype, &[], |call| {
+    let Some(made) = call.made(&call.held_as(0)?)? else {
+      return Err(rquickjs::Exception::throw_type(
+        call.ctx(),
+        "EventEmitter needs an object to be called on, or `new`",
+      ));
+    };
+    let emitters = self::emitters(call.ctx())?;
+    let own = Ref::of(made.as_value());
+    // What `new` made has nothing of its own, and the usual one inherits
+    // nothing either.
+    let fresh = call.arg_ref(0).is_undefined()
+      && !call.this_ref().is(own)
+      && own.get(emitters.events.id())?.by_ref().is_undefined()
+      && own.get(emitters.most.id())?.by_ref().is_undefined();
+    if fresh {
+      emitters.init_fresh(own)?;
+    } else {
+      emitters.init(&made, &call.arg(0))?;
+    }
+    call.answer(made)
+  })?;
+  methods(&prototype, true, PROTOTYPE)?;
+  // One function under two names, as libraries compare them.
+  prototype.set("on", prototype.get::<_, Value<'js>>("addListener")?)?;
+  prototype.set("off", prototype.get::<_, Value<'js>>("removeListener")?)?;
+  let _ = ctx.store_userdata(Loaded(Rc::new(emitters)));
+  Ok(made)
+}

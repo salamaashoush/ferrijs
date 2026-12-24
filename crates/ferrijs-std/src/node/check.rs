@@ -1,0 +1,126 @@
+//! Node's `internal/validators` and the errors they throw.
+
+use rquickjs::function::Constructor;
+use rquickjs::{Ctx, Object, Result, Value};
+
+use super::render::text_of;
+use super::{coded, path::received};
+
+/// `ERR_INVALID_ARG_TYPE`. `expected` reads on from "must be".
+pub(crate) fn invalid_type(ctx: &Ctx<'_>, name: &str, expected: &str, value: &Value<'_>) -> rquickjs::Error {
+  let kind = if name.contains('.') { "property" } else { "argument" };
+  let message = format!(
+    "The \"{name}\" {kind} must be {expected}. Received {}",
+    received(ctx, value)
+  );
+  coded(ctx, "TypeError", "ERR_INVALID_ARG_TYPE", &message)
+}
+
+/// `ERR_OUT_OF_RANGE`. `range` reads on from "It must be".
+pub(crate) fn out_of_range(ctx: &Ctx<'_>, name: &str, range: &str, value: &Value<'_>) -> rquickjs::Error {
+  let shown = text_of(value).unwrap_or_default();
+  let message = format!("The value of \"{name}\" is out of range. It must be {range}. Received {shown}");
+  coded(ctx, "RangeError", "ERR_OUT_OF_RANGE", &message)
+}
+
+pub(crate) fn function(ctx: &Ctx<'_>, value: &Value<'_>, name: &str) -> Result<()> {
+  if value.is_function() {
+    return Ok(());
+  }
+  Err(invalid_type(ctx, name, "of type function", value))
+}
+
+pub(crate) fn string(ctx: &Ctx<'_>, value: &Value<'_>, name: &str) -> Result<()> {
+  if value.is_string() {
+    return Ok(());
+  }
+  Err(invalid_type(ctx, name, "of type string", value))
+}
+
+pub(crate) fn boolean(ctx: &Ctx<'_>, value: &Value<'_>, name: &str) -> Result<bool> {
+  value
+    .as_bool()
+    .ok_or_else(|| invalid_type(ctx, name, "of type boolean", value))
+}
+
+/// An object that is neither an array nor a function.
+pub(crate) fn object<'js>(ctx: &Ctx<'js>, value: &Value<'js>, name: &str) -> Result<Object<'js>> {
+  match value.as_object() {
+    Some(object) if !value.is_array() && !value.is_function() => Ok(object.clone()),
+    _ => Err(invalid_type(ctx, name, "of type object", value)),
+  }
+}
+
+/// [`object`], where leaving it out is an empty one.
+pub(crate) fn options<'js>(ctx: &Ctx<'js>, value: &Value<'js>, name: &str) -> Result<Option<Object<'js>>> {
+  if value.is_undefined() {
+    return Ok(None);
+  }
+  object(ctx, value, name).map(Some)
+}
+
+/// A number no less than `least`.
+pub(crate) fn number(ctx: &Ctx<'_>, value: &Value<'_>, name: &str, least: f64) -> Result<f64> {
+  match value.as_number() {
+    Some(number) if number >= least => Ok(number),
+    Some(_) => Err(out_of_range(ctx, name, &format!(">= {least}"), value)),
+    None => Err(invalid_type(ctx, name, "of type number", value)),
+  }
+}
+
+/// A whole number from `least` to what a double holds exactly.
+pub(crate) fn integer(ctx: &Ctx<'_>, value: &Value<'_>, name: &str, least: f64) -> Result<f64> {
+  const MOST: f64 = 9_007_199_254_740_991.0;
+  match value.as_number() {
+    Some(number) if number.fract() != 0.0 || !number.is_finite() => Err(out_of_range(ctx, name, "an integer", value)),
+    Some(number) if (least..=MOST).contains(&number) => Ok(number),
+    Some(_) => Err(out_of_range(ctx, name, &format!(">= {least} && <= {MOST}"), value)),
+    None => Err(invalid_type(ctx, name, "of type number", value)),
+  }
+}
+
+/// An `AbortSignal`, or whatever passes for one; `None` where there is none.
+pub(crate) fn abort_signal<'js>(ctx: &Ctx<'js>, value: &Value<'js>, name: &str) -> Result<Option<Object<'js>>> {
+  if value.is_undefined() {
+    return Ok(None);
+  }
+  if let Some(signal) = value.as_object().filter(|_| !value.is_function())
+    && signal.contains_key("aborted")?
+  {
+    return Ok(Some(signal.clone()));
+  }
+  Err(invalid_type(ctx, name, "an instance of AbortSignal", value))
+}
+
+pub(crate) fn is_aborted(signal: Option<&Object<'_>>) -> Result<bool> {
+  match signal {
+    Some(signal) => truthy(&signal.get("aborted")?),
+    None => Ok(false),
+  }
+}
+
+/// Node's `AbortError`, with the signal's reason for its cause.
+pub(crate) fn abort_error<'js>(ctx: &Ctx<'js>, signal: Option<&Object<'js>>) -> Result<Value<'js>> {
+  let class: Constructor<'js> = ctx.globals().get("Error")?;
+  let message = "The operation was aborted";
+  let error: Object<'js> = match signal {
+    Some(signal) => {
+      let options = Object::new(ctx.clone())?;
+      options.set("cause", signal.get::<_, Value<'js>>("reason")?)?;
+      class.construct((message, options))?
+    },
+    None => class.construct((message,))?,
+  };
+  error.set("name", "AbortError")?;
+  error.set("code", "ABORT_ERR")?;
+  Ok(error.into_value())
+}
+
+pub(crate) fn truthy(value: &Value<'_>) -> Result<bool> {
+  match value.as_bool() {
+    Some(is) => Ok(is),
+    None if value.is_undefined() || value.is_null() => Ok(false),
+    None if value.is_object() => Ok(true),
+    None => Ok(value.get::<rquickjs::Coerced<bool>>()?.0),
+  }
+}

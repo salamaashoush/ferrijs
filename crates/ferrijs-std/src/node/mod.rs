@@ -7,6 +7,7 @@ pub mod async_context;
 pub mod buffer;
 pub(crate) mod bundled;
 pub mod bytes;
+mod check;
 pub mod child_process;
 #[cfg(feature = "crypto")]
 pub mod crypto;

@@ -178,3 +178,20 @@ async fn max_listeners_answer_as_node() {
     serde_json::json!([10, true, 3, 10, 7, "ERR_OUT_OF_RANGE", "ERR_INVALID_ARG_TYPE", 5, 30])
   );
 }
+
+/// `fixtures/emitter.js` as the body of an async function, against what Node 27
+/// answered for the same body.
+#[tokio::test]
+async fn an_emitter_does_what_nodes_does() {
+  let realm = ferrijs::Runtime::builder().build().await.expect("realm");
+  let run = realm
+    .eval_script(include_str!("fixtures/emitter.js"), &[], ferrijs::RunOptions::default())
+    .await;
+  let ours = run.result.expect("run");
+  let node: serde_json::Value = serde_json::from_str(include_str!("fixtures/emitter.node.json")).expect("json");
+  let (ours, node) = (ours.as_array().expect("list"), node.as_array().expect("list"));
+  for (ours, node) in ours.iter().zip(node) {
+    assert_eq!(ours, node);
+  }
+  assert_eq!(ours.len(), node.len());
+}

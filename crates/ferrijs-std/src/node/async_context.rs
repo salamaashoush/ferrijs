@@ -13,7 +13,7 @@ use rquickjs::object::Property;
 use rquickjs::{Array, Ctx, Function, JsLifetime, Object, Persistent, Result, Value};
 
 use super::bundled::bundled_module;
-use super::{coded, path::received, render::text_of};
+use super::{check, coded, render::text_of};
 use crate::utils::native::{Call, apply, class, finally, getter, methods, native};
 use crate::web::timers::CallbackPolicy;
 
@@ -182,14 +182,6 @@ fn follow(ctx: &Ctx<'_>) -> Result<()> {
   prototype.prop("then", Property::from(then).writable().configurable())
 }
 
-fn invalid(ctx: &Ctx<'_>, name: &str, expected: &str, value: &Value<'_>) -> rquickjs::Error {
-  let message = format!(
-    "The \"{name}\" argument must be {expected}. Received {}",
-    received(ctx, value)
-  );
-  coded(ctx, "TypeError", "ERR_INVALID_ARG_TYPE", &message)
-}
-
 fn instance<'js>(call: &Call<'_, 'js>) -> Result<Object<'js>> {
   let this = call.this();
   this
@@ -209,10 +201,7 @@ fn make_resource<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
   let Some(made) = call.made(&call.held_as(0)?)? else {
     return Err(plainly(ctx, "AsyncResource"));
   };
-  let given = call.arg(0);
-  if !given.is_string() {
-    return Err(invalid(ctx, "type", "of type string", &given));
-  }
+  check::string(ctx, &call.arg(0), "type")?;
   let mut trigger = call.arg(1);
   if !trigger.is_number() {
     trigger = match trigger.as_object() {
@@ -257,7 +246,7 @@ fn running<'js>(ctx: &Ctx<'js>) -> Result<(Value<'js>, Value<'js>)> {
 
 fn bind_to<'js>(ctx: &Ctx<'js>, resource: &Object<'js>, run: &Value<'js>, this: Value<'js>) -> Result<Value<'js>> {
   let Some(function) = run.as_function() else {
-    return Err(invalid(ctx, "fn", "of type function", run));
+    return Err(check::invalid_type(ctx, "fn", "of type function", run));
   };
   let length: Value<'js> = function.get("length")?;
   let bound = native(
@@ -281,16 +270,15 @@ fn bind_to<'js>(ctx: &Ctx<'js>, resource: &Object<'js>, run: &Value<'js>, this: 
 }
 
 fn bind_new<'js>(ctx: &Ctx<'js>, run: &Value<'js>, kind: Value<'js>, this: Value<'js>) -> Result<Value<'js>> {
-  let truthy = |value: &Value<'js>| value.get::<rquickjs::Coerced<bool>>().is_ok_and(|given| given.0);
   let mut kind = kind;
-  if !truthy(&kind) {
+  if !check::truthy(&kind)? {
     kind = match run.as_object() {
       Some(run) => run.get("name")?,
-      None => return Err(invalid(ctx, "fn", "of type function", run)),
+      None => return Err(check::invalid_type(ctx, "fn", "of type function", run)),
     };
   }
   let resource: Constructor<'js> = keys(ctx)?.resource.into_value().get()?;
-  let resource: Object<'js> = if truthy(&kind) {
+  let resource: Object<'js> = if check::truthy(&kind)? {
     resource.construct((kind,))?
   } else {
     resource.construct(("bound-anonymous-fn",))?
@@ -335,7 +323,7 @@ fn make_storage<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
       }
     },
     None if given.is_undefined() => {},
-    None => return Err(invalid(ctx, "options", "of type object", &given)),
+    None => return Err(check::invalid_type(ctx, "options", "of type object", &given)),
   }
   let keys = keys(ctx)?;
   made.prop(keys.name, Property::from(name))?;

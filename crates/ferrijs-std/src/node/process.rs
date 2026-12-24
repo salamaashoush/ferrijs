@@ -736,7 +736,7 @@ pub fn set_env_overlay(ctx: &Ctx<'_>, extra: &[(&str, &str)]) -> rquickjs::Resul
 
 /// `process.nextTick(cb, ...args)`: `cb` called with `args` and an
 /// undefined `this` from the microtask queue.
-fn next_tick<'js>(ctx: Ctx<'js>, cb: Value<'js>, args: Rest<Value<'js>>) -> rquickjs::Result<()> {
+pub(crate) fn next_tick<'js>(ctx: Ctx<'js>, cb: Value<'js>, args: Rest<Value<'js>>) -> rquickjs::Result<()> {
   let Some(cb) = cb.into_function() else {
     return Err(rquickjs::Exception::throw_type(&ctx, "callback required"));
   };

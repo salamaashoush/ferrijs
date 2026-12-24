@@ -5,9 +5,11 @@
 //! engine keeps the values, with the function, and follows them like any
 //! others.
 
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 
+use super::raw::{Engine, Own, Ref};
 use rquickjs::atom::PredefinedAtom;
 use rquickjs::object::Property;
 use rquickjs::{Ctx, FromJs, Function, IntoJs, Object, Result, Value, qjs};
@@ -17,7 +19,16 @@ pub struct Call<'a, 'js> {
   ctx: Ctx<'js>,
   this: qjs::JSValue,
   args: &'a [qjs::JSValue],
-  held: &'a [qjs::JSValue],
+  /// The function's own storage, which [`Call::hold`] writes to.
+  held: *mut qjs::JSValue,
+  held_count: usize,
+}
+
+thread_local! {
+  /// Where to put the storage of the next function that is entered, which then
+  /// does nothing else. It is how one comes to hold itself.
+  static PROBE: Cell<Option<*mut qjs::JSValue>> = const { Cell::new(None) };
+  static PROBING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The body of such a function. It may capture nothing: what it needs is held.
@@ -36,6 +47,36 @@ impl<'js> Call<'_, 'js> {
 
   pub fn this(&self) -> Value<'js> {
     self.own(self.this)
+  }
+
+  /// This call's values, for work that is to cost no more than it must.
+  pub fn engine(&self) -> Engine<'_> {
+    Engine::new(&self.ctx)
+  }
+
+  #[allow(unsafe_code)]
+  fn borrow(&self, value: qjs::JSValue) -> Ref<'_, '_> {
+    // SAFETY: whatever a call is given is alive until it returns.
+    unsafe { Ref::from_raw(self.engine(), value) }
+  }
+
+  pub fn this_ref(&self) -> Ref<'_, '_> {
+    self.borrow(self.this)
+  }
+
+  pub fn arg_ref(&self, index: usize) -> Ref<'_, '_> {
+    self.borrow(self.args.get(index).copied().unwrap_or(qjs::JS_UNDEFINED))
+  }
+
+  /// Call `function` on `this` with this call's own arguments, but for the
+  /// first `skip`.
+  pub fn pass_on<'c>(&self, function: Ref<'_, 'c>, this: Ref<'_, '_>, skip: usize) -> Result<Own<'c>> {
+    function.call_raw(this, self.args.get(skip..).unwrap_or_default())
+  }
+
+  /// How many arguments were passed.
+  pub fn count(&self) -> usize {
+    self.args.len()
   }
 
   /// An argument, `undefined` where there is none.
@@ -57,8 +98,24 @@ impl<'js> Call<'_, 'js> {
   }
 
   /// One of the values the function was made with.
+  #[allow(unsafe_code)]
   pub fn held(&self, index: usize) -> Value<'js> {
-    self.own(self.held[index])
+    assert!(index < self.held_count, "a value that is not held");
+    // SAFETY: within the function's storage, which its caller keeps alive.
+    self.own(unsafe { *self.held.add(index) })
+  }
+
+  /// Hold another value in the place of one, for this function's next calls.
+  #[allow(unsafe_code)]
+  pub fn hold(&self, index: usize, value: Value<'js>) {
+    assert!(index < self.held_count, "a value that is not held");
+    // SAFETY: as in `held`. The storage has its own reference to the new value
+    // before the one to the old is given up, which may run a finalizer.
+    unsafe {
+      let raw = self.ctx.as_raw().as_ptr();
+      let old = std::mem::replace(&mut *self.held.add(index), qjs::JS_DupValue(raw, value.as_raw()));
+      qjs::JS_FreeValue(raw, old);
+    }
   }
 
   pub fn held_as<T: FromJs<'js>>(&self, index: usize) -> Result<T> {
@@ -86,6 +143,10 @@ impl<'js> Call<'_, 'js> {
       // `this`. A function that is only being filled in has no prototype of
       // this line.
       let asked: Value<'js> = class.get(PredefinedAtom::Prototype)?;
+      if asked == *prototype.as_value() {
+        let made = self.engine().object(Ref::of(&asked))?.into_value(&self.ctx);
+        return Ok(made.into_object());
+      }
       let mut line = asked.as_object().cloned();
       while let Some(one) = line {
         if one == *prototype {
@@ -112,7 +173,13 @@ unsafe extern "C" fn enter(
   };
   // SAFETY: the engine passes a live context, `argc` arguments and the data the
   // function was made with: the body's address, then `held_count` values.
-  let (ctx, body, args, held) = unsafe {
+  // SAFETY: the values the function was made with follow the body's address.
+  let own = unsafe { data.add(1) };
+  if PROBING.replace(false) {
+    PROBE.set(Some(own));
+    return qjs::JS_UNDEFINED;
+  }
+  let (ctx, body, args) = unsafe {
     let address = qjs::JS_VALUE_GET_FLOAT64(*data);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // An address, put there whole.
     let body: Native = std::mem::transmute::<usize, Native>(address as usize);
@@ -120,18 +187,14 @@ unsafe extern "C" fn enter(
       Ok(count) if count > 0 => std::slice::from_raw_parts(start, count),
       _ => &[],
     };
-    (
-      Ctx::from_raw(live),
-      body,
-      slice(argv, argc),
-      slice(data.add(1), held_count),
-    )
+    (Ctx::from_raw(live), body, slice(argv, argc))
   };
   let call = Call {
     ctx: ctx.clone(),
     this,
     args,
-    held,
+    held: own,
+    held_count: usize::try_from(held_count).unwrap_or(0),
   };
   let answer = catch_unwind(AssertUnwindSafe(|| body(call)))
     .unwrap_or_else(|_| Err(rquickjs::Exception::throw_internal(&ctx, "a native function panicked")));
@@ -156,18 +219,26 @@ pub fn native<'js>(
   held: &[Value<'js>],
   body: Native,
 ) -> Result<Function<'js>> {
+  let mut data = [qjs::JS_UNDEFINED; MOST_HELD + 1];
+  let count = held.len();
+  assert!(count <= MOST_HELD, "a function that holds too much");
   let address = Value::new_float(ctx.clone(), body as usize as f64);
-  let mut data = Vec::with_capacity(held.len() + 1);
-  data.push(address.as_raw());
-  data.extend(held.iter().map(Value::as_raw));
-  let count = i32::try_from(held.len()).unwrap_or(i32::MAX);
-  // SAFETY: the engine takes references of its own to the data.
+  data[0] = address.as_raw();
+  for (place, value) in data[1..].iter_mut().zip(held) {
+    *place = value.as_raw();
+  }
+  let name = std::ffi::CString::new(name).unwrap_or_default();
+  #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // At most `MOST_HELD`.
+  let count = count as i32;
+  // SAFETY: the engine copies the name and takes references of its own to the
+  // values. A float is no reference to anything.
   let function = unsafe {
     Value::from_raw(
       ctx.clone(),
-      qjs::JS_NewCFunctionData(
+      qjs::JS_NewCFunctionData2(
         ctx.as_raw().as_ptr(),
         Some(enter),
+        name.as_ptr(),
         length,
         count,
         count + 1,
@@ -175,9 +246,11 @@ pub fn native<'js>(
       ),
     )
   };
-  let function = function.into_function().ok_or(rquickjs::Error::Exception)?;
-  function.with_name(name)
+  function.into_function().ok_or(rquickjs::Error::Exception)
 }
+
+/// How many values a function can hold: enough for any here, on the stack.
+const MOST_HELD: usize = 8;
 
 /// The same with a `prototype`, for use with `new`, `extends` and
 /// `Base.call(this)`. The first of `held` is the prototype, so that the body
@@ -244,20 +317,58 @@ pub fn getter(object: &Object<'_>, enumerable: bool, name: &str, body: Native) -
   }
 }
 
+/// A function that also holds itself, after the rest of `held`: what it takes
+/// to stop listening from inside a listener. That is a cycle, so it should
+/// [`hold`](Call::hold) something else there once it is done.
+#[allow(unsafe_code)]
+pub fn knowing_itself<'js>(
+  ctx: &Ctx<'js>,
+  name: &str,
+  length: i32,
+  held: &[Value<'js>],
+  body: Native,
+) -> Result<Function<'js>> {
+  let mut all = held.to_vec();
+  all.push(Value::new_undefined(ctx.clone()));
+  let function = native(ctx, name, length, &all, body)?;
+  PROBING.set(true);
+  let probed = apply(function.as_value(), &Value::new_undefined(ctx.clone()), &[]);
+  PROBING.set(false);
+  probed?;
+  if let Some(own) = PROBE.take() {
+    // SAFETY: the storage of the function just made, whose last place holds
+    // `undefined`, which nothing need free.
+    unsafe {
+      *own.add(held.len()) = qjs::JS_DupValue(ctx.as_raw().as_ptr(), function.as_raw());
+    }
+  }
+  Ok(function)
+}
+
 /// `function.apply(this, args)`, for whatever `function` is.
 #[allow(unsafe_code)]
 pub fn apply<'js>(function: &Value<'js>, this: &Value<'js>, args: &[Value<'js>]) -> Result<Value<'js>> {
+  let raw: Vec<qjs::JSValue> = args.iter().map(Value::as_raw).collect();
+  // SAFETY: `args` outlives the call, which borrows its values.
+  unsafe { call_raw(function, this, &raw) }
+}
+
+/// # Safety
+///
+/// `args` are live values of the function's context.
+#[allow(unsafe_code)]
+unsafe fn call_raw<'js>(function: &Value<'js>, this: &Value<'js>, args: &[qjs::JSValue]) -> Result<Value<'js>> {
   let ctx = function.ctx();
-  let mut raw: Vec<qjs::JSValue> = args.iter().map(Value::as_raw).collect();
-  let count = i32::try_from(raw.len()).unwrap_or(i32::MAX);
-  // SAFETY: all of them live in this context, and the call borrows them.
+  let count = i32::try_from(args.len()).unwrap_or(i32::MAX);
+  // SAFETY: the rest live in this context too. The engine takes the arguments
+  // as constant, whatever the binding says.
   unsafe {
     let answer = qjs::JS_Call(
       ctx.as_raw().as_ptr(),
       function.as_raw(),
       this.as_raw(),
       count,
-      raw.as_mut_ptr(),
+      args.as_ptr().cast_mut(),
     );
     if qjs::JS_IsException(answer) {
       return Err(rquickjs::Error::Exception);
@@ -323,6 +434,32 @@ mod tests {
       ctx.run_gc();
     });
     // The runtime asserts at its end that nothing is left.
+    drop(context);
+    drop(runtime);
+  }
+
+  #[test]
+  fn a_function_may_hold_itself_and_let_go() {
+    let runtime = Runtime::new().expect("runtime");
+    let context = Context::full(&runtime).expect("context");
+    context.with(|ctx| {
+      let one = Value::new_int(ctx.clone(), 1);
+      let once = knowing_itself(&ctx, "once", 0, &[one], |call| {
+        let itself = call.held(1);
+        call.hold(1, call.undefined()?);
+        call.hold(0, call.arg(0));
+        call.answer(vec![itself, call.held(0)])
+      })
+      .expect("function");
+      ctx.globals().set("once", once).expect("set");
+      let out: String = ctx
+        .eval("const a = once(5); const b = once('x'); JSON.stringify([a[0] === once, a[1], b[0] === undefined, b[1]])")
+        .expect("eval");
+      assert_eq!(out, r#"[true,5,true,"x"]"#);
+      // One that never ran is a cycle for the collector.
+      knowing_itself(&ctx, "", 0, &[], |call| call.undefined()).expect("function");
+      ctx.run_gc();
+    });
     drop(context);
     drop(runtime);
   }
