@@ -6,11 +6,13 @@
 //! under a [`ModulePolicy`]. The same registry backs `require()`, so the
 //! CommonJS and ES forms of a native module cannot drift.
 
+mod cjs;
 pub mod file;
 pub mod registry;
 pub mod require;
 pub mod staged;
 
+pub use cjs::{CJS_PREFIX, RUNTIME as CJS_RUNTIME};
 pub use file::{FileLoader, FileResolver, ModulePolicy};
 pub use registry::{DeclareFn, ModuleRegistry, NamespaceFn, NativeLoader, NativeModule, NativeResolver, ObjectModule};
 pub use require::RequireHook;

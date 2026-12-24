@@ -16,12 +16,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ferrijs::ScriptError;
-use ferrijs::modules::{ModuleGraph, ModuleRegistry, StagedModule};
+use ferrijs::modules::{CJS_PREFIX, CJS_RUNTIME, ModuleGraph, ModuleRegistry, StagedModule};
 use ferrijs::source_map::{CompiledModule, LazyMap};
 use oxc::allocator::Allocator;
 use oxc::ast::ast::{
   Argument, AssignmentExpression, AssignmentTarget, BindingPattern, CallExpression, Declaration, Expression,
-  IdentifierReference, MemberExpression, ObjectPropertyKind, PropertyKey, Statement, TryStatement, WithStatement,
+  IdentifierReference, ImportExpression, MemberExpression, ObjectPropertyKind, PropertyKey, Statement, TryStatement,
+  WithStatement,
 };
 use oxc::ast_visit::{VisitJs, walk_js};
 use oxc::codegen::{Codegen, CodegenOptions};
@@ -37,6 +38,7 @@ use rquickjs::{CatchResultExt, Context, Ctx, Module, Runtime as SyncRuntime, Wri
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::bundle::BundlerOptions;
+
 use crate::cache::BytecodeCache;
 
 /// Synthetic entry id when compiling multiple entry files into one graph.
@@ -44,12 +46,12 @@ use crate::cache::BytecodeCache;
 const GRAPH_MULTI_ENTRY_ID: &str = "__ferrijs_graph_entry__.js";
 /// Id prefix for host-declared virtual modules (NUL-free for `QuickJS`).
 const VIRTUAL_PREFIX: &str = "ferrijs-virtual:";
-/// Binary magic + format version for whole-graph cache blobs (`FJSG` v4).
-const GRAPH_BLOB_MAGIC: &[u8; 5] = b"FJSG\x04";
+/// Binary magic + format version for whole-graph cache blobs (`FJSG` v5).
+const GRAPH_BLOB_MAGIC: &[u8; 5] = b"FJSG\x05";
 /// Version tag folded into [`crate::Bundler::env_fingerprint`] and
 /// [`OxcGraphCompiler::env_fingerprint`]. Bump whenever emitted JS/wrapper
 /// semantics change so stale disk caches are invalidated automatically.
-pub(crate) const OXC_GRAPH_CACHE_VERSION: &str = "oxc-graph-v4";
+pub(crate) const OXC_GRAPH_CACHE_VERSION: &str = "oxc-graph-v5";
 
 /// Have the parser say what a file imports and whether it is a module.
 pub(crate) fn module_record_options() -> ParseOptions {
@@ -159,6 +161,17 @@ struct ParsedNode {
   /// Whether this node was emitted as a pruned pure barrel (cannot be blindly
   /// reused across different export demand sets).
   is_pruned_barrel: bool,
+  /// Set for a `CommonJS` file, whose `js_code` is a script and no module.
+  cjs: Option<CjsExports>,
+}
+
+/// What the text of a `CommonJS` file says it exports, for the names an ES
+/// module may import from it.
+#[derive(Debug, Clone, Default)]
+struct CjsExports {
+  names: Vec<String>,
+  /// Specifiers it exports all of: `module.exports = require('./x')`.
+  from: Vec<String>,
 }
 
 /// Statistics returned alongside a compiled graph by
@@ -332,9 +345,12 @@ impl OxcGraphCompiler {
             && let (Some(path), Some(saved_stamp)) = (rec.path, rec.stamp)
             && crate::cache::source_stamp(&path) == Some(saved_stamp)
           {
+            // A `CommonJS` file is staged as its script, and walked as its path.
+            let id = rec.id.strip_prefix(CJS_PREFIX).map(str::to_owned).unwrap_or(rec.id);
             map.insert(
-              rec.id,
+              id,
               PrevCachedNode {
+                cjs: rec.cjs,
                 path,
                 stamp: saved_stamp,
                 bytecode: Arc::from(rec.bytecode.into_boxed_slice()),
@@ -374,6 +390,7 @@ impl OxcGraphCompiler {
     if !to_compile.is_empty() {
       let stub_specs: Arc<FxHashSet<String>> = {
         let mut set = FxHashSet::default();
+        set.insert(CJS_RUNTIME.to_string());
         for ext in &self.options.externals {
           set.insert(ext.clone());
         }
@@ -606,6 +623,7 @@ impl OxcGraphCompiler {
       to_compile.push((i + 1, m.id.clone(), m.js.clone()));
     }
     let mut stub_specs = FxHashSet::default();
+    stub_specs.insert(CJS_RUNTIME.to_string());
     for ext in &self.options.externals {
       stub_specs.insert(ext.clone());
     }
@@ -727,7 +745,6 @@ impl OxcGraphCompiler {
 
     let mut nodes: Vec<ParsedNode> = Vec::new();
     let mut id_to_idx: FxHashMap<String, usize> = FxHashMap::default();
-    let mut edge_set: FxHashMap<(String, String), String> = FxHashMap::default();
     let max_threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
 
     while !frontier.is_empty() {
@@ -813,7 +830,6 @@ impl OxcGraphCompiler {
           match target {
             ResolvedTarget::File(path) => {
               let target_id = path.to_string_lossy().into_owned();
-              edge_set.insert((id.clone(), raw_spec), target_id.clone());
               enqueue_if_needed(
                 &target_id,
                 NodeKind::File(path),
@@ -827,7 +843,6 @@ impl OxcGraphCompiler {
             },
             ResolvedTarget::Virtual { specifier, source } => {
               let target_id = format!("{VIRTUAL_PREFIX}{specifier}");
-              edge_set.insert((id.clone(), raw_spec), target_id.clone());
               enqueue_if_needed(
                 &target_id,
                 NodeKind::Virtual { specifier, source },
@@ -865,6 +880,13 @@ impl OxcGraphCompiler {
       }
     }
 
+    let (mut nodes, edges) = self.link_commonjs(nodes, entry_id);
+    let id_to_idx: FxHashMap<String, usize> = nodes
+      .iter()
+      .enumerate()
+      .map(|(idx, node)| (node.id.clone(), idx))
+      .collect();
+
     let total_walk_secs = t_resolve_start.elapsed().as_secs_f64();
     stats.resolve_ms = (total_walk_secs - transpile_secs).max(0.0) * 1000.0;
     stats.transpile_ms = transpile_secs * 1000.0;
@@ -900,8 +922,172 @@ impl OxcGraphCompiler {
       }
     }
 
-    let edges: Vec<((String, String), String)> = edge_set.into_iter().collect();
     Ok((nodes, edges))
+  }
+
+  /// Give each `CommonJS` file the id its script is staged under, and write a
+  /// facade for each one an ES module imports, or that is the entry.
+  ///
+  /// This waits for the whole graph, because what a facade has to import
+  /// first is every ES module and host module its file can come to require.
+  fn link_commonjs(&self, mut nodes: Vec<ParsedNode>, entry_id: &str) -> (Vec<ParsedNode>, Vec<GraphEdge>) {
+    let path_of = |node: &ParsedNode| match &node.cache_path {
+      Some(path) if node.id == entry_id => path.to_string_lossy().into_owned(),
+      _ => node.id.clone(),
+    };
+    // An entry that a file of its own graph requires is in there twice.
+    if nodes.first().is_some_and(|entry| entry.cjs.is_some()) {
+      let entry_path = path_of(&nodes[0]);
+      let mut first = true;
+      nodes.retain(|node| std::mem::take(&mut first) || node.id != entry_path);
+    }
+    let commonjs: FxHashMap<String, usize> = nodes
+      .iter()
+      .enumerate()
+      .filter(|(_, node)| node.cjs.is_some())
+      .map(|(idx, node)| (path_of(node), idx))
+      .collect();
+
+    let mut facades = Vec::new();
+    if !commonjs.is_empty() {
+      let mut wanted: Vec<&String> = nodes
+        .iter()
+        .flat_map(|node| &node.imports)
+        .filter(|import| !import.is_cjs && !import.is_external && commonjs.contains_key(&import.target_id))
+        .map(|import| &import.target_id)
+        .collect();
+      wanted.sort_unstable();
+      wanted.dedup();
+      if nodes[0].cjs.is_some() {
+        facades.push(self.commonjs_facade(&nodes, &commonjs, &path_of(&nodes[0]), entry_id));
+      }
+      for path in wanted {
+        facades.push(self.commonjs_facade(&nodes, &commonjs, path, path));
+      }
+      for idx in commonjs.values() {
+        nodes[*idx].id = format!("{CJS_PREFIX}{}", path_of(&nodes[*idx]));
+      }
+      if facades.first().is_some_and(|facade| facade.id == entry_id) {
+        nodes.insert(0, facades.remove(0));
+      }
+      nodes.append(&mut facades);
+    }
+
+    let mut edges: FxHashMap<(String, String), String> = FxHashMap::default();
+    for node in &nodes {
+      for import in &node.imports {
+        // `import()` in a script is resolved from the name its frames carry.
+        let base = match node.id.strip_prefix(CJS_PREFIX) {
+          Some(path) if !import.is_cjs => path,
+          _ => node.id.as_str(),
+        };
+        if !import.is_external || (import.is_cjs && is_node_addon_specifier(&import.target_id)) {
+          edges.insert((base.to_owned(), import.raw_spec.clone()), import.target_id.clone());
+        }
+      }
+    }
+    (nodes, edges.into_iter().collect())
+  }
+
+  /// The ES module that stands for the `CommonJS` file at `path`.
+  fn commonjs_facade(
+    &self,
+    nodes: &[ParsedNode],
+    commonjs: &FxHashMap<String, usize>,
+    path: &str,
+    id: &str,
+  ) -> ParsedNode {
+    let quote = |text: &str| serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
+
+    let mut hoisted: Vec<ModuleImportEdge> = Vec::new();
+    let mut seen: FxHashSet<&str> = FxHashSet::default();
+    let mut reachable: Vec<&str> = vec![path];
+    while let Some(file) = reachable.pop() {
+      let Some(&idx) = commonjs.get(file) else { continue };
+      for import in nodes[idx].imports.iter().filter(|import| import.is_cjs) {
+        let target = import.target_id.as_str();
+        if !seen.insert(target) {
+          continue;
+        }
+        if commonjs.contains_key(target) {
+          reachable.push(target);
+        } else if !import.is_external || !(self.registry.serves(target) || is_node_addon_specifier(target)) {
+          hoisted.push(ModuleImportEdge {
+            raw_spec: target.to_owned(),
+            target_id: target.to_owned(),
+            is_external: import.is_external,
+            is_cjs: false,
+          });
+        }
+      }
+    }
+    hoisted.sort_unstable_by(|a, b| a.raw_spec.cmp(&b.raw_spec));
+
+    // Every name the file exports, by itself or from another it hands on.
+    let mut exported_names = FxHashSet::default();
+    let mut visited: FxHashSet<&str> = FxHashSet::default();
+    let mut sources: Vec<&str> = vec![path];
+    while let Some(file) = sources.pop() {
+      if !visited.insert(file) {
+        continue;
+      }
+      let Some(node) = commonjs.get(file).map(|&idx| &nodes[idx]) else {
+        continue;
+      };
+      let Some(exports) = &node.cjs else { continue };
+      exported_names.extend(exports.names.iter().filter(|name| *name != "default").cloned());
+      for from in &exports.from {
+        sources.extend(
+          node
+            .imports
+            .iter()
+            .filter(|import| import.is_cjs && import.raw_spec == *from)
+            .map(|import| import.target_id.as_str()),
+        );
+      }
+    }
+
+    let mut code = format!("import {{ load }} from {};\n", quote(CJS_RUNTIME));
+    for (at, import) in hoisted.iter().enumerate() {
+      let _ = writeln!(code, "import * as hoisted{at} from {};", quote(&import.raw_spec));
+    }
+    let _ = write!(
+      code,
+      "const exported = load({}, {{",
+      quote(&format!("{CJS_PREFIX}{path}"))
+    );
+    for (at, import) in hoisted.iter().enumerate() {
+      let _ = write!(code, " {}: hoisted{at},", quote(&import.raw_spec));
+    }
+    let _ = writeln!(code, " }}, {});", id != path);
+    code.push_str("export { exported as default, exported as \"module.exports\" };\n");
+    let mut names: Vec<&String> = exported_names.iter().collect();
+    names.sort_unstable();
+    for (at, name) in names.into_iter().enumerate() {
+      let name = quote(name);
+      let _ = writeln!(
+        code,
+        "const name{at} = exported?.[{name}];\nexport {{ name{at} as {name} }};"
+      );
+    }
+
+    exported_names.insert("default".to_string());
+    exported_names.insert("module.exports".to_string());
+    ParsedNode {
+      id: id.to_owned(),
+      js_code: Some(code),
+      cached_bytecode: None,
+      source_map_json: None,
+      imports: hoisted,
+      spec_demand: FxHashMap::default(),
+      exported_names,
+      has_star_export: false,
+      named_imports: Vec::new(),
+      cache_path: None,
+      cache_stamp: None,
+      is_pruned_barrel: false,
+      cjs: None,
+    }
   }
 
   fn process_wave_item(
@@ -947,6 +1133,7 @@ impl OxcGraphCompiler {
         cache_path: Some(prev.path.clone()),
         cache_stamp: Some(prev.stamp),
         is_pruned_barrel: false,
+        cjs: prev.cjs.clone(),
       };
       return Ok(WaveItemResult {
         node,
@@ -999,30 +1186,23 @@ impl OxcGraphCompiler {
               |r| dunce::simplified(r.path()).to_string_lossy().into_owned(),
             )
           };
-          return Ok(CjsDepResolution::LazyAddon(addon_path));
+          pre_resolved_cjs.insert(spec.to_string(), ResolvedTarget::External(addon_path));
+          return Ok(CjsDepResolution::Bundled);
         }
 
         match self.resolve_specifier(resolver, importer_file.as_deref(), &base_dir, spec, id) {
-          Ok(ResolvedTarget::External(ext)) if is_node_addon_specifier(&ext) => {
-            // A package whose `main` resolves to a `.node` binary (e.g.
-            // `@acme/addon-darwin-arm64`) stays lazy in `__cjs_addons` so
-            // `dlopen` only runs inside its platform / `try` branch.
-            Ok(CjsDepResolution::LazyAddon(ext))
-          },
-          Ok(ResolvedTarget::CjsBuiltin(_)) if always_in_try => {
-            // Unserved `node:*` inside `try { require(...) }`: let runtime
-            // `require()` throw inside the `try` instead of failing linking.
-            Ok(CjsDepResolution::RuntimeFallback)
-          },
+          // Not served here. Its `require` throws when it runs, which a file
+          // that only sometimes needs it never does.
+          Ok(ResolvedTarget::CjsBuiltin(_)) => Ok(CjsDepResolution::AtRuntime),
           Ok(target) => {
             pre_resolved_cjs.insert(spec.to_string(), target);
-            Ok(CjsDepResolution::HoistImport)
+            Ok(CjsDepResolution::Bundled)
           },
           Err(_) if always_in_try => {
             // Optional `require(...)` inside a `try` block (such as napi-rs's
             // per-platform fallback packages): leave unresolved for runtime
             // `require()` to throw `MODULE_NOT_FOUND` inside the `try/catch`.
-            Ok(CjsDepResolution::RuntimeFallback)
+            Ok(CjsDepResolution::AtRuntime)
           },
           Err(err) => Err(err),
         }
@@ -1192,17 +1372,13 @@ struct SerializedStagedSource {
   map: Option<String>,
 }
 
-/// How a literal `require("...")` inside a CommonJS module is wired when
-/// wrapping the module as ESM.
+/// What a literal `require("...")` in a `CommonJS` file comes to.
 enum CjsDepResolution {
-  /// Regular dependency hoisted to a static `import * as __cjs_dep_i from ...`.
-  HoistImport,
-  /// Native `.node` addon (literal `*.node` or package whose `main` is `*.node`):
-  /// deferred into `__cjs_addons` so `dlopen` only runs when that branch executes.
-  LazyAddon(String),
-  /// Optional `require(...)` inside a `try` block that did not resolve at bundle
-  /// time: left for runtime `require()` to throw `MODULE_NOT_FOUND`.
-  RuntimeFallback,
+  /// Something the graph, the realm or a native addon answers.
+  Bundled,
+  /// Nothing the bundler found: the realm's own `require` has the last word,
+  /// inside the `try` or the function the call is in.
+  AtRuntime,
 }
 
 #[allow(clippy::too_many_arguments)] // Internal BFS helper avoiding a throwaway context struct.
@@ -1235,6 +1411,7 @@ fn parse_and_transpile_node(
             cache_path: Some(path),
             cache_stamp: Some(prev.stamp),
             is_pruned_barrel: false,
+            cjs: prev.cjs.clone(),
           },
           true,
         ));
@@ -1258,6 +1435,7 @@ fn parse_and_transpile_node(
             cache_path: Some(path),
             cache_stamp,
             is_pruned_barrel: false,
+            cjs: None,
           },
           false,
         ));
@@ -1277,6 +1455,7 @@ fn parse_and_transpile_node(
             cache_path: Some(path),
             cache_stamp,
             is_pruned_barrel: false,
+            cjs: None,
           },
           false,
         ));
@@ -1297,6 +1476,7 @@ fn parse_and_transpile_node(
             cache_path: Some(path),
             cache_stamp,
             is_pruned_barrel: false,
+            cjs: None,
           },
           false,
         ));
@@ -1368,6 +1548,7 @@ struct WaveItemResult {
 }
 
 struct PrevCachedNode {
+  cjs: Option<CjsExports>,
   path: PathBuf,
   stamp: u64,
   bytecode: Arc<[u8]>,
@@ -1380,6 +1561,7 @@ struct DecodedModuleRecord {
   path: Option<PathBuf>,
   stamp: Option<u64>,
   is_pruned_barrel: bool,
+  cjs: Option<CjsExports>,
   bytecode: Vec<u8>,
   source_map_json: Option<String>,
   imports: Vec<ModuleImportEdge>,
@@ -1426,6 +1608,18 @@ fn encode_module_record(buf: &mut Vec<u8>, node: &ParsedNode, bytecode: &[u8]) {
     _ => buf.push(0),
   }
   buf.push(u8::from(node.is_pruned_barrel));
+  match &node.cjs {
+    Some(exports) => {
+      buf.push(1);
+      for list in [&exports.names, &exports.from] {
+        put_u32(buf, list.len());
+        for item in list {
+          put_str(buf, item);
+        }
+      }
+    },
+    None => buf.push(0),
+  }
   put_bytes(buf, bytecode);
   put_opt_str(buf, node.source_map_json.as_deref());
   put_u32(buf, node.imports.len());
@@ -1507,6 +1701,10 @@ impl<'a> BlobReader<'a> {
     Some(std::str::from_utf8(self.bytes()?).ok()?.to_string())
   }
 
+  fn strings(&mut self) -> Option<Vec<String>> {
+    (0..self.u32()?).map(|_| self.string()).collect()
+  }
+
   fn opt_string(&mut self) -> Result<Option<String>, ()> {
     match self.u8().ok_or(())? {
       0 => Ok(None),
@@ -1524,6 +1722,14 @@ impl<'a> BlobReader<'a> {
       (Some(p), Some(s))
     };
     let is_pruned_barrel = self.u8()? != 0;
+    let cjs = if self.u8()? == 0 {
+      None
+    } else {
+      Some(CjsExports {
+        names: self.strings()?,
+        from: self.strings()?,
+      })
+    };
     let bytecode = self.bytes()?.to_vec();
     let source_map_json = self.opt_string().ok()?;
     let n_imports = self.u32()?;
@@ -1544,6 +1750,7 @@ impl<'a> BlobReader<'a> {
       path,
       stamp,
       is_pruned_barrel,
+      cjs,
       bytecode,
       source_map_json,
       imports,
@@ -1580,6 +1787,47 @@ fn decode_graph_blob(raw: &[u8]) -> Option<DecodedGraphBlob> {
   })
 }
 
+/// `code` compiled as a script named `path`, in the mode it asks for itself.
+#[allow(unsafe_code)]
+fn compile_script(ctx: &Ctx<'_>, path: &str, code: &str) -> Result<Vec<u8>, ScriptError> {
+  let raw = ctx.as_raw().as_ptr();
+  let failed = |ctx: &Ctx<'_>| {
+    let caught = rquickjs::CaughtError::from_error(ctx, rquickjs::Error::Exception);
+    ScriptError::from_caught_unmapped(caught, path, 0)
+  };
+  let name = std::ffi::CString::new(path).map_err(|e| ScriptError::internal(format!("`{path}`: {e}")))?;
+  let source =
+    std::ffi::CString::new(code).map_err(|_| ScriptError::internal(format!("`{path}` holds a NUL character")))?;
+  // SAFETY: `source` is NUL-terminated past its length, as `JS_Eval` asks,
+  // and what the engine allocates is freed here on every path.
+  unsafe {
+    let script = rquickjs::qjs::JS_Eval(
+      raw,
+      source.as_ptr(),
+      code.len() as _,
+      name.as_ptr(),
+      (rquickjs::qjs::JS_EVAL_TYPE_GLOBAL | rquickjs::qjs::JS_EVAL_FLAG_COMPILE_ONLY).cast_signed(),
+    );
+    if rquickjs::qjs::JS_VALUE_GET_NORM_TAG(script) == rquickjs::qjs::JS_TAG_EXCEPTION {
+      return Err(failed(ctx));
+    }
+    let mut length: rquickjs::qjs::size_t = 0;
+    let bytes = rquickjs::qjs::JS_WriteObject(
+      raw,
+      &raw mut length,
+      script,
+      rquickjs::qjs::JS_WRITE_OBJ_BYTECODE.cast_signed(),
+    );
+    rquickjs::qjs::JS_FreeValue(raw, script);
+    if bytes.is_null() {
+      return Err(failed(ctx));
+    }
+    let bytecode = std::slice::from_raw_parts(bytes, usize::try_from(length).unwrap_or(0)).to_vec();
+    rquickjs::qjs::js_free(raw, bytes.cast());
+    Ok(bytecode)
+  }
+}
+
 fn compile_batch_sync(
   registry: &Arc<ModuleRegistry>,
   stub_specs: &Arc<FxHashSet<String>>,
@@ -1600,6 +1848,10 @@ fn compile_batch_sync(
   ctx.with(|ctx| {
     let mut out = Vec::with_capacity(batch.len());
     for (idx, name, code) in batch {
+      if let Some(path) = name.strip_prefix(CJS_PREFIX) {
+        out.push((*idx, compile_script(&ctx, path, code)?));
+        continue;
+      }
       let module = Module::declare(ctx.clone(), name.as_bytes(), code.as_bytes())
         .catch(&ctx)
         .map_err(|e| ScriptError::from_caught_unmapped(e, name, 0))?;
@@ -1694,7 +1946,42 @@ fn transpile_module_source(
     )));
   }
 
-  let has_esm = parsed.module_record.is_some_and(|record| record.has_module_syntax);
+  let has_esm = parsed
+    .module_record
+    .as_ref()
+    .is_some_and(|record| record.has_module_syntax);
+  // `import('x')` of what the bundler can find is an edge like any other. The
+  // rest is left for the realm to refuse when it runs.
+  let mut dynamic_imports = Vec::new();
+  if has_esm {
+    for found in parsed.module_record.iter().flat_map(|record| &record.dynamic_imports) {
+      let argument = found.module_request.source_text(source).trim();
+      let Some(specifier) = argument
+        .strip_prefix(['"', '\'', '`'])
+        .and_then(|rest| rest.strip_suffix(['"', '\'', '`']))
+        .filter(|specifier| !specifier.contains(['\\', '$', '"', '\'', '`']))
+      else {
+        continue;
+      };
+      if matches!(resolve_cjs(specifier, true)?, CjsDepResolution::Bundled) {
+        dynamic_imports.push(specifier.to_owned());
+      }
+    }
+  }
+  let with_dynamic = |mut node: ParsedNode| {
+    for specifier in dynamic_imports {
+      node.spec_demand.insert(specifier.clone(), RequestedExports::Whole);
+      if !node.imports.iter().any(|import| import.raw_spec == specifier) {
+        node.imports.push(ModuleImportEdge {
+          raw_spec: specifier,
+          target_id: String::new(),
+          is_external: false,
+          is_cjs: false,
+        });
+      }
+    }
+    node
+  };
   let mut program = parsed.program;
 
   // Optimization #3: Pure barrel pruning. If this module consists solely of
@@ -1725,7 +2012,8 @@ fn transpile_module_source(
     }
     let is_cjs = is_cjs_ext || (!has_esm && (cjs_scan.uses_module_exports || !cjs_scan.requires.is_empty()));
     if is_cjs {
-      return wrap_cjs_as_esm(id, path, source, None, cjs_scan, cache_path, cache_stamp, resolve_cjs);
+      let map = source_map_path.as_deref().map(|p| identity_source_map_json(p, source));
+      return commonjs_script(id, source, map, cjs_scan, cache_path, cache_stamp, resolve_cjs);
     }
     if !may_need_meta_rewrite && !has_missing_external_binding(&program, external_exports) {
       let esm_info = collect_runtime_esm(&program);
@@ -1740,7 +2028,7 @@ fn transpile_module_source(
         })
         .collect();
       let source_map_json = source_map_path.as_deref().map(|p| identity_source_map_json(p, source));
-      return Ok(ParsedNode {
+      return Ok(with_dynamic(ParsedNode {
         id,
         js_code: Some(source.to_string()),
         cached_bytecode: None,
@@ -1753,7 +2041,8 @@ fn transpile_module_source(
         cache_path,
         cache_stamp,
         is_pruned_barrel: false,
-      });
+        cjs: None,
+      }));
     }
   }
 
@@ -1779,7 +2068,7 @@ fn transpile_module_source(
         is_cjs: false,
       })
       .collect();
-    return Ok(ParsedNode {
+    return Ok(with_dynamic(ParsedNode {
       id,
       source_map_json: source_map_path.as_deref().map(|p| identity_source_map_json(p, source)),
       js_code: Some(code),
@@ -1792,7 +2081,8 @@ fn transpile_module_source(
       cache_path,
       cache_stamp,
       is_pruned_barrel: false,
-    });
+      cjs: None,
+    }));
   }
 
   // Rewrite `import.meta.{url,filename,dirname}` and free `__dirname`/`__filename`
@@ -1873,9 +2163,8 @@ fn transpile_module_source(
   });
 
   if is_cjs {
-    return wrap_cjs_as_esm(
+    return commonjs_script(
       id,
-      path,
       &generated.code,
       source_map_json,
       cjs_scan,
@@ -1900,7 +2189,7 @@ fn transpile_module_source(
     })
     .collect();
 
-  Ok(ParsedNode {
+  Ok(with_dynamic(ParsedNode {
     id,
     js_code: Some(generated.code),
     cached_bytecode: None,
@@ -1913,7 +2202,8 @@ fn transpile_module_source(
     cache_path,
     cache_stamp,
     is_pruned_barrel: pruned_exports,
-  })
+    cjs: None,
+  }))
 }
 
 /// Emit a compact 1:1 Source Map v3 JSON for a module whose positions are the
@@ -2369,37 +2659,16 @@ fn try_prune_pure_barrel(
     cache_path: cache_path.cloned(),
     cache_stamp,
     is_pruned_barrel: true,
+    cjs: None,
   })
 }
 
-/// Strip a leading UTF-8 BOM and/or `#!...` shebang line so a CJS file can be
-/// safely embedded inside a function body.
-fn strip_bom_and_shebang(source: &str) -> &str {
-  let s = source.strip_prefix('\u{feff}').unwrap_or(source);
-  if s.starts_with("#!") {
-    s.find('\n').map_or("", |nl| &s[nl + 1..])
-  } else {
-    s
-  }
-}
-
-/// Wrap a CommonJS module body into an ES module that statically imports
-/// resolvable non-`.node` literal `require("...")` targets and exposes both
-/// `export default` and statically detected named exports (`exports.foo = ...`,
-/// `module.exports.foo = ...`, `module.exports = { foo, bar }`, and
-/// `Object.defineProperty(exports|module.exports, 'foo', ...)`).
-///
-/// Native `.node` addon requires (both literal `*.node` and platform packages
-/// whose `main` resolves to `*.node`) are NEVER hoisted to top-level ESM
-/// imports so conditional platform loaders (like `napi-rs`'s `index.js`) only
-/// `dlopen` the matching binary lazily inside their platform / `try` branch.
-/// Unresolvable `require("...")` calls whose every occurrence is inside a
-/// `try` block are likewise left for runtime `require()` to throw
-/// `MODULE_NOT_FOUND` rather than failing the bundle.
-#[allow(clippy::too_many_arguments)] // Internal CJS wrapper helper.
-fn wrap_cjs_as_esm(
+/// The script a `CommonJS` file is staged as: an expression whose value is
+/// the function Node wraps the file in, opened on the file's first line so
+/// that every other keeps its number.
+#[allow(clippy::too_many_arguments)] // Internal transpile helper keeping parameters explicit without a one-off struct.
+fn commonjs_script(
   id: String,
-  path: &Path,
   body: &str,
   source_map_json: Option<String>,
   scan: CjsScanner,
@@ -2407,144 +2676,63 @@ fn wrap_cjs_as_esm(
   cache_stamp: Option<u64>,
   resolve_cjs: &mut impl FnMut(&str, bool) -> Result<CjsDepResolution, ScriptError>,
 ) -> Result<ParsedNode, ScriptError> {
-  let body = strip_bom_and_shebang(body);
-  let mut out = String::with_capacity(body.len() + 640);
+  let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+  let comment = if body.starts_with("#!") { "//" } else { "" };
+  let js_code = format!("(function (exports, require, module, __filename, __dirname) {{ {comment}{body}\n}})");
+
+  // A specifier is optional only while every `require` of it is in a `try`.
+  let mut requires: Vec<CjsRequire> = Vec::new();
+  for found in scan.requires {
+    match requires.iter_mut().find(|known| known.spec == found.spec) {
+      Some(known) => known.in_try &= found.in_try,
+      None => requires.push(found),
+    }
+  }
   let mut imports = Vec::new();
-  let mut spec_demand = FxHashMap::default();
-  let mut unique_reqs: Vec<String> = Vec::new();
-  let mut node_addon_map: Vec<(String, String)> = Vec::new();
-
-  // Deduplicate literal `require("...")` specifiers while tracking whether
-  // EVERY occurrence sits inside a `try` block (any top-level / non-try
-  // occurrence keeps the specifier required at bundle time).
-  let mut deduped: Vec<(String, bool)> = Vec::new();
-  let mut dedup_idx: FxHashMap<String, usize> = FxHashMap::default();
-  for req in scan.requires {
-    if let Some(&idx) = dedup_idx.get(&req.spec) {
-      if !req.in_try {
-        deduped[idx].1 = false;
-      }
-    } else {
-      let idx = deduped.len();
-      dedup_idx.insert(req.spec.clone(), idx);
-      deduped.push((req.spec, req.in_try));
-    }
-  }
-
-  for (req, always_in_try) in deduped {
-    match resolve_cjs(&req, always_in_try)? {
-      CjsDepResolution::HoistImport => {
-        unique_reqs.push(req);
-      },
-      CjsDepResolution::LazyAddon(resolved) => {
-        node_addon_map.push((req, resolved));
-      },
-      CjsDepResolution::RuntimeFallback => {},
-    }
-  }
-
-  for (i, req) in unique_reqs.iter().enumerate() {
-    let lit = serde_json::to_string(req).unwrap_or_else(|_| "\"\"".to_string());
-    let _ = writeln!(out, "import * as __cjs_dep_{i} from {lit};");
-    imports.push(ModuleImportEdge {
-      raw_spec: req.clone(),
-      target_id: String::new(),
-      is_external: false,
-      is_cjs: true,
-    });
-    spec_demand.insert(req.clone(), RequestedExports::Whole);
-  }
-  out.push_str("const __cjs_deps = Object.create(null);\n");
-  for (i, req) in unique_reqs.iter().enumerate() {
-    let lit = serde_json::to_string(req).unwrap_or_else(|_| "\"\"".to_string());
-    let _ = writeln!(
-      out,
-      "__cjs_deps[{lit}] = ('module.exports' in __cjs_dep_{i}) ? __cjs_dep_{i}['module.exports'] : ('default' in __cjs_dep_{i} && Object.keys(__cjs_dep_{i}).length === 1) ? __cjs_dep_{i}.default : __cjs_dep_{i};"
-    );
-  }
-  if !node_addon_map.is_empty() {
-    out.push_str("const __cjs_addons = Object.create(null);\n");
-    for (raw, resolved) in &node_addon_map {
-      let raw_lit = serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".to_string());
-      let res_lit = serde_json::to_string(resolved).unwrap_or_else(|_| "\"\"".to_string());
-      let _ = writeln!(out, "__cjs_addons[{raw_lit}] = {res_lit};");
-    }
-  }
-  let filename_lit = serde_json::to_string(&path.to_string_lossy()).unwrap_or_else(|_| "\"\"".to_string());
-  let dirname_lit = serde_json::to_string(&path.parent().map_or_default(|d| d.to_string_lossy()))
-    .unwrap_or_else(|_| "\"\"".to_string());
-  let _ = writeln!(out, "const __cjs_filename = {filename_lit};");
-  let _ = writeln!(out, "const __cjs_dirname = {dirname_lit};");
-  let addon_lookup = if node_addon_map.is_empty() {
-    "spec"
-  } else {
-    "(spec in __cjs_addons) ? __cjs_addons[spec] : spec"
+  let edge = |raw_spec: String, is_cjs: bool| ModuleImportEdge {
+    raw_spec,
+    target_id: String::new(),
+    is_external: false,
+    is_cjs,
   };
-  let _ = write!(
-    out,
-    "const __cjs_module = {{ exports: {{}}, id: __cjs_filename, filename: __cjs_filename, path: __cjs_dirname, loaded: false }};\n\
-     const __cjs_exports = __cjs_module.exports;\n\
-     let __cjs_fb;\n\
-     const __cjs_get_fb = () => {{\n\
-       if (__cjs_fb === undefined && typeof globalThis.require === 'function') {{\n\
-         const forFile = globalThis.require[Symbol.for('ferrijs.requireForFile')];\n\
-         __cjs_fb = (typeof forFile === 'function') ? forFile(__cjs_filename) : globalThis.require;\n\
-       }}\n\
-       return __cjs_fb;\n\
-     }};\n\
-     const __cjs_require = (spec) => {{\n\
-       if (spec in __cjs_deps) return __cjs_deps[spec];\n\
-       const target = {addon_lookup};\n\
-       const fb = __cjs_get_fb();\n\
-       if (typeof fb === 'function') return fb(target);\n\
-       const err = new Error(\"Cannot find module '\" + spec + \"'\");\n\
-       err.code = 'MODULE_NOT_FOUND';\n\
-       throw err;\n\
-     }};\n\
-     __cjs_require.resolve = (spec) => {{\n\
-       const fb = __cjs_get_fb();\n\
-       if (typeof fb?.resolve === 'function') return fb.resolve(spec);\n\
-       const err = new Error(\"Cannot find module '\" + spec + \"'\");\n\
-       err.code = 'MODULE_NOT_FOUND';\n\
-       throw err;\n\
-     }};\n\
-     (function(exports, require, module, __filename, __dirname) {{\n"
-  );
-  out.push_str(body);
-  // Node 23+ names a CommonJS module's `module.exports` "module.exports" on its
-  // namespace; `require` from another wrapped module reads it back, since a namespace
-  // that also carries detected named exports is not what `require` returns.
-  out.push_str(
-    "\n})(__cjs_exports, __cjs_require, __cjs_module, __cjs_filename, __cjs_dirname);\n\
-     __cjs_module.loaded = true;\n\
-     const __cjs_module_exports = __cjs_module.exports;\n\
-     export default __cjs_module_exports;\n\
-     export { __cjs_module_exports as \"module.exports\" };\n",
-  );
-
-  let mut exported_names = FxHashSet::from_iter([String::from("default"), String::from("module.exports")]);
-  for (i, name) in scan.named_cjs_exports.into_iter().enumerate() {
-    if name != "default" && is_valid_js_ident(&name) && exported_names.insert(name.clone()) {
-      let _ = writeln!(
-        out,
-        "const __cjs_exp_{i} = __cjs_module_exports?.{name};\nexport {{ __cjs_exp_{i} as {name} }};"
-      );
+  for required in requires {
+    if matches!(resolve_cjs(&required.spec, required.in_try)?, CjsDepResolution::Bundled) {
+      imports.push(edge(required.spec, true));
     }
   }
+  for spec in scan.dynamic_imports {
+    if matches!(resolve_cjs(&spec, true)?, CjsDepResolution::Bundled) {
+      imports.push(edge(spec, false));
+    }
+  }
+  let spec_demand = imports
+    .iter()
+    .map(|import| (import.raw_spec.clone(), RequestedExports::Whole))
+    .collect();
 
+  let mut names: Vec<String> = Vec::new();
+  for name in scan.named_cjs_exports {
+    if !names.contains(&name) {
+      names.push(name);
+    }
+  }
   Ok(ParsedNode {
     id,
-    js_code: Some(out),
+    js_code: Some(js_code),
     cached_bytecode: None,
     source_map_json,
     imports,
     spec_demand,
-    exported_names,
-    has_star_export: false,
+    exported_names: FxHashSet::default(),
+    has_star_export: true,
     named_imports: Vec::new(),
     cache_path,
     cache_stamp,
     is_pruned_barrel: false,
+    cjs: Some(CjsExports {
+      names,
+      from: scan.exported_from,
+    }),
   })
 }
 
@@ -2559,6 +2747,23 @@ struct CjsScanner {
   try_depth: usize,
   uses_module_exports: bool,
   named_cjs_exports: Vec<String>,
+  /// Specifiers of `module.exports = require('x')` and of the helpers
+  /// TypeScript and Babel write for `export * from 'x'`.
+  exported_from: Vec<String>,
+  dynamic_imports: Vec<String>,
+}
+
+/// The specifier of `require('...')`, also through an interop helper.
+fn required_specifier(expr: &Expression<'_>) -> Option<String> {
+  let Expression::CallExpression(call) = expr else {
+    return None;
+  };
+  match call.arguments.first()? {
+    Argument::StringLiteral(specifier) if matches!(&call.callee, Expression::Identifier(callee) if callee.name.as_str() == "require") => {
+      specifier.value.as_str().map(str::to_owned)
+    },
+    argument => required_specifier(argument.as_expression()?),
+  }
 }
 
 fn is_exports_target(expr: &Expression<'_>) -> bool {
@@ -2573,6 +2778,12 @@ fn is_exports_target(expr: &Expression<'_>) -> bool {
 }
 
 impl<'a> VisitJs<'a> for CjsScanner {
+  /// Any use of `module` or `exports` tells, whatever is done with it:
+  /// `Object.defineProperty(module, 'exports', ...)` names no member.
+  fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+    self.uses_module_exports |= matches!(it.name.as_str(), "module" | "exports");
+  }
+
   fn visit_try_statement(&mut self, it: &TryStatement<'a>) {
     self.try_depth += 1;
     self.visit_block_statement(&it.block);
@@ -2585,7 +2796,32 @@ impl<'a> VisitJs<'a> for CjsScanner {
     }
   }
 
+  fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
+    if let Expression::StringLiteral(specifier) = &it.source
+      && let Some(specifier) = specifier.value.as_str()
+      && !self.dynamic_imports.iter().any(|known| known == specifier)
+    {
+      self.dynamic_imports.push(specifier.to_owned());
+    }
+    walk_js::walk_import_expression(self, it);
+  }
+
   fn visit_call_expression(&mut self, expr: &CallExpression<'a>) {
+    let helper = match &expr.callee {
+      Expression::Identifier(ident) => Some(ident.name.as_str()),
+      Expression::StaticMemberExpression(member) => Some(member.property.name.as_str()),
+      _ => None,
+    };
+    if matches!(
+      helper,
+      Some("__exportStar" | "__export" | "__reExport" | "_export_star")
+    ) && let Some(specifier) = expr
+      .arguments
+      .iter()
+      .find_map(|argument| argument.as_expression().and_then(required_specifier))
+    {
+      self.exported_from.push(specifier);
+    }
     if let Expression::Identifier(ident) = &expr.callee
       && ident.name.as_str() == "require"
       && let Some(Argument::StringLiteral(lit)) = expr.arguments.first()
@@ -2620,6 +2856,7 @@ impl<'a> VisitJs<'a> for CjsScanner {
           if ident.name.as_str() == "module" && member.property.name.as_str() == "exports" =>
         {
           self.uses_module_exports = true;
+          self.exported_from.extend(required_specifier(&expr.right));
           if let Expression::ObjectExpression(obj) = &expr.right {
             for prop in &obj.properties {
               if let ObjectPropertyKind::ObjectProperty(p) = prop {

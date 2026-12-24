@@ -16,6 +16,7 @@ use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{Ctx, JsLifetime, Module};
 use rustc_hash::FxHashMap;
 
+use super::cjs::{CJS_PREFIX, CjsRuntime, RUNTIME};
 use crate::source_map::{LazyMap, SourceMapper};
 
 /// One precompiled dependency module belonging to a [`ModuleGraph`].
@@ -145,16 +146,40 @@ pub fn stage_graph(ctx: &Ctx<'_>, graph: &Arc<ModuleGraph>) {
   }
 }
 
+/// The bytecode of the staged script `id`, from the graph staged last.
+pub(crate) fn staged_script(ctx: &Ctx<'_>, id: &str) -> Option<Arc<[u8]>> {
+  let table = ctx.userdata::<StagedTable>()?;
+  let graphs = table.graphs.borrow();
+  graphs
+    .iter()
+    .rev()
+    .find_map(|graph| graph.get_module(id).map(|m| Arc::clone(&m.bytecode)))
+}
+
+/// What the bundler resolved `specifier` to from `base`.
+pub(crate) fn staged_target(ctx: &Ctx<'_>, base: &str, specifier: &str) -> Option<String> {
+  let table = ctx.userdata::<StagedTable>()?;
+  let graphs = table.graphs.borrow();
+  graphs
+    .iter()
+    .rev()
+    .find_map(|graph| graph.edges_by_base.get(base)?.get(specifier).cloned())
+}
+
 /// Look up a [`SourceMapper`] for a staged module frame `file` on `ctx` (only
 /// invoked on the error/source-remap path, keeping happy-path staging O(1)).
 pub(crate) fn find_staged_mapper(ctx: &Ctx<'_>, file: &str) -> Option<SourceMapper> {
   let table = ctx.userdata::<StagedTable>()?;
   let graphs = table.graphs.borrow();
+  // A `CommonJS` script's frames name its path, and so does its facade, which
+  // has no map.
+  let script = format!("{CJS_PREFIX}{file}");
   for graph in graphs.iter().rev() {
-    if let Some(m) = graph.get_module(file)
-      && m.source_map.is_some()
-    {
-      let mut mapper = SourceMapper::new(m.id.clone(), m.source_map.clone());
+    let staged = [file, script.as_str()]
+      .into_iter()
+      .filter_map(|id| graph.get_module(id));
+    if let Some(m) = staged.into_iter().find(|m| m.source_map.is_some()) {
+      let mut mapper = SourceMapper::new(file, m.source_map.clone());
       if let Some(cwd) = &m.cwd {
         mapper = mapper.with_cwd(cwd.clone());
       }
@@ -176,6 +201,9 @@ impl Resolver for StagedResolver {
     name: &str,
     _attributes: Option<ImportAttributes<'js>>,
   ) -> rquickjs::Result<String> {
+    if name == RUNTIME {
+      return Ok(name.to_owned());
+    }
     let Some(table) = ctx.userdata::<StagedTable>() else {
       return Err(rquickjs::Error::new_resolving(base, name));
     };
@@ -200,6 +228,9 @@ impl Loader for StagedLoader {
     name: &str,
     _attributes: Option<ImportAttributes<'js>>,
   ) -> rquickjs::Result<Module<'js>> {
+    if name == RUNTIME {
+      return Module::declare_def::<CjsRuntime, _>(ctx.clone(), name);
+    }
     let bytecode = {
       let Some(table) = ctx.userdata::<StagedTable>() else {
         return Err(rquickjs::Error::new_loading(name));

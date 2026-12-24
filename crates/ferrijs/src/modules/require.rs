@@ -33,6 +33,59 @@ use rustc_hash::FxHashMap;
 use super::file::ModulePolicy;
 use super::registry::{ModuleRegistry, NativeModule};
 
+/// Node's `Cannot find module`, for a file of a bundle.
+pub(crate) fn not_found(ctx: &Ctx<'_>, specifier: &str) -> rquickjs::Error {
+  let built: rquickjs::Result<Value<'_>> = (|| {
+    let ctor: rquickjs::function::Constructor<'_> = ctx.globals().get("Error")?;
+    let error: Object<'_> = ctor.construct((format!("Cannot find module '{specifier}'"),))?;
+    error.set("code", "MODULE_NOT_FOUND")?;
+    Ok(error.into_value())
+  })();
+  match built {
+    Ok(error) => ctx.throw(error),
+    Err(error) => error,
+  }
+}
+
+/// The object a host hook or the realm's registry serves for `specifier`.
+pub(crate) fn builtin<'js>(ctx: &Ctx<'js>, specifier: &str) -> rquickjs::Result<Option<Object<'js>>> {
+  let Some(state) = ctx.userdata::<RequireState>().map(|state| (*state).clone()) else {
+    return match crate::runtime::registry(ctx) {
+      Some(registry) => registry.namespace(ctx, specifier),
+      None => Ok(None),
+    };
+  };
+  for hook in state.hooks.iter() {
+    if let Some(namespace) = hook.namespace(ctx, specifier)? {
+      return Ok(Some(namespace));
+    }
+  }
+  state.registry.namespace(ctx, specifier)
+}
+
+/// `specifier` loaded from disk under the realm's policy, when it has one.
+pub(crate) fn load_file<'js>(
+  ctx: &Ctx<'js>,
+  base: Option<&Path>,
+  specifier: &str,
+) -> rquickjs::Result<Option<Value<'js>>> {
+  let Some(state) = ctx.userdata::<RequireState>().map(|state| (*state).clone()) else {
+    return Ok(None);
+  };
+  try_load_file_module(ctx, &state, base, specifier)
+}
+
+/// `require.resolve(specifier)` from the directory `base`.
+pub(crate) fn resolve_from(ctx: &Ctx<'_>, base: &Path, specifier: String) -> rquickjs::Result<String> {
+  if is_builtin(ctx.clone(), specifier.clone()) {
+    return Ok(specifier);
+  }
+  ferrijs_std::permissions::check_read(ctx, base)?;
+  ferrijs_std::node::require_resolve::resolve(base, &specifier)
+    .map(|path| path.to_string_lossy().into_owned())
+    .map_err(|_| not_found(ctx, &specifier))
+}
+
 /// Something that answers `require()` ahead of the registry: a host
 /// serving modules of its own (a package's bytecode already evaluated
 /// under a specifier).
@@ -148,7 +201,7 @@ fn throw_module_not_found(ctx: &Ctx<'_>, spec: &str, registry: &ModuleRegistry) 
   }
 }
 
-fn require_cache_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+pub(crate) fn require_cache_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
   if let Some(ud) = ctx.userdata::<RequireCacheUd>() {
     return ud.cache_obj.clone().restore(ctx);
   }
