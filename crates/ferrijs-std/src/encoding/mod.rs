@@ -118,13 +118,6 @@ impl Encoder {
   }
 
   /// A WHATWG label, defaulting to UTF-8 when absent or empty.
-  pub fn from_optional_web_label(label: Option<&str>) -> Result<Self, String> {
-    match label {
-      Some(label) if !label.is_empty() => Self::from_web_label(label),
-      _ => Ok(Self::Utf8),
-    }
-  }
-
   pub fn encode_to_string(&self, bytes: &[u8], lossy: bool) -> Result<String, String> {
     match self {
       Self::Hex => Ok(bytes_to_hex_string(bytes)),

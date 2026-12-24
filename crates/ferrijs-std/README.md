@@ -28,7 +28,8 @@ different runtime.
 | ---- | ---- |
 | `node/` | `path`, `util`, `assert`, `process`, `timers`, `child_process`, `diagnostics_channel`, `node:crypto` over the WebCrypto provider, `util.inspect` (which `console.log` renders through) |
 | `web/` | `FormData`, the compression streams, timers, `performance`, `structuredClone`, `atob`, `btoa` |
-| `stream_web/`, `events/`, `abort/`, `exceptions/`, `url/`, `text/` | the WHATWG classes |
+| `stream_web/` | the web's streams; `stream_web/source.rs` is how Rust gives and reads them |
+| `events/`, `abort/`, `exceptions/`, `url/`, `text/` | the WHATWG classes |
 | `buffer/`, `encoding/`, `string_decoder/` | `Buffer`, `Blob`, `File` and the codecs they share |
 | `crypto/` | WebCrypto; `crypto/provider` is the cryptography underneath |
 | `fs/` | `fs` and `fs/promises`; `fs/guard.rs` holds the permission check in front of each function |
@@ -78,7 +79,7 @@ make aborts the process, which no script may do to its host.
 
 ## Origin
 
-WebCrypto, the WHATWG streams, `Buffer`, `Blob`, the text codecs, `URL`,
+WebCrypto, `Buffer`, `Blob`, the text codecs, `URL`,
 `AbortController`, `DOMException`, the `zlib` codecs, parts of `fs` and `os`,
 `tty`, `perf_hooks` and `navigator` were taken from
 [awslabs/llrt](https://github.com/awslabs/llrt) (Apache-2.0) at `0a10758` and

@@ -1,7 +1,9 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 use crate::utils::{bytes::get_lossy_string, result::ResultExt};
-use rquickjs::{Ctx, Exception, Object, Result, TypedArray, Value, atom::PredefinedAtom, function::Opt};
+use rquickjs::{
+  Coerced, Ctx, Exception, FromJs as _, Object, Result, TypedArray, Value, atom::PredefinedAtom, function::Opt,
+};
 
 #[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
 #[rquickjs::class]
@@ -33,16 +35,14 @@ impl TextEncoder {
   }
 
   pub fn encode<'js>(&self, ctx: Ctx<'js>, string: Opt<Value<'js>>) -> Result<Value<'js>> {
-    if let Some(string) = string.0 {
-      if string.is_string() {
-        let s = get_lossy_string(string)?;
-        return TypedArray::new(ctx.clone(), s.as_bytes()).map(|m: TypedArray<'_, u8>| m.into_value());
-      } else if !string.is_undefined() {
-        return Err(Exception::throw_message(
-          &ctx,
-          "The \"string\" argument must be a string.",
-        ));
-      }
+    if let Some(string) = string.0.filter(|string| !string.is_undefined()) {
+      let string = if string.is_string() {
+        string
+      } else {
+        Coerced::<rquickjs::String<'js>>::from_js(&ctx, string)?.0.into_value()
+      };
+      let bytes = get_lossy_string(string)?.into_bytes();
+      return TypedArray::<u8>::new(ctx, bytes).map(TypedArray::into_value);
     }
 
     TypedArray::new(ctx.clone(), []).map(|m: TypedArray<'_, u8>| m.into_value())

@@ -25,7 +25,7 @@ use ferrijs_std::web::form_data::FormDataJs;
 /// the wire) pulls it.
 pub(crate) enum BodySource<'js> {
   Bytes(Vec<u8>),
-  Stream(Class<'js, ReadableStream<'js>>),
+  Stream(ReadableStream<'js>),
 }
 
 /// An extracted body plus the `content-type` its type implies.
@@ -67,7 +67,7 @@ pub(crate) fn extract_body<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> rquickjs::Res
       Some("text/plain;charset=UTF-8"),
     )));
   }
-  if let Ok(stream) = Class::<ReadableStream<'js>>::from_value(v) {
+  if let Some(stream) = ReadableStream::of(v) {
     return Ok(Some(ExtractedBody {
       source: BodySource::Stream(stream),
       content_type: None,

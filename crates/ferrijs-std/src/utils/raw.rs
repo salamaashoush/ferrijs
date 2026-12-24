@@ -352,6 +352,42 @@ impl<'a, 'c> Ref<'a, 'c> {
       .own(unsafe { qjs::JS_PromiseThen(self.engine.ctx, self.value, kept.value, broken.value) })
   }
 
+  /// Where a promise stands: `None` while it is open, then what it came to.
+  pub fn outcome(self) -> Option<std::result::Result<Own<'c>, Own<'c>>> {
+    unsafe {
+      let state = qjs::JS_PromiseState(self.engine.ctx, self.value);
+      let result = || self.engine.plain(qjs::JS_PromiseResult(self.engine.ctx, self.value));
+      if state == qjs::JSPromiseStateEnum_JS_PROMISE_FULFILLED {
+        Some(Ok(result()))
+      } else if state == qjs::JSPromiseStateEnum_JS_PROMISE_REJECTED {
+        Some(Err(result()))
+      } else {
+        None
+      }
+    }
+  }
+
+  /// Say that a rejection of this promise is no news to anyone.
+  pub fn mark_handled(self) {
+    unsafe { qjs::JS_PromiseMarkAsHandled(self.engine.ctx, self.value) }
+  }
+
+  /// `Number(self)`
+  pub fn to_number(self) -> Result<f64> {
+    let mut number = 0.0;
+    done(unsafe { qjs::JS_ToFloat64(self.engine.ctx, &raw mut number, self.value) })?;
+    Ok(number)
+  }
+
+  /// `new self(...args)`
+  pub fn construct(self, args: &[Ref<'_, '_>]) -> Result<Own<'c>> {
+    let args: Vec<qjs::JSValue> = args.iter().map(|arg| arg.value).collect();
+    let count = i32::try_from(args.len()).unwrap_or(i32::MAX);
+    self
+      .engine
+      .own(unsafe { qjs::JS_CallConstructor(self.engine.ctx, self.value, count, args.as_ptr().cast_mut()) })
+  }
+
   pub fn is_undefined(self) -> bool {
     unsafe { qjs::JS_IsUndefined(self.value) }
   }

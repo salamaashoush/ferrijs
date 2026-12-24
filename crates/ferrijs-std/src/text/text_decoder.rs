@@ -1,8 +1,12 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 use crate::encoding::Encoder;
+use crate::node::{
+  check::{self, truthy},
+  coded,
+};
 use crate::utils::{bytes::ObjectBytes, object::ObjectExt, result::ResultExt};
-use rquickjs::{Ctx, Object, Result, Value, atom::PredefinedAtom, function::Opt};
+use rquickjs::{Coerced, Ctx, FromJs as _, Result, Value, atom::PredefinedAtom, function::Opt};
 use std::cell::{Cell, RefCell};
 
 #[rquickjs::class]
@@ -66,19 +70,25 @@ fn utf8_incomplete_tail(bytes: &[u8]) -> usize {
 #[rquickjs::methods]
 impl<'js> TextDecoder {
   #[qjs(constructor)]
-  pub fn new(ctx: Ctx<'js>, label: Opt<String>, options: Opt<Object<'js>>) -> Result<Self> {
+  pub fn new(ctx: Ctx<'js>, label: Opt<Value<'js>>, options: Opt<Value<'js>>) -> Result<Self> {
     let mut fatal = false;
     let mut ignore_bom = false;
 
-    let encoder = Encoder::from_optional_web_label(label.as_deref()).or_throw_range(&ctx, "")?;
+    let encoder = match label.0.filter(|label| !label.is_undefined()) {
+      Some(label) => Encoder::from_web_label(&Coerced::<String>::from_js(&ctx, label)?.0)
+        .map_err(|message| coded(&ctx, "RangeError", "ERR_ENCODING_NOT_SUPPORTED", &message))?,
+      None => Encoder::Utf8,
+    };
 
-    if let Some(opts) = options.0 {
-      if let Some(opt) = opts.get_optional("fatal")? {
-        fatal = opt;
-      }
-      if let Some(opt) = opts.get_optional("ignoreBOM")? {
-        ignore_bom = opt;
-      }
+    if let Some(options) = options
+      .0
+      .filter(|options| !options.is_undefined() && !options.is_null())
+    {
+      let Some(options) = options.as_object() else {
+        return Err(check::invalid_type(&ctx, "options", "of type object", &options));
+      };
+      fatal = truthy(&options.get("fatal")?)?;
+      ignore_bom = truthy(&options.get("ignoreBOM")?)?;
     }
 
     Ok(TextDecoder {
@@ -111,7 +121,15 @@ impl<'js> TextDecoder {
     stringify!(TextDecoder)
   }
 
-  pub fn decode(&self, ctx: Ctx<'js>, bytes: Opt<ObjectBytes<'js>>, options: Opt<Value<'js>>) -> Result<String> {
+  pub fn decode(&self, ctx: Ctx<'js>, input: Opt<Value<'js>>, options: Opt<Value<'js>>) -> Result<String> {
+    let bytes = match input.0.filter(|input| !input.is_undefined()) {
+      Some(input) if is_buffer_source(&input) => Some(ObjectBytes::from(&ctx, &input)?),
+      Some(input) => {
+        let expected = "an instance of ArrayBuffer or ArrayBufferView";
+        return Err(check::invalid_type(&ctx, "input", expected, &input));
+      },
+      None => None,
+    };
     let mut stream = false;
     if let Some(opts) = options.0.as_ref().and_then(|v| v.as_object())
       && let Some(s) = opts.get_optional("stream")?
@@ -124,7 +142,7 @@ impl<'js> TextDecoder {
     // getter (WPT `textdecoder-arguments` "detached during arg
     // conversion" test), treat it as an empty byte sequence rather
     // than throwing.
-    let input_bytes: &[u8] = bytes.0.as_ref().and_then(ObjectBytes::as_bytes_opt).unwrap_or(&[]);
+    let input_bytes: &[u8] = bytes.as_ref().and_then(ObjectBytes::as_bytes_opt).unwrap_or(&[]);
 
     let mut pending = self.pending.borrow_mut();
 
@@ -206,4 +224,18 @@ impl<'js> TextDecoder {
       .encode_to_string(&data[..decode_end], !self.fatal)
       .or_throw_type(&ctx, "")
   }
+}
+
+/// An `ArrayBuffer`, a shared one, or a view of either.
+#[allow(unsafe_code)]
+pub(crate) fn is_buffer_source(chunk: &Value<'_>) -> bool {
+  // SAFETY: a live value, whose class is all that is looked at.
+  let is_memory = unsafe {
+    rquickjs::qjs::JS_IsArrayBuffer(chunk.as_raw()) || rquickjs::qjs::JS_GetTypedArrayType(chunk.as_raw()) >= 0
+  };
+  is_memory
+    || chunk.as_object().is_some_and(|object| {
+      let view: Result<rquickjs::function::Constructor<'_>> = chunk.ctx().globals().get("DataView");
+      view.is_ok_and(|view| object.is_instance_of(&view))
+    })
 }

@@ -8,20 +8,23 @@
 //! all come from the spec-exact stream machinery rather than being
 //! reimplemented here.
 //!
-//! The spec defines exactly three formats — `gzip`, `deflate` (zlib
-//! wrapper) and `deflate-raw` — all of which `flate2` covers. Brotli and
-//! zstd are deliberately absent: they are not in the Compression Streams
-//! spec, and accepting them would be a silent extension callers could
-//! not rely on elsewhere.
-//!
-//! The native closures capture only an `Arc<Mutex<..>>` of Rust state,
-//! never a JS value, per the GC-cycle discipline.
+//! The formats are the spec's: `brotli`, `deflate` (in zlib's wrapper),
+//! `deflate-raw` and `gzip`. zstd is not one of them.
 
+use std::cell::RefCell;
 use std::io::Write as _;
-use std::sync::{Arc, Mutex};
 
-use rquickjs::function::Func;
-use rquickjs::{Class, Ctx, Function, Object, TypedArray, Value, class::Trace};
+use rquickjs::{Class, Coerced, Ctx, TypedArray, Value, class::Trace};
+
+use crate::stream_web::{Outlet, Transformer, show, transform_stream};
+
+#[cfg(feature = "brotli")]
+const CHUNK: usize = 4096;
+/// What Node compresses a stream with, rather than the best there is.
+#[cfg(feature = "brotli")]
+const BROTLI_QUALITY: u32 = 11;
+#[cfg(feature = "brotli")]
+const BROTLI_WINDOW: u32 = 22;
 
 /// The streaming coder behind one `CompressionStream` /
 /// `DecompressionStream`. Each variant writes into a `Vec<u8>` that is
@@ -34,6 +37,10 @@ enum Coder {
   GzipDecode(flate2::write::GzDecoder<Vec<u8>>),
   DeflateDecode(flate2::write::ZlibDecoder<Vec<u8>>),
   DeflateRawDecode(flate2::write::DeflateDecoder<Vec<u8>>),
+  #[cfg(feature = "brotli")]
+  BrotliEncode(Box<brotli::CompressorWriter<Vec<u8>>>),
+  #[cfg(feature = "brotli")]
+  BrotliDecode(Box<brotli::DecompressorWriter<Vec<u8>>>),
 }
 
 impl Coder {
@@ -46,39 +53,46 @@ impl Coder {
       ("gzip", true) => Self::GzipDecode(flate2::write::GzDecoder::new(Vec::new())),
       ("deflate", true) => Self::DeflateDecode(flate2::write::ZlibDecoder::new(Vec::new())),
       ("deflate-raw", true) => Self::DeflateRawDecode(flate2::write::DeflateDecoder::new(Vec::new())),
+      #[cfg(feature = "brotli")]
+      ("brotli", false) => {
+        let coder = brotli::CompressorWriter::new(Vec::new(), CHUNK, BROTLI_QUALITY, BROTLI_WINDOW);
+        Self::BrotliEncode(Box::new(coder))
+      },
+      #[cfg(feature = "brotli")]
+      ("brotli", true) => Self::BrotliDecode(Box::new(brotli::DecompressorWriter::new(Vec::new(), CHUNK))),
       _ => return None,
     })
   }
 
-  /// Feed input and return whatever output became available. Returning
-  /// an empty vec is normal — a coder may buffer internally until it has
-  /// a full block.
-  fn push(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
+  /// Feed input, and return whatever output became available with what went
+  /// wrong after it. No output is normal: a coder may buffer until it has a full
+  /// block.
+  fn push(&mut self, data: &[u8]) -> (Vec<u8>, Option<std::io::Error>) {
+    macro_rules! push {
+      ($coder:ident) => {{
+        let failed = $coder.write_all(data).err();
+        (std::mem::take($coder.get_mut()), failed)
+      }};
+    }
+    // A decoder holds on to what it has until it is asked for it.
+    macro_rules! pull {
+      ($coder:ident) => {{
+        let failed = $coder.write_all(data).err();
+        let failed = $coder.flush().err().map_or(failed, Some);
+        (std::mem::take($coder.get_mut()), failed)
+      }};
+    }
     match self {
-      Self::GzipEncode(c) => {
-        c.write_all(data)?;
-        Ok(std::mem::take(c.get_mut()))
-      },
-      Self::DeflateEncode(c) => {
-        c.write_all(data)?;
-        Ok(std::mem::take(c.get_mut()))
-      },
-      Self::DeflateRawEncode(c) => {
-        c.write_all(data)?;
-        Ok(std::mem::take(c.get_mut()))
-      },
-      Self::GzipDecode(c) => {
-        c.write_all(data)?;
-        Ok(std::mem::take(c.get_mut()))
-      },
-      Self::DeflateDecode(c) => {
-        c.write_all(data)?;
-        Ok(std::mem::take(c.get_mut()))
-      },
-      Self::DeflateRawDecode(c) => {
-        c.write_all(data)?;
-        Ok(std::mem::take(c.get_mut()))
-      },
+      Self::GzipEncode(c) => push!(c),
+      Self::DeflateEncode(c) => push!(c),
+      Self::DeflateRawEncode(c) => push!(c),
+      Self::GzipDecode(c) => pull!(c),
+      Self::DeflateDecode(c) => pull!(c),
+      Self::DeflateRawDecode(c) => pull!(c),
+      #[cfg(feature = "brotli")]
+      Self::BrotliEncode(c) => push!(c),
+      #[cfg(feature = "brotli")]
+      Self::BrotliDecode(c) => pull!(c),
     }
   }
 
@@ -92,16 +106,15 @@ impl Coder {
       Self::GzipDecode(c) => c.finish(),
       Self::DeflateDecode(c) => c.finish(),
       Self::DeflateRawDecode(c) => c.finish(),
+      #[cfg(feature = "brotli")]
+      Self::BrotliEncode(c) => c.finish(),
+      #[cfg(feature = "brotli")]
+      Self::BrotliDecode(mut c) => {
+        c.close()?;
+        Ok(std::mem::take(c.get_mut()))
+      },
     }
   }
-}
-
-/// `Some` until `flush` consumes it; `None` after, so a late write
-/// cannot resurrect a finished coder.
-type SharedCoder = Arc<Mutex<Option<Coder>>>;
-
-fn lock(coder: &SharedCoder) -> std::sync::MutexGuard<'_, Option<Coder>> {
-  coder.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Bytes of a `BufferSource` chunk. Per spec anything else is a
@@ -117,67 +130,46 @@ fn buffer_source_bytes<'js>(ctx: &Ctx<'js>, chunk: &Value<'js>) -> rquickjs::Res
   })
 }
 
-/// Hand `bytes` to the transform controller, skipping an empty step (the
-/// spec enqueues only when the coder actually produced output).
-fn enqueue(controller: &Object<'_>, bytes: Vec<u8>) -> rquickjs::Result<()> {
+/// Give `bytes` to the readable side, skipping an empty step (the spec enqueues
+/// only when the coder actually produced output).
+fn enqueue<'js>(ctx: &Ctx<'js>, out: &Outlet<'js>, bytes: Vec<u8>) -> rquickjs::Result<()> {
   if bytes.is_empty() {
     return Ok(());
   }
-  let chunk = TypedArray::new(controller.ctx().clone(), bytes)?.into_value();
-  controller
-    .get::<_, Function<'_>>("enqueue")?
-    .call::<_, ()>((rquickjs::function::This(controller.clone()), chunk))
+  out.chunk(&TypedArray::new(ctx.clone(), bytes)?.into_value())
 }
 
 fn io_error(ctx: &Ctx<'_>, what: &str, e: &std::io::Error) -> rquickjs::Error {
   rquickjs::Exception::throw_type(ctx, &format!("{what}: {e}"))
 }
 
-/// Build the `TransformStream` that backs a generic transform stream,
-/// with native `transform` / `flush` driving `coder`.
-fn transform_stream<'js>(ctx: &Ctx<'js>, coder: SharedCoder) -> rquickjs::Result<Object<'js>> {
-  let transformer = Object::new(ctx.clone())?;
-  {
-    let coder = coder.clone();
-    transformer.set(
-      "transform",
-      Func::from(
-        move |ctx: Ctx<'js>, chunk: Value<'js>, controller: Object<'js>| -> rquickjs::Result<()> {
-          let bytes = buffer_source_bytes(&ctx, &chunk)?;
-          let out = {
-            let mut guard = lock(&coder);
-            let Some(coder) = guard.as_mut() else {
-              return Err(rquickjs::Exception::throw_type(&ctx, "the stream is already closed"));
-            };
-            coder
-              .push(&bytes)
-              .map_err(|e| io_error(&ctx, "compression failed", &e))?
-          };
-          enqueue(&controller, out)
-        },
-      ),
-    )?;
-  }
-  {
-    let coder = coder.clone();
-    transformer.set(
-      "flush",
-      Func::from(move |ctx: Ctx<'js>, controller: Object<'js>| -> rquickjs::Result<()> {
-        let out = match lock(&coder).take() {
-          None => return Ok(()),
-          Some(coder) => coder
-            .finish()
-            .map_err(|e| io_error(&ctx, "compression failed at end of stream", &e))?,
-        };
-        enqueue(&controller, out)
-      }),
-    )?;
+/// `Some` until `flush` consumes it; `None` after, so a late write
+/// cannot resurrect a finished coder.
+struct Coding(RefCell<Option<Coder>>);
+
+impl Transformer for Coding {
+  fn transform<'js>(&self, ctx: &Ctx<'js>, chunk: Value<'js>, out: &Outlet<'js>) -> rquickjs::Result<()> {
+    let bytes = buffer_source_bytes(ctx, &chunk)?;
+    let (coded, failed) = match self.0.borrow_mut().as_mut() {
+      Some(coder) => coder.push(&bytes),
+      None => return Err(rquickjs::Exception::throw_type(ctx, "the stream is already closed")),
+    };
+    enqueue(ctx, out, coded)?;
+    match failed {
+      Some(e) => Err(io_error(ctx, "compression failed", &e)),
+      None => Ok(()),
+    }
   }
 
-  ctx
-    .globals()
-    .get::<_, rquickjs::function::Constructor<'js>>("TransformStream")?
-    .construct((transformer,))
+  fn flush<'js>(&self, ctx: &Ctx<'js>, out: &Outlet<'js>) -> rquickjs::Result<()> {
+    let Some(coder) = self.0.take() else {
+      return Ok(());
+    };
+    let rest = coder
+      .finish()
+      .map_err(|e| io_error(ctx, "compression failed at end of stream", &e))?;
+    enqueue(ctx, out, rest)
+  }
 }
 
 /// The `readable` / `writable` pair every generic transform stream
@@ -196,19 +188,18 @@ impl<'js> Duplex<'js> {
       "CompressionStream"
     };
     let Some(coder) = Coder::new(format, decompress) else {
-      return Err(rquickjs::Exception::throw_type(
+      return Err(crate::node::coded(
         ctx,
+        "TypeError",
+        "ERR_INVALID_ARG_VALUE",
         &format!(
           "Failed to construct '{what}': '{format}' is not a valid enum value of type CompressionFormat \
-           (expected 'gzip', 'deflate' or 'deflate-raw')"
+           (expected 'brotli', 'deflate', 'deflate-raw' or 'gzip')"
         ),
       ));
     };
-    let stream = transform_stream(ctx, Arc::new(Mutex::new(Some(coder))))?;
-    Ok(Self {
-      readable: stream.get("readable")?,
-      writable: stream.get("writable")?,
-    })
+    let (readable, writable) = transform_stream(ctx, Coding(RefCell::new(Some(coder))))?;
+    Ok(Self { readable, writable })
   }
 }
 
@@ -246,9 +237,9 @@ impl<'js> CompressionStreamJs<'js> {
   }
 
   #[qjs(constructor)]
-  pub fn new(ctx: Ctx<'js>, format: String) -> rquickjs::Result<Self> {
+  pub fn new(ctx: Ctx<'js>, format: Coerced<String>) -> rquickjs::Result<Self> {
     Ok(Self {
-      inner: Duplex::new(&ctx, &format, false)?,
+      inner: Duplex::new(&ctx, &format.0, false)?,
     })
   }
 
@@ -276,9 +267,9 @@ impl<'js> DecompressionStreamJs<'js> {
   }
 
   #[qjs(constructor)]
-  pub fn new(ctx: Ctx<'js>, format: String) -> rquickjs::Result<Self> {
+  pub fn new(ctx: Ctx<'js>, format: Coerced<String>) -> rquickjs::Result<Self> {
     Ok(Self {
-      inner: Duplex::new(&ctx, &format, true)?,
+      inner: Duplex::new(&ctx, &format.0, true)?,
     })
   }
 
@@ -299,5 +290,11 @@ pub fn install(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   let globals = ctx.globals();
   Class::<CompressionStreamJs<'_>>::define(&globals)?;
   Class::<DecompressionStreamJs<'_>>::define(&globals)?;
+  show::wrapper::<CompressionStreamJs<'_>>(ctx, |call| {
+    show::members(&call, "CompressionStream", &["readable", "writable"])
+  })?;
+  show::wrapper::<DecompressionStreamJs<'_>>(ctx, |call| {
+    show::members(&call, "DecompressionStream", &["readable", "writable"])
+  })?;
   Ok(())
 }

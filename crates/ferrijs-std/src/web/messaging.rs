@@ -62,7 +62,7 @@ fn uncloneable<'js>(ctx: &Ctx<'js>, what: &str) -> rquickjs::Error {
 }
 
 /// Every value to transfer, each once and each a buffer that is still there.
-fn transferred<'js>(ctx: &Ctx<'js>, options: &Value<'js>) -> Result<Vec<Object<'js>>> {
+pub(super) fn transferred<'js>(ctx: &Ctx<'js>, options: &Value<'js>) -> Result<Vec<Object<'js>>> {
   let mut list = options.clone();
   if let Some(options) = options.as_object().filter(|_| !options.is_array()) {
     list = options.get("transfer")?;
@@ -88,6 +88,14 @@ fn transferred<'js>(ctx: &Ctx<'js>, options: &Value<'js>) -> Result<Vec<Object<'
     buffers.push(buffer.clone());
   }
   Ok(buffers)
+}
+
+/// Leave the buffers that were transferred without their memory.
+pub(super) fn give_up(buffers: &[Object<'_>]) -> Result<()> {
+  for buffer in buffers {
+    apply(&buffer.get("transfer")?, buffer.as_value(), &[])?;
+  }
+  Ok(())
 }
 
 /// Deliver one message, as a task of its own.
@@ -124,9 +132,7 @@ fn post<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
   let buffers = transferred(ctx, &call.arg(1))?;
   let clone: Function<'js> = ctx.globals().get("structuredClone")?;
   let message: Value<'js> = clone.call((call.arg(0),))?;
-  for buffer in buffers {
-    apply(&buffer.get("transfer")?, buffer.as_value(), &[])?;
-  }
+  give_up(&buffers)?;
   let peer = own.borrow().peer.clone();
   if let Some(peer) = peer {
     let other = port(&peer)?;

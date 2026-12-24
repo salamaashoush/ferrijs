@@ -112,24 +112,6 @@ pub use crate::node::crypto::CryptoModule;
 /// which subclasses `Uint8Array`.
 pub use crate::buffer::BufferModule;
 
-/// `require('buffer')`: the same members the ES module exports, read off
-/// the globals the runtime installed.
-pub(crate) fn buffer_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
-  let ns = Object::new(ctx.clone())?;
-  for name in ["Buffer", "atob", "btoa"] {
-    if let Ok(value) = ctx.globals().get::<_, Value<'js>>(name)
-      && !value.is_undefined()
-    {
-      ns.set(name, value)?;
-    }
-  }
-  let constants = Object::new(ctx.clone())?;
-  constants.set("MAX_LENGTH", u32::MAX)?;
-  constants.set("MAX_STRING_LENGTH", (1_u32 << 30) - 1)?;
-  ns.set("constants", constants)?;
-  Ok(ns)
-}
-
 /// `import os from 'node:os'` — host introspection.
 pub struct OsModule;
 
@@ -461,7 +443,7 @@ pub fn modules() -> Vec<NodeModule> {
     NodeModule {
       specifiers: &["buffer", "node:buffer"],
       declare: declare_fn::<crate::buffer::BufferModule>(),
-      namespace: buffer_namespace,
+      namespace: crate::buffer::namespace,
     },
     NodeModule {
       specifiers: &["fs", "node:fs"],
@@ -709,6 +691,10 @@ const STREAM_WEB_MEMBERS: &[&str] = &[
   "TransformStreamDefaultController",
   "ByteLengthQueuingStrategy",
   "CountQueuingStrategy",
+  "TextEncoderStream",
+  "TextDecoderStream",
+  "CompressionStream",
+  "DecompressionStream",
 ];
 
 pub struct StreamWebModule;

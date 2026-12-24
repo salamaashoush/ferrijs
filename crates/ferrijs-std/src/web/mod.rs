@@ -146,10 +146,22 @@ fn forgiving_base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
 /// symbols and class instances are not cloneable and raise a
 /// `DataCloneError` `DOMException`, per spec — never a silent
 /// pass-through, which would alias the original.
-fn structured_clone<'js>(ctx: Ctx<'js>, value: Value<'js>) -> rquickjs::Result<Value<'js>> {
+fn structured_clone<'js>(
+  ctx: Ctx<'js>,
+  value: Value<'js>,
+  options: rquickjs::function::Opt<Value<'js>>,
+) -> rquickjs::Result<Value<'js>> {
+  let given = match &options.0 {
+    Some(options) if options.is_object() => {
+      messaging::transferred(&ctx, &options.get::<Object<'js>>()?.get("transfer")?)?
+    },
+    _ => Vec::new(),
+  };
   let mut seen: Vec<(Value<'js>, Value<'js>)> = Vec::new();
   let realm = Realm::read(&ctx)?;
-  clone_value(&ctx, &realm, &value, &mut seen)
+  let clone = clone_value(&ctx, &realm, &value, &mut seen)?;
+  messaging::give_up(&given)?;
+  Ok(clone)
 }
 
 /// The constructors and the prototype the clone walk compares against.

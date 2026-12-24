@@ -1,7 +1,7 @@
 //! Between Node's streams and the web's: `fromWeb` and `toWeb`.
 
 use rquickjs::function::Constructor;
-use rquickjs::{Class, Function, Object, Result, Value};
+use rquickjs::{Function, Object, Result, Value};
 
 use super::compose::tell;
 use super::destroy::destroyer;
@@ -12,36 +12,14 @@ use super::utils::{is_destroyed, is_readable, is_readable_web, is_writable, is_w
 use super::{K, Rec, duplex, readable, with, writable};
 use crate::events::event_target::follow_abort;
 use crate::node::check;
-use crate::stream_web::{
-  ReadableStream, ReadableStreamControllerClass, ReadableStreamState, WritableStream, WritableStreamState,
-};
+use crate::stream_web::{self, Standing};
 use crate::utils::native::{Call, Native, apply, methods, native, native_raw};
 use crate::utils::raw::{Own, Ref};
 use crate::utils::routine::{self, settle};
 
 /// Fail a stream of the web's from outside, as its controller would.
 pub(super) fn fail(k: K<'_, '_>, stream: Ref<'_, '_>, error: Ref<'_, '_>) -> Result<()> {
-  let stream = stream.to_value(k.ctx);
-  let Some(object) = stream.as_object() else {
-    return Ok(());
-  };
-  let controller = if let Some(stream) = Class::<ReadableStream<'_>>::from_object(object) {
-    match &stream.borrow().controller {
-      ReadableStreamControllerClass::ReadableStreamDefaultController(one) => Some(one.clone().into_value()),
-      ReadableStreamControllerClass::ReadableStreamByteController(one) => Some(one.clone().into_value()),
-      ReadableStreamControllerClass::Uninitialised => None,
-    }
-  } else if let Some(stream) = Class::<WritableStream<'_>>::from_object(object) {
-    let controller = stream.borrow().controller.clone();
-    controller.map(Class::into_value)
-  } else {
-    None
-  };
-  if let Some(controller) = controller {
-    let fails: Value<'_> = controller.get::<Object<'_>>()?.get("error")?;
-    apply(&fails, &controller, &[error.to_value(k.ctx)])?;
-  }
-  Ok(())
+  stream_web::fail(k.ctx, &stream.to_value(k.ctx), &error.to_value(k.ctx))
 }
 
 /// `finished` for a stream of the web's.
@@ -91,38 +69,8 @@ pub(super) fn when_closed<'a, 'js>(
       record.slot(3).put(abort);
     }
   }
-  let value = stream.to_value(k.ctx);
-  let watcher: Function<'js> = done.by_ref().to_value(k.ctx).get()?;
-  // `None` while it is open, and else with its error if it had one.
-  let over = match value.as_object() {
-    Some(object) => {
-      if let Some(stream) = Class::<ReadableStream<'js>>::from_object(object) {
-        let mut stream = stream.borrow_mut();
-        match &stream.state {
-          ReadableStreamState::Readable => {
-            stream.watchers.add(watcher);
-            None
-          },
-          ReadableStreamState::Closed => Some(None),
-          ReadableStreamState::Errored(error) => Some(Some(error.clone())),
-        }
-      } else if let Some(stream) = Class::<WritableStream<'js>>::from_object(object) {
-        let mut stream = stream.borrow_mut();
-        match &stream.state {
-          WritableStreamState::Writable | WritableStreamState::Erroring(_) => {
-            stream.watchers.add(watcher);
-            None
-          },
-          WritableStreamState::Closed => Some(None),
-          WritableStreamState::Errored(error) => Some(Some(error.clone())),
-        }
-      } else {
-        None
-      }
-    },
-    None => None,
-  };
-  if let Some(error) = over {
+  let watcher = done.by_ref().to_value(k.ctx);
+  if let Some(Standing::Over(error)) = stream_web::watch(k.ctx, &stream.to_value(k.ctx), &watcher)? {
     let args: Vec<_> = error.iter().map(Ref::of).collect();
     k.tick_call(done.by_ref(), &args)?;
   }

@@ -1,9 +1,9 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-use std::sync::{Arc, Mutex};
+use std::cell::RefCell;
 
-use crate::utils::bytes::ObjectBytes;
-use rquickjs::{Ctx, Function, Object, Result, Value, atom::PredefinedAtom, function::Opt, prelude::This};
+use crate::stream_web::{Outlet, Transformer, transform_stream};
+use rquickjs::{Ctx, Object, Result, Value, atom::PredefinedAtom, function::Opt};
 
 use crate::text::text_decoder::TextDecoder;
 
@@ -23,35 +23,19 @@ pub struct TextDecoderStream<'js> {
 #[rquickjs::methods(rename_all = "camelCase")]
 impl<'js> TextDecoderStream<'js> {
   #[qjs(constructor)]
-  pub fn new(ctx: Ctx<'js>, label: Opt<String>, options: Opt<Object<'js>>) -> Result<Self> {
+  pub fn new(ctx: Ctx<'js>, label: Opt<Value<'js>>, options: Opt<Value<'js>>) -> Result<Self> {
     let decoder = TextDecoder::new(ctx.clone(), label, options)?;
     let encoding = decoder.encoding().to_owned();
     let fatal = decoder.fatal();
     let ignore_bom = decoder.ignore_bom();
-    let decoder = Arc::new(Mutex::new(decoder));
-
-    let transform_decoder = decoder.clone();
-    let transform = Function::new(ctx.clone(), move |ctx, chunk, controller| {
-      transform(&transform_decoder, ctx, chunk, controller)
-    })?;
-
-    let flush_decoder = decoder.clone();
-    let flush = Function::new(ctx.clone(), move |ctx, controller| {
-      flush(&flush_decoder, ctx, controller)
-    })?;
-
-    let transformer = Object::new(ctx.clone())?;
-    transformer.set("transform", transform)?;
-    transformer.set("flush", flush)?;
-
-    let stream = crate::stream_web::create_transform_stream(&ctx, transformer)?;
+    let (readable, writable) = transform_stream(&ctx, Decoding(RefCell::new(decoder)))?;
 
     Ok(Self {
       encoding,
       fatal,
       ignore_bom,
-      readable: stream.get("readable")?,
-      writable: stream.get("writable")?,
+      readable,
+      writable,
     })
   }
 
@@ -87,34 +71,32 @@ impl<'js> TextDecoderStream<'js> {
   }
 }
 
-fn transform<'js>(
-  decoder: &Mutex<TextDecoder>,
-  ctx: Ctx<'js>,
-  chunk: Value<'js>,
-  controller: Object<'js>,
-) -> Result<()> {
-  let bytes = ObjectBytes::from(&ctx, &chunk)?;
-  let opts = Object::new(ctx.clone())?;
-  opts.set("stream", true)?;
-  let text = decoder
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .decode(ctx, Opt(Some(bytes)), Opt(Some(opts.into_value())))?;
-  if !text.is_empty() {
-    let enqueue: Function<'_> = controller.get("enqueue")?;
-    enqueue.call::<_, ()>((This(controller), text))?;
+struct Decoding(RefCell<TextDecoder>);
+
+impl Transformer for Decoding {
+  fn transform<'js>(&self, ctx: &Ctx<'js>, chunk: Value<'js>, out: &Outlet<'js>) -> Result<()> {
+    if chunk.is_undefined() {
+      let expected = "an instance of ArrayBuffer or ArrayBufferView";
+      return Err(crate::node::check::invalid_type(ctx, "chunk", expected, &chunk));
+    }
+    let options = Object::new(ctx.clone())?;
+    options.set("stream", true)?;
+    let text = self
+      .0
+      .borrow_mut()
+      .decode(ctx.clone(), Opt(Some(chunk)), Opt(Some(options.into_value())))?;
+    give(ctx, &text, out)
   }
-  Ok(())
+
+  fn flush<'js>(&self, ctx: &Ctx<'js>, out: &Outlet<'js>) -> Result<()> {
+    let text = self.0.borrow_mut().decode(ctx.clone(), Opt(None), Opt(None))?;
+    give(ctx, &text, out)
+  }
 }
 
-fn flush<'js>(decoder: &Mutex<TextDecoder>, ctx: Ctx<'js>, controller: Object<'js>) -> Result<()> {
-  let text = decoder
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .decode(ctx, Opt(None), Opt(None))?;
-  if !text.is_empty() {
-    let enqueue: Function<'_> = controller.get("enqueue")?;
-    enqueue.call::<_, ()>((This(controller), text))?;
+fn give<'js>(ctx: &Ctx<'js>, text: &str, out: &Outlet<'js>) -> Result<()> {
+  if text.is_empty() {
+    return Ok(());
   }
-  Ok(())
+  out.chunk(&rquickjs::String::from_str(ctx.clone(), text)?.into_value())
 }

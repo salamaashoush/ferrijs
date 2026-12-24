@@ -172,7 +172,7 @@ pub struct FetchResponseJs<'js> {
   /// `clone()`, which tees it). Once present it is the authoritative
   /// body: `text()`/`json()`/`arrayBuffer()` drain it rather than the
   /// raw source, so a tee'd branch reads its own copy.
-  body_stream: Option<Class<'js, ReadableStream<'js>>>,
+  body_stream: Option<ReadableStream<'js>>,
 }
 
 /// WHATWG `Request` (spec subset). Constructible (`new Request(input,
@@ -232,7 +232,7 @@ pub struct FetchRequestJs<'js> {
   /// The `Request.body` stream, created on first access. Once present it
   /// is the authoritative body and the body readers drain it, mirroring
   /// `Response.body`.
-  body_stream: Option<Class<'js, ReadableStream<'js>>>,
+  body_stream: Option<ReadableStream<'js>>,
 }
 
 // SAFETY: only owned `'static` data.
@@ -531,7 +531,7 @@ impl<'js> FetchResponseJs<'js> {
   ///
   /// A streamed `fetch` result shares the live response with the stream
   /// (so neither buffers it); anything else streams the in-memory bytes.
-  fn ensure_body_stream(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<Class<'js, ReadableStream<'js>>> {
+  fn ensure_body_stream(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<ReadableStream<'js>> {
     if let Some(s) = &self.body_stream {
       return Ok(s.clone());
     }
@@ -547,12 +547,12 @@ impl<'js> FetchResponseJs<'js> {
 /// Take the stream a script was given, if it was given one, unless somebody reads it.
 fn take_stream<'js>(
   used: &mut bool,
-  stream: Option<&Class<'js, ReadableStream<'js>>>,
+  stream: Option<&ReadableStream<'js>>,
 ) -> Result<Option<TakenBody<'js>>, &'static str> {
   if *used {
     return Err("Body has already been consumed");
   }
-  if stream.is_some_and(|stream| stream.borrow().is_readable_stream_locked()) {
+  if stream.is_some_and(ReadableStream::is_locked) {
     return Err("Body is locked to a reader");
   }
   *used = true;
@@ -784,7 +784,7 @@ impl<'js> FetchResponseJs<'js> {
   /// in-memory bytes. The same stream object is returned every time, and
   /// `text()`/`json()`/`arrayBuffer()` drain it.
   #[qjs(get, rename = "body")]
-  pub fn body(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<Class<'js, ReadableStream<'js>>> {
+  pub fn body(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<ReadableStream<'js>> {
     self.ensure_body_stream(&ctx)
   }
 
@@ -831,7 +831,7 @@ impl<'js> FetchResponseJs<'js> {
       }
       let stream = me.ensure_body_stream(&ctx)?;
       drop(me);
-      ferrijs_std::stream_web::tee_readable_stream(ctx.clone(), stream)?
+      stream.tee()?
     };
     let mut me = this.borrow_mut();
     me.body_stream = Some(branch1);
@@ -860,7 +860,7 @@ impl<'js> FetchRequestJs<'js> {
   /// moving them would make merely touching `.body` send an empty body.
   /// Single-use semantics are unaffected — `consume()` prefers the
   /// stream once one exists, and `fetch()` refuses a disturbed body.
-  fn ensure_body_stream(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<Class<'js, ReadableStream<'js>>> {
+  fn ensure_body_stream(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<ReadableStream<'js>> {
     if let Some(s) = &self.body_stream {
       return Ok(s.clone());
     }
@@ -876,10 +876,10 @@ impl<'js> FetchRequestJs<'js> {
     if self.body_used {
       return true;
     }
-    self.body_stream.as_ref().is_some_and(|s| {
-      let s = s.borrow();
-      s.disturbed || s.is_readable_stream_locked()
-    })
+    self
+      .body_stream
+      .as_ref()
+      .is_some_and(|stream| stream.is_disturbed() || stream.is_locked())
   }
 }
 
@@ -1111,7 +1111,7 @@ impl<'js> FetchRequestJs<'js> {
   /// `Request.body` — the body `ReadableStream`, same object on every
   /// access, drained by the body readers.
   #[qjs(get, rename = "body")]
-  pub fn body(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<Class<'js, ReadableStream<'js>>> {
+  pub fn body(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<ReadableStream<'js>> {
     self.ensure_body_stream(&ctx)
   }
 
@@ -1159,7 +1159,7 @@ impl<'js> FetchRequestJs<'js> {
     }
     let branch2 = if this.borrow().body_stream.is_some() {
       let stream = this.borrow_mut().ensure_body_stream(&ctx)?;
-      let (branch1, branch2) = ferrijs_std::stream_web::tee_readable_stream(ctx.clone(), stream)?;
+      let (branch1, branch2) = stream.tee()?;
       this.borrow_mut().body_stream = Some(branch1);
       Some(branch2)
     } else {
@@ -1369,7 +1369,7 @@ fn do_fetch<'js>(
       None => ferrijs_fetch::Body::empty(),
       Some(BodySource::Bytes(bytes)) => ferrijs_fetch::Body::from_bytes(bytes),
       Some(BodySource::Stream(stream)) => {
-        ferrijs_fetch::Body::from_stream(self::streams::to_byte_stream(&ctx, stream)?)
+        ferrijs_fetch::Body::from_stream(self::streams::to_byte_stream(&ctx, &stream)?)
       },
     };
     // `init.redirect` (or the Request's) maps onto the WHATWG redirect

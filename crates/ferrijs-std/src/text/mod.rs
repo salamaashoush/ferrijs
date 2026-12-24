@@ -8,12 +8,15 @@ pub mod text_decoder_stream;
 pub mod text_encoder;
 pub mod text_encoder_stream;
 
+use crate::stream_web::show;
 use rquickjs::{Class, Ctx, Result};
 
 pub use self::text_decoder::TextDecoder;
 pub use self::text_decoder_stream::TextDecoderStream;
 pub use self::text_encoder::TextEncoder;
 pub use self::text_encoder_stream::TextEncoderStream;
+
+pub(crate) use text_decoder::is_buffer_source;
 
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   let globals = ctx.globals();
@@ -22,6 +25,13 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   Class::<TextDecoder>::define(&globals)?;
   Class::<TextEncoderStream<'_>>::define(&globals)?;
   Class::<TextDecoderStream<'_>>::define(&globals)?;
+  show::wrapper::<TextEncoderStream<'_>>(ctx, |call| {
+    show::members(&call, "TextEncoderStream", &["encoding", "readable", "writable"])
+  })?;
+  show::wrapper::<TextDecoderStream<'_>>(ctx, |call| {
+    let members = ["encoding", "fatal", "ignoreBOM", "readable", "writable"];
+    show::members(&call, "TextDecoderStream", &members)
+  })?;
 
   Ok(())
 }

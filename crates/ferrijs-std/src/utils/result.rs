@@ -6,7 +6,6 @@ use rquickjs::{Ctx, Exception, Result};
 
 pub trait ResultExt<T> {
   fn or_throw_msg(self, ctx: &Ctx<'_>, msg: &str) -> Result<T>;
-  fn or_throw_range(self, ctx: &Ctx<'_>, msg: &str) -> Result<T>;
   fn or_throw_type(self, ctx: &Ctx<'_>, msg: &str) -> Result<T>;
   fn or_throw(self, ctx: &Ctx<'_>) -> Result<T>;
 }
@@ -21,11 +20,6 @@ impl<T, E: std::fmt::Display> ResultExt<T> for StdResult<T, E> {
   fn or_throw_msg(self, ctx: &Ctx<'_>, msg: &str) -> Result<T> {
     self.map_err(|e| Exception::throw_message(ctx, &describe(msg, &e)))
   }
-
-  fn or_throw_range(self, ctx: &Ctx<'_>, msg: &str) -> Result<T> {
-    self.map_err(|e| Exception::throw_range(ctx, &describe(msg, &e)))
-  }
-
   fn or_throw_type(self, ctx: &Ctx<'_>, msg: &str) -> Result<T> {
     self.map_err(|e| Exception::throw_type(ctx, &describe(msg, &e)))
   }
@@ -47,11 +41,6 @@ impl<T> ResultExt<T> for Option<T> {
   fn or_throw_msg(self, ctx: &Ctx<'_>, msg: &str) -> Result<T> {
     self.ok_or_else(|| Exception::throw_message(ctx, msg))
   }
-
-  fn or_throw_range(self, ctx: &Ctx<'_>, msg: &str) -> Result<T> {
-    self.ok_or_else(|| Exception::throw_range(ctx, msg))
-  }
-
   fn or_throw_type(self, ctx: &Ctx<'_>, msg: &str) -> Result<T> {
     self.ok_or_else(|| Exception::throw_type(ctx, msg))
   }

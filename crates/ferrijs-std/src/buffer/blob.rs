@@ -1,17 +1,13 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
+use std::cell::Cell;
 use std::ops::RangeInclusive;
 
-use crate::stream_web::{
-  CancelAlgorithm, PullAlgorithm, ReadableStream, ReadableStreamControllerClass,
-  readable_byte_stream_controller_close_stream, readable_byte_stream_controller_enqueue_bytes_borrowed,
-  utils::promise::PromisePrimordials,
-};
+use crate::stream_web::{Feed, Pulled, ReadableStream, Source};
 use crate::utils::{
   array_buffer::shared_array_buffer_view,
   bytes::{ObjectBytes, get_lossy_string},
   object::not_a_object_error,
-  primordials::Primordial,
   result::ResultExt,
   string::get_coerced_defined_string,
 };
@@ -47,6 +43,20 @@ impl<'js> Iterator for ArrayPartsIter<'js> {
     let result = self.array.get(self.index);
     self.index += 1;
     Some(result)
+  }
+}
+
+/// The bytes of a blob, given out in one piece.
+struct BlobSource(Cell<Vec<u8>>);
+
+impl Source for BlobSource {
+  fn pull<'js>(&self, _: &Ctx<'js>, feed: &Feed<'js>) -> Result<Pulled> {
+    let bytes = self.0.take();
+    if !bytes.is_empty() {
+      feed.bytes(bytes)?;
+    }
+    feed.close()?;
+    Ok(Pulled::Now)
   }
 }
 
@@ -137,30 +147,9 @@ impl<'js> Blob<'js> {
   }
 
   pub fn stream(&self, ctx: Ctx<'js>) -> Result<Value<'js>> {
-    // `self.data`, a JS `ArrayBuffer`, must not be captured
-    // in this native closure. A native closure that holds a JS value
-    // makes a cycle the collector cannot see, which trips
-    // `JS_FreeRuntime`'s `list_empty(&rt->gc_obj_list)` assertion at
-    // teardown in this runtime. The bytes are copied out instead and the
-    // buffer is rebuilt inside the closure.
-    let data = self.get_bytes();
-    let pull = PullAlgorithm::from_fn_once(move |ctx: Ctx<'js>, controller: ReadableStreamControllerClass<'js>| {
-      let ReadableStreamControllerClass::ReadableStreamByteController(ctrl) = controller else {
-        return Err(Exception::throw_type(&ctx, "Expected byte controller"));
-      };
-      let len = data.len();
-      if len != 0 {
-        let buffer = ArrayBuffer::new(ctx.clone(), data.clone())?;
-        let view = shared_array_buffer_view(&ctx, &buffer, 0, len)?;
-        readable_byte_stream_controller_enqueue_bytes_borrowed(ctx.clone(), ctrl.clone(), view)?;
-      }
-      readable_byte_stream_controller_close_stream(ctx.clone(), ctrl)?;
-      Ok(PromisePrimordials::get(&ctx)?.promise_resolved_with_undefined.clone())
-    });
-    // Byte-source stream so callers can use `getReader({ mode: 'byob' })`.
-    // Matches spec: Blob.stream() returns a `type: "bytes"` ReadableStream.
-    let stream = ReadableStream::from_byte_pull_algorithm(ctx, pull, CancelAlgorithm::ReturnPromiseUndefined)?;
-    Ok(stream.into_value())
+    // The standard has it be of `type: 'bytes'`, for `getReader({ mode: 'byob' })`.
+    let source = BlobSource(Cell::new(self.get_bytes()));
+    Ok(ReadableStream::new(&ctx, source, true)?.as_value().clone())
   }
 
   #[qjs(prop, rename = PredefinedAtom::SymbolToStringTag, configurable)]

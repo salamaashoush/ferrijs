@@ -2,13 +2,13 @@
 
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
+use crate::utils::native::{Call, native};
 use crate::utils::{
-  module::export_default,
   object::define_subclass,
   primordials::{BasePrimordials, Primordial},
 };
 use rquickjs::{
-  Ctx, Function, IntoJs, Object, Result, Value,
+  Ctx, Function, Object, Result, Value,
   function::{Args, Constructor, Rest},
   module::{Declarations, Exports, ModuleDef},
 };
@@ -25,37 +25,65 @@ mod file;
 
 pub struct BufferModule;
 
+/// What the module exports beside its default, which has them all.
+const EXPORTS: &[&str] = &[
+  "Buffer",
+  "Blob",
+  "File",
+  "atob",
+  "btoa",
+  "constants",
+  "isAscii",
+  "isUtf8",
+  "kMaxLength",
+  "kStringMaxLength",
+  "INSPECT_MAX_BYTES",
+];
+
 impl ModuleDef for BufferModule {
   fn declare(declare: &Declarations<'_>) -> Result<()> {
-    declare.declare(stringify!(Buffer))?;
-    declare.declare("atob")?;
-    declare.declare("btoa")?;
-    declare.declare("constants")?;
+    for name in EXPORTS {
+      declare.declare(*name)?;
+    }
     declare.declare("default")?;
     Ok(())
   }
 
   fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-    let globals = ctx.globals();
-    let buf: Constructor<'_> = globals.get(stringify!(Buffer))?;
-
-    let constants = Object::new(ctx.clone())?;
-    constants.set("MAX_LENGTH", u32::MAX)?; // For QuickJS
-    constants.set("MAX_STRING_LENGTH", (1 << 30) - 1)?; // For QuickJS
-
-    let atob: Function<'_> = ctx.globals().get("atob")?;
-    let btoa: Function<'_> = ctx.globals().get("btoa")?;
-
-    export_default(ctx, exports, |default| {
-      default.set(stringify!(Buffer), buf)?;
-      default.set("atob", atob.into_js(ctx)?)?;
-      default.set("btoa", btoa.into_js(ctx)?)?;
-      default.set("constants", constants)?;
-      Ok(())
-    })?;
-
+    let namespace = namespace(ctx)?;
+    for name in EXPORTS {
+      exports.export(*name, namespace.get::<_, Value<'js>>(*name)?)?;
+    }
+    exports.export("default", namespace)?;
     Ok(())
   }
+}
+
+/// `node:buffer`, for `import` and `require` alike.
+pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+  const LONGEST_STRING: u32 = (1 << 30) - 1;
+  let globals = ctx.globals();
+  let namespace = Object::new(ctx.clone())?;
+  for name in ["Buffer", "Blob", "File", "atob", "btoa"] {
+    let value: Value<'js> = globals.get(name)?;
+    if !value.is_undefined() {
+      namespace.set(name, value)?;
+    }
+  }
+  let constants = Object::new(ctx.clone())?;
+  constants.set("MAX_LENGTH", u32::MAX)?;
+  constants.set("MAX_STRING_LENGTH", LONGEST_STRING)?;
+  namespace.set("constants", constants)?;
+  let is_ascii = native(ctx, "isAscii", 1, &[], |call| is_text(&call, <[u8]>::is_ascii))?;
+  let is_utf8 = native(ctx, "isUtf8", 1, &[], |call| {
+    is_text(&call, |bytes| std::str::from_utf8(bytes).is_ok())
+  })?;
+  namespace.set("isAscii", is_ascii)?;
+  namespace.set("isUtf8", is_utf8)?;
+  namespace.set("kMaxLength", u32::MAX)?;
+  namespace.set("kStringMaxLength", LONGEST_STRING)?;
+  namespace.set("INSPECT_MAX_BYTES", 50)?;
+  Ok(namespace)
 }
 
 /// Reserve `BufferPrimordials`' slot, for a realm that
@@ -158,4 +186,14 @@ fn chain_file_to_blob<'js>(ctx: &Ctx<'js>) -> Result<()> {
     file_proto.set_prototype(Some(&blob_proto))?;
   }
   Ok(())
+}
+
+fn is_text<'js>(call: &Call<'_, 'js>, is: fn(&[u8]) -> bool) -> Result<Value<'js>> {
+  let input = call.arg(0);
+  if !crate::text::is_buffer_source(&input) {
+    let expected = "an instance of ArrayBuffer, Buffer, or TypedArray";
+    return Err(crate::node::check::invalid_type(call.ctx(), "input", expected, &input));
+  }
+  let bytes = crate::utils::bytes::ObjectBytes::from(call.ctx(), &input)?;
+  call.answer(is(bytes.as_bytes(call.ctx())?))
 }

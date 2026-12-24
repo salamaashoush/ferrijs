@@ -109,13 +109,13 @@ where
 
   /// The stored or reserved-and-filled primordial, if any.
   fn find<'a>(ctx: &'a Ctx<'js>) -> Option<PrimordialRef<'a, Self>> {
-    if let Some(stored) = ctx.userdata::<Self>() {
-      return Some(PrimordialRef::Stored(stored));
+    // Where a realm that installs lazily has it, which is most of them.
+    if let Some(reserved) = ctx.userdata::<Reserved<Self>>()
+      && reserved.0.get().is_some()
+    {
+      return Some(PrimordialRef::Reserved(reserved));
     }
-    ctx
-      .userdata::<Reserved<Self>>()
-      .filter(|reserved| reserved.0.get().is_some())
-      .map(PrimordialRef::Reserved)
+    ctx.userdata::<Self>().map(PrimordialRef::Stored)
   }
 
   /// Reserve this primordial's slot. Only at realm build,

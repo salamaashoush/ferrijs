@@ -8,7 +8,7 @@ use futures_util::StreamExt as _;
 use rquickjs::class::{Class, JsClass};
 use rquickjs::function::This;
 use rquickjs::promise::Promised;
-use rquickjs::{Ctx, Exception, IntoJs as _, Object, Value};
+use rquickjs::{Ctx, Exception, IntoJs as _, Value};
 
 use ferrijs_std::buffer::Blob;
 use ferrijs_std::stream_web::ReadableStream;
@@ -20,7 +20,7 @@ use crate::value::json_to_js;
 
 /// Where the bytes of a body are.
 pub(super) enum TakenBody<'js> {
-  Stream(Class<'js, ReadableStream<'js>>),
+  Stream(ReadableStream<'js>),
   Net(NetBody),
   Bytes(Vec<u8>),
 }
@@ -129,30 +129,18 @@ impl<'js> TakenBody<'js> {
   }
 }
 
-/// Read a `ReadableStream` to completion through its public JS reader, so a tee'd branch, a
-/// user-constructed stream, and a live socket all drain the same way.
-async fn drain_stream<'js>(ctx: &Ctx<'js>, stream: Class<'js, ReadableStream<'js>>) -> rquickjs::Result<Vec<u8>> {
-  let object = stream
-    .into_value()
-    .into_object()
-    .ok_or_else(|| crate::value::type_error(ctx, "body is not a ReadableStream"))?;
-  let reader: Object<'js> = object
-    .get::<_, rquickjs::Function<'js>>("getReader")?
-    .call((This(object),))?;
-  let read: rquickjs::Function<'js> = reader.get("read")?;
+/// Read a `ReadableStream` to completion.
+async fn drain_stream<'js>(ctx: &Ctx<'js>, stream: ReadableStream<'js>) -> rquickjs::Result<Vec<u8>> {
+  let reader = stream.reader()?;
   let mut out = Vec::new();
-  loop {
-    let step: rquickjs::Promise<'js> = read.call((This(reader.clone()),))?;
-    let step: Object<'js> = step.into_future().await?;
-    if step.get::<_, bool>("done").unwrap_or(false) {
-      return Ok(out);
-    }
-    let chunk = chunk_bytes(&step.get::<_, Value<'js>>("value")?);
+  while let Some(chunk) = reader.next().await? {
+    let chunk = chunk_bytes(&chunk);
     if out.len() + chunk.len() > MAX_FETCH_BODY_BYTES {
       return Err(too_large(ctx));
     }
     out.extend_from_slice(&chunk);
   }
+  Ok(out)
 }
 
 async fn drain_net(ctx: &Ctx<'_>, net: &NetBody) -> rquickjs::Result<Vec<u8>> {
