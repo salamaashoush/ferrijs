@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use crate::abort::AbortController;
+use crate::stream_web::utils::watchers::Watchers;
 use crate::utils::{
   option::{Null, Undefined},
   primordials::{BasePrimordials, Primordial},
@@ -43,6 +44,7 @@ pub struct WritableStream<'js> {
   write_requests: VecDeque<ResolvablePromise<'js>>,
   pub(super) constructor_type_error: Constructor<'js>,
   pub(crate) promise_primordials: PromisePrimordials<'js>,
+  pub(crate) watchers: Watchers<'js>,
 }
 
 impl<'js> Trace<'js> for WritableStream<'js> {
@@ -54,6 +56,7 @@ impl<'js> Trace<'js> for WritableStream<'js> {
     self.pending_abort_request.trace(tracer);
     self.state.trace(tracer);
     self.writer.trace(tracer);
+    self.watchers.trace(tracer);
     self.write_requests.trace(tracer);
     self.constructor_type_error.trace(tracer);
     self.promise_primordials.trace(tracer);
@@ -101,6 +104,7 @@ impl<'js> WritableStream<'js> {
         pending_abort_request: None,
         // Set stream.[[writeRequests]] to a new empty list.
         write_requests: VecDeque::new(),
+        watchers: Watchers::default(),
         // Set stream.[[backpressure]] to false.
         backpressure: false,
         constructor_type_error: BasePrimordials::get(&ctx)?.constructor_type_error.clone(),
@@ -213,6 +217,7 @@ impl<'js> WritableStream<'js> {
         in_flight_close_request: None,
         pending_abort_request: None,
         write_requests: VecDeque::new(),
+        watchers: Watchers::default(),
         backpressure: false,
         constructor_type_error: BasePrimordials::get(&ctx)?.constructor_type_error.clone(),
         promise_primordials: PromisePrimordials::get(&ctx)?.clone(),
@@ -421,6 +426,7 @@ impl<'js> WritableStream<'js> {
   ) -> Result<WritableStreamObjects<'js, W>> {
     // Set stream.[[state]] to "errored".
     objects.stream.state = WritableStreamState::Errored(stored_error.clone());
+    objects.stream.watchers.tell(Some(&stored_error));
 
     // Perform ! stream.[[controller]].[[ErrorSteps]]().
     objects.controller.error_steps();
@@ -679,6 +685,7 @@ impl<'js> WritableStream<'js> {
 
     // Set stream.[[state]] to "closed".
     objects.stream.state = WritableStreamState::Closed;
+    objects.stream.watchers.tell(None);
 
     // If writer is not undefined, resolve writer.[[closedPromise]] with undefined.
     objects.with_writer(

@@ -1,23 +1,12 @@
-//! `node:stream` and `node:stream/promises`, from the vendored
-//! `readable-stream` (Node's own streams code, see
-//! `js/readable-stream/VENDORED.md`).
+//! `node:stream` and `node:stream/promises`, over `node::streams`.
 //!
-//! `build.rs` wraps the package into one module. It is compiled to
-//! bytecode once per process and loaded into a realm the first time
-//! the realm asks for a stream, so a realm that never imports one pays
-//! nothing. Every specifier and `require` in a realm gets the same
-//! instance, so `require('stream').Readable === (await
+//! They are made the first time the realm asks for a stream, so a realm that
+//! never imports one pays nothing. Every specifier and `require` in a realm
+//! gets the same instance, so `require('stream').Readable === (await
 //! import('node:stream')).Readable`.
 
 use rquickjs::module::{Declarations, Exports, ModuleDef};
-use rquickjs::{Ctx, Function, JsLifetime, Object, Result, Value};
-
-use super::bundled::Bundled;
-
-static READABLE_STREAM: Bundled = Bundled::new(
-  "ferrijs:readable-stream",
-  include_str!(concat!(env!("OUT_DIR"), "/readable_stream.mjs")),
-);
+use rquickjs::{Ctx, JsLifetime, Object, Result, Value};
 
 /// The members `node:stream` exports by name, besides `default`.
 const STREAM_EXPORTS: &[&str] = &[
@@ -26,6 +15,7 @@ const STREAM_EXPORTS: &[&str] = &[
   "Duplex",
   "Transform",
   "PassThrough",
+  "duplexPair",
   "Stream",
   "pipeline",
   "finished",
@@ -40,6 +30,7 @@ const STREAM_EXPORTS: &[&str] = &[
   "setDefaultHighWaterMark",
   "getDefaultHighWaterMark",
   "promises",
+  "_isArrayBufferView",
   "_isUint8Array",
   "_uint8ArrayToBuffer",
 ];
@@ -53,42 +44,12 @@ struct Instance<'js> {
   promises: Object<'js>,
 }
 
-/// What the package's `require` answers for a name outside it.
-fn external<'js>(ctx: Ctx<'js>, name: String) -> Result<Value<'js>> {
-  let globals = ctx.globals();
-  Ok(match name.as_str() {
-    "buffer" => crate::modules::buffer_namespace(&ctx)?.into_value(),
-    "events" => crate::modules::events_namespace(&ctx)?.into_value(),
-    "string_decoder" => crate::modules::string_decoder_namespace(&ctx)?.into_value(),
-    "process" => globals.get("process")?,
-    "abort-controller" => {
-      let shim = Object::new(ctx.clone())?;
-      shim.set("AbortController", globals.get::<_, Value<'js>>("AbortController")?)?;
-      shim.set("AbortSignal", globals.get::<_, Value<'js>>("AbortSignal")?)?;
-      shim.into_value()
-    },
-    other => {
-      return Err(rquickjs::Exception::throw_message(
-        &ctx,
-        &format!("readable-stream asked for '{other}', which node:stream does not provide"),
-      ));
-    },
-  })
-}
-
 fn instance<'js>(ctx: &Ctx<'js>) -> Result<(Object<'js>, Object<'js>)> {
   if let Some(instance) = ctx.userdata::<Instance<'js>>() {
     return Ok((instance.stream.clone(), instance.promises.clone()));
   }
-  let load: Function<'js> = READABLE_STREAM.evaluate(ctx)?.get()?;
-  let loaded: Object<'js> = load.call((Function::new(ctx.clone(), external)?,))?;
-  let stream: Object<'js> = loaded.get("stream")?;
-  let promises: Object<'js> = loaded.get("promises")?;
-  // Node 22 raised the default byte-stream high-water mark to 64 KiB;
-  // readable-stream 4.8 still starts at 16. Set through its own setter
-  // rather than by editing the vendored source.
-  let set_default: Function<'js> = stream.get("setDefaultHighWaterMark")?;
-  set_default.call::<_, ()>((false, 65_536))?;
+  let stream = super::streams::build(ctx)?;
+  let promises: Object<'js> = stream.get("promises")?;
   let _ = ctx.store_userdata(Instance {
     stream: stream.clone(),
     promises: promises.clone(),

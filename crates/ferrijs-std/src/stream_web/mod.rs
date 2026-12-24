@@ -14,7 +14,7 @@ use rquickjs::{
   Class, Ctx, Object, Result,
   module::{Declarations, Exports, ModuleDef},
 };
-use writable::{WritableStream, WritableStreamDefaultController, WritableStreamDefaultWriter};
+pub(crate) use writable::{WritableStream, WritableStreamDefaultController, WritableStreamDefaultWriter};
 
 use crate::stream_web::{
   readable::{ArrayConstructorPrimordials, IteratorPrimordials},
@@ -32,6 +32,7 @@ mod writable;
 
 // Public API for creating streams from Rust
 pub use readable::stream::ReadableStream;
+pub(crate) use readable::stream::ReadableStreamState;
 pub use readable::stream::lock_readable_stream;
 pub use readable::stream::tee_readable_stream;
 pub use readable::stream::try_sync_drain_closed_stream;
@@ -43,6 +44,7 @@ pub use readable::{
   readable_byte_stream_controller_enqueue_bytes_borrowed, readable_stream_default_controller_close_stream,
   readable_stream_default_controller_enqueue_value, readable_stream_default_controller_error_stream,
 };
+pub(crate) use writable::WritableStreamState;
 
 /// Creates a transform stream using the built-in Web Streams implementation.
 ///

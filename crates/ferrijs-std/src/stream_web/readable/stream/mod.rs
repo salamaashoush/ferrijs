@@ -1,5 +1,6 @@
 use std::{cell::OnceCell, panic, rc::Rc};
 
+use crate::stream_web::utils::watchers::Watchers;
 use crate::stream_web::{
   queuing_strategy::{QueuingStrategy, SizeAlgorithm},
   readable::{
@@ -101,6 +102,7 @@ pub fn try_sync_drain_closed_stream<'js>(
   // Transition the stream to Closed now that its queue is drained, so that
   // later consumers see a consistent state.
   stream_ref.state = ReadableStreamState::Closed;
+  stream_ref.watchers.tell(None);
   Some(chunks)
 }
 
@@ -134,6 +136,7 @@ pub struct ReadableStream<'js> {
   pub(crate) constructor_type_error: Constructor<'js>,
   pub(crate) constructor_range_error: Constructor<'js>,
   pub(crate) function_array_buffer_is_view: Function<'js>,
+  pub(crate) watchers: Watchers<'js>,
 }
 
 impl<'js> Trace<'js> for ReadableStream<'js> {
@@ -146,6 +149,7 @@ impl<'js> Trace<'js> for ReadableStream<'js> {
     self.constructor_type_error.trace(tracer);
     self.constructor_range_error.trace(tracer);
     self.function_array_buffer_is_view.trace(tracer);
+    self.watchers.trace(tracer);
   }
 }
 
@@ -194,6 +198,7 @@ impl<'js> ReadableStream<'js> {
         constructor_type_error: base_primordials.constructor_type_error.clone(),
         constructor_range_error: base_primordials.constructor_range_error.clone(),
         function_array_buffer_is_view: base_primordials.function_array_buffer_is_view.clone(),
+        watchers: Watchers::default(),
         promise_primordials,
       },
     )?;
@@ -461,6 +466,7 @@ impl<'js> ReadableStream<'js> {
     // Set stream.[[state]] to "errored".
     // Set stream.[[storedError]] to e.
     objects.stream.state = ReadableStreamState::Errored(e.clone());
+    objects.stream.watchers.tell(Some(&e));
 
     objects = objects.with_reader(
       // If reader implements ReadableStreamDefaultReader,
@@ -557,6 +563,7 @@ impl<'js> ReadableStream<'js> {
   ) -> Result<ReadableStreamObjects<'js, C, R>> {
     // Set stream.[[state]] to "closed".
     objects.stream.state = ReadableStreamState::Closed;
+    objects.stream.watchers.tell(None);
 
     objects.with_reader(
       |mut objects| {
@@ -702,6 +709,7 @@ impl<'js> ReadableStream<'js> {
         constructor_range_error: base_primordials.constructor_range_error.clone(),
         constructor_type_error: base_primordials.constructor_type_error.clone(),
         function_array_buffer_is_view: base_primordials.function_array_buffer_is_view.clone(),
+        watchers: Watchers::default(),
       },
     )?;
     drop(base_primordials);
@@ -794,6 +802,7 @@ impl<'js> ReadableStream<'js> {
         constructor_type_error: base_primordials.constructor_type_error.clone(),
         constructor_range_error: base_primordials.constructor_range_error.clone(),
         function_array_buffer_is_view: base_primordials.function_array_buffer_is_view.clone(),
+        watchers: Watchers::default(),
       },
     )?;
     drop(base_primordials);

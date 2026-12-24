@@ -10,6 +10,12 @@ mod decoder;
 
 pub struct StringDecoderModule;
 
+/// `new StringDecoder(encoding)`
+pub(crate) fn make<'js>(ctx: &Ctx<'js>, encoding: &str) -> Result<rquickjs::Value<'js>> {
+  let decoder = StringDecoder::named(ctx, encoding)?;
+  Ok(Class::instance(ctx.clone(), decoder)?.into_value())
+}
+
 impl ModuleDef for StringDecoderModule {
   fn declare(declare: &Declarations<'_>) -> Result<()> {
     declare.declare(stringify!(StringDecoder))?;

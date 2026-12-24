@@ -21,6 +21,8 @@ use std::rc::Rc;
 
 use rquickjs::{Ctx, Function, JsLifetime, Value, qjs};
 
+use crate::utils::raw::{Engine, Ref};
+
 /// What a realm does with an exception nothing caught.
 pub type Handler = Box<dyn for<'js> Fn(&Ctx<'js>, Value<'js>)>;
 
@@ -37,8 +39,48 @@ pub fn set_handler(ctx: &Ctx<'_>, handler: Handler) {
   let _ = ctx.store_userdata(HandlerUd(Rc::new(handler)));
 }
 
+/// Whether the script took an exception itself, as Node lets
+/// `process.on('uncaughtException')` do. One that its listener throws is not
+/// given to it again.
+fn heard_by_script<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> bool {
+  // Without the emitter nothing can be listening, and `process` need not be
+  // made to find that out.
+  let Some(emitters) = crate::node::events::emitter::loaded(ctx) else {
+    return false;
+  };
+  let told = (|| {
+    let process = crate::node::process::process_object(ctx)?;
+    let emit: Function<'js> = process.get("emit")?;
+    let this = || rquickjs::function::This(process.clone());
+    let kind = "uncaughtException";
+    emit.call::<_, Value<'js>>((this(), "uncaughtExceptionMonitor", value.clone(), kind))?;
+    if process.get::<_, bool>(HANDLING).unwrap_or(false) || !emitters.listens(&process, kind)? {
+      return Ok(false);
+    }
+    let handling = |on: bool| process.prop(HANDLING, rquickjs::object::Property::from(on).configurable());
+    handling(true)?;
+    let heard = emit.call::<_, Value<'js>>((this(), kind, value.clone(), kind));
+    handling(false)?;
+    heard.map(|_| true)
+  })();
+  told.unwrap_or_else(|error: rquickjs::Error| {
+    if let Ok(thrown) = crate::utils::native::caught(ctx, error) {
+      tell_host(ctx, thrown);
+    }
+    true
+  })
+}
+
+const HANDLING: &str = "_handlingUncaught";
+
 /// Report `value` as uncaught.
 pub fn report<'js>(ctx: &Ctx<'js>, value: Value<'js>) {
+  if !heard_by_script(ctx, &value) {
+    tell_host(ctx, value);
+  }
+}
+
+fn tell_host<'js>(ctx: &Ctx<'js>, value: Value<'js>) {
   // Cloned out of the userdata guard first: the handler may run script,
   // and no userdata can be stored while a guard is held.
   let handler = ctx.userdata::<HandlerUd>().map(|handler| Rc::clone(&handler.0));
@@ -111,4 +153,77 @@ pub fn queue<'js>(ctx: &Ctx<'js>, callback: &Function<'js>, args: &[Value<'js>])
     return Err(rquickjs::Error::Exception);
   }
   Ok(())
+}
+
+/// What a [`tick`] runs.
+pub(crate) type Tick = for<'a, 'js> fn(&'a Ctx<'js>, &[Ref<'a, 'a>]) -> rquickjs::Result<()>;
+
+/// `body(args)` as a microtask, in the asynchronous context of now, with its
+/// throw reported: `process.nextTick` with no function made for it.
+pub(crate) fn tick(ctx: &Ctx<'_>, body: Tick, args: &[Ref<'_, '_>]) -> rquickjs::Result<()> {
+  const MOST: usize = 6;
+  assert!(args.len() <= MOST, "a tick with too many arguments");
+  let engine = Engine::new(ctx);
+  let frame = crate::node::async_context::frame(ctx);
+  #[allow(clippy::cast_precision_loss)] // No address is past 2^53.
+  let address = engine.number(body as usize as f64);
+  let mut argv = [qjs::JS_UNDEFINED; MOST + 2];
+  argv[0] = address.by_ref().raw();
+  argv[1] = frame.as_raw();
+  for (place, arg) in argv[2..].iter_mut().zip(args) {
+    *place = arg.raw();
+  }
+  #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // A handful.
+  let count = (args.len() + 2) as qjs::c_int;
+  // SAFETY: the job queue takes references of its own to every argument.
+  if unsafe { qjs::JS_EnqueueJob(engine.raw(), Some(tick_job), count, argv.as_mut_ptr()) } < 0 {
+    return Err(rquickjs::Error::Exception);
+  }
+  Ok(())
+}
+
+unsafe extern "C" fn tick_job(raw: *mut qjs::JSContext, argc: qjs::c_int, argv: *mut qjs::JSValue) -> qjs::JSValue {
+  let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    // SAFETY: the arguments `tick` queued: the body's address, the frame, and
+    // what the body takes. They are alive for the length of the job.
+    let (ctx, body, args) = unsafe {
+      let ctx = Ctx::from_raw(NonNull::new_unchecked(raw));
+      let values = std::slice::from_raw_parts(argv, usize::try_from(argc).unwrap_or(0));
+      let mut address = 0.0;
+      qjs::JS_ToFloat64(raw, &raw mut address, values[0]);
+      #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // An address, put there whole.
+      let body = std::mem::transmute::<usize, Tick>(address as usize);
+      (ctx, body, &values[1..])
+    };
+    let engine = Engine::new(&ctx);
+    // SAFETY: as above.
+    let borrow = |value: &qjs::JSValue| unsafe { Ref::from_raw(engine, *value) };
+    let mut few = [borrow(&qjs::JS_UNDEFINED); 6];
+    for (place, value) in few.iter_mut().zip(&args[1..]) {
+      *place = borrow(value);
+    }
+    let frame = borrow(&args[0]);
+    let run = || body(&ctx, &few[..args.len() - 1]);
+    let done = if frame.is_undefined() {
+      run()
+    } else {
+      crate::node::async_context::within(&ctx, frame.to_value(&ctx), run)
+    };
+    if let Err(error) = done {
+      if !error.is_exception() {
+        let _ = rquickjs::CaughtError::from_error(&ctx, error).throw(&ctx);
+      }
+      return false;
+    }
+    true
+  }));
+  match ran {
+    Ok(true) => qjs::JS_UNDEFINED,
+    // SAFETY: the live context, with the body's exception pending.
+    Ok(false) => unsafe { report_pending(raw) },
+    Err(_) => {
+      tracing::error!(target: "ferrijs::uncaught", "a queued task panicked");
+      qjs::JS_UNDEFINED
+    },
+  }
 }

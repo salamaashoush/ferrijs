@@ -1,21 +1,20 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use rquickjs::function::Rest;
 use rquickjs::object::Property;
 use rquickjs::{Array, Atom, Ctx, Function, JsLifetime, Object, Result, Value};
 
 use crate::node::check;
-use crate::node::process::{next_tick, process_object};
+use crate::node::process::process_object;
 use crate::node::render::text_of;
-use crate::node::{coded, util::inspect_function};
-use crate::utils::native::{Call, Native, apply, caught, class, finally, knowing_itself, methods, native};
+use crate::node::util::inspect_function;
+use crate::utils::native::{Args, Call, Native, apply, caught, class, finally, knowing_itself, methods, native};
 use crate::utils::raw::{Id, Name, Own, Ref};
 
 /// The names and symbols emitters keep their state under. `emit` runs for
 /// everything that happens in a realm, so these are made into atoms once.
 #[derive(JsLifetime)]
-pub(super) struct Emitters<'js> {
+pub(crate) struct Emitters<'js> {
   events: Name<'js>,
   count: Name<'js>,
   most: Name<'js>,
@@ -31,22 +30,22 @@ pub(super) struct Emitters<'js> {
   shape: Name<'js>,
   watched: Name<'js>,
   pub(super) monitor: Value<'js>,
-  pub(super) rejection: Value<'js>,
+  pub(crate) rejection: Value<'js>,
   /// Where an `EventTarget` keeps the most listeners it should have.
   pub(super) target_most: Name<'js>,
   pub(super) target_warned: Name<'js>,
   pub(super) default_most: Cell<f64>,
-  pub(super) prototype: Object<'js>,
+  pub(crate) prototype: Object<'js>,
 }
 
 #[derive(JsLifetime)]
 struct Loaded<'js>(Rc<Emitters<'js>>);
 
-pub(super) fn loaded<'js>(ctx: &Ctx<'js>) -> Option<Rc<Emitters<'js>>> {
+pub(crate) fn loaded<'js>(ctx: &Ctx<'js>) -> Option<Rc<Emitters<'js>>> {
   ctx.userdata::<Loaded<'js>>().map(|loaded| Rc::clone(&loaded.0))
 }
 
-pub(super) fn emitters<'js>(ctx: &Ctx<'js>) -> Result<Rc<Emitters<'js>>> {
+pub(crate) fn emitters<'js>(ctx: &Ctx<'js>) -> Result<Rc<Emitters<'js>>> {
   loaded(ctx).ok_or_else(|| rquickjs::Exception::throw_internal(ctx, "events is not loaded"))
 }
 
@@ -79,7 +78,7 @@ impl<'js> Emitters<'js> {
 
   /// [`Self::init`] with no options, for an object `new` has just made of a
   /// class whose prototypes hold no state of their own.
-  fn init_fresh(&self, target: Ref<'_, '_>) -> Result<()> {
+  pub(crate) fn init_fresh(&self, target: Ref<'_, '_>) -> Result<()> {
     let engine = target.engine();
     target.define(self.events.id(), engine.table()?)?;
     target.define(self.count.id(), engine.int(0))?;
@@ -90,7 +89,7 @@ impl<'js> Emitters<'js> {
   }
 
   /// What makes any object an emitter.
-  pub(super) fn init(&self, target: &Object<'js>, options: &Value<'js>) -> Result<()> {
+  pub(crate) fn init(&self, target: &Object<'js>, options: &Value<'js>) -> Result<()> {
     let known: Value<'js> = target.get(self.events.atom())?;
     let inherited: Value<'js> = match target.get_prototype() {
       Some(prototype) => prototype.get(self.events.atom())?,
@@ -128,11 +127,15 @@ impl<'js> Emitters<'js> {
   }
 
   /// A listener that answers with a promise may have it watched.
-  fn watch(&self, target: &Object<'js>, answer: &Value<'js>, call: &Call<'_, 'js>) -> Result<()> {
-    if !check::truthy(&target.get(self.capture.atom())?)? {
-      return Ok(());
-    }
-    let ctx = target.ctx();
+  fn watch(
+    &self,
+    ctx: &Ctx<'js>,
+    target: Ref<'_, '_>,
+    answer: &Value<'js>,
+    kind: Ref<'_, '_>,
+    args: Args<'_>,
+  ) -> Result<()> {
+    let target: Object<'js> = target.to_value(ctx).get()?;
     let watched = (|| {
       let Some(promise) = answer.as_object() else {
         return Ok(());
@@ -141,21 +144,19 @@ impl<'js> Emitters<'js> {
       if !then.is_function() {
         return Ok(());
       }
-      let held = [target.clone().into_value(), call.arg(0), rest(call)?.into_value()];
+      let rest = Array::new(ctx.clone())?;
+      for at in 0..args.len() {
+        rest.set(at, args.at(crate::utils::raw::Engine::new(ctx), at).to_value(ctx))?;
+      }
+      let held = [target.clone().into_value(), kind.to_value(ctx), rest.into_value()];
       let refused = native(ctx, "", 1, &held, |call| {
-        let tell = native(
-          call.ctx(),
-          "",
-          0,
-          &[call.held(0), call.held(1), call.held(2), call.arg(0)],
-          |call| {
-            tell_of_rejection(&call)?;
-            call.undefined()
-          },
-        )?;
         // On a later tick, so that what comes of it is no rejection of this
         // promise.
-        next_tick(call.ctx().clone(), tell.into_value(), Rest(vec![]))?;
+        crate::uncaught::tick(
+          call.ctx(),
+          tell_of_rejection,
+          &[call.held_ref(0), call.held_ref(1), call.held_ref(2), call.arg_ref(0)],
+        )?;
         call.undefined()
       })?;
       let nothing = Value::new_undefined(ctx.clone());
@@ -166,7 +167,7 @@ impl<'js> Emitters<'js> {
       Ok(()) => Ok(()),
       Err(error) => {
         let thrown = caught(ctx, error)?;
-        self.tell(target, "error", &[thrown])
+        self.tell(&target, "error", &[thrown])
       },
     }
   }
@@ -191,7 +192,7 @@ impl<'js> Emitters<'js> {
     Ok(listener.clone())
   }
 
-  fn add(
+  pub(crate) fn add(
     &self,
     ctx: &Ctx<'js>,
     target: Ref<'_, '_>,
@@ -283,7 +284,13 @@ impl<'js> Emitters<'js> {
     table.remove(name)
   }
 
-  fn remove(&self, ctx: &Ctx<'js>, target: Ref<'_, '_>, kind: Ref<'_, '_>, listener: Ref<'_, '_>) -> Result<()> {
+  pub(crate) fn remove(
+    &self,
+    ctx: &Ctx<'js>,
+    target: Ref<'_, '_>,
+    kind: Ref<'_, '_>,
+    listener: Ref<'_, '_>,
+  ) -> Result<()> {
     if !listener.is_function() {
       return check::function(ctx, &listener.to_value(ctx), "listener");
     }
@@ -433,23 +440,18 @@ fn symbol_text(symbol: &rquickjs::Symbol<'_>) -> Result<String> {
   Ok(format!("Symbol({described})"))
 }
 
-/// What follows the event's name.
-fn rest<'js>(call: &Call<'_, 'js>) -> Result<Array<'js>> {
-  let list = Array::new(call.ctx().clone())?;
-  for (at, value) in call.args(1).into_iter().enumerate() {
-    list.set(at, value)?;
-  }
-  Ok(list)
-}
-
-/// Held: the emitter, the event, what it came with, and the rejection.
-fn tell_of_rejection(call: &Call<'_, '_>) -> Result<()> {
-  let emitters = emitters(call.ctx())?;
-  let target: Object<'_> = call.held_as(0)?;
+/// The emitter, the event, what it came with, and the rejection.
+fn tell_of_rejection(ctx: &Ctx<'_>, args: &[Ref<'_, '_>]) -> Result<()> {
+  let emitters = emitters(ctx)?;
+  let [target, kind, came, error, ..] = args else {
+    return Ok(());
+  };
+  let target: Object<'_> = target.to_value(ctx).get()?;
+  let error = error.to_value(ctx);
   let handler: Value<'_> = target.get(emitters.rejection.clone())?;
   if handler.is_function() {
-    let mut args = vec![call.held(3), call.held(1)];
-    for value in call.held_as::<Array<'_>>(2)?.iter() {
+    let mut args = vec![error, kind.to_value(ctx)];
+    for value in came.to_value(ctx).get::<Array<'_>>()?.iter() {
       args.push(value?);
     }
     apply(&handler, target.as_value(), &args)?;
@@ -458,13 +460,13 @@ fn tell_of_rejection(call: &Call<'_, '_>) -> Result<()> {
   // Or a listener for `error` that rejects would go round for ever.
   let before: Value<'_> = target.get(emitters.capture.atom())?;
   target.set(emitters.capture.atom(), false)?;
-  let told = emitters.tell(&target, "error", &[call.held(3)]);
-  finally(call.ctx(), told, || target.set(emitters.capture.atom(), before))
+  let told = emitters.tell(&target, "error", &[error]);
+  finally(ctx, told, || target.set(emitters.capture.atom(), before))
 }
 
 /// The error of an `error` event that nothing listens for.
-fn unheard(call: &Call<'_, '_>) -> rquickjs::Error {
-  let (ctx, error) = (call.ctx(), call.arg(1));
+fn unheard(ctx: &Ctx<'_>, args: Args<'_>) -> rquickjs::Error {
+  let error = args.at(crate::utils::raw::Engine::new(ctx), 0).to_value(ctx);
   if error.is_error() {
     return ctx.throw(error);
   }
@@ -474,77 +476,104 @@ fn unheard(call: &Call<'_, '_>) -> rquickjs::Error {
       caught(ctx, failed)?;
       text_of(&error)
     });
-  let shown = match shown {
-    Ok(shown) => shown,
-    Err(failed) => return failed,
-  };
-  let thrown = coded(
-    ctx,
-    "Error",
-    "ERR_UNHANDLED_ERROR",
-    &format!("Unhandled error. ({shown})"),
-  );
-  match caught(ctx, thrown) {
-    Ok(thrown) => {
-      if let Some(object) = thrown.as_object()
-        && let Err(failed) = object.set("context", error)
-      {
-        return failed;
-      }
-      ctx.throw(thrown)
-    },
+  let made = shown.and_then(|shown| {
+    let made = crate::node::make_error(
+      ctx,
+      "Error",
+      Some("ERR_UNHANDLED_ERROR"),
+      &format!("Unhandled error. ({shown})"),
+    )?;
+    if let Some(object) = made.as_object() {
+      object.set("context", error)?;
+    }
+    Ok(made)
+  });
+  match made {
+    Ok(made) => ctx.throw(made),
     Err(failed) => failed,
   }
 }
 
 fn emit<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
   let emitters = emitters(call.ctx())?;
-  let this = target(&call)?;
-  let name = call.arg_ref(0).key()?;
-  let is_error = name.id() == emitters.error.id();
-  let table = this.get(emitters.events.id())?;
-  let table = table.by_ref();
-  if table.is_undefined() {
-    return if is_error {
-      Err(unheard(&call))
-    } else {
-      call.answer(false)
+  let kind = call.arg_ref(0);
+  let name = kind.key()?;
+  let heard = emitters.send(call.ctx(), target(&call)?, name.id(), kind, call.rest(1))?;
+  call.answer(heard)
+}
+
+impl<'js> Emitters<'js> {
+  /// `target.emit(kind, ...args)`, where `emit` is known to be ours.
+  pub(crate) fn send(
+    &self,
+    ctx: &Ctx<'js>,
+    this: Ref<'_, '_>,
+    name: Id,
+    kind: Ref<'_, '_>,
+    args: Args<'_>,
+  ) -> Result<bool> {
+    let is_error = name == self.error.id();
+    let table = this.get(self.events.id())?;
+    let table = table.by_ref();
+    if table.is_undefined() {
+      return if is_error { Err(unheard(ctx, args)) } else { Ok(false) };
+    }
+    let mut known = table.get(name)?;
+    if is_error {
+      if !table.get(self.watched.id())?.by_ref().is_undefined() {
+        let mut all = vec![Ref::of(&self.monitor)];
+        all.extend((0..args.len()).map(|at| args.at(this.engine(), at)));
+        this.invoke(self.emit.id(), &all)?;
+        known = table.get(name)?;
+      }
+      if known.by_ref().is_undefined() {
+        return Err(unheard(ctx, args));
+      }
+    }
+    let known = known.by_ref();
+    if known.is_undefined() {
+      return Ok(false);
+    }
+    let heard = |listener: Ref<'_, '_>| -> Result<()> {
+      let answer = args.call(listener, this)?;
+      if answer.by_ref().is_nullish() || !this.get(self.capture.id())?.by_ref().is_true() {
+        return Ok(());
+      }
+      self.watch(ctx, this, &answer.into_value(ctx), kind, args)
     };
-  }
-  let mut known = table.get(name.id())?;
-  if is_error {
-    if !table.get(emitters.watched.id())?.by_ref().is_undefined() {
-      let mut args = vec![Ref::of(&emitters.monitor)];
-      args.extend((1..call.count()).map(|at| call.arg_ref(at)));
-      this.invoke(emitters.emit.id(), &args)?;
-      known = table.get(name.id())?;
+    if known.is_array() {
+      // As they are now: one that is added or removed meanwhile changes nothing.
+      let count = known.len()?;
+      let mut listeners = Vec::with_capacity(count as usize);
+      for at in 0..count {
+        listeners.push(known.at(at)?);
+      }
+      listeners.iter().try_for_each(|listener| heard(listener.by_ref()))?;
+    } else {
+      heard(known)?;
     }
-    if known.by_ref().is_undefined() {
-      return Err(unheard(&call));
-    }
+    Ok(true)
   }
-  let known = known.by_ref();
-  if known.is_undefined() {
-    return call.answer(false);
+
+  /// Whether anything listens for an event.
+  pub(crate) fn listens(&self, target: &Object<'js>, name: &str) -> Result<bool> {
+    let name = Name::new(target.ctx(), name)?;
+    Ok(self.count(Ref::of(target.as_value()), name.id())? > 0)
   }
-  let heard = |listener: Ref<'_, '_>| -> Result<()> {
-    let answer = call.pass_on(listener, this, 1)?;
-    if answer.by_ref().is_nullish() || !this.get(emitters.capture.id())?.by_ref().is_true() {
-      return Ok(());
+
+  /// How many listen for an event.
+  pub(crate) fn count(&self, target: Ref<'_, '_>, name: Id) -> Result<u32> {
+    let table = target.get(self.events.id())?;
+    if !table.by_ref().is_object() {
+      return Ok(0);
     }
-    emitters.watch(&instance(&call)?, &answer.into_value(call.ctx()), &call)
-  };
-  if known.is_array() {
-    // As they are now: one that is added or removed meanwhile changes nothing.
-    let mut listeners = Vec::new();
-    for at in 0..known.len()? {
-      listeners.push(known.at(at)?);
+    let known = table.by_ref().get(name)?;
+    let known = known.by_ref();
+    if known.is_array() {
+      return known.len();
     }
-    listeners.iter().try_for_each(|listener| heard(listener.by_ref()))?;
-  } else {
-    heard(known)?;
+    Ok(u32::from(!known.is_undefined()))
   }
-  call.answer(true)
 }
 
 fn target<'a>(call: &'a Call<'_, '_>) -> Result<Ref<'a, 'a>> {

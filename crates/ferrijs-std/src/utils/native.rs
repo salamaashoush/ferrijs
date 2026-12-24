@@ -31,6 +31,35 @@ thread_local! {
   static PROBING: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Arguments that are passed on.
+#[derive(Clone, Copy)]
+pub struct Args<'a>(&'a [qjs::JSValue]);
+
+impl<'a> Args<'a> {
+  /// Those of `values`, whose raw values are put in `room`.
+  pub fn of<'r>(values: &'r [Ref<'_, '_>], room: &'r mut [qjs::JSValue; 6]) -> Args<'r> {
+    let count = values.len().min(room.len());
+    for (place, value) in room.iter_mut().zip(values) {
+      *place = value.raw();
+    }
+    Args(&room[..count])
+  }
+
+  pub fn len(self) -> usize {
+    self.0.len()
+  }
+
+  #[allow(unsafe_code)]
+  pub fn at<'c>(self, engine: Engine<'c>, index: usize) -> Ref<'a, 'c> {
+    // SAFETY: whatever is passed on is alive for `'a`.
+    unsafe { Ref::from_raw(engine, self.0.get(index).copied().unwrap_or(qjs::JS_UNDEFINED)) }
+  }
+
+  pub fn call<'c>(self, function: Ref<'_, 'c>, this: Ref<'_, '_>) -> Result<Own<'c>> {
+    function.call_raw(this, self.0)
+  }
+}
+
 /// The body of such a function. It may capture nothing: what it needs is held.
 pub type Native = for<'a, 'js> fn(Call<'a, 'js>) -> Result<Value<'js>>;
 
@@ -58,6 +87,29 @@ impl<'js> Call<'_, 'js> {
   fn borrow(&self, value: qjs::JSValue) -> Ref<'_, '_> {
     // SAFETY: whatever a call is given is alive until it returns.
     unsafe { Ref::from_raw(self.engine(), value) }
+  }
+
+  /// One of the values the function was made with, borrowed. It must not be let
+  /// go of with [`Self::hold`] meanwhile.
+  #[allow(unsafe_code)]
+  pub fn held_ref(&self, index: usize) -> Ref<'_, '_> {
+    assert!(index < self.held_count, "a value that is not held");
+    // SAFETY: within the function's storage, which its caller keeps alive.
+    self.borrow(unsafe { *self.held.add(index) })
+  }
+
+  /// This call's arguments, but for the first `skip`, to pass on.
+  pub fn rest(&self, skip: usize) -> Args<'_> {
+    Args(self.args.get(skip..).unwrap_or_default())
+  }
+
+  /// What was passed, from `skip` on.
+  pub fn refs(&self, skip: usize) -> Vec<Ref<'_, '_>> {
+    (skip..self.args.len()).map(|at| self.arg_ref(at)).collect()
+  }
+
+  pub fn give(&self, value: Own<'_>) -> Value<'js> {
+    value.into_value(&self.ctx)
   }
 
   pub fn this_ref(&self) -> Ref<'_, '_> {
@@ -203,7 +255,11 @@ unsafe extern "C" fn enter(
     return qjs::JS_UNDEFINED;
   }
   let (ctx, body, args) = unsafe {
-    let address = qjs::JS_VALUE_GET_FLOAT64(*data);
+    let address = if qjs::JS_VALUE_GET_TAG(*data) == qjs::JS_TAG_INT {
+      f64::from(qjs::JS_VALUE_GET_INT(*data))
+    } else {
+      qjs::JS_VALUE_GET_FLOAT64(*data)
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // An address, put there whole.
     let body: Native = std::mem::transmute::<usize, Native>(address as usize);
     let slice = |start: *mut qjs::JSValue, count: std::ffi::c_int| match usize::try_from(count) {
@@ -272,6 +328,45 @@ pub fn native<'js>(
   function.into_function().ok_or(rquickjs::Error::Exception)
 }
 
+/// [`native`], for borrowed values.
+#[allow(unsafe_code, clippy::cast_precision_loss)] // No address is past 2^53.
+pub fn native_raw<'c>(
+  engine: Engine<'c>,
+  name: &std::ffi::CStr,
+  length: i32,
+  held: &[Ref<'_, '_>],
+  body: Native,
+) -> Result<Own<'c>> {
+  let mut data = [qjs::JS_UNDEFINED; MOST_HELD + 1];
+  let count = held.len();
+  assert!(count <= MOST_HELD, "a function that holds too much");
+  let address = engine.number(body as usize as f64);
+  data[0] = address.by_ref().raw();
+  for (place, value) in data[1..].iter_mut().zip(held) {
+    *place = value.raw();
+  }
+  #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // At most `MOST_HELD`.
+  let count = count as i32;
+  // SAFETY: as in `native`.
+  let function = unsafe {
+    qjs::JS_NewCFunctionData2(
+      engine.raw(),
+      Some(enter),
+      name.as_ptr(),
+      length,
+      count,
+      count + 1,
+      data.as_mut_ptr(),
+    )
+  };
+  let function = engine.plain(function);
+  if function.by_ref().is_function() {
+    Ok(function)
+  } else {
+    Err(rquickjs::Error::Exception)
+  }
+}
+
 /// How many values a function can hold: enough for any here, on the stack.
 const MOST_HELD: usize = 8;
 
@@ -317,19 +412,36 @@ pub fn methods(object: &Object<'_>, enumerable: bool, list: &[(&str, i32, Native
 
 /// Define a property that is read by calling `body`, as a class body does
 /// when it is not `enumerable`.
-#[allow(unsafe_code)]
 pub fn getter(object: &Object<'_>, enumerable: bool, name: &str, body: Native) -> Result<()> {
+  accessor(object, enumerable, name, &[], body, None)
+}
+
+/// The same, over `held`, for one that may also be written.
+#[allow(unsafe_code)]
+pub fn accessor<'js>(
+  object: &Object<'js>,
+  enumerable: bool,
+  name: &str,
+  held: &[Value<'js>],
+  read: Native,
+  write: Option<Native>,
+) -> Result<()> {
   let ctx = object.ctx();
-  let get = native(ctx, &format!("get {name}"), 0, &[], body)?.into_value();
-  // SAFETY: a live object of this context. The engine keeps the reference to
-  // the getter that is made here, and the atom is let go of again.
+  let get = native(ctx, &format!("get {name}"), 0, held, read)?.into_value();
+  let set = match write {
+    Some(write) => native(ctx, &format!("set {name}"), 1, held, write)?.into_value(),
+    None => Value::new_undefined(ctx.clone()),
+  };
+  // SAFETY: a live object of this context. The engine keeps the references to
+  // both functions that are made here, and the atom is let go of again.
   let defined = unsafe {
     let raw = ctx.as_raw().as_ptr();
     let atom = qjs::JS_NewAtomLen(raw, name.as_ptr().cast(), name.len() as _);
     let get = qjs::JS_DupValue(raw, get.as_raw());
+    let set = qjs::JS_DupValue(raw, set.as_raw());
     let seen = if enumerable { qjs::JS_PROP_ENUMERABLE } else { 0 };
     let flags = (qjs::JS_PROP_CONFIGURABLE | seen).cast_signed();
-    let defined = qjs::JS_DefinePropertyGetSet(raw, object.as_raw(), atom, get, qjs::JS_UNDEFINED, flags);
+    let defined = qjs::JS_DefinePropertyGetSet(raw, object.as_raw(), atom, get, set, flags);
     qjs::JS_FreeAtom(raw, atom);
     defined
   };

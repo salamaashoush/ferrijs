@@ -1,5 +1,3 @@
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0
 use std::rc::Rc;
 
 use rquickjs::atom::PredefinedAtom;

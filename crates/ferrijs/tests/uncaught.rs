@@ -133,3 +133,41 @@ async fn outside_a_run_the_hook_hears_it() {
   heard.sort();
   assert_eq!(heard, ["after the run", "queued after"]);
 }
+
+#[tokio::test]
+async fn a_script_that_listens_for_uncaught_exceptions_takes_them() {
+  let realm = Runtime::builder().build().await.expect("runtime");
+  let run = realm
+    .eval_script(
+      "const heard = [];
+       process.on('uncaughtExceptionMonitor', (error) => heard.push('monitor ' + error.message));
+       process.on('uncaughtException', (error, origin) => heard.push(error.message + ' ' + origin));
+       setTimeout(() => { throw new Error('timer') }, 0);
+       process.nextTick(() => { throw new Error('tick') });
+       await new Promise((resolve) => setTimeout(resolve, 30));
+       return heard;",
+      &[],
+      RunOptions::default(),
+    )
+    .await;
+  assert_eq!(
+    run.result.unwrap(),
+    serde_json::json!([
+      "monitor tick",
+      "tick uncaughtException",
+      "monitor timer",
+      "timer uncaughtException"
+    ])
+  );
+}
+
+#[tokio::test]
+async fn what_an_uncaught_exception_listener_throws_fails_the_run() {
+  let error = failure(
+    "process.on('uncaughtException', () => { throw new Error('from the listener') });
+     setTimeout(() => { throw new Error('first') }, 0);
+     await new Promise((resolve) => setTimeout(resolve, 30));",
+  )
+  .await;
+  assert_eq!(error.message, "from the listener");
+}

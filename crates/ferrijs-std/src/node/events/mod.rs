@@ -5,7 +5,7 @@
 //! own. So it is kept in those properties, on any object at all, and not in a
 //! class of ours.
 
-mod emitter;
+pub(crate) mod emitter;
 mod resource;
 mod waiting;
 

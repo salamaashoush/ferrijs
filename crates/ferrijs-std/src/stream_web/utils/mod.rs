@@ -6,6 +6,7 @@ use rquickjs::{
 
 pub mod promise;
 pub mod queue;
+pub(crate) mod watchers;
 
 // the trait used elsewhere in this repo accepts null values as 'None', which causes many web platform tests to fail as they
 // like to check that undefined is accepted and null isn't.

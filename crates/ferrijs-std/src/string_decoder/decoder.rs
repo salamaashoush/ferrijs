@@ -211,6 +211,25 @@ impl StringDecoder {
   }
 }
 
+impl StringDecoder {
+  pub(super) fn named(ctx: &Ctx<'_>, encoding: &str) -> Result<Self> {
+    let encoder = Encoder::from_str(encoding).map_err(|_| {
+      crate::node::coded(
+        ctx,
+        "TypeError",
+        "ERR_UNKNOWN_ENCODING",
+        &format!("Unknown encoding: {encoding}"),
+      )
+    })?;
+    Ok(Self {
+      encoder,
+      buffer: Vec::new(),
+      buffered_bytes: 0,
+      missing_bytes: 0,
+    })
+  }
+}
+
 #[rquickjs::methods(rename_all = "camelCase")]
 impl StringDecoder {
   #[qjs(constructor)]
@@ -219,22 +238,17 @@ impl StringDecoder {
       String::from_utf8_lossy(e.as_bytes())
     });
 
-    let encoder = Encoder::from_str(&encoding).map_err(|_| {
-      let msg = ["Unknown encoding: ", &encoding].concat();
-      Exception::throw_type(&ctx, &msg)
-    })?;
-
-    Ok(Self {
-      encoder,
-      buffer: Vec::new(),
-      buffered_bytes: 0,
-      missing_bytes: 0,
-    })
+    Self::named(&ctx, &encoding)
   }
 
   #[qjs(get)]
   pub fn encoding(&self) -> &str {
-    self.encoder.as_label()
+    // As Node writes them.
+    match self.encoder.as_label() {
+      "utf-8" => "utf8",
+      "utf-16le" => "utf16le",
+      other => other,
+    }
   }
 
   pub fn end(&mut self, ctx: Ctx<'_>, buffer: Opt<ArrayBufferView<'_>>) -> Result<String> {
@@ -255,8 +269,22 @@ impl StringDecoder {
     )
   }
 
-  pub fn write(&mut self, ctx: Ctx<'_>, buffer: ArrayBufferView<'_>) -> Result<String> {
+  pub fn write<'js>(&mut self, ctx: Ctx<'js>, chunk: rquickjs::Value<'js>) -> Result<rquickjs::Value<'js>> {
+    use rquickjs::{FromJs as _, IntoJs as _};
+    // Text is decoded already.
+    if chunk.is_string() {
+      return Ok(chunk);
+    }
+    if !chunk.is_object() {
+      return Err(crate::node::check::invalid_type(
+        &ctx,
+        "buf",
+        "an instance of Buffer, TypedArray, or DataView",
+        &chunk,
+      ));
+    }
+    let buffer = ArrayBufferView::from_js(&ctx, chunk)?;
     let data = buffer.as_bytes().or_throw_msg(&ctx, "Buffer has already been used")?;
-    self.decode_data(&ctx, data)
+    self.decode_data(&ctx, data)?.into_js(&ctx)
   }
 }

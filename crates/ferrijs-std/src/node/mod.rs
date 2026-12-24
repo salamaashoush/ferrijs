@@ -32,6 +32,7 @@ pub(crate) mod render;
 pub mod require_resolve;
 pub mod stream;
 pub mod stream_consumers;
+pub(crate) mod streams;
 pub mod system_error;
 pub mod timers;
 mod timers_promises;
@@ -65,31 +66,38 @@ pub fn throw_named<'js>(ctx: &Ctx<'js>, name: &str, message: impl Into<String>) 
 /// every message reads "Error converting from js ...".
 #[must_use]
 pub fn throw_error(ctx: &Ctx<'_>, kind: &str, code: Option<&str>, message: &str) -> rquickjs::Error {
-  let built = (|| -> rquickjs::Result<Value<'_>> {
-    let ctor: rquickjs::function::Constructor<'_> = ctx.globals().get(kind)?;
-    let error: Object<'_> = ctor.construct((message,))?;
-    if let Some(code) = code {
-      error.set("code", code)?;
-      // Which names the code, though `message` does not.
-      let show = crate::utils::native::native(ctx, "toString", 0, &[], |call| {
-        let this = call.this();
-        let part = |name: &str| match this.as_object() {
-          Some(error) => render::text_of(&error.get(name)?),
-          None => Ok(String::new()),
-        };
-        call.answer(format!("{} [{}]: {}", part("name")?, part("code")?, part("message")?))
-      })?;
-      error.prop(
-        "toString",
-        rquickjs::object::Property::from(show).configurable().writable(),
-      )?;
-    }
-    Ok(error.into_value())
-  })();
-  match built {
+  match make_error(ctx, kind, code, message) {
     Ok(error) => ctx.throw(error),
     Err(error) => error,
   }
+}
+
+/// The error of [`throw_error`], not thrown.
+pub(crate) fn make_error<'js>(
+  ctx: &Ctx<'js>,
+  kind: &str,
+  code: Option<&str>,
+  message: &str,
+) -> rquickjs::Result<Value<'js>> {
+  let ctor: rquickjs::function::Constructor<'js> = ctx.globals().get(kind)?;
+  let error: Object<'js> = ctor.construct((message,))?;
+  if let Some(code) = code {
+    error.set("code", code)?;
+    // Which names the code, though `message` does not.
+    let show = crate::utils::native::native(ctx, "toString", 0, &[], |call| {
+      let this = call.this();
+      let part = |name: &str| match this.as_object() {
+        Some(error) => render::text_of(&error.get(name)?),
+        None => Ok(String::new()),
+      };
+      call.answer(format!("{} [{}]: {}", part("name")?, part("code")?, part("message")?))
+    })?;
+    error.prop(
+      "toString",
+      rquickjs::object::Property::from(show).configurable().writable(),
+    )?;
+  }
+  Ok(error.into_value())
 }
 
 /// [`throw_error`] with Node's `code`.

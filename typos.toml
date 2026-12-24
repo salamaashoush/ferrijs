@@ -1,7 +1,6 @@
 [files]
 extend-exclude = [
   # Node's own package, unmodified.
-  "crates/ferrijs-std/js/readable-stream/",
   # Corpora run under Node and the answers recorded from it: key
   # material, base64 and operand labels such as `ba`, not prose.
   "crates/ferrijs/tests/fixtures/",

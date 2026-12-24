@@ -47,9 +47,13 @@ Dependency flow: cli -> bundle -> ferrijs -> std -> permissions; ferrijs
 - **A script never picks the size of a Rust allocation.** A failed one
   aborts the process, and the engine's memory limit does not see it.
   Bound the length first; `ferrijs_std::utils::alloc` does it.
-- **`js/readable-stream` is vendored unmodified** (`node:stream`); see its
-  `VENDORED.md`. Nothing else is: code that came from llrt or
-  rquickjs-serde keeps its license and is otherwise held to these rules.
+- **Built-ins are Rust.** JavaScript is for the scripts a host runs. A
+  built-in stays JavaScript only where the engine leaves no other way,
+  with the proof beside it. `utils::native` makes functions and classes
+  the collector can follow; `utils::raw` is for what runs per event or
+  per chunk; `utils::routine` runs an `async` block on the engine's own
+  microtasks. Code that came from llrt or rquickjs-serde keeps its license and is
+  otherwise held to these rules.
 - **The bundler reads the runtime's module table.** A `Bundler` is
   built over the same `ModuleRegistry` the realm is, so what stays
   external at bundle time is what the realm serves at link time.

@@ -33,7 +33,8 @@ different runtime.
 | `crypto/` | WebCrypto; `crypto/provider` is the cryptography underneath |
 | `fs/` | `fs` and `fs/promises`; `fs/guard.rs` holds the permission check in front of each function |
 | `permissions.rs` | the checks every capability calls at its entry |
-| `js/readable-stream/` | `node:stream`, the Node project's own package, unmodified (see its `VENDORED.md`) |
+| `node/streams/`, `node/events/` | `node:stream` and `node:events`, after Node's own `lib`, with their state in Rust |
+| `utils/native.rs`, `utils/raw.rs`, `utils/routine.rs` | what built-ins are written with: functions the collector can follow, borrowed values, and `async` blocks on the engine's microtasks |
 
 ## Decisions worth knowing
 
@@ -62,11 +63,12 @@ make aborts the process, which no script may do to its host.
 - `networkInterfaces()` marks link-local and multicast addresses internal too,
   where Node marks only loopback.
 - `Buffer.poolSize` is missing.
-- `Event` has no `target`, `preventDefault` or propagation: an `EventTarget`
-  here has no tree.
 - `AsyncLocalStorage` keeps its store through timers, microtasks and
   `.then`, but not past an `await`: the engine reports nothing when one
   resumes. The store reads as unset there, never as another run's.
+- `process.on('uncaughtException')` hears what a timer, a tick or a listener
+  throws. What the script's own body throws goes to the host as the run's
+  result, and `unhandledRejection` is not emitted.
 - `net` and `tls` connect over TCP only, not to a local socket path, and `tls`
   speaks TLS 1.2 and 1.3 with PEM keys, not PFX.
 - `PerformanceObserver`, the resource and navigation entries, and Node's
@@ -76,7 +78,10 @@ make aborts the process, which no script may do to its host.
 
 ## Origin
 
-Streams, events, abort, exceptions, `Buffer`, the codecs, JSON, WebCrypto, `fs`,
-`os`, `url`, `zlib`, `tty`, `perf_hooks` and `navigator` were taken from
+WebCrypto, the WHATWG streams, `Buffer`, `Blob`, the text codecs, `URL`,
+`AbortController`, `DOMException`, the `zlib` codecs, parts of `fs` and `os`,
+`tty`, `perf_hooks` and `navigator` were taken from
 [awslabs/llrt](https://github.com/awslabs/llrt) (Apache-2.0) at `0a10758` and
-have been modified here since. `LICENSE` and `NOTICE` go with them.
+have been modified here since. `node:events`, `node:stream`, `node:path` and
+`node:util` follow [Node.js](https://github.com/nodejs/node)'s own `lib` (MIT).
+The rest was written here. `LICENSE` and `NOTICE` cover both.

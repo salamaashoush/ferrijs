@@ -71,6 +71,19 @@ fn keys<'js>(ctx: &Ctx<'js>) -> Result<Keys<'js>> {
     .ok_or_else(|| rquickjs::Exception::throw_internal(ctx, "async_hooks is not loaded"))
 }
 
+/// The frame in force, `undefined` where there is none.
+pub(crate) fn frame<'js>(ctx: &Ctx<'js>) -> Value<'js> {
+  current(ctx)
+}
+
+/// Run `body` in a frame.
+pub(crate) fn within<'js, R>(ctx: &Ctx<'js>, frame: Value<'js>, body: impl FnOnce() -> R) -> R {
+  let outer = swap(ctx, frame);
+  let answer = body();
+  swap(ctx, outer);
+  answer
+}
+
 /// The frame a callback was registered in.
 #[derive(Clone)]
 pub struct Frame(Persistent<Value<'static>>);

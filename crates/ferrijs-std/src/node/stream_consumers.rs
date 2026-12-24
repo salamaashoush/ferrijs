@@ -1,7 +1,6 @@
 //! `node:stream/consumers`: a whole stream, Node's or the web's, as one value.
 
-use rquickjs::function::Async;
-use rquickjs::{ArrayBuffer, Ctx, Function, IntoJs as _, Object, Result, Value};
+use rquickjs::{ArrayBuffer, Ctx, IntoJs as _, Object, Result, Value};
 
 use super::bundled::bundled_module;
 use super::render::{text_of, with_text};
@@ -9,6 +8,8 @@ use super::{coded, path::received};
 use crate::buffer::Buffer;
 use crate::utils::bytes::ObjectBytes;
 use crate::utils::iterate::Iterated;
+use crate::utils::native::methods;
+use crate::utils::routine;
 
 /// What the chunks are wanted as, which decides what may be one.
 #[derive(Clone, Copy, PartialEq)]
@@ -102,20 +103,33 @@ async fn blob<'js>(ctx: Ctx<'js>, stream: Value<'js>) -> Result<Value<'js>> {
   blob.construct((vec![buffer],))
 }
 
+/// The block of one of them, run on the engine's own microtasks.
+macro_rules! consumer {
+  ($take:path) => {
+    |call| {
+      let (ctx, stream) = (call.ctx().clone(), call.arg(0));
+      routine::promise(
+        call.ctx(),
+        async move { $take(ctx.clone(), stream).await?.into_js(&ctx) },
+      )
+    }
+  };
+}
+
 fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let exports = Object::new(ctx.clone())?;
-  exports.set(
-    "arrayBuffer",
-    Function::new(ctx.clone(), Async(array_buffer))?.with_name("arrayBuffer")?,
+  methods(
+    &exports,
+    true,
+    &[
+      ("arrayBuffer", 1, consumer!(array_buffer)),
+      ("blob", 1, consumer!(blob)),
+      ("buffer", 1, consumer!(buffer)),
+      ("bytes", 1, consumer!(bytes)),
+      ("json", 1, consumer!(json)),
+      ("text", 1, consumer!(text)),
+    ],
   )?;
-  exports.set("blob", Function::new(ctx.clone(), Async(blob))?.with_name("blob")?)?;
-  exports.set(
-    "buffer",
-    Function::new(ctx.clone(), Async(buffer))?.with_name("buffer")?,
-  )?;
-  exports.set("bytes", Function::new(ctx.clone(), Async(bytes))?.with_name("bytes")?)?;
-  exports.set("json", Function::new(ctx.clone(), Async(json))?.with_name("json")?)?;
-  exports.set("text", Function::new(ctx.clone(), Async(text))?.with_name("text")?)?;
   Ok(exports)
 }
 

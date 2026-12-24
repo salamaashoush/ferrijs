@@ -18,6 +18,7 @@ pub struct Name<'js> {
   id: Id,
   /// What keeps `id` in use.
   atom: Atom<'js>,
+  value: Value<'js>,
 }
 
 /// An atom, for as long as something else keeps it in use.
@@ -45,7 +46,11 @@ impl<'js> Name<'js> {
       qjs::JS_FreeAtom(raw, id);
       Id(id)
     };
-    Ok(Self { id, atom })
+    Ok(Self {
+      id,
+      atom,
+      value: value.clone(),
+    })
   }
 
   pub fn id(&self) -> Id {
@@ -54,6 +59,11 @@ impl<'js> Name<'js> {
 
   pub fn atom(&self) -> Atom<'js> {
     self.atom.clone()
+  }
+
+  /// The name as a value.
+  pub fn value(&self) -> &Value<'js> {
+    &self.value
   }
 }
 
@@ -122,7 +132,33 @@ impl<'c> Engine<'c> {
     }
   }
 
-  fn plain(self, value: qjs::JSValue) -> Own<'c> {
+  pub fn null(self) -> Own<'c> {
+    self.plain(qjs::JS_NULL)
+  }
+
+  pub fn number(self, number: f64) -> Own<'c> {
+    self.plain(unsafe { qjs::JS_NewNumber(self.ctx, number) })
+  }
+
+  /// A promise that is settled already.
+  pub fn settled(self, value: Ref<'_, '_>, kept: bool) -> Result<Own<'c>> {
+    // SAFETY: a live context and a value of it, which the call borrows.
+    self.own(unsafe { qjs::JS_NewSettledPromise(self.ctx, !kept, value.value) })
+  }
+
+  /// A promise, and the functions that keep and break it.
+  pub fn promise(self) -> Result<(Own<'c>, Own<'c>, Own<'c>)> {
+    let mut settle = [qjs::JS_UNDEFINED; 2];
+    // SAFETY: a live context, and room for the two functions it answers with.
+    let promise = self.own(unsafe { qjs::JS_NewPromiseCapability(self.ctx, settle.as_mut_ptr()) })?;
+    Ok((promise, self.plain(settle[0]), self.plain(settle[1])))
+  }
+
+  pub(crate) fn raw(self) -> *mut qjs::JSContext {
+    self.ctx
+  }
+
+  pub(crate) fn plain(self, value: qjs::JSValue) -> Own<'c> {
     Own { engine: self, value }
   }
 
@@ -169,7 +205,16 @@ impl<'c> Own<'c> {
     }
   }
 
-  fn into_raw(self) -> qjs::JSValue {
+  pub fn from_value(value: Value<'_>, engine: Engine<'c>) -> Self {
+    Ref::<'_, 'c> {
+      engine,
+      value: value.as_raw(),
+      life: PhantomData,
+    }
+    .to_own()
+  }
+
+  pub(crate) fn into_raw(self) -> qjs::JSValue {
     let value = self.value;
     std::mem::forget(self);
     value
@@ -203,7 +248,7 @@ impl<'a, 'c> Ref<'a, 'c> {
   /// # Safety
   ///
   /// `value` is alive for `'a`, in the context of `engine`.
-  pub(super) unsafe fn from_raw(engine: Engine<'c>, value: qjs::JSValue) -> Self {
+  pub(crate) unsafe fn from_raw(engine: Engine<'c>, value: qjs::JSValue) -> Self {
     Self {
       engine,
       value,
@@ -223,6 +268,88 @@ impl<'a, 'c> Ref<'a, 'c> {
 
   pub fn to_value<'js>(self, ctx: &Ctx<'js>) -> Value<'js> {
     self.to_own().into_value(ctx)
+  }
+
+  pub(crate) fn raw(self) -> qjs::JSValue {
+    self.value
+  }
+
+  /// Whether both are the very same object.
+  pub fn is_same(self, other: Ref<'_, '_>) -> bool {
+    self.is_object()
+      && other.is_object()
+      && unsafe { qjs::JS_VALUE_GET_PTR(self.value) == qjs::JS_VALUE_GET_PTR(other.value) }
+  }
+
+  pub fn prototype(self) -> Result<Own<'c>> {
+    self
+      .engine
+      .own(unsafe { qjs::JS_GetPrototype(self.engine.ctx, self.value) })
+  }
+
+  /// Whether `prototype` is anywhere on its line.
+  pub fn inherits(self, prototype: Ref<'_, '_>) -> Result<bool> {
+    if !self.is_object() {
+      return Ok(false);
+    }
+    let mut line = self.prototype()?;
+    while line.by_ref().is_object() {
+      if line.by_ref().is_same(prototype) {
+        return Ok(true);
+      }
+      line = line.by_ref().prototype()?;
+    }
+    Ok(false)
+  }
+
+  pub fn is_string(self) -> bool {
+    unsafe { qjs::JS_IsString(self.value) }
+  }
+
+  pub fn is_null(self) -> bool {
+    unsafe { qjs::JS_IsNull(self.value) }
+  }
+
+  pub fn is_bool(self) -> bool {
+    unsafe { qjs::JS_IsBool(self.value) }
+  }
+
+  pub fn is_promise(self) -> bool {
+    unsafe { qjs::JS_IsPromise(self.value) }
+  }
+
+  pub fn as_number(self) -> Option<f64> {
+    if !unsafe { qjs::JS_IsNumber(self.value) } {
+      return None;
+    }
+    let mut number = 0.0;
+    done(unsafe { qjs::JS_ToFloat64(self.engine.ctx, &raw mut number, self.value) }).ok()?;
+    Some(number)
+  }
+
+  /// The bytes of a `Uint8Array`, a `Buffer` among them. They are good until
+  /// anything runs that could change or detach them.
+  pub fn bytes(self) -> Option<&'a [u8]> {
+    unsafe {
+      if qjs::JS_GetTypedArrayType(self.value).cast_unsigned() != qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 {
+        return None;
+      }
+      let mut length = 0;
+      let start = qjs::JS_GetUint8Array(self.engine.ctx, &raw mut length, self.value);
+      if start.is_null() {
+        // An empty one, or one whose memory was given away.
+        qjs::JS_FreeValue(self.engine.ctx, qjs::JS_GetException(self.engine.ctx));
+        return Some(&[]);
+      }
+      Some(std::slice::from_raw_parts(start, length as usize))
+    }
+  }
+
+  /// What `then` answers with, on the engine's own promise.
+  pub fn then(self, kept: Ref<'_, '_>, broken: Ref<'_, '_>) -> Result<Own<'c>> {
+    self
+      .engine
+      .own(unsafe { qjs::JS_PromiseThen(self.engine.ctx, self.value, kept.value, broken.value) })
   }
 
   pub fn is_undefined(self) -> bool {
