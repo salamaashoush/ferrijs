@@ -80,6 +80,10 @@ pub(crate) fn spawn<'js>(ctx: &Ctx<'js>, future: impl Future<Output = ()> + 'js)
     ctx.spawn(future);
     return;
   };
+  // Tokio gives a task so much I/O a turn, and all of these are one task: the
+  // first few would use it up and the rest wait. The set takes turns itself,
+  // and lets the realm's thread go in between.
+  let future = tokio::task::unconstrained(future);
   background.0.added.borrow_mut().push(Box::pin(future));
   background.0.any.set(true);
   // The loop looks again when an ordinary future finishes, and this one does

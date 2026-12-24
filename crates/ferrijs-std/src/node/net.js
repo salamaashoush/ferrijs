@@ -66,12 +66,13 @@ export default function load(native, { stream, events, Buffer }) {
     this._bytesDispatched = 0;
     this.bytesRead = 0;
     this._unreferenced = false;
+    this._tap = null;
     this._settings = [];
     if (options.handle) adopt(this, options.handle);
     const { signal } = options;
     if (signal) {
       const abort = () => {
-        const error = new Error("The operation was aborted", { cause: signal.reason });
+        const error = new Error("The operation was aborted", { cause: signal.reason ?? null });
         error.name = "AbortError";
         error.code = "ABORT_ERR";
         this.destroy(error);
@@ -88,12 +89,25 @@ export default function load(native, { stream, events, Buffer }) {
 
   function adopt(socket, handle) {
     socket._handle = handle;
+    // Before anything is written, so that all of it goes in TLS.
+    try {
+      socket._secure?.(handle);
+    } catch (error) {
+      // Not left dialling behind a socket nobody was given.
+      socket._handle = null;
+      handle.close();
+      throw error;
+    }
     if (socket._unreferenced) handle.unref();
     for (const [name, args] of socket._settings.splice(0)) handle[name](...args);
   }
 
-  function hears(socket) {
+  // The listener follows the handle when a TLS socket takes it over.
+  function hears(first) {
+    const owner = { socket: first };
+    first._owner = owner;
     return (name, detail) => {
+      const { socket } = owner;
       if (socket.destroyed) return;
       socket._active();
       switch (name) {
@@ -105,11 +119,16 @@ export default function load(native, { stream, events, Buffer }) {
           break;
         case "data":
           socket.bytesRead += detail.length;
-          if (!socket.push(detail)) socket._handle?.read(false);
+          // `node:http` reads for itself, past what a stream does for others.
+          if (socket._tap && socket.readableLength === 0) socket._tap(detail);
+          else if (!socket.push(detail)) socket._handle?.read(false);
           break;
         case "end":
           socket.push(null);
           socket.read(0);
+          break;
+        case "secure":
+          socket._secured(detail);
           break;
         case "error":
           socket.connecting = false;
@@ -179,6 +198,12 @@ export default function load(native, { stream, events, Buffer }) {
         () => {
           if (!this._handle) return callback(coded(Error, "ERR_SOCKET_CLOSED", "Socket is closed"));
           this._bytesDispatched += chunk.length;
+          const sent = this._handle.tryWrite(chunk);
+          if (sent === chunk.length) {
+            this._active();
+            return callback();
+          }
+          if (sent > 0) chunk = chunk.subarray(sent);
           this._handle.write(chunk, (error) => {
             this._active();
             callback(error);
@@ -191,7 +216,7 @@ export default function load(native, { stream, events, Buffer }) {
       this._write(Buffer.concat(chunks.map(({ chunk }) => chunk)), "buffer", callback);
     },
     _final(callback) {
-      connected(this, () => (this._handle ? this._handle.finish((error) => callback(error?.code === "ENOTCONN" ? null : error)) : callback()), callback);
+      connected(this, () => (this._handle && !this._handle.tryFinish() ? this._handle.finish((error) => callback(error?.code === "ENOTCONN" ? null : error)) : callback()), callback);
     },
     _destroy(error, callback) {
       this.connecting = false;
@@ -209,6 +234,12 @@ export default function load(native, { stream, events, Buffer }) {
         this._server = null;
       }
     },
+    destroy(error, callback) {
+      // A `for await` over the socket that reached its end is no abort, though
+      // it gets here before the other half has been ended.
+      if (error?.code === "ABORT_ERR" && error.cause === undefined && this.readableEnded && !this.allowHalfOpen) error = null;
+      return Duplex.prototype.destroy.call(this, error, callback);
+    },
     destroySoon() {
       if (this.writable) this.end();
       if (this.writableFinished) this.destroy();
@@ -217,8 +248,10 @@ export default function load(native, { stream, events, Buffer }) {
     resetAndDestroy() {
       return this.destroy();
     },
+    // Only noted: moving a timer for every packet costs more than looking at
+    // the time when it goes off.
     _active() {
-      if (this._timer) this._timer.refresh();
+      if (this._timer !== undefined) this._last = performance.now();
     },
     setTimeout(ms, callback) {
       if (typeof ms !== "number" || !(ms >= 0)) {
@@ -232,9 +265,12 @@ export default function load(native, { stream, events, Buffer }) {
         return this;
       }
       if (callback) this.once("timeout", callback);
+      this._last = performance.now();
       const expired = () => {
-        // A timer that fired is over, so the next idle spell needs another.
-        this._timer = setTimeout(expired, ms).unref();
+        const left = this._last + ms - performance.now();
+        this._timer = setTimeout(expired, left > 1 ? left : ms).unref();
+        if (left > 1) return;
+        this._last = performance.now();
         this.emit("timeout");
       };
       if (!this.destroyed) this._timer = setTimeout(expired, ms).unref();
@@ -358,16 +394,20 @@ export default function load(native, { stream, events, Buffer }) {
         return null;
       }
       const { allowHalfOpen, pauseOnConnect, noDelay, keepAlive, keepAliveInitialDelay, highWaterMark } = this._options;
-      const socket = new Socket({ handle, allowHalfOpen, highWaterMark });
+      const socket = this._socket({ handle, allowHalfOpen, highWaterMark });
       if (noDelay) socket.setNoDelay(true);
       if (keepAlive) socket.setKeepAlive(true, keepAliveInitialDelay);
       this._connections++;
       socket.server = socket._server = this;
       queueMicrotask(() => {
         if (!pauseOnConnect) socket.read(0);
-        this.emit("connection", socket);
+        this._arrived(socket);
       });
       return hears(socket);
+    },
+    _socket: (options) => new Socket(options),
+    _arrived(socket) {
+      this.emit("connection", socket);
     },
     address() {
       return this._handle?.name ? { ...this._handle.name } : null;
@@ -518,7 +558,7 @@ export default function load(native, { stream, events, Buffer }) {
     const [options, callback] = normalize(args);
     return new Socket(options).connect(options, callback);
   };
-  return {
+  const module = {
     BlockList,
     Server,
     Socket,
@@ -539,4 +579,5 @@ export default function load(native, { stream, events, Buffer }) {
     isIPv4: (text) => isIP(text) === 4,
     isIPv6: (text) => isIP(text) === 6,
   };
+  return [module, { adopt, coded, normalize }];
 }

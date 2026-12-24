@@ -1,0 +1,180 @@
+#![cfg(feature = "tls")]
+#![allow(clippy::expect_used, clippy::panic)]
+//! `node:tls`, `node:https`, `node:dns` and `node:async_hooks`, each against
+//! something made here. The expected answers are Node 27's.
+
+use std::time::Duration;
+
+use ferrijs::{Permissions, RunOptions, Runtime};
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+use serde_json::{Value, json};
+
+async fn eval(permissions: Permissions, source: &str, args: &[Value]) -> Value {
+  let rt = Runtime::builder()
+    .permissions(permissions)
+    .build()
+    .await
+    .expect("realm");
+  let options = RunOptions {
+    timeout: Some(Duration::from_secs(20)),
+    ..RunOptions::default().until_idle()
+  };
+  let run = rt.eval_script(source, args, options).await;
+  run.result.unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn loopback() -> Permissions {
+  Permissions::none().allow_net(["127.0.0.1"]).expect("rule")
+}
+
+/// An authority, and what it signed: a certificate that holds and one that
+/// ran out.
+fn certificates() -> Value {
+  let mut authority = CertificateParams::new(Vec::new()).expect("params");
+  // Not the name rcgen gives everything, or what it signs looks self-signed.
+  authority
+    .distinguished_name
+    .push(rcgen::DnType::CommonName, "Test authority");
+  authority.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+  let authority = CertifiedIssuer::self_signed(authority, KeyPair::generate().expect("key")).expect("authority");
+  let signed = |until: i32| {
+    let key = KeyPair::generate().expect("key");
+    let mut params = CertificateParams::new(["good.test".to_owned(), "127.0.0.1".to_owned()]).expect("params");
+    params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+    params.not_after = rcgen::date_time_ymd(until, 1, 1);
+    let certificate = params.signed_by(&key, &authority).expect("signed");
+    json!({ "cert": certificate.pem(), "key": key.serialize_pem() })
+  };
+  json!({ "ca": authority.pem(), "good": signed(2090), "old": signed(2021) })
+}
+
+const TLS: &str = "const [{ ca, good, old }] = args; const tls = require('tls'); const https = require('https'); const net = require('net'); const { once } = require('events');
+  const serve = async (options, heard) => { const server = tls.createServer(options, heard).listen(0, '127.0.0.1'); await once(server, 'listening'); return server };
+  const text = async (stream) => { let all = ''; for await (const part of stream) all += part; return all };
+  const dial = (server, options) => new Promise((resolve) => { const socket = tls.connect({ port: server.address().port, host: '127.0.0.1', ...options });
+    socket.on('error', (e) => resolve(e.code)); socket.on('secureConnect', async () => resolve([socket.authorized, socket.authorizationError, await text(socket)])) }); ";
+
+#[tokio::test]
+async fn a_certificate_is_believed_only_when_it_holds() {
+  let source = format!(
+    "{TLS} const server = await serve(good, (socket) => socket.end('in')); const late = await serve(old, (socket) => socket.end('in'));
+     const answers = [await dial(server, {{ ca }}), await dial(server, {{ ca, servername: 'good.test' }}), await dial(server, {{ ca, servername: 'other.test' }}),
+       await dial(server, {{}}), await dial(server, {{ rejectUnauthorized: false }}), await dial(late, {{ ca }}),
+       await dial(server, {{ ca, checkServerIdentity: () => Object.assign(new Error('no'), {{ code: 'MINE' }}) }})];
+     server.close(); late.close(); return answers"
+  );
+  let out = eval(loopback(), &source, &[certificates()]).await;
+  let unknown = "UNABLE_TO_VERIFY_LEAF_SIGNATURE";
+  assert_eq!(
+    out,
+    json!([
+      [true, null, "in"],
+      [true, null, "in"],
+      "ERR_TLS_CERT_ALTNAME_INVALID",
+      unknown,
+      [false, unknown, "in"],
+      "CERT_HAS_EXPIRED",
+      "MINE"
+    ])
+  );
+}
+
+#[tokio::test]
+async fn a_plain_connection_goes_on_in_tls() {
+  let source = format!(
+    "{TLS} const server = net.createServer((socket) => socket.once('data', () => {{ socket.write('ready');
+       const secure = new tls.TLSSocket(socket, {{ isServer: true, ...good }}); secure.on('data', (part) => secure.end('secret ' + part)) }})).listen(0, '127.0.0.1');
+     await once(server, 'listening'); const socket = net.connect(server.address().port, '127.0.0.1'); socket.write('STARTTLS'); await once(socket, 'data');
+     const secure = tls.connect({{ socket, ca, servername: 'good.test' }}); secure.write('word'); const said = await text(secure); server.close(); return said"
+  );
+  assert_eq!(eval(loopback(), &source, &[certificates()]).await, json!("secret word"));
+}
+
+// One connection counts: the last is refused before the server is done with it.
+#[tokio::test]
+async fn an_https_agent_does_not_share_what_trusts_differently() {
+  let source = format!(
+    "{TLS} const server = https.createServer(good, (request, response) => response.end(request.url)).listen(0, '127.0.0.1'); await once(server, 'listening');
+     let made = 0; server.on('secureConnection', () => made++); const agent = new https.Agent({{ keepAlive: true }});
+     const get = (options) => new Promise((resolve) => https.get({{ port: server.address().port, host: '127.0.0.1', path: '/a', agent, ...options }},
+       async (answer) => resolve([answer.statusCode, await text(answer)])).on('error', (e) => resolve(e.code)));
+     const answers = [await get({{ ca }}), await get({{ ca }}), await get({{}})]; agent.destroy(); server.closeAllConnections(); server.close(); return [answers, made]"
+  );
+  assert_eq!(
+    eval(loopback(), &source, &[certificates()]).await,
+    json!([[[200, "/a"], [200, "/a"], "UNABLE_TO_VERIFY_LEAF_SIGNATURE"], 1])
+  );
+}
+
+/// A name server that knows one name, and answers a stranger's id first.
+async fn name_server() -> std::net::SocketAddr {
+  let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+  let address = socket.local_addr().expect("address");
+  tokio::spawn(async move {
+    let mut question = [0; 512];
+    while let Ok((count, from)) = socket.recv_from(&mut question).await {
+      let asked = &question[..count];
+      let mut answer = asked.to_vec();
+      let known = asked[12..].starts_with(b"\x05known\x04test\0");
+      answer[2] = 0x81;
+      answer[3] = if known { 0x80 } else { 0x83 };
+      let record: &[u8] = match asked[count - 3] {
+        // `MX 10 mail.known.test`, its name continued in the question.
+        15 => b"\xc0\x0c\0\x0f\0\x01\0\0\0\x3c\0\x09\0\x0a\x04mail\xc0\x0c",
+        33 => b"\xc0\x0c\0\x21\0\x01\0\0\0\x3c\0\x0a\0\x01\0\x02\x04\xd2\x01a\xc0\x0c",
+        16 => b"\xc0\x0c\0\x10\0\x01\0\0\0\x3c\0\x05\x02ab\x01c",
+        _ => b"",
+      };
+      if known && !record.is_empty() {
+        answer[7] = 1;
+        answer.extend_from_slice(record);
+      }
+      let mut stranger = answer.clone();
+      stranger[0] ^= 0xff;
+      let _ = socket.send_to(&stranger, from).await;
+      let _ = socket.send_to(&answer, from).await;
+    }
+  });
+  address
+}
+
+#[tokio::test]
+async fn records_are_asked_of_a_name_server() {
+  let server = name_server().await;
+  let permissions = Permissions::none()
+    .allow_net(["127.0.0.1", "known.test", "unknown.test"])
+    .expect("rule");
+  let source = "const { Resolver } = require('dns').promises; const resolver = new Resolver({ timeout: 2000, tries: 1 }); resolver.setServers([args[0]]);
+    const code = (asked) => asked.then(() => 'answered', (e) => [e.code, e.syscall, e.hostname]);
+    return [await resolver.resolveMx('known.test'), await resolver.resolveSrv('known.test'), await resolver.resolveTxt('known.test'),
+      await code(resolver.resolve4('known.test')), await code(resolver.resolveMx('unknown.test')), (await code(resolver.resolveMx('secret.elsewhere.test')))[0]]";
+  let out = eval(permissions, source, &[json!(server.to_string())]).await;
+  assert_eq!(
+    out,
+    json!([
+      [{ "exchange": "mail.known.test", "priority": 10, "type": "MX" }],
+      [{ "priority": 1, "weight": 2, "port": 1234, "name": "a.known.test", "type": "SRV" }],
+      [["ab", "c"]],
+      ["ENODATA", "queryA", "known.test"],
+      ["ENOTFOUND", "queryMx", "unknown.test"],
+      "ERR_ACCESS_DENIED"
+    ])
+  );
+}
+
+#[tokio::test]
+async fn a_store_follows_callbacks_and_never_leaks() {
+  let source = "const { AsyncLocalStorage, AsyncResource } = require('async_hooks'); const store = new AsyncLocalStorage(); const wait = (run) => new Promise(run);
+    const timer = await wait((done) => store.run('timer', () => setTimeout(() => queueMicrotask(() => process.nextTick(() => done(store.getStore()))), 1)));
+    const then = await store.run('then', () => Promise.resolve().then(() => store.getStore()));
+    const each = await Promise.all([1, 2, 3].map((n) => store.run(n, () => wait((done) => setTimeout(() => done(store.getStore()), 4 - n)))));
+    const resource = store.run('resource', () => new AsyncResource('T')); const inside = resource.runInAsyncScope(() => store.getStore());
+    const nested = store.run(1, () => [store.run(2, () => store.getStore()), store.getStore()]);
+    const awaited = await store.run('lost', async () => { await null; return store.getStore() ?? 'nothing' });
+    return [timer, then, each, inside, nested, awaited, store.getStore() ?? 'nothing']";
+  assert_eq!(
+    eval(Permissions::none(), source, &[]).await,
+    // After an `await` there is no store, where Node still has one.
+    json!(["timer", "then", [1, 2, 3], "resource", [2, 1], "nothing", "nothing"])
+  );
+}

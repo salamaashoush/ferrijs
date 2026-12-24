@@ -35,7 +35,8 @@ println!("{:?} in {}ms", run.result, run.duration_ms);
   `queueMicrotask`, `reportError`, `console`.
 - **The Node modules**, under the names Node serves them: `node:fs`
   (and `fs/promises`), `path`, `buffer`, `crypto`, `events`, `util`,
-  `assert`, `url`, `os`, `zlib`, `net` and `http` (under the `net` grant),
+  `assert`, `url`, `os`, `zlib`, `net`, `tls`, `http`, `https` and `dns` (under the
+  `net` grant), `async_hooks`,
   `child_process` (under the `run`
   grant), `stream` (and `stream/promises`, `stream/consumers`),
   `stream/web`, `querystring`, `util/types`, `constants`, `string_decoder`, `timers`, `perf_hooks`, `tty`,

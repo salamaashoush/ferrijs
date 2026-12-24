@@ -593,6 +593,35 @@ pub fn modules() -> Vec<NodeModule> {
       namespace: stream_web_namespace,
     },
   ];
+  modules.push(NodeModule {
+    specifiers: &["async_hooks", "node:async_hooks"],
+    declare: declare_fn::<crate::node::async_context::AsyncHooksModule>(),
+    namespace: crate::node::async_context::namespace,
+  });
+  #[cfg(feature = "net")]
+  modules.push(NodeModule {
+    specifiers: &["dns", "node:dns"],
+    declare: declare_fn::<crate::node::dns::DnsModule>(),
+    namespace: crate::node::dns::namespace,
+  });
+  #[cfg(feature = "net")]
+  modules.push(NodeModule {
+    specifiers: &["dns/promises", "node:dns/promises"],
+    declare: declare_fn::<crate::node::dns::promises::DnsPromisesModule>(),
+    namespace: crate::node::dns::promises::namespace,
+  });
+  #[cfg(feature = "tls")]
+  modules.push(NodeModule {
+    specifiers: &["tls", "node:tls"],
+    declare: declare_fn::<crate::node::tls::TlsModule>(),
+    namespace: crate::node::tls::namespace,
+  });
+  #[cfg(feature = "tls")]
+  modules.push(NodeModule {
+    specifiers: &["https", "node:https"],
+    declare: declare_fn::<crate::node::http::secure::HttpsModule>(),
+    namespace: crate::node::http::secure::namespace,
+  });
   #[cfg(feature = "net")]
   modules.push(NodeModule {
     specifiers: &["net", "node:net"],

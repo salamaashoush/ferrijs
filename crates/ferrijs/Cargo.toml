@@ -13,15 +13,17 @@ categories.workspace = true
 workspace = true
 
 [features]
-default = ["brotli", "crypto", "fetch", "napi", "net", "urlpattern", "zstd"]
+default = ["brotli", "crypto", "fetch", "napi", "net", "tls", "urlpattern", "zstd"]
 # `node:crypto` and WebCrypto, and the brotli and zstd halves of `node:zlib`.
 # Each is absent from the realm when off, and most of a small host's binary
 # when on.
 crypto = ["ferrijs-std/crypto"]
 brotli = ["ferrijs-std/brotli"]
 zstd = ["ferrijs-std/zstd"]
-# `node:net` and `node:http`, clients and servers, under the `net` grant.
+# `node:net`, `node:http` and `node:dns`, under the `net` grant.
 net = ["ferrijs-std/net"]
+# `node:tls` and `node:https`, on the TLS stack `fetch` uses.
+tls = ["net", "ferrijs-std/tls"]
 # The `URLPattern` global.
 urlpattern = ["ferrijs-std/urlpattern"]
 # Zero-copy `bytes::Bytes` / `bytes::BytesMut` <-> JS `ArrayBuffer` conversions.
@@ -69,6 +71,7 @@ bytes = { workspace = true, optional = true }
 rand = { version = "0.10", features = ["std", "std_rng", "thread_rng"], default-features = false }
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = { workspace = true }
 dunce = "1"
 libloading = "0.9"

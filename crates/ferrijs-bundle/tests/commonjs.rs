@@ -123,7 +123,7 @@ async fn requiring_an_es_module_json_or_a_builtin_answers_as_node_does() {
       (
         "main.cjs",
         "const esm = require('./esm.mjs'), named = require('./named.mjs'), custom = require('./custom.mjs');
-         let missing; try { require('./absent.cjs') } catch (e) { missing = e.code } let unserved; try { require('node:tls') } catch (e) { unserved = e.code }
+         let missing; try { require('./absent.cjs') } catch (e) { missing = e.code } let unserved; try { require('node:unserved') } catch (e) { unserved = e.code }
          module.exports = [esm.default, esm.x, esm.__esModule, named.y, named.__esModule === undefined, custom, require('./data.json').a, require('node:path').sep === require('path').sep, missing, unserved, require.main === module];",
       ),
       ("esm.mjs", "export default 1; export const x = 2;"),

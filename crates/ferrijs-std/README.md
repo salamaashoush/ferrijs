@@ -64,6 +64,11 @@ make aborts the process, which no script may do to its host.
 - `Buffer.poolSize` is missing.
 - `Event` has no `target`, `preventDefault` or propagation: an `EventTarget`
   here has no tree.
+- `AsyncLocalStorage` keeps its store through timers, microtasks and
+  `.then`, but not past an `await`: the engine reports nothing when one
+  resumes. The store reads as unset there, never as another run's.
+- `net` and `tls` connect over TCP only, not to a local socket path, and `tls`
+  speaks TLS 1.2 and 1.3 with PEM keys, not PFX.
 - `PerformanceObserver`, the resource and navigation entries, and Node's
   `eventLoopUtilization` and `nodeTiming` are missing. Nothing evicts marks: a
   program that marks in a loop has to call `clearMarks`.

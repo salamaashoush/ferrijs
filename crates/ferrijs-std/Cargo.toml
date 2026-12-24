@@ -11,7 +11,7 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["brotli", "crypto", "net", "urlpattern", "zstd"]
+default = ["brotli", "crypto", "net", "tls", "urlpattern", "zstd"]
 # `node:crypto` and the WebCrypto globals. Without it neither exists.
 crypto = [
   "dep:aes-gcm",
@@ -37,8 +37,10 @@ crypto = [
 # serves gzip and deflate, and the functions of the other are absent.
 brotli = ["dep:brotli"]
 zstd = ["dep:zstd"]
-# `node:net` and `node:http`, clients and servers, under the `net` grant.
+# `node:net`, `node:http` and `node:dns`, under the `net` grant.
 net = ["tokio/net"]
+# `node:tls` and `node:https`, on the TLS stack `fetch` uses.
+tls = ["net", "dep:rustls", "dep:rustls-platform-verifier", "dep:tokio-rustls"]
 # The `URLPattern` global.
 urlpattern = ["dep:urlpattern"]
 
@@ -97,6 +99,9 @@ zstd = { version = "0.14", default-features = false, optional = true }
 percent-encoding = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 tracing = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"], optional = true }
+rustls-platform-verifier = { version = "0.7", optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"], optional = true }
 # `tty` calls `isatty` on every platform, so this is not unix-only.
 libc = { workspace = true }
 # `fs.realpath` answers a path without the `\\?\` prefix Windows puts on

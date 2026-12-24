@@ -9,14 +9,17 @@
 //! the realm busy for as long as the socket is open and not `unref`'d.
 
 use std::cell::{Cell, RefCell};
+use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::rc::Rc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use rquickjs::function::{Func, Opt};
 use rquickjs::{Array, Ctx, Function, IntoJs, Object, Result, Value};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead as _, AsyncWrite as _, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Notify, mpsc};
 
@@ -24,6 +27,7 @@ use super::bundled::{Bundled, bundled_module};
 use super::system_error;
 use crate::buffer::Buffer;
 use crate::permissions::check_net;
+use crate::utils::bytes::ObjectBytes;
 
 static NET: Bundled = Bundled::new("ferrijs:net", include_str!("net.js"));
 
@@ -38,6 +42,12 @@ struct Shared {
   /// Whether the script wants what arrives. Nothing is read otherwise, so a
   /// slow reader holds the sender back.
   reading: Cell<bool>,
+  /// Whether a handshake has the stream to itself.
+  securing: Cell<bool>,
+  /// The connection, once there is one.
+  stream: RefCell<Option<Stream>>,
+  /// Orders given and not yet carried out.
+  queued: Cell<usize>,
   changed: Notify,
 }
 
@@ -139,7 +149,7 @@ async fn resolve(host: String) -> io::Result<Vec<IpAddr>> {
 }
 
 /// `lookup(host, callback)`: every address of a name.
-fn lookup<'js>(ctx: Ctx<'js>, host: String, callback: Function<'js>) -> Result<()> {
+pub(super) fn lookup<'js>(ctx: Ctx<'js>, host: String, callback: Function<'js>) -> Result<()> {
   check_net(&ctx, &host, None)?;
   ctx.clone().spawn(async move {
     let outcome = resolve(host.clone()).await;
@@ -253,9 +263,14 @@ fn connect<'js>(ctx: Ctx<'js>, options: Object<'js>, on_event: Function<'js>) ->
 }
 
 enum Order<'js> {
+  /// Go on in TLS.
+  #[cfg(feature = "tls")]
+  Secure(super::tls::Setup),
   Write(Vec<u8>, Function<'js>),
   /// Send what is queued, then say there is no more.
   Finish(Function<'js>),
+  /// Send on what TLS still holds.
+  Flush,
   NoDelay(bool),
   KeepAlive(bool, Duration),
 }
@@ -272,38 +287,72 @@ fn socket_handle<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> Result<(Object<'js
   let ends: Ends = Rc::default();
   let handle = Object::new(ctx.clone())?;
   lifetime_methods(ctx, &handle, shared)?;
+  let of = Rc::clone(shared);
+  let order = move |order: Order<'js>| {
+    of.queued.set(of.queued.get() + 1);
+    let _ = sender.send(order);
+  };
 
-  let send = sender.clone();
+  // Straight to the system when nothing is ahead of it, which is nearly
+  // always. Answers how much it took: the caller queues the rest.
+  let of = Rc::clone(shared);
+  let flush = order.clone();
+  handle.set(
+    "tryWrite",
+    Function::new(ctx.clone(), move |ctx: Ctx<'js>, chunk: Value<'js>| -> Result<usize> {
+      let bytes = ObjectBytes::from(&ctx, &chunk)?;
+      let bytes = bytes.as_bytes(&ctx)?;
+      let (sent, flushed) = of.try_write(bytes);
+      if !flushed {
+        flush(Order::Flush);
+      }
+      Ok(sent)
+    })?,
+  )?;
+  let of = Rc::clone(shared);
+  handle.set("tryFinish", Function::new(ctx.clone(), move || of.try_finish())?)?;
+  let send = order.clone();
   handle.set(
     "write",
     Function::new(
       ctx.clone(),
       move |ctx: Ctx<'js>, chunk: Value<'js>, done: Function<'js>| -> Result<()> {
-        let bytes = super::bytes::buffer_source_bytes(&ctx, &chunk)?;
-        let _ = send.send(Order::Write(bytes, done));
+        send(Order::Write(super::bytes::buffer_source_bytes(&ctx, &chunk)?, done));
         Ok(())
       },
     )?,
   )?;
-  let send = sender.clone();
+  let send = order.clone();
   handle.set(
     "finish",
-    Function::new(ctx.clone(), move |done: Function<'js>| {
-      let _ = send.send(Order::Finish(done));
-    })?,
+    Function::new(ctx.clone(), move |done: Function<'js>| send(Order::Finish(done)))?,
   )?;
-  let send = sender.clone();
+  let send = order.clone();
   handle.set(
     "setNoDelay",
-    Function::new(ctx.clone(), move |on: bool| {
-      let _ = send.send(Order::NoDelay(on));
-    })?,
+    Function::new(ctx.clone(), move |on: bool| send(Order::NoDelay(on)))?,
   )?;
+  #[cfg(feature = "tls")]
+  {
+    let send = order.clone();
+    let of = Rc::clone(shared);
+    handle.set(
+      "secure",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| -> Result<()> {
+        let setup = super::tls::Setup::read(&ctx, &options)?;
+        // From here on, not when its turn comes: what arrives before the
+        // handshake is over is part of it, and never the script's to read.
+        of.set(&of.securing, true);
+        send(Order::Secure(setup));
+        Ok(())
+      })?,
+    )?;
+  }
   handle.set(
     "setKeepAlive",
     Function::new(ctx.clone(), move |on: bool, delay: f64| {
       let delay = Duration::try_from_secs_f64(delay.max(0.0) / 1000.0).unwrap_or_default();
-      let _ = sender.send(Order::KeepAlive(on, delay));
+      order(Order::KeepAlive(on, delay));
     })?,
   )?;
   let of = Rc::clone(shared);
@@ -327,6 +376,123 @@ fn socket_handle<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> Result<(Object<'js
   Ok((handle, Orders { queue, stream: ends }))
 }
 
+/// A connection, plain or in TLS.
+enum Stream {
+  Plain(TcpStream),
+  #[cfg(feature = "tls")]
+  Tls(Box<tokio_rustls::TlsStream<TcpStream>>),
+}
+
+impl Stream {
+  fn tcp(&self) -> &TcpStream {
+    match self {
+      Self::Plain(stream) => stream,
+      #[cfg(feature = "tls")]
+      Self::Tls(stream) => stream.get_ref().0,
+    }
+  }
+
+  fn poll_read(&mut self, cx: &mut Context<'_>, into: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    match self {
+      Self::Plain(stream) => Pin::new(stream).poll_read(cx, into),
+      #[cfg(feature = "tls")]
+      Self::Tls(stream) => Pin::new(stream).poll_read(cx, into).map(|read| match read {
+        // Closed without TLS's own goodbye, as many servers do.
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
+        read => read,
+      }),
+    }
+  }
+
+  fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+    match self {
+      Self::Plain(stream) => Pin::new(stream).poll_write(cx, bytes),
+      #[cfg(feature = "tls")]
+      Self::Tls(stream) => Pin::new(stream).poll_write(cx, bytes),
+    }
+  }
+
+  fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    match self {
+      Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+      #[cfg(feature = "tls")]
+      Self::Tls(stream) => Pin::new(stream).poll_flush(cx),
+    }
+  }
+
+  fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    match self {
+      Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+      #[cfg(feature = "tls")]
+      Self::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
+    }
+  }
+}
+
+impl Shared {
+  /// Whether a call may go to the stream now, ahead of every order.
+  fn is_clear(&self) -> bool {
+    self.queued.get() == 0 && !self.closed.get()
+  }
+
+  /// Write without waiting: how much went, and whether all of that is out of
+  /// this program's hands. A failure is for the queued write to meet.
+  fn try_write(&self, bytes: &[u8]) -> (usize, bool) {
+    if !self.is_clear() {
+      return (0, true);
+    }
+    match &mut *self.stream.borrow_mut() {
+      Some(Stream::Plain(tcp)) => (tcp.try_write(bytes).unwrap_or(0), true),
+      #[cfg(feature = "tls")]
+      Some(stream) => {
+        // Nobody waits to write, so there is no waker for this to displace.
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut sent = 0;
+        while sent < bytes.len() {
+          match stream.poll_write(&mut cx, &bytes[sent..]) {
+            Poll::Ready(Ok(count)) if count > 0 => sent += count,
+            _ => break,
+          }
+        }
+        (sent, sent == 0 || stream.poll_flush(&mut cx).is_ready())
+      },
+      None => (0, true),
+    }
+  }
+
+  fn try_finish(&self) -> bool {
+    self.is_clear()
+      && self.stream.borrow_mut().as_mut().is_some_and(|stream| {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        matches!(stream.poll_shutdown(&mut cx), Poll::Ready(Ok(())))
+      })
+  }
+
+  /// Poll the stream. It is borrowed for the poll alone, so that reading,
+  /// writing and the script's own writes take turns at it.
+  async fn stream<R>(
+    &self,
+    mut poll: impl FnMut(&mut Stream, &mut Context<'_>) -> Poll<io::Result<R>>,
+  ) -> io::Result<R> {
+    poll_fn(|cx| match &mut *self.stream.borrow_mut() {
+      Some(stream) => poll(stream, cx),
+      None => Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
+    })
+    .await
+  }
+
+  async fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
+    let mut sent = 0;
+    while sent < bytes.len() {
+      sent += match self.stream(|stream, cx| stream.poll_write(cx, &bytes[sent..])).await? {
+        0 => return Err(io::ErrorKind::WriteZero.into()),
+        count => count,
+      };
+    }
+    self.stream(Stream::poll_flush).await
+  }
+}
+
 /// Move bytes both ways until the script closes the socket.
 async fn run<'js>(
   stream: TcpStream,
@@ -336,21 +502,36 @@ async fn run<'js>(
   announce: bool,
 ) {
   let ctx = on_event.ctx().clone();
+  shared.stream.replace(Some(Stream::Plain(stream)));
   if announce {
     tell(&on_event, "connect", ());
   }
-  let (mut reader, mut writer) = stream.into_split();
   let reads = async {
     let mut chunk = vec![0; CHUNK];
     loop {
-      shared.until(|s| s.reading.get()).await;
-      match reader.read(&mut chunk).await {
-        Ok(0) => {
+      shared.until(|s| s.reading.get() && !s.securing.get()).await;
+      let read = poll_fn(|cx| {
+        // The handshake started while this was waiting.
+        if shared.securing.get() {
+          return Poll::Ready(None);
+        }
+        let mut into = ReadBuf::new(&mut chunk);
+        let mut stream = shared.stream.borrow_mut();
+        let Some(stream) = &mut *stream else {
+          return Poll::Pending;
+        };
+        stream
+          .poll_read(cx, &mut into)
+          .map(|read| Some(read.map(|()| into.filled().len())))
+      });
+      match read.await {
+        None => {},
+        Some(Ok(0)) => {
           tell(&on_event, "end", ());
           return;
         },
-        Ok(count) => tell(&on_event, "data", Buffer(chunk[..count].to_vec())),
-        Err(error) => {
+        Some(Ok(count)) => tell(&on_event, "data", Buffer(chunk[..count].to_vec())),
+        Some(Err(error)) => {
           if let Ok(error) = system_error::call(&ctx, &error, "read") {
             tell(&on_event, "error", error);
           }
@@ -362,17 +543,54 @@ async fn run<'js>(
   let writes = async {
     while let Some(order) = orders.queue.recv().await {
       let (outcome, done, syscall) = match order {
-        Order::Write(bytes, done) => (writer.write_all(&bytes).await, done, "write"),
-        Order::Finish(done) => (writer.shutdown().await, done, "shutdown"),
+        Order::Write(bytes, done) => (shared.write_all(&bytes).await, done, "write"),
+        Order::Finish(done) => (shared.stream(Stream::poll_shutdown).await, done, "shutdown"),
+        Order::Flush => {
+          // The next write meets what is wrong, if anything is.
+          let _ = shared.stream(Stream::poll_flush).await;
+          shared.queued.set(shared.queued.get() - 1);
+          continue;
+        },
         Order::NoDelay(on) => {
-          let _ = writer.as_ref().set_nodelay(on);
+          if let Some(stream) = &*shared.stream.borrow() {
+            let _ = stream.tcp().set_nodelay(on);
+          }
+          shared.queued.set(shared.queued.get() - 1);
           continue;
         },
         Order::KeepAlive(on, delay) => {
-          keep_alive(writer.as_ref(), on, delay);
+          if let Some(stream) = &*shared.stream.borrow() {
+            keep_alive(stream.tcp(), on, delay);
+          }
+          shared.queued.set(shared.queued.get() - 1);
           continue;
         },
+        #[cfg(feature = "tls")]
+        Order::Secure(setup) => {
+          let Some(Stream::Plain(tcp)) = shared.stream.take() else {
+            return;
+          };
+          match setup.shake(tcp).await {
+            Ok((secured, how)) => {
+              shared.stream.replace(Some(Stream::Tls(Box::new(secured))));
+              shared.set(&shared.securing, false);
+              shared.queued.set(shared.queued.get() - 1);
+              match how.into_js(&ctx) {
+                Ok(how) => tell(&on_event, "secure", how),
+                Err(error) => crate::uncaught::report_error(&ctx, &error),
+              }
+              continue;
+            },
+            Err(failure) => {
+              if let Ok(error) = failure.into_js(&ctx) {
+                tell(&on_event, "error", error);
+              }
+              return;
+            },
+          }
+        },
       };
+      shared.queued.set(shared.queued.get() - 1);
       let error = match outcome {
         Ok(()) => Value::new_null(ctx.clone()),
         Err(error) => system_error::call(&ctx, &error, syscall).unwrap_or_else(|_| Value::new_undefined(ctx.clone())),
@@ -389,14 +607,20 @@ async fn run<'js>(
     _ = async { tokio::join!(reads, writes) } => {},
   }
   shared.close();
+  let Some(mut stream) = shared.stream.take() else {
+    return;
+  };
   // What was written just before the socket was destroyed still goes, as far
   // as the system takes it at once: Node would have passed it on already.
+  let mut cx = Context::from_waker(std::task::Waker::noop());
   while let Ok(order) = orders.queue.try_recv() {
     let Order::Write(bytes, _) = order else { continue };
-    if writer.try_write(&bytes).ok() != Some(bytes.len()) {
-      break;
+    match stream.poll_write(&mut cx, &bytes) {
+      Poll::Ready(Ok(count)) if count == bytes.len() => {},
+      _ => break,
     }
   }
+  let _ = stream.poll_flush(&mut cx);
 }
 
 #[cfg(unix)]
@@ -527,7 +751,24 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   deps.set("events", crate::modules::events_namespace(ctx)?)?;
   deps.set("Buffer", ctx.globals().get::<_, Value<'js>>("Buffer")?)?;
   let load: Function<'js> = NET.evaluate(ctx)?.get()?;
-  load.call((native, deps))
+  let made: Array<'js> = load.call((native, deps))?;
+  let _ = ctx.store_userdata(Inner(made.get(1)?));
+  made.get(0)
+}
+
+/// The parts of `net.js` that `tls.js` builds on and no script sees.
+#[derive(rquickjs::JsLifetime)]
+struct Inner<'js>(
+  #[cfg_attr(not(feature = "tls"), expect(dead_code, reason = "only `node:tls` reads it"))] Object<'js>,
+);
+
+#[cfg(feature = "tls")]
+pub(super) fn inner<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+  namespace(ctx)?;
+  ctx
+    .userdata::<Inner<'js>>()
+    .map(|inner| inner.0.clone())
+    .ok_or(rquickjs::Error::Unknown)
 }
 
 bundled_module!(

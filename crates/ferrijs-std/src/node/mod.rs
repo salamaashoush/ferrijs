@@ -3,6 +3,7 @@
 use rquickjs::{Ctx, Object, Value};
 
 pub mod assert;
+pub mod async_context;
 pub mod buffer;
 pub(crate) mod bundled;
 pub mod bytes;
@@ -11,9 +12,13 @@ pub mod child_process;
 pub mod crypto;
 pub mod deep_equal;
 pub mod diagnostics_channel;
+#[cfg(feature = "net")]
+pub mod dns;
 pub mod events;
 #[cfg(feature = "net")]
 pub mod http;
+#[cfg(feature = "net")]
+mod http_wire;
 pub mod inspect;
 #[cfg(feature = "net")]
 pub mod net;
@@ -26,6 +31,8 @@ pub mod stream;
 pub mod stream_consumers;
 pub mod system_error;
 pub mod timers;
+#[cfg(feature = "tls")]
+pub mod tls;
 pub mod util;
 
 /// Throw an `Error` carrying a specific `name` (`TypeError`,

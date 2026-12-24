@@ -1,17 +1,17 @@
-// `node:http`, over the realm's `node:net`: what a socket may reach is decided
+// `node:http`: the classes a script meets. Bytes are `http_wire.rs`'s, and
+// sockets the realm's `node:net`: what a socket may reach is decided
 // there, for a request as for any other connection.
-export default function load({ net, stream, events, Buffer }) {
-  const { Readable, Writable } = stream;
+export default function load({ net, stream, events, Buffer, native }) {
+  const { Readable } = stream;
+  const { HttpReader, HttpHeaders, METHODS, gather, frame, checkName, checkValue } = native;
   const { EventEmitter } = events;
   const MAX_HEADER = 16 * 1024;
   const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
   const BAD_VALUE = /[^\t\x20-\x7e\x80-\xff]/;
-  const CRLF = Buffer.from("\r\n");
+  const [HEAD, BODY, END, TAKEN_OVER, FAULT] = [1, 2, 3, 4, 5];
+  const EMPTY = Buffer.alloc(0);
+  const LAST_CHUNK = Buffer.from("0\r\n\r\n");
 
-  const METHODS =
-    "ACL BIND CHECKOUT CONNECT COPY DELETE GET HEAD LINK LOCK M-SEARCH MERGE MKACTIVITY MKCALENDAR MKCOL MOVE NOTIFY OPTIONS PATCH POST PROPFIND PROPPATCH PURGE PUT QUERY REBIND REPORT SEARCH SOURCE SUBSCRIBE TRACE UNBIND UNLINK UNLOCK UNSUBSCRIBE".split(
-      " ",
-    );
   const STATUS_CODES = {
     100: "Continue", 101: "Switching Protocols", 102: "Processing", 103: "Early Hints", 200: "OK", 201: "Created",
     202: "Accepted", 203: "Non-Authoritative Information", 204: "No Content", 205: "Reset Content", 206: "Partial Content",
@@ -40,269 +40,87 @@ export default function load({ net, stream, events, Buffer }) {
     Object.setPrototypeOf(child, parent);
   };
 
-  function validateHeaderName(name, label = "Header name") {
-    if (typeof name !== "string" || !TOKEN.test(name)) {
-      throw coded(TypeError, "ERR_INVALID_HTTP_TOKEN", `${label} must be a valid HTTP token ["${name}"]`);
-    }
-  }
-  function validateHeaderValue(name, value) {
-    if (value === undefined) {
-      throw coded(TypeError, "ERR_HTTP_INVALID_HEADER_VALUE", `Invalid value "${value}" for header "${name}"`);
-    }
-    if (BAD_VALUE.test(value)) throw coded(TypeError, "ERR_INVALID_CHAR", `Invalid character in header content ["${name}"]`);
-  }
+  const validateHeaderName = (name, label) => void checkName(name, label);
+  const validateHeaderValue = (name, value) => void checkValue(name, value);
 
-  // ---- reading messages
-
-  // Takes a connection apart into heads and bodies. Where the two ends could
-  // disagree on where a message stops, it is refused rather than guessed at.
-  class Parser {
-    constructor(request, on) {
-      this.request = request;
-      this.on = on;
-      this.maxHeader = MAX_HEADER;
-      this.reset();
-      this.held = [];
-      this.heldSize = 0;
-    }
-    reset() {
-      this.state = "head";
-      this.left = 0;
-      this.trailers = null;
-    }
-    fail(code, reason) {
-      const error = coded(Error, code, `Parse Error: ${reason}`);
-      error.reason = reason;
-      throw error;
-    }
-    // Takes what has arrived; answers what follows a message that takes the
-    // connection over, if one did.
-    feed(chunk) {
-      if (this.heldSize) {
-        this.held.push(chunk);
-        chunk = Buffer.concat(this.held);
-        this.held = [];
-        this.heldSize = 0;
-      }
-      let at = 0;
-      const hold = (limit, code) => {
-        const rest = chunk.subarray(at);
-        if (rest.length > limit) this.fail(code, code === "HPE_HEADER_OVERFLOW" ? "Header overflow" : "Invalid line");
-        if (rest.length) {
-          this.held = [rest];
-          this.heldSize = rest.length;
-        }
-      };
-      while (at < chunk.length) {
-        switch (this.state) {
-          case "head": {
-            // A client may send empty lines between requests.
-            while (this.request && chunk[at] === 13 && chunk[at + 1] === 10) at += 2;
-            if (at >= chunk.length) return;
-            const end = chunk.indexOf("\r\n\r\n", at, "latin1");
-            if (end < 0 || end - at > this.maxHeader) {
-              // A line that ends without its carriage return would be waited
-              // on for good, and read differently by whatever sent it on.
-              const feed = chunk.indexOf(10, at);
-              if (feed >= 0 && chunk[feed - 1] !== 13) this.fail("HPE_CR_EXPECTED", "Missing expected CR after header value");
-              return hold(this.maxHeader, "HPE_HEADER_OVERFLOW");
-            }
-            const text = chunk.toString("latin1", at, end);
-            at = end + 4;
-            const took = this.head(text);
-            if (took) return chunk.subarray(at);
-            break;
-          }
-          case "sized": {
-            const part = chunk.subarray(at, at + this.left);
-            at += part.length;
-            this.left -= part.length;
-            this.on.body(part);
-            if (this.left === 0) this.done();
-            break;
-          }
-          case "rest":
-            this.on.body(chunk.subarray(at));
-            return;
-          case "chunk": {
-            const end = chunk.indexOf(CRLF, at);
-            if (end < 0) return hold(1024, "HPE_INVALID_CHUNK_SIZE");
-            const size = /^([0-9A-Fa-f]{1,13})(?:[ \t]*;[\t\x20-\x7e\x80-\xff]*)?$/.exec(chunk.toString("latin1", at, end));
-            if (!size) this.fail("HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size");
-            at = end + 2;
-            this.left = parseInt(size[1], 16);
-            this.state = this.left ? "data" : "trailers";
-            break;
-          }
-          case "data": {
-            if (this.left) {
-              const part = chunk.subarray(at, at + this.left);
-              at += part.length;
-              this.left -= part.length;
-              this.on.body(part);
-              if (this.left || at >= chunk.length) break;
-            }
-            if (chunk.length - at < 2) return hold(2, "HPE_STRICT");
-            if (chunk[at] !== 13 || chunk[at + 1] !== 10) this.fail("HPE_STRICT", "Expected LF after chunk data");
-            at += 2;
-            this.state = "chunk";
-            break;
-          }
-          case "trailers": {
-            if (chunk[at] === 13 && chunk[at + 1] === 10) {
-              at += 2;
-              this.done();
-              break;
-            }
-            const end = chunk.indexOf("\r\n\r\n", at, "latin1");
-            if (end < 0) return hold(this.maxHeader, "HPE_HEADER_OVERFLOW");
-            this.trailers = this.fields(chunk.toString("latin1", at, end).split("\r\n"));
-            at = end + 4;
-            this.done();
-          }
-        }
-      }
-    }
-    fields(lines) {
-      const raw = [];
-      for (const line of lines) {
-        const colon = line.indexOf(":");
-        const name = line.slice(0, colon);
-        // Which refuses a folded line and a space before the colon as well.
-        if (colon < 1 || !TOKEN.test(name)) this.fail("HPE_INVALID_HEADER_TOKEN", "Invalid header token");
-        const value = line.slice(colon + 1).replace(/^[ \t]+|[ \t]+$/g, "");
-        if (BAD_VALUE.test(value)) this.fail("HPE_INVALID_HEADER_TOKEN", "Invalid header value char");
-        raw.push(name, value);
-      }
-      return raw;
-    }
-    head(text) {
-      const lines = text.split("\r\n");
-      const first = lines.shift();
-      const found = this.request
-        ? /^([A-Z-]+) ([\x21-\x7e\x80-\xff]+) HTTP\/(1)\.([01])$/.exec(first)
-        : /^HTTP\/(1)\.([01]) ([1-9][0-9]{2})(?: ([\t\x20-\x7e\x80-\xff]*))?$/.exec(first);
-      if (!found) {
-        if (this.request && !METHODS.includes(first.split(" ")[0])) this.fail("HPE_INVALID_METHOD", "Invalid method encountered");
-        this.fail("HPE_INVALID_CONSTANT", this.request ? "Expected HTTP/" : "Expected HTTP/, RTSP/ or ICE/");
-      }
-      if (this.request && !METHODS.includes(found[1])) this.fail("HPE_INVALID_METHOD", "Invalid method encountered");
-      const raw = this.fields(lines);
-      const head = this.request
-        ? { method: found[1], url: found[2], minor: Number(found[4]), raw }
-        : { minor: Number(found[2]), status: Number(found[3]), reason: found[4] ?? "", raw };
-      const lengths = [];
-      const encodings = [];
-      let connection = "";
-      let upgrade = false;
-      for (let i = 0; i < raw.length; i += 2) {
-        const name = raw[i].toLowerCase();
-        if (name === "content-length") lengths.push(raw[i + 1]);
-        else if (name === "transfer-encoding") encodings.push(raw[i + 1]);
-        else if (name === "connection") connection += `,${raw[i + 1].toLowerCase()}`;
-        else if (name === "upgrade") upgrade = true;
-      }
-      const options = connection.split(",").map((option) => option.trim());
-      head.keepAlive = head.minor === 1 ? !options.includes("close") : options.includes("keep-alive");
-      head.upgrade = head.method === "CONNECT" || (upgrade && options.includes("upgrade") && (this.request || head.status === 101));
-      if (lengths.length > 1) this.fail("HPE_UNEXPECTED_CONTENT_LENGTH", "Content-Length already present");
-      if (lengths.length && !/^[0-9]{1,15}$/.test(lengths[0])) this.fail("HPE_INVALID_CONTENT_LENGTH", "Invalid character in Content-Length");
-      if (lengths.length && encodings.length) {
-        this.fail("HPE_INVALID_TRANSFER_ENCODING", "Transfer-Encoding can't be present with Content-Length");
-      }
-      const codings = encodings.join(",").toLowerCase().split(",").map((coding) => coding.trim());
-      const chunked = codings.at(-1) === "chunked";
-      if (encodings.length && (codings.slice(0, -1).includes("chunked") || (this.request && !chunked))) {
-        this.fail("HPE_INVALID_TRANSFER_ENCODING", "Request has invalid `Transfer-Encoding`");
-      }
-      const { status } = head;
-      const bodiless = !this.request && (status < 200 || status === 204 || status === 304);
-      const skip = this.on.head(head);
-      if (head.upgrade && skip !== "ignore-upgrade") return true;
-      if (bodiless || skip === true) this.done();
-      else if (chunked) this.state = "chunk";
-      else if (lengths.length) {
-        this.left = Number(lengths[0]);
-        if (this.left) this.state = "sized";
-        else this.done();
-      } else if (this.request) this.done();
-      else {
-        // Nothing says where a response ends but the connection closing.
-        this.on.closes?.();
-        this.state = "rest";
-      }
-    }
-    done() {
-      const trailers = this.trailers;
-      this.reset();
-      this.on.end(trailers ?? []);
-    }
-    // The other side has finished: whether that leaves a message cut short.
-    finish() {
-      if (this.state === "rest") {
-        this.done();
-        return true;
-      }
-      return this.state === "head" && this.heldSize === 0;
-    }
-  }
+  const faulty = ([code, reason], chunk) =>
+    Object.assign(coded(Error, code, `Parse Error: ${reason}`), { reason, rawPacket: chunk });
 
   // ---- messages
 
-  const SINGLE = new Set(
-    "age authorization content-length content-type etag expires from host if-modified-since if-unmodified-since last-modified location max-forwards proxy-authorization referer retry-after server user-agent".split(
-      " ",
-    ),
-  );
+  const STARTED = Symbol("started");
+  // A stream only once something asks for what a stream does: most requests
+  // have no body, and their handlers never look.
+  function start(message) {
+    if (message[STARTED]) return;
+    message[STARTED] = true;
+    const { _events, _eventsCount, _early } = message;
+    Readable.call(message, { autoDestroy: true, highWaterMark: message.socket?.readableHighWaterMark });
+    if (_eventsCount) {
+      message._events = _events;
+      message._eventsCount = _eventsCount;
+    }
+    message._early = null;
+    if (_early) for (const part of _early) message.push(part);
+    if (message.complete) message.push(null);
+  }
 
   function IncomingMessage(socket) {
     if (!(this instanceof IncomingMessage)) return new IncomingMessage(socket);
-    Readable.call(this, { autoDestroy: true, highWaterMark: socket?.readableHighWaterMark });
     this.socket = socket;
-    this.httpVersionMajor = null;
-    this.httpVersionMinor = null;
-    this.httpVersion = null;
-    this.complete = false;
     this.rawHeaders = [];
     this.rawTrailers = [];
-    this.joinDuplicateHeaders = false;
-    this.aborted = false;
-    this.upgrade = null;
     this.url = "";
     this.method = null;
-    this.statusCode = null;
-    this.statusMessage = null;
-    this._consumed = false;
+    this.complete = false;
   }
   inherit(IncomingMessage, Readable);
-
-  function gather(message, raw) {
-    const headers = {};
-    for (let i = 0; i < raw.length; i += 2) {
-      const name = raw[i].toLowerCase();
-      const value = raw[i + 1];
-      // `__proto__` is a legal header name.
-      if (!Object.hasOwn(headers, name)) {
-        Object.defineProperty(headers, name, {
-          value: name === "set-cookie" ? [value] : value,
-          enumerable: true,
-          configurable: true,
-          writable: true,
-        });
-      } else if (name === "set-cookie") headers[name].push(value);
-      else if (name === "cookie") headers[name] += `; ${value}`;
-      else if (message.joinDuplicateHeaders || !SINGLE.has(name)) headers[name] += `, ${value}`;
-    }
-    return headers;
+  // On the prototype, so that a message starts as few properties as it can.
+  Object.assign(IncomingMessage.prototype, {
+    httpVersionMajor: 1,
+    httpVersionMinor: 1,
+    httpVersion: "1.1",
+    joinDuplicateHeaders: false,
+    aborted: false,
+    upgrade: false,
+    statusCode: null,
+    statusMessage: null,
+    _consumed: false,
+    _dumped: false,
+    _early: null,
+  });
+  for (const name of ["on", "addListener", "once", "prependListener", "prependOnceListener", "read", "pipe", "pause", "resume", "setEncoding", "unshift", "push", "wrap", "iterator", Symbol.asyncIterator, "map", "filter", "forEach", "toArray", "some", "find", "every", "flatMap", "drop", "take", "reduce", "compose"]) {
+    const own = Readable.prototype[name];
+    if (typeof own !== "function") continue;
+    IncomingMessage.prototype[name] = function (...args) {
+      start(this);
+      return Reflect.apply(own, this, args);
+    };
   }
+  for (const name of ["_readableState", "readable", "readableEnded", "readableFlowing", "readableLength", "readableHighWaterMark", "readableObjectMode", "readableEncoding", "readableAborted", "readableDidRead", "destroyed", "closed", "errored"]) {
+    const own = Object.getOwnPropertyDescriptor(Readable.prototype, name);
+    Object.defineProperty(IncomingMessage.prototype, name, {
+      configurable: true,
+      get() {
+        start(this);
+        return own?.get ? own.get.call(this) : this[name];
+      },
+      set(value) {
+        // The stream puts its own state here as it starts.
+        if (own?.set) own.set.call(this, value);
+        else Object.defineProperty(this, name, { value, writable: true, configurable: true, enumerable: true });
+      },
+    });
+  }
+
   function distinct(raw) {
     const headers = { __proto__: null };
     for (let i = 0; i < raw.length; i += 2) (headers[raw[i].toLowerCase()] ??= []).push(raw[i + 1]);
     return headers;
   }
   for (const [name, raw, make] of [
-    ["headers", "rawHeaders", gather],
-    ["trailers", "rawTrailers", gather],
+    ["headers", "rawHeaders", (message, raw) => gather(raw, message.joinDuplicateHeaders)],
+    ["trailers", "rawTrailers", (message, raw) => gather(raw, message.joinDuplicateHeaders)],
     ["headersDistinct", "rawHeaders", (_, list) => distinct(list)],
     ["trailersDistinct", "rawTrailers", (_, list) => distinct(list)],
   ]) {
@@ -332,6 +150,14 @@ export default function load({ net, stream, events, Buffer }) {
       this._consumed = true;
       if (this.socket?.readable && this.socket.isPaused?.()) this.socket.resume();
     },
+    destroy(error) {
+      if (!this[STARTED]) {
+        // Nobody has looked at it, so there is nobody to tell.
+        if (this.complete && !error) return this;
+        start(this);
+      }
+      return Readable.prototype.destroy.call(this, error);
+    },
     _destroy(error, callback) {
       if (!this.readableEnded || !this.complete) {
         this.aborted = true;
@@ -346,10 +172,10 @@ export default function load({ net, stream, events, Buffer }) {
     },
     // Let what nobody will read go by.
     _dump() {
-      if (!this._dumped) {
-        this._dumped = true;
-        this.resume();
-      }
+      if (this._dumped) return;
+      this._dumped = true;
+      if (this[STARTED]) this.resume();
+      else this._early = null;
     },
     setTimeout(ms, callback) {
       if (callback) this.on("timeout", callback);
@@ -359,61 +185,95 @@ export default function load({ net, stream, events, Buffer }) {
   });
 
   function begin(message, head) {
-    message.httpVersionMajor = 1;
-    message.httpVersionMinor = head.minor;
-    message.httpVersion = `1.${head.minor}`;
+    if (head.minor !== 1) {
+      message.httpVersionMinor = head.minor;
+      message.httpVersion = `1.${head.minor}`;
+    }
     message.rawHeaders = head.raw;
-    message.upgrade = head.upgrade;
+    if (head.upgrade) message.upgrade = true;
     message.shouldKeepAlive = head.keepAlive;
     return message;
   }
   function take(message, part) {
-    if (!message._dumped && !message.push(part)) message.socket?.pause();
+    if (message._dumped) return;
+    if (message[STARTED]) {
+      if (!message.push(part)) message.socket?.pause();
+      return;
+    }
+    // Kept for whoever asks, up to what a stream would hold back at.
+    (message._early ??= []).push(part);
+    message._earlySize = (message._earlySize ?? 0) + part.length;
+    if (message._earlySize >= 65536) message.socket?.pause();
   }
   function finished(message, trailers) {
-    message.rawTrailers = trailers;
+    if (trailers) message.rawTrailers = trailers;
     message.complete = true;
-    message.push(null);
-    message.socket?.resume?.();
+    if (message[STARTED]) message.push(null);
+    const { socket } = message;
+    if (socket?.isPaused()) socket.resume();
   }
 
+  // Not a `Writable`: a message is mostly one `end(body)`, which goes out with
+  // its head in a single write.
   function OutgoingMessage() {
-    Writable.call(this, { decodeStrings: true, autoDestroy: false, emitClose: false });
-    this._fields = new Map();
-    this._header = null;
-    this.finished = false;
-    this.sendDate = false;
-    this.shouldKeepAlive = true;
-    this.useChunkedEncodingByDefault = true;
-    this.chunkedEncoding = false;
-    this._hasBody = true;
-    this._trailer = "";
+    this._fields = new HttpHeaders();
     this.socket = null;
-    this._waiting = [];
-    this._sent = 0;
   }
-  inherit(OutgoingMessage, Writable);
+  inherit(OutgoingMessage, stream.Stream);
+  Object.assign(OutgoingMessage.prototype, {
+    _header: null,
+    _headerSent: false,
+    finished: false,
+    destroyed: false,
+    sendDate: false,
+    shouldKeepAlive: true,
+    useChunkedEncodingByDefault: true,
+    chunkedEncoding: false,
+    strictContentLength: false,
+    writable: true,
+    writableFinished: false,
+    writableCorked: 0,
+    errored: null,
+    _hasBody: true,
+    _trailer: "",
+    _waiting: null,
+    _sent: 0,
+    _pending: 0,
+    _contentLength: undefined,
+    _announced: undefined,
+    _needsDrain: false,
+    _onDone: null,
+    _keepAliveTimeout: 0,
+    _endsWithSocket: false,
+  });
 
-  let dateText;
-  const date = () => {
-    if (!dateText) {
-      dateText = new Date().toUTCString();
-      setTimeout(() => (dateText = undefined), 1000 - (Date.now() % 1000)).unref();
-    }
-    return dateText;
-  };
   const once = (message, action) => {
-    if (message._header) {
+    if (message._header !== null) {
       throw coded(Error, "ERR_HTTP_HEADERS_SENT", `Cannot ${action} headers after they are sent to the client`);
     }
   };
+  const mustName = (name) => {
+    if (typeof name !== "string") throw coded(TypeError, "ERR_INVALID_ARG_TYPE", 'The "name" argument must be of type string.');
+    return name;
+  };
+  // A string in the encoding asked for, or the bytes of a view.
+  function content(chunk, encoding) {
+    if (typeof chunk === "string") {
+      return encoding === undefined || encoding === null || encoding === "utf8" || encoding === "utf-8" ? chunk : Buffer.from(chunk, encoding);
+    }
+    if (ArrayBuffer.isView(chunk)) return chunk;
+    throw coded(
+      TypeError,
+      "ERR_INVALID_ARG_TYPE",
+      `The "chunk" argument must be of type string or an instance of Buffer or Uint8Array. Received ${chunk === null ? "null" : typeof chunk}`,
+    );
+  }
+  const sizeOf = (chunk) => (typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength);
 
   Object.assign(OutgoingMessage.prototype, {
     setHeader(name, value) {
       once(this, "set");
-      validateHeaderName(name);
-      for (const one of Array.isArray(value) ? value : [value]) validateHeaderValue(name, one);
-      this._fields.set(name.toLowerCase(), [name, value]);
+      this._fields.set(name, value);
       return this;
     },
     setHeaders(headers) {
@@ -431,146 +291,201 @@ export default function load({ net, stream, events, Buffer }) {
     },
     appendHeader(name, value) {
       const known = this.getHeader(name);
-      return this.setHeader(this._fields.get(name.toLowerCase())?.[0] ?? name, known === undefined ? value : [known, value].flat());
+      return this.setHeader(name, known === undefined ? value : [known, value].flat());
     },
     getHeader(name) {
-      if (typeof name !== "string") throw coded(TypeError, "ERR_INVALID_ARG_TYPE", 'The "name" argument must be of type string.');
-      return this._fields.get(name.toLowerCase())?.[1];
+      return this._fields.get(mustName(name));
     },
     getHeaderNames() {
-      return [...this._fields.keys()];
+      return this._fields.names(false);
     },
     getRawHeaderNames() {
-      return [...this._fields.values()].map(([name]) => name);
+      return this._fields.names(true);
     },
     getHeaders() {
       const headers = { __proto__: null };
-      for (const [name, [, value]] of this._fields) headers[name] = value;
+      for (const name of this._fields.names(false)) headers[name] = this._fields.get(name);
       return headers;
     },
     hasHeader(name) {
-      return this._fields.has(String(name).toLowerCase());
+      return this._fields.has(mustName(name));
     },
     removeHeader(name) {
       once(this, "remove");
-      this._fields.delete(String(name).toLowerCase());
-      if (String(name).toLowerCase() === "date") this.sendDate = false;
+      this._fields.remove(mustName(name));
+      if (name.toLowerCase() === "date") this.sendDate = false;
     },
     addTrailers(trailers) {
       for (const [name, value] of Array.isArray(trailers) ? trailers : Object.entries(trailers)) {
-        validateHeaderName(name, "Trailer name");
-        validateHeaderValue(name, value);
-        this._trailer += `${name}: ${value}\r\n`;
+        this._trailer += `${checkName(name, "Trailer name")}: ${checkValue(name, value)}\r\n`;
       }
     },
     flushHeaders() {
-      if (!this._header) this._implicitHeader();
+      if (this._header === null) this._implicitHeader();
       this._sendHead();
     },
-    // Settle the head: the lines asked for, and those the framing needs.
-    _storeHeader(firstLine, extra) {
-      let text = firstLine;
-      const seen = new Set();
-      const values = {};
-      const add = (name, value) => {
-        const key = name.toLowerCase();
-        seen.add(key);
-        values[key] = String(Array.isArray(value) ? value.join(", ") : value).toLowerCase();
-        for (const one of Array.isArray(value) && key !== "cookie" ? value : [Array.isArray(value) ? value.join("; ") : value]) {
-          validateHeaderValue(name, one);
-          text += `${name}: ${one}\r\n`;
-        }
-      };
-      for (const [name, value] of extra ?? this._fields.values()) {
-        validateHeaderName(name);
-        add(name, value);
-      }
-      if (this.sendDate && !seen.has("date")) add("Date", date());
-      const codings = (values["transfer-encoding"] ?? "").split(",").map((coding) => coding.trim());
-      this.chunkedEncoding = codings.at(-1) === "chunked";
-      if (this.chunkedEncoding && seen.has("content-length")) {
-        throw coded(Error, "ERR_HTTP_CONTENT_LENGTH_MISMATCH", "Content-Length and Transfer-Encoding cannot both be set");
-      }
-      let ends = false;
-      let framing;
-      if (!this._hasBody) this.chunkedEncoding = false;
-      else if (!seen.has("content-length") && !seen.has("transfer-encoding")) {
-        if (this._contentLength !== undefined) framing = ["Content-Length", this._contentLength];
-        else if (this.useChunkedEncodingByDefault) {
-          this.chunkedEncoding = true;
-          framing = ["Transfer-Encoding", "chunked"];
-        } else if (this._endsWithSocket) ends = true;
-      }
-      if (seen.has("connection")) {
-        const options = values.connection.split(",").map((option) => option.trim());
-        if (options.includes("close")) this.shouldKeepAlive = false;
-        if (options.includes("upgrade")) this._upgrades = true;
-      } else {
-        if (ends || !this.shouldKeepAlive) {
-          this.shouldKeepAlive = false;
-          add("Connection", "close");
-        } else {
-          add("Connection", "keep-alive");
-          if (this._keepAliveTimeout >= 1000 && !seen.has("keep-alive")) {
-            add("Keep-Alive", `timeout=${Math.floor(this._keepAliveTimeout / 1000)}`);
-          }
-        }
-      }
-      if (framing) add(...framing);
-      this._announced = values["content-length"];
-      this._header = `${text}\r\n`;
-      this._headerSent = false;
+    // Settle the head, with all of the content behind it where that is known.
+    _storeHeader(firstLine) {
+      const whole = this._whole;
+      const [bytes, chunked, keepAlive, upgrades, announced] = this._fields.render(
+        firstLine,
+        {
+          body: this._hasBody,
+          length: this._contentLength,
+          chunks: this.useChunkedEncodingByDefault,
+          date: this.sendDate,
+          keepAlive: this.shouldKeepAlive,
+          idle: this._keepAliveTimeout,
+          closes: this._endsWithSocket === true,
+        },
+        whole,
+      );
+      this.chunkedEncoding = chunked;
+      this.shouldKeepAlive = keepAlive;
+      this._upgrades = upgrades;
+      this._announced = announced;
+      this._header = bytes;
+      this._complete = whole !== undefined;
     },
-    _sendHead() {
-      if (!this._header || this._headerSent) return;
+    _sendHead(callback) {
+      if (this._headerSent) return;
       this._headerSent = true;
-      this._raw(Buffer.from(this._header, "latin1"));
+      this._raw(this._header, callback);
     },
-    // To the socket, or kept until there is one to send on.
-    _raw(bytes, callback = () => {}) {
-      if (this.socket && !this._blocked) {
-        if (this.socket.destroyed || !this.socket.writable) return void callback(this.socket.errored ?? null);
-        this.socket.write(bytes, callback);
-      } else this._waiting.push([bytes, callback]);
+    // To the socket, or kept until there is one to send on. Answers whether
+    // there is room for more.
+    _raw(bytes, callback) {
+      const { socket } = this;
+      if (socket === null || this._waiting !== null) {
+        (this._waiting ??= []).push([bytes, callback]);
+        return false;
+      }
+      if (socket.destroyed) {
+        callback?.(null);
+        return false;
+      }
+      // Past the stream's own bookkeeping when there is nothing in it.
+      const handle = socket._handle;
+      if (handle && !socket.connecting && socket.writableLength === 0 && !socket.writableEnded && socket.writableCorked === 0) {
+        const sent = handle.tryWrite(bytes);
+        socket._bytesDispatched += sent;
+        if (sent === bytes.length) {
+          socket._active();
+          callback?.(null);
+          return true;
+        }
+        if (sent > 0) bytes = bytes.subarray(sent);
+      }
+      return socket.write(bytes, callback);
     },
     _flush() {
-      this._blocked = false;
-      if (!this.socket) return;
-      this.socket.cork();
-      for (const [bytes, callback] of this._waiting.splice(0)) this._raw(bytes, callback);
-      this.socket.uncork();
-    },
-    _write(chunk, encoding, callback) {
-      if (!this._header) this._implicitHeader();
-      this._sendHead();
-      if (!this._hasBody || chunk.length === 0) return callback();
-      this._sent += chunk.length;
-      if (this._announced !== undefined && this.strictContentLength && this._sent > Number(this._announced)) {
-        return callback(coded(Error, "ERR_HTTP_CONTENT_LENGTH_MISMATCH", `Response body's content-length of ${this._sent} byte(s) does not match the content-length of ${this._announced} byte(s) set in header`));
+      const waiting = this._waiting;
+      this._waiting = null;
+      if (waiting) for (const [bytes, callback] of waiting) this._raw(bytes, callback);
+      if (this._needsDrain && !this.finished) {
+        this._needsDrain = false;
+        this.emit("drain");
       }
-      if (!this.chunkedEncoding) return this._raw(chunk, callback);
-      this._raw(Buffer.concat([Buffer.from(`${chunk.length.toString(16)}\r\n`), chunk, CRLF]), callback);
+    },
+    write(chunk, encoding, callback) {
+      if (typeof encoding === "function") [encoding, callback] = [undefined, encoding];
+      chunk = content(chunk, encoding);
+      const refused = this.finished
+        ? coded(Error, "ERR_STREAM_WRITE_AFTER_END", "write after end")
+        : this.destroyed
+          ? coded(Error, "ERR_STREAM_DESTROYED", "Cannot call write after a stream was destroyed")
+          : null;
+      if (refused) {
+        queueMicrotask(() => {
+          callback?.(refused);
+          if (this.finished) this.emit("error", refused);
+        });
+        return false;
+      }
+      if (this._header === null) this._implicitHeader();
+      this._sendHead();
+      const size = sizeOf(chunk);
+      if (!this._hasBody || size === 0) {
+        if (callback) queueMicrotask(() => callback(null));
+        return true;
+      }
+      this._sent += size;
+      if (this.strictContentLength && this._announced !== undefined && this._sent > Number(this._announced)) throw this._mismatch();
+      this._pending += size;
+      const room = this._raw(this.chunkedEncoding ? frame(chunk) : typeof chunk === "string" ? Buffer.from(chunk) : chunk, (error) => {
+        this._pending -= size;
+        if (callback) queueMicrotask(() => callback(error));
+        if (this._needsDrain && this._pending === 0 && !this.finished) {
+          this._needsDrain = false;
+          queueMicrotask(() => this.emit("drain"));
+        }
+      });
+      if (!room) this._needsDrain = true;
+      return room;
+    },
+    _mismatch() {
+      return coded(
+        Error,
+        "ERR_HTTP_CONTENT_LENGTH_MISMATCH",
+        `Response body's content-length of ${this._sent} byte(s) does not match the content-length of ${this._announced} byte(s) set in header`,
+      );
     },
     end(chunk, encoding, callback) {
       if (typeof chunk === "function") [chunk, encoding, callback] = [undefined, undefined, chunk];
       else if (typeof encoding === "function") [encoding, callback] = [undefined, encoding];
-      if (!this._header && !this.writableEnded) {
-        // All of it is here, so its length can be said.
-        if (this._contentLength === undefined && this.writableLength === 0) {
-          this._contentLength = chunk == null ? 0 : typeof chunk === "string" ? Buffer.byteLength(chunk, encoding) : chunk.byteLength;
+      if (this.finished) {
+        if (callback) {
+          if (this.writableFinished) queueMicrotask(() => callback(coded(Error, "ERR_STREAM_ALREADY_FINISHED", "Cannot call end after a stream was finished")));
+          else this.once("finish", callback);
         }
-        this._implicitHeader();
+        return this;
       }
+      if (callback) this.once("finish", callback);
+      const done = () => this._done();
+      if (this._header === null) {
+        // All of it is here, so its length can be said and it goes at once.
+        const whole = chunk == null ? EMPTY : content(chunk, encoding);
+        this._sent = sizeOf(whole);
+        if (this._contentLength === undefined) this._contentLength = this._sent;
+        if (!this._trailer) this._whole = whole;
+        this._implicitHeader();
+        this._whole = undefined;
+        if (this._complete) {
+          if (this.strictContentLength && this._announced !== undefined && this._hasBody && this._sent !== Number(this._announced)) throw this._mismatch();
+          this.finished = true;
+          this._sendHead(done);
+          return this;
+        }
+        this._sent = 0;
+      }
+      if (chunk != null && sizeOf(content(chunk, encoding)) > 0) this.write(chunk, encoding);
       this.finished = true;
-      this.socket?.cork?.();
-      Writable.prototype.end.call(this, chunk ?? undefined, encoding, callback);
-      this.socket?.uncork?.();
+      this._sendHead();
+      if (this.strictContentLength && this._announced !== undefined && this._hasBody && this._sent !== Number(this._announced)) throw this._mismatch();
+      if (this._hasBody && this.chunkedEncoding) {
+        this._raw(this._trailer ? Buffer.from(`0\r\n${this._trailer}\r\n`, "latin1") : LAST_CHUNK, done);
+      } else this._raw(EMPTY, done);
       return this;
     },
-    _final(callback) {
-      this._sendHead();
-      if (this._hasBody && this.chunkedEncoding) this._raw(Buffer.from(`0\r\n${this._trailer}\r\n`, "latin1"), () => callback());
-      else this._raw(Buffer.alloc(0), () => callback());
+    _done() {
+      if (this.writableFinished) return;
+      this.writableFinished = true;
+      // One turn for both, and none of it where nobody listens.
+      queueMicrotask(() => {
+        if (this._events !== undefined) this.emit("finish");
+        this._onDone?.();
+      });
+    },
+    cork() {
+      this.writableCorked++;
+      this.socket?.cork();
+    },
+    uncork() {
+      if (this.writableCorked > 0) this.writableCorked--;
+      this.socket?.uncork();
+    },
+    pipe() {
+      this.emit("error", coded(Error, "ERR_STREAM_CANNOT_PIPE", "Cannot pipe, not readable"));
     },
     _implicitHeader() {
       throw coded(Error, "ERR_METHOD_NOT_IMPLEMENTED", "The _implicitHeader() method is not implemented");
@@ -581,13 +496,27 @@ export default function load({ net, stream, events, Buffer }) {
       else this.once("socket", (socket) => socket.setTimeout(ms));
       return this;
     },
-    _destroy(error, callback) {
-      this.socket?.destroy(error);
-      callback(error);
+    destroy(error) {
+      if (this.destroyed) return this;
+      this.destroyed = true;
+      this.errored = error ?? null;
+      if (this.socket) this.socket.destroy(error);
+      else this.once("socket", (socket) => socket.destroy(error));
+      return this;
+    },
+    [Symbol.asyncDispose]() {
+      this.destroy();
+      return Promise.resolve();
     },
   });
   Object.defineProperties(OutgoingMessage.prototype, {
-    headersSent: { configurable: true, enumerable: true, get() { return Boolean(this._header); } },
+    writableEnded: { configurable: true, get() { return this.finished; } },
+    writableLength: { configurable: true, get() { return this._pending; } },
+    writableHighWaterMark: { configurable: true, get() { return this.socket?.writableHighWaterMark ?? 65536; } },
+    writableObjectMode: { configurable: true, get() { return false; } },
+    writableNeedDrain: { configurable: true, get() { return !this.destroyed && !this.finished && this._needsDrain; } },
+    closed: { configurable: true, get() { return this._closed === true; } },
+    headersSent: { configurable: true, enumerable: true, get() { return this._header !== null; } },
     connection: { configurable: true, get() { return this.socket; }, set(value) { this.socket = value; } },
     _headers: { configurable: true, get() { return this.getHeaders(); } },
   });
@@ -596,19 +525,20 @@ export default function load({ net, stream, events, Buffer }) {
 
   function ServerResponse(request, options) {
     if (!(this instanceof ServerResponse)) return new ServerResponse(request, options);
-    OutgoingMessage.call(this);
+    this._fields = new HttpHeaders();
+    this.socket = null;
     this.req = request;
-    this.sendDate = true;
-    this._endsWithSocket = true;
     if (request.method === "HEAD") this._hasBody = false;
     if (request.httpVersionMinor === 0) {
       this.useChunkedEncodingByDefault = false;
       this.shouldKeepAlive = false;
     }
-    this.strictContentLength = Boolean(options?.strictContentLength);
+    if (options?.strictContentLength) this.strictContentLength = true;
   }
   inherit(ServerResponse, OutgoingMessage);
   Object.assign(ServerResponse.prototype, {
+    sendDate: true,
+    _endsWithSocket: true,
     statusCode: 200,
     statusMessage: undefined,
     writeHead(status, reason, headers) {
@@ -618,10 +548,10 @@ export default function load({ net, stream, events, Buffer }) {
       if (code < 100 || code > 999) throw coded(RangeError, "ERR_HTTP_INVALID_STATUS_CODE", `Invalid status code: ${status}`);
       this.statusCode = code;
       this.statusMessage = reason ?? (this.statusMessage || STATUS_CODES[code] || "unknown");
-      if (BAD_VALUE.test(this.statusMessage)) throw coded(TypeError, "ERR_INVALID_CHAR", "Invalid character in statusMessage");
+      if (reason !== undefined && BAD_VALUE.test(this.statusMessage)) throw coded(TypeError, "ERR_INVALID_CHAR", "Invalid character in statusMessage");
       if (Array.isArray(headers)) {
         const pairs = Array.isArray(headers[0]) ? headers : headers.flatMap((name, i) => (i % 2 ? [] : [[name, headers[i + 1]]]));
-        for (const [name] of pairs) this._fields.delete(String(name).toLowerCase());
+        for (const [name] of pairs) this._fields.remove(String(name));
         for (const [name, value] of pairs) this.appendHeader(name, value);
       } else if (headers) for (const name of Object.keys(headers)) if (headers[name] !== undefined) this.setHeader(name, headers[name]);
       if (code === 204 || code === 304 || code < 200) {
@@ -641,9 +571,7 @@ export default function load({ net, stream, events, Buffer }) {
       let text = `HTTP/1.1 ${line}\r\n`;
       for (const [name, value] of Object.entries(headers ?? {})) {
         for (const one of [value].flat()) {
-          validateHeaderName(name);
-          validateHeaderValue(name, one);
-          text += `${name}: ${one}\r\n`;
+          text += `${checkName(name, "Header name")}: ${checkValue(name, one)}\r\n`;
         }
       }
       this._raw(Buffer.from(`${text}\r\n`, "latin1"), callback);
@@ -663,8 +591,8 @@ export default function load({ net, stream, events, Buffer }) {
     },
     assignSocket(socket) {
       this.socket = socket;
-      this.emit("socket", socket);
-      this._flush();
+      if (this._events !== undefined) this.emit("socket", socket);
+      if (this._waiting !== null || this._needsDrain) this._flush();
     },
     detachSocket() {
       this.socket = null;
@@ -681,10 +609,9 @@ export default function load({ net, stream, events, Buffer }) {
     if (server.timeout) socket.setTimeout(server.timeout);
 
     const idle = () => {
-      if (server.keepAliveTimeout) {
-        socket.setTimeout(server.keepAliveTimeout);
-        socket._idle = true;
-      }
+      if (!server.keepAliveTimeout) return;
+      socket._idle = true;
+      if (socket.timeout !== server.keepAliveTimeout) socket.setTimeout(server.keepAliveTimeout);
     };
     const next = () => {
       const response = queue[0];
@@ -700,64 +627,59 @@ export default function load({ net, stream, events, Buffer }) {
         socket.destroy();
       }
     };
-    const late = server.headersTimeout
+    let late = server.headersTimeout
       ? setTimeout(() => refuse(coded(Error, "ERR_HTTP_REQUEST_TIMEOUT", "Request timeout")), server.headersTimeout).unref()
       : undefined;
 
-    const parser = new Parser(true, {
+    const parser = new HttpReader(true, server.maxHeaderSize || MAX_HEADER);
+    const on = {
       head(head) {
-        clearTimeout(late);
+        if (late !== undefined) {
+          clearTimeout(late);
+          late = undefined;
+        }
         socket._idle = false;
-        socket.setTimeout(server.timeout);
+        // The idle clock runs on; it is looked at when it goes off.
+        if (socket.timeout !== server.timeout && server.timeout) socket.setTimeout(server.timeout);
         request = begin(new server._IncomingMessage(socket), head);
         request.method = head.method;
         request.url = head.url;
         request.joinDuplicateHeaders = server.joinDuplicateHeaders;
         if (head.upgrade) {
-          const name = head.method === "CONNECT" ? "connect" : "upgrade";
-          if (server.listenerCount(name) > 0) return;
-          if (name === "connect") return;
+          if (head.method === "CONNECT" || server.listenerCount("upgrade") > 0) return;
           // Nobody here speaks the other protocol, so it stays this one.
-          request.upgrade = head.upgrade = false;
+          request.upgrade = false;
         }
         answer(request, head);
       },
-      body: (part) => take(request, part),
-      end(trailers) {
-        finished(request, trailers);
-      },
-    });
-    parser.maxHeader = server.maxHeaderSize || MAX_HEADER;
+    };
 
     function answer(request, head) {
-      const response = new server._ServerResponse(request, { strictContentLength: server.strictContentLength });
-      response.shouldKeepAlive = head.keepAlive && !last;
+      const response = new server._ServerResponse(request, server);
+      if (!head.keepAlive || last) response.shouldKeepAlive = false;
       response._keepAliveTimeout = server.keepAliveTimeout;
       socket._requests++;
       if (server.maxRequestsPerSocket && socket._requests >= server.maxRequestsPerSocket) response.shouldKeepAlive = false;
       queue.push(response);
       next();
-      response.once("finish", () => {
+      response._onDone = () => {
         queue.shift();
         response.detachSocket(socket);
         if (!request._consumed) request._dump();
-        queueMicrotask(() => {
-          response.destroyed = true;
-          response.emit("close");
-        });
+        response.destroyed = response._closed = true;
+        if (response._events !== undefined) queueMicrotask(() => response.emit("close"));
         if (response._upgrades && response.statusCode === 101) return;
         if (!response.shouldKeepAlive || !server.listening) {
           last = true;
           socket.destroySoon();
         } else if (queue.length === 0) idle();
         else next();
-      });
-      const host = request.headers.host;
-      if (host === undefined && head.minor === 1 && server.requireHostHeader) {
+      };
+      if (!head.host && head.minor === 1 && server.requireHostHeader) {
         response.writeHead(400, ["Connection", "close"]);
         return void response.end();
       }
-      const expects = request.headers.expect;
+      const expects = head.expect;
       if (expects !== undefined && head.minor === 1) {
         if (/(?:^|\W)100-continue(?:$|\W)/i.test(expects)) {
           if (server.emit("checkContinue", request, response)) return;
@@ -772,22 +694,34 @@ export default function load({ net, stream, events, Buffer }) {
     }
 
     const data = (chunk) => {
-      try {
-        const rest = parser.feed(chunk);
-        if (rest === undefined) return;
-        release();
-        const name = request.method === "CONNECT" ? "connect" : "upgrade";
-        socket.setTimeout(0);
-        if (!server.emit(name, request, socket, rest)) socket.destroy();
-      } catch (error) {
-        if (!error.code?.startsWith("HPE_")) throw error;
-        release();
-        error.rawPacket = chunk;
-        refuse(error);
+      const heard = parser.feed(chunk);
+      for (let i = 0; i < heard.length; i += 2) {
+        const about = heard[i + 1];
+        switch (heard[i]) {
+          case HEAD:
+            on.head(about);
+            break;
+          case BODY:
+            take(request, about);
+            break;
+          case END:
+            finished(request, about);
+            break;
+          case TAKEN_OVER: {
+            if (!request.upgrade) return data(about);
+            release();
+            socket.setTimeout(0);
+            if (!server.emit(request.method === "CONNECT" ? "connect" : "upgrade", request, socket, about)) socket.destroy();
+            return;
+          }
+          case FAULT:
+            release();
+            refuse(faulty(about, chunk));
+        }
       }
     };
     const end = () => {
-      if (!parser.finish()) return refuse(coded(Error, "HPE_INVALID_EOF_STATE", "Parse Error: Invalid EOF state"));
+      if (parser.finish() !== 0) return refuse(coded(Error, "HPE_INVALID_EOF_STATE", "Parse Error: Invalid EOF state"));
       last = true;
       if (queue.length) queue.at(-1).shouldKeepAlive = false;
       else socket.end();
@@ -797,12 +731,15 @@ export default function load({ net, stream, events, Buffer }) {
     };
     const timeout = () => {
       if (socket._idle) return socket.destroy();
+      // The clock of an idle spell that a request has ended since.
+      if (!server.timeout && socket.timeout === server.keepAliveTimeout) return;
       const heard = [request?.emit("timeout", socket), queue[0]?.emit("timeout", socket), server.emit("timeout", socket)];
       if (!heard.includes(true)) socket.destroy();
     };
     const release = () => {
       clearTimeout(late);
-      socket.off("data", data).off("end", end).off("error", fail).off("timeout", timeout).off("close", close);
+      socket._tap = null;
+      socket.off("end", end).off("error", fail).off("timeout", timeout).off("close", close);
       server._sockets.delete(socket);
     };
     const close = () => {
@@ -810,11 +747,13 @@ export default function load({ net, stream, events, Buffer }) {
       server._sockets.delete(socket);
       if (request && !request.complete) request.destroy(coded(Error, "ECONNRESET", "aborted"));
       for (const response of queue.splice(0)) {
-        response.destroyed = true;
+        response.destroyed = response._closed = true;
         response.emit("close");
       }
     };
-    socket.on("data", data).on("end", end).on("error", fail).on("timeout", timeout).on("close", close);
+    socket._tap = data;
+    socket.on("end", end).on("error", fail).on("timeout", timeout).on("close", close);
+    socket.resume();
   }
 
   function Server(options, listener) {
@@ -857,8 +796,7 @@ export default function load({ net, stream, events, Buffer }) {
       for (const socket of this._sockets) if (socket._idle || socket._requests === 0) socket.destroy();
     },
     close(callback) {
-      const { close } = Object.getPrototypeOf(this._base ?? Server.prototype);
-      close.call(this, callback);
+      net.Server.prototype.close.call(this, callback);
       this.closeIdleConnections();
       return this;
     },
@@ -1106,7 +1044,8 @@ export default function load({ net, stream, events, Buffer }) {
     let took = false;
     const over = () => {
       took = true;
-      socket.off("data", data).off("end", end).off("error", fail).off("close", close).off("timeout", timeout);
+      socket._tap = null;
+      socket.off("end", end).off("error", fail).off("close", close).off("timeout", timeout);
       if (request.timeout !== undefined) socket.setTimeout(0);
     };
     // Both halves are done: the connection can serve another request.
@@ -1118,7 +1057,9 @@ export default function load({ net, stream, events, Buffer }) {
       else socket.destroySoon();
       closed(request);
     };
-    const parser = new Parser(false, {
+    const parser = new HttpReader(false, request.maxHeaderSize || MAX_HEADER);
+    parser.expect(request.method);
+    const on = {
       head(head) {
         if (head.status < 200 && head.status !== 101) {
           if (head.status === 100) request.emit("continue");
@@ -1128,7 +1069,7 @@ export default function load({ net, stream, events, Buffer }) {
             httpVersion: `1.${head.minor}`,
             httpVersionMajor: 1,
             httpVersionMinor: head.minor,
-            headers: gather({}, head.raw),
+            headers: gather(head.raw, false),
             rawHeaders: head.raw,
           });
           interim = true;
@@ -1140,13 +1081,10 @@ export default function load({ net, stream, events, Buffer }) {
         response.req = request;
         response.joinDuplicateHeaders = request.joinDuplicateHeaders;
         request.res = response;
-        if (request.method === "CONNECT") head.upgrade = true;
-        if (head.upgrade) return;
+        if (head.closes) request._closes = true;
+        if (head.upgrade || request.method === "CONNECT") return;
         if (request.aborted || !request.emit("response", response)) response._dump();
-        return request.method === "HEAD";
       },
-      body: (part) => take(response, part),
-      closes: () => (request._closes = true),
       end(trailers) {
         if (interim) {
           interim = false;
@@ -1158,41 +1096,60 @@ export default function load({ net, stream, events, Buffer }) {
         if (message.readableEnded) settle();
         else message.once("end", settle);
       },
-    });
+    };
     let interim = false;
-    parser.maxHeader = request.maxHeaderSize || MAX_HEADER;
+    const takeOver = (rest) => {
+      over();
+      const name = request.method === "CONNECT" ? "connect" : "upgrade";
+      response.complete = true;
+      if (request.listenerCount(name) > 0) {
+        request._upgraded = true;
+        socket._agentName = undefined;
+        request.agent?.removeSocket?.(socket, { ...request.agent.options, host: request.host, port: socket.remotePort });
+        request.emit(name, response, socket, rest);
+      } else {
+        socket.destroy();
+        if (name === "upgrade") request.emit("error", hangUp());
+      }
+      closed(request);
+    };
 
     const data = (chunk) => {
-      try {
-        const rest = parser.feed(chunk);
-        if (rest === undefined) return;
-        over();
-        const name = request.method === "CONNECT" ? "connect" : "upgrade";
-        response.complete = true;
-        if (request.listenerCount(name) > 0) {
-          request._upgraded = true;
-          socket._agentName = undefined;
-          request.agent?.removeSocket?.(socket, { ...request.agent.options, host: request.host, port: socket.remotePort });
-          request.emit(name, response, socket, rest);
-        } else {
-          socket.destroy();
-          if (name === "upgrade") request.emit("error", hangUp());
+      const heard = parser.feed(chunk);
+      for (let i = 0; i < heard.length; i += 2) {
+        const about = heard[i + 1];
+        switch (heard[i]) {
+          case HEAD:
+            on.head(about);
+            // Whatever a proxy says after agreeing belongs to the tunnel.
+            if (request.method === "CONNECT" && !interim) {
+              const parts = [];
+              for (i += 2; i < heard.length; i += 2) if (heard[i] === BODY || heard[i] === TAKEN_OVER) parts.push(heard[i + 1]);
+              return takeOver(Buffer.concat(parts));
+            }
+            break;
+          case BODY:
+            take(response, about);
+            break;
+          case END:
+            on.end(about);
+            break;
+          case TAKEN_OVER:
+            return takeOver(about);
+          case FAULT: {
+            over();
+            socket.destroy();
+            request.emit("error", faulty(about, chunk));
+            closed(request);
+          }
         }
-        closed(request);
-      } catch (error) {
-        if (!error.code?.startsWith("HPE_")) throw error;
-        error.rawPacket = chunk;
-        over();
-        socket.destroy();
-        request.emit("error", error);
-        closed(request);
       }
     };
     const end = () => {
-      if (!response || !parser.finish()) {
-        if (!response) fail(hangUp());
-        else socket.destroy();
-      }
+      if (!response) return fail(hangUp());
+      const left = parser.finish();
+      if (left === 1) on.end();
+      else if (left === 2) socket.destroy();
     };
     const fail = (error) => {
       over();
@@ -1205,7 +1162,7 @@ export default function load({ net, stream, events, Buffer }) {
     const close = () => {
       if (took) return;
       if (response) {
-        parser.finish();
+        if (parser.finish() === 1) on.end();
         if (!response.complete) response.destroy(coded(Error, "ECONNRESET", "aborted"));
         over();
         closed(request);
@@ -1215,7 +1172,9 @@ export default function load({ net, stream, events, Buffer }) {
       if (!request.emit("timeout") && !response) return;
       response?.emit("timeout");
     };
-    socket.on("data", data).on("end", end).on("error", fail).on("close", close).on("timeout", timeout);
+    socket._tap = data;
+    socket.on("end", end).on("error", fail).on("close", close).on("timeout", timeout);
+    socket.resume();
     request.once("finish", settle);
   }
   const closed = (request) => {
@@ -1234,6 +1193,7 @@ export default function load({ net, stream, events, Buffer }) {
       if (this._contentLength === 0 && !this.useChunkedEncodingByDefault) {
         this._contentLength = undefined;
         this._hasBody = false;
+        this._whole = this._whole && EMPTY;
       }
       this._storeHeader(`${this.method} ${this.path} HTTP/1.1\r\n`);
       this._hasBody = true;
@@ -1301,9 +1261,88 @@ export default function load({ net, stream, events, Buffer }) {
     },
   });
 
+  // `node:https`: the same messages, over sockets that `node:tls` made.
+  function https(tls) {
+    function SecureAgent(options) {
+      if (!(this instanceof SecureAgent)) return new SecureAgent(options);
+      Agent.call(this, options);
+      this.maxCachedSessions = this.options.maxCachedSessions ?? 100;
+    }
+    inherit(SecureAgent, Agent);
+    // Everything that decides whom a connection trusts, and as whom it speaks:
+    // two requests that differ in any of it must not share one.
+    const IDENTITY = [
+      "ca", "cert", "key", "servername", "rejectUnauthorized", "minVersion", "maxVersion", "ALPNProtocols", "secureContext",
+      "checkServerIdentity",
+    ];
+    const numbers = new WeakMap();
+    let last = 0;
+    const text = (value) => {
+      if (value === undefined || value === null) return "";
+      if (Array.isArray(value)) return JSON.stringify(value.map(text));
+      if (ArrayBuffer.isView(value)) return Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("latin1");
+      if (typeof value !== "object" && typeof value !== "function") return JSON.stringify(value);
+      if (!numbers.has(value)) numbers.set(value, ++last);
+      return `#${numbers.get(value)}`;
+    };
+    Object.assign(SecureAgent.prototype, {
+      defaultPort: 443,
+      protocol: "https:",
+      getName(options = {}) {
+        return `${Agent.prototype.getName.call(this, options)}:${IDENTITY.map((name) => text(options[name])).join(":")}`;
+      },
+      createConnection(...args) {
+        const options = args[0] !== null && typeof args[0] === "object" ? { ...args[0] } : { port: args[0], host: args[1], ...args[2] };
+        options.servername ??= net.isIP(options.host) ? "" : options.host;
+        return tls.connect(options);
+      },
+    });
+
+    function SecureServer(options, listener) {
+      if (!(this instanceof SecureServer)) return new SecureServer(options, listener);
+      if (typeof options === "function") [options, listener] = [{}, options];
+      options = { ALPNProtocols: ["http/1.1"], ...options, allowHalfOpen: true };
+      this._configure(options);
+      tls.Server.call(this, options);
+      if (listener) this.on("request", listener);
+      this.on("secureConnection", (socket) => serve(this, socket));
+      this.on("tlsClientError", (error, socket) => {
+        if (!this.emit("clientError", error, socket)) socket.destroy(error);
+      });
+    }
+    inherit(SecureServer, tls.Server);
+    Object.assign(SecureServer.prototype, serving);
+
+    let globalAgent = new SecureAgent({ keepAlive: true, scheduling: "lifo", timeout: 5000 });
+    const request = (...args) => {
+      let options = {};
+      if (typeof args[0] === "string") options = urlOptions(new URL(args.shift()));
+      else if (args[0] instanceof URL) options = urlOptions(args.shift());
+      if (args[0] && typeof args[0] !== "function") Object.assign(options, args.shift());
+      return new ClientRequest({ ...options, _defaultAgent: globalAgent }, args[0]);
+    };
+    return {
+      Agent: SecureAgent,
+      Server: SecureServer,
+      createServer: (options, listener) => new SecureServer(options, listener),
+      request,
+      get(...args) {
+        const sent = request(...args);
+        sent.end();
+        return sent;
+      },
+      get globalAgent() {
+        return globalAgent;
+      },
+      set globalAgent(agent) {
+        globalAgent = agent;
+      },
+    };
+  }
+
   let globalAgent = new Agent({ keepAlive: true, scheduling: "lifo", timeout: 5000 });
   const request = (...args) => new ClientRequest(...args);
-  return {
+  const module = {
     Agent,
     ClientRequest,
     IncomingMessage,
@@ -1332,4 +1371,5 @@ export default function load({ net, stream, events, Buffer }) {
     validateHeaderName,
     validateHeaderValue,
   };
+  return [module, https];
 }
