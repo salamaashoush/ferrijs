@@ -334,7 +334,7 @@ async fn request_is_constructible_and_cloneable() {
   let o = run(
     "const a = new Request('http://x/p', { method: 'post', headers: { 'X-A': 'b' }, body: 'hello', \
        redirect: 'manual', credentials: 'include' }); \
-     const b = new Request(a); \
+     const b = new Request(a.clone()); \
      const ab = await a.text(); \
      let reread = false; try { await a.text(); } catch (e) { reread = e instanceof TypeError; } \
      return { url: a.url, method: a.method, xa: a.headers.get('x-a'), \
@@ -994,10 +994,7 @@ async fn response_body_is_one_stable_stream_and_text_drains_it() {
   assert_eq!(v["hasBody"], serde_json::json!(true), "text() drained the stream");
   assert_eq!(v["used"], serde_json::json!(true));
   assert!(
-    v["second"]
-      .as_str()
-      .unwrap_or_default()
-      .contains("already been consumed"),
+    v["second"].as_str().unwrap_or_default().contains("already been read"),
     "a second read is a TypeError: {v}"
   );
 }
@@ -1011,7 +1008,7 @@ async fn response_text_after_get_reader_is_refused() {
   ))
   .await;
   assert!(
-    val(&o).as_str().unwrap_or_default().contains("locked"),
+    val(&o).as_str().unwrap_or_default().contains("Body is unusable"),
     "a body locked to a reader cannot also be drained by text(): {}",
     val(&o)
   );
@@ -1050,7 +1047,7 @@ async fn clone_of_a_used_response_throws() {
   ))
   .await;
   assert!(
-    val(&o).as_str().unwrap_or_default().contains("used Response"),
+    val(&o).as_str().unwrap_or_default().contains("already been consumed"),
     "cloning a consumed Response is a TypeError: {}",
     val(&o)
   );
@@ -1317,7 +1314,7 @@ async fn fetching_a_request_with_a_read_body_is_a_type_error() {
   let v = val(&o);
   assert_eq!(v["threw"], serde_json::json!(true));
   assert!(
-    v["message"].as_str().unwrap_or_default().contains("already been read"),
+    v["message"].as_str().unwrap_or_default().contains("already been used"),
     "message explains the refusal: {v:?}"
   );
 }

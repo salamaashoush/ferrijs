@@ -24,7 +24,7 @@ use ferrijs_std::web::form_data::FormDataJs;
 /// stream, and only a consumer (a body reader, or `fetch` putting it on
 /// the wire) pulls it.
 pub(crate) enum BodySource<'js> {
-  Bytes(Vec<u8>),
+  Bytes(bytes::Bytes),
   Stream(ReadableStream<'js>),
 }
 
@@ -44,10 +44,21 @@ pub(crate) struct ExtractedBody<'js> {
 impl ExtractedBody<'_> {
   fn bytes(bytes: Vec<u8>, content_type: Option<&str>) -> Self {
     Self {
-      source: BodySource::Bytes(bytes),
+      source: BodySource::Bytes(bytes.into()),
       content_type: content_type.map(ToString::to_string),
       forced: false,
     }
+  }
+}
+
+/// Name the type of a body among its message's headers, unless they do already.
+pub(crate) fn apply_content_type(list: &mut ferrijs_fetch::Headers, body: Option<&ExtractedBody<'_>>) {
+  let Some(body) = body else { return };
+  let Some(content_type) = &body.content_type else { return };
+  if body.forced {
+    list.set("content-type", content_type.clone());
+  } else {
+    list.set_if_absent("content-type", content_type.clone());
   }
 }
 
@@ -68,6 +79,10 @@ pub(crate) fn extract_body<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> rquickjs::Res
     )));
   }
   if let Some(stream) = ReadableStream::of(v) {
+    if stream.is_disturbed() || stream.is_locked() {
+      let message = "Response body object should not be disturbed or locked";
+      return Err(rquickjs::Exception::throw_type(ctx, message));
+    }
     return Ok(Some(ExtractedBody {
       source: BodySource::Stream(stream),
       content_type: None,
@@ -77,7 +92,7 @@ pub(crate) fn extract_body<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> rquickjs::Res
   if let Ok(fd) = Class::<FormDataJs>::from_value(v) {
     let (bytes, content_type) = super::multipart::form_data_to_multipart(&fd.borrow());
     return Ok(Some(ExtractedBody {
-      source: BodySource::Bytes(bytes),
+      source: BodySource::Bytes(bytes.into()),
       content_type: Some(content_type),
       forced: true,
     }));

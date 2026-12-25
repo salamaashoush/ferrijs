@@ -25,3 +25,6 @@ pub mod native;
 pub mod raw;
 pub(crate) mod routine;
 pub mod stepping;
+/// For the crates beside this one, which have interfaces of the web too.
+#[doc(hidden)]
+pub mod webidl;

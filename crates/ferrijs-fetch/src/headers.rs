@@ -26,58 +26,31 @@ pub fn is_valid_name(name: &str) -> bool {
     })
 }
 
-/// Whether an already-[normalized](normalize_value) value is a valid
-/// WHATWG "header value": HTAB, SP, VCHAR, form-feed or NBSP.
+/// Whether an already-[normalized](normalize_value) value may be a header's: each
+/// character is one byte, and none ends the line.
 #[must_use]
 pub fn is_valid_value(value: &str) -> bool {
-  value
-    .chars()
-    .all(|c| c == '\t' || c == ' ' || ('\u{21}'..='\u{7E}').contains(&c) || c == '\u{0C}' || c == '\u{00A0}')
+  !value.contains(|one: char| matches!(one, '\0' | '\r' | '\n') || u32::from(one) > 0xFF)
 }
 
-/// WHATWG header value normalization (WPT `headers-normalize`): strip
-/// leading/trailing SP/HTAB, drop bare CR/LF, and treat an obs-fold
-/// (CRLF + SP/HTAB) as a single space; runs of inner whitespace collapse
-/// to the last one seen.
+/// A value without the space around it, line ends included.
 #[must_use]
 pub fn normalize_value(text: &str) -> String {
-  let input = text.as_bytes();
-  let mut out: Vec<u8> = Vec::with_capacity(input.len());
-  let mut read = 0;
-  while read < input.len() && (input[read] == b' ' || input[read] == b'\t') {
-    read += 1;
-  }
-  let mut pending: Option<u8> = None;
-  while read < input.len() {
-    match input[read] {
-      b'\r'
-        if read + 2 < input.len()
-          && input[read + 1] == b'\n'
-          && (input[read + 2] == b' ' || input[read + 2] == b'\t') =>
-      {
-        pending = Some(input[read + 2]);
-        read += 3;
-      },
-      b'\r' | b'\n' => read += 1,
-      b' ' | b'\t' => {
-        pending = Some(input[read]);
-        read += 1;
-      },
-      byte => {
-        if let Some(ws) = pending.take()
-          && !out.is_empty()
-        {
-          out.push(ws);
-        }
-        out.push(byte);
-        read += 1;
-      },
-    }
-  }
-  while matches!(out.last(), Some(b' ' | b'\t')) {
-    out.pop();
-  }
-  String::from_utf8_lossy(&out).into_owned()
+  text.trim_matches([' ', '\t', '\r', '\n']).to_owned()
+}
+
+/// A value as it is on the wire, where each character is one byte.
+///
+/// `None` for one that is not [valid](is_valid_value).
+#[must_use]
+pub fn to_wire(value: &str) -> Option<Vec<u8>> {
+  value.chars().map(|one| u8::try_from(u32::from(one)).ok()).collect()
+}
+
+/// The other way.
+#[must_use]
+pub fn from_wire(value: &[u8]) -> String {
+  value.iter().copied().map(char::from).collect()
 }
 
 impl Headers {

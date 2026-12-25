@@ -86,7 +86,7 @@ fn to_http_options<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
   let part = |name: &str| -> Result<String> {
     let value = get(name)?;
     if crate::node::check::truthy(&value)? {
-      url_search_params::text(ctx, &value)
+      crate::utils::webidl::text(ctx, &value)
     } else {
       Ok(String::new())
     }
@@ -127,7 +127,7 @@ fn of_domain<'js>(call: &Call<'_, 'js>, body: fn(&str) -> String) -> Result<Valu
   if call.count() == 0 {
     return Err(crate::node::check::missing(call.ctx(), &["domain"]));
   }
-  call.answer(body(&url_search_params::text(call.ctx(), &call.arg(0))?))
+  call.answer(body(&crate::utils::webidl::text(call.ctx(), &call.arg(0))?))
 }
 
 /// Encode trailing space as `%20` in opaque paths before a setter runs.

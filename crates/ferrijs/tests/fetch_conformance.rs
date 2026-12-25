@@ -210,3 +210,11 @@ async fn web_platform_objects_match_the_spec() {
     fails.join("\n")
   );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_answer_is_nodes() {
+  let run = run(include_str!("fetch/semantics.js")).await;
+  let said: Vec<String> = serde_json::from_value(run.result.expect("runs")).expect("lines");
+  let known: Vec<&str> = include_str!("fetch/semantics.node27.txt").lines().collect();
+  assert_eq!(said, known);
+}

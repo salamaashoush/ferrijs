@@ -453,7 +453,8 @@ async fn send_hop(
       .request(method.clone(), request_url.clone())
       .timeout(timeout_left);
     for (k, v) in headers.iter() {
-      builder = builder.header(k, v);
+      let value = super::headers::to_wire(v).unwrap_or_default();
+      builder = builder.header(k, value);
     }
     let streamed = stream.is_some();
     if let Some(stream) = stream.take() {
@@ -756,7 +757,7 @@ fn into_response(
   let headers: Headers = response
     .headers()
     .iter()
-    .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+    .map(|(k, v)| (k.to_string(), super::headers::from_wire(v.as_bytes())))
     .collect::<Vec<_>>()
     .into();
   let unfollowed_redirect = redirect == RedirectMode::Manual && response.status().is_redirection();

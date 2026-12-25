@@ -1,0 +1,102 @@
+value two spaces "x  y"
+value tab "x\ty"
+value trim "x"
+value crlf TypeError
+value trail lf "a"
+value fold TypeError
+value latin "été"
+value wide TypeError
+value nul TypeError
+value ctl "a\u0001b"
+value del "ab"
+value empty ""
+value num "5"
+value null "null"
+value undef "undefined"
+name "" TypeError
+name "a b" TypeError
+name "aé" TypeError
+name "A" [["a","1"]]
+name "a:" TypeError
+resp bad header TypeError
+req bad header TypeError
+get bad TypeError
+has bad TypeError
+delete bad TypeError
+set-cookie get ["a, b",["set-cookie","set-cookie"],["a","b"]]
+init iterable [["x","1"],["y","2"]]
+init gen [["x","1"]]
+init usp [["q","1"]]
+init str TypeError
+init pair3 TypeError
+init null TypeError
+init num TypeError
+mutate iter ["b","b","c","d"]
+foreach args ["1","a",true,true]
+tag ["[object Headers Iterator]","function",true,"{\"value\":[\"a\",\"1\"],\"done\":false}","{\"done\":true}"]
+used by reader resp [false,true,"TypeError"]
+used by reader req [false,true,"TypeError"]
+cancel [true]
+null bodies [null,null,null,false,null,null,null]
+read locked TypeError
+after text TypeError
+after text locked [false,true,true]
+clone used TypeError
+clone both ["a","a",true]
+clone after body ["a","a"]
+clone null [null,null]
+req used new [true,"a",true]
+req used twice TypeError
+get body TypeError
+method lower ["POST","patch","Foo"]
+bad method TypeError
+trace TypeError
+bad url TypeError
+cred url TypeError
+url norm ["http://a.example/","http://a.example/b#c"]
+status 199 RangeError
+status 600 RangeError
+status str 201
+status float 200
+status nan RangeError
+status undef 200
+status 101 RangeError
+statusText bad TypeError
+statusText num "5"
+json opts [201,[["content-type","x/y"]],"{\"a\":1}","default"]
+json 204 TypeError
+json bad status RangeError
+json tojson "{\"d\":\"1970-01-01T00:00:00.000Z\",\"n\":null}"
+json cyc TypeError
+json bigint TypeError
+redirect [302,"http://a.example/b%20c","default",false]
+redirect url "http://a.example/"
+blob ["text/plain",1]
+bytes ["Uint8Array",2]
+form none TypeError
+new target [true,true,201,"[object Response]"]
+no new TypeError
+req no arg TypeError
+init str TypeError
+names [["type","url","redirected","status","ok","statusText","headers","body","bodyUsed","clone","blob","arrayBuffer","text","json","formData","bytes","textStream"],["arrayBuffer","blob","body","bodyUsed","bytes","cache","clone","credentials","destination","duplex","formData","headers","integrity","isHistoryNavigation","isReloadNavigation","json","keepalive","method","mode","redirect","referrer","referrerPolicy","signal","text","textStream","url"],["append","delete","get","has","set","getSetCookie","keys","values","entries","forEach"],["error","json","length","name","prototype","redirect"],0,1,0,0]
+illegal TypeError
+illegal text TypeError
+defaults ["default","same-origin","","half","",false,"cors","follow","about:client",""]
+bad enum TypeError
+bom text "a"
+bom json 1
+empty json SyntaxError
+bad json SyntaxError
+proto ["__proto__","a","b"]
+dup {"a":2}
+bad utf8 "�"
+nul "\u0000 x"
+lone "\ud800"
+reading [true,true,true]
+twice TypeError
+null body [false,null,""]
+resp json undefined TypeError
+redirect rel TypeError
+status RangeError
+204 body TypeError
+detached 3

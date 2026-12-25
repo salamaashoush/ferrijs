@@ -9,6 +9,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use ferrijs_fetch::ByteStream;
 use ferrijs_std::context::CtxExtension;
 use ferrijs_std::stream_web::{Feed, Pulled, ReadableStream, Source, chunk_bytes};
@@ -29,19 +30,19 @@ pub type NetBody = Arc<AsyncMutex<Option<ByteStream>>>;
 /// execute-level backstop poisons the whole VM.
 const NET_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
 
-struct Payload(Cell<Vec<u8>>);
+struct Payload(Cell<Bytes>);
 
 impl Source for Payload {
   fn pull<'js>(&self, _: &Ctx<'js>, feed: &Feed<'js>) -> rquickjs::Result<Pulled> {
-    feed.bytes(self.0.take())?;
+    feed.bytes(self.0.take().into())?;
     feed.close()?;
     Ok(Pulled::Now)
   }
 }
 
 /// A `ReadableStream` over an in-memory payload.
-pub fn from_bytes<'js>(ctx: &Ctx<'js>, bytes: Vec<u8>) -> rquickjs::Result<ReadableStream<'js>> {
-  ReadableStream::new(ctx, Payload(Cell::new(bytes)), false)
+pub fn from_bytes<'js>(ctx: &Ctx<'js>, bytes: Bytes) -> rquickjs::Result<ReadableStream<'js>> {
+  ReadableStream::new(ctx, Payload(Cell::new(bytes)), true)
 }
 
 /// Hand a JS `ReadableStream` to the HTTP engine as a request body.
@@ -94,7 +95,7 @@ pub fn to_byte_stream<'js>(ctx: &Ctx<'js>, stream: &ReadableStream<'js>) -> rqui
 /// `cancel()` releases the socket so a partially-read body does not pin
 /// the connection.
 pub fn from_net<'js>(ctx: &Ctx<'js>, net: NetBody) -> rquickjs::Result<ReadableStream<'js>> {
-  ReadableStream::new(ctx, Net(net), false)
+  ReadableStream::new(ctx, Net(net), true)
 }
 
 struct Net(NetBody);
@@ -117,7 +118,7 @@ impl Source for Net {
       }
       drop(guard);
       match chunk {
-        Ok(Some(bytes)) => feed.bytes(bytes.to_vec())?,
+        Ok(Some(bytes)) => feed.bytes(bytes.into())?,
         Ok(None) => feed.close()?,
         Err(message) => feed.fail(&rquickjs::String::from_str(ctx2, &message)?.into_value())?,
       }

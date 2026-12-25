@@ -6,9 +6,9 @@ use rquickjs::{Class, Ctx, IntoJs as _, Object, Result, Value};
 use url::Url;
 
 use super::url_class::URL;
-use super::url_search_params::text;
 use crate::node::{check, coded, make_error, path as node_path};
 use crate::utils::native::Call;
+use crate::utils::webidl::text;
 
 /// Whether paths are to be those of Windows.
 fn is_windows(call: &Call<'_, '_>) -> Result<bool> {

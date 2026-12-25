@@ -8,8 +8,9 @@ use rquickjs::function::Opt;
 use rquickjs::{Class, Ctx, FromJs, JsLifetime, Object, Result, Value, atom::PredefinedAtom};
 use url::{Url, quirks};
 
-use super::url_search_params::{Query, URLSearchParams, text};
+use super::url_search_params::{Query, URLSearchParams};
 use crate::node::{check, make_error};
+use crate::utils::webidl::text;
 
 /// See the [module](self).
 #[derive(JsLifetime)]

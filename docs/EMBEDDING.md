@@ -275,7 +275,11 @@ impl Oracle for ScriptOracle {
 
 ## Errors
 
-A binding throws real JavaScript errors that carry their whole message:
+`OrThrow` throws a failure of the host's own: `parse(text).or_throw(&ctx)?`, or
+`or_type_error` and `or_range_error`. An error that a script threw passes
+through as it is.
+
+For one made on the spot, these carry the whole message: `value::error`,
 `value::type_error`, `value::range_error`, `value::throw_error` (any
 built-in class, with an optional Node-style `code`) and
 `value::throw_named`.
@@ -333,20 +337,19 @@ async fn answer<'js>(ctx: Ctx<'js>, handler: Function<'js>) -> Result<Vec<u8>> {
     ..Request::default()
   };
   let answer: Value<'js> = handler.call((request,))?;
-  match Response::take(&ctx, &answer)? {
+  match Response::take(&ctx, &answer)?.and_then(|response| response.content) {
     None => Ok(Vec::new()),
-    Some(response) => match response.content {
-      Content::Bytes(bytes) => Ok(bytes),
-      // No more than this is read, however much the script sends.
-      Content::Stream(stream) => stream.read_to_end(1 << 20).await,
-    },
+    Some(Content::Bytes(bytes)) => Ok(bytes.into()),
+    // No more than this is read, however much the script sends.
+    Some(Content::Stream(stream)) => stream.read_to_end(1 << 20).await,
   }
 }
 ```
 
 `Body::of` reads anything `fetch` takes for a body, `header_pairs` anything it
 takes for headers, and `form_fields` and `form` go between a `FormData` and its
-parts.
+parts. A function that makes answers returns a `Response`, and `extend_response`
+makes a class of the host's own that is one, as `class Name extends Response` does.
 
 ## Asking the policy
 

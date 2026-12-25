@@ -3,8 +3,11 @@
 //! What a host that serves requests does with the objects of the web: it hands a
 //! script a `Request` and sends what the script answers with.
 
-use ferrijs::js::{Ctx, Function, Result, Value};
-use ferrijs::web::{Body, Content, MultipartField, MultipartValue, Request, Response, form, form_fields, header_pairs};
+use ferrijs::js::{Ctx, Function, Opt, Result, Value};
+use ferrijs::web::{
+  Body, Content, MultipartField, MultipartValue, Request, Response, define_classes, extend_response, form, form_fields,
+  header_pairs,
+};
 use ferrijs::{FnExtension, RunOptions, Runtime};
 use serde_json::json;
 
@@ -24,8 +27,9 @@ async fn sent<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<Vec<Option<String
       .map(|(name, value)| format!("{name}: {value}"))
       .collect();
     let body = match answer.content {
-      Content::Stream(stream) => String::from_utf8_lossy(&stream.read_to_end(1000).await?).into_owned(),
-      bytes @ Content::Bytes(_) => text(bytes),
+      Some(Content::Stream(stream)) => String::from_utf8_lossy(&stream.read_to_end(1000).await?).into_owned(),
+      Some(bytes) => text(bytes),
+      None => String::new(),
     };
     let first = format!("{} {}", answer.status, answer.status_text);
     return Ok(vec![Some(first), Some(headers.join("; ")), Some(body)]);
@@ -45,7 +49,7 @@ fn install(ctx: &Ctx<'_>) -> Result<()> {
       ("content-type".into(), "application/json".into()),
       ("x-id".into(), "7".into()),
     ],
-    body: br#"{"n":1}"#.to_vec(),
+    body: r#"{"n":1}"#.into(),
   };
   globals.set("received", request)?;
   globals.set("sent", Function::new(ctx.clone(), ferrijs::js::Async(sent))?)?;
@@ -156,6 +160,62 @@ async fn headers_and_forms_go_both_ways() {
       true,
       ["a", "f"],
       null
+    ])
+  );
+}
+
+fn html<'js>(ctx: &Ctx<'js>, body: String, init: Opt<Value<'js>>) -> Result<Value<'js>> {
+  let answer = Response::new(ctx, init.0, Some("text/html"), Some(Content::Bytes(body.into())))?;
+  answer.into_js_as(ctx, "PageResponse")
+}
+
+fn install_page(ctx: &Ctx<'_>) -> Result<()> {
+  install(ctx)?;
+  define_classes(ctx)?;
+  let class = extend_response(ctx, "PageResponse")?;
+  class.set(
+    "html",
+    Function::new(ctx.clone(), |ctx, body, init| html(&ctx, body, init))?,
+  )?;
+  ctx.globals().set("PageResponse", class)
+}
+
+#[tokio::test]
+async fn a_host_has_a_response_of_its_own_kind() {
+  let realm = Runtime::builder()
+    .without_fetch()
+    .extension(FnExtension::new("pages", install_page))
+    .build()
+    .await
+    .expect("a realm");
+  let source = "
+    const kind = (body) => { try { return body() } catch (error) { return error.name } };
+    const page = PageResponse.html('<p>', { status: 201, headers: { a: '1' } });
+    const made = new PageResponse('x', { status: 202 });
+    class Own extends PageResponse { get twice() { return this.status * 2 } }
+    return [typeof fetch, page instanceof PageResponse, page instanceof Response, page.constructor === PageResponse,
+      page.status, [...page.headers], await page.text(), made instanceof PageResponse, made.status, new Own('').twice,
+      PageResponse.json({}) instanceof Response, kind(() => PageResponse('x')),
+      kind(() => PageResponse.html('', { status: 99 })), await sent(made), new Request('http://acme.example/').url]";
+  let run = realm.eval_script(source, &[], RunOptions::default()).await;
+  assert_eq!(
+    run.result.expect("runs"),
+    json!([
+      "undefined",
+      true,
+      true,
+      true,
+      201,
+      [["a", "1"], ["content-type", "text/html"]],
+      "<p>",
+      true,
+      202,
+      400,
+      true,
+      "TypeError",
+      "RangeError",
+      ["202 ", "content-type: text/plain;charset=UTF-8", "x"],
+      "http://acme.example/"
     ])
   );
 }

@@ -9,18 +9,17 @@ use std::rc::Rc;
 
 use rquickjs::atom::PredefinedAtom;
 use rquickjs::class::Trace;
-use rquickjs::convert::Coerced;
 use rquickjs::function::Opt;
 use rquickjs::object::{Filter, Property};
 use rquickjs::{Array, Class, Ctx, JsLifetime, Null, Object, Result, Value};
 use url::{Url, form_urlencoded};
 
 use crate::node::{check, coded};
-use crate::utils::bytes::get_lossy_string;
 use crate::utils::instance::instance;
 use crate::utils::native::{Call, Native, apply, getter, methods};
 use crate::utils::primordials::{BasePrimordials, Primordial as _};
 use crate::utils::stepping::{Steps, stepper};
+use crate::utils::webidl::{each, text};
 
 pub(super) type Pairs = Vec<(String, String)>;
 
@@ -106,18 +105,6 @@ fn written(pairs: &Pairs) -> String {
   let mut out = form_urlencoded::Serializer::new(String::new());
   out.extend_pairs(pairs);
   out.finish()
-}
-
-/// A value as the text that the web has everywhere: with no half of a character.
-pub(super) fn text<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<String> {
-  if value.is_string() {
-    return get_lossy_string(value.clone());
-  }
-  if value.is_symbol() {
-    let message = "Cannot convert a Symbol value to a string";
-    return Err(rquickjs::Exception::throw_type(ctx, message));
-  }
-  get_lossy_string(value.get::<Coerced<rquickjs::String<'js>>>()?.0.into_value())
 }
 
 /// See the [module](self).
@@ -213,36 +200,6 @@ fn given<'js>(ctx: &Ctx<'js>, init: &Value<'js>, object: &Object<'js>) -> Result
     Ok(())
   })?;
   Ok(pairs)
-}
-
-/// `for (const item of of)`. The iterator is told when `body` fails.
-fn each<'js>(
-  ctx: &Ctx<'js>,
-  of: &Value<'js>,
-  method: &Value<'js>,
-  mut body: impl FnMut(Value<'js>) -> Result<()>,
-) -> Result<()> {
-  let not_iterator = || rquickjs::Exception::throw_type(ctx, "Result of the Symbol.iterator method is not an object");
-  let iterator = apply(method, of, &[])?;
-  let object = iterator.as_object().ok_or_else(not_iterator)?;
-  let next: Value<'js> = object.get(PredefinedAtom::Next)?;
-  loop {
-    let step = apply(&next, &iterator, &[])?;
-    let step = step.as_object().ok_or_else(not_iterator)?;
-    if check::truthy(&step.get(PredefinedAtom::Done)?)? {
-      return Ok(());
-    }
-    if let Err(error) = body(step.get(PredefinedAtom::Value)?) {
-      let thrown = ctx.catch();
-      let end: Value<'js> = object.get("return")?;
-      if end.is_function() {
-        // What it fails with is not what went wrong first.
-        let _ = apply(&end, &iterator, &[]);
-        let _ = ctx.catch();
-      }
-      return Err(if error.is_exception() { ctx.throw(thrown) } else { error });
-    }
-  }
 }
 
 fn record<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Result<Pairs> {
