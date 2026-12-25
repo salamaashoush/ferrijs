@@ -5,7 +5,7 @@
 //! function that `socket::hears` makes.
 
 mod address;
-mod args;
+pub(super) mod args;
 mod server;
 mod socket;
 mod wire;
@@ -19,18 +19,24 @@ use crate::node::check;
 use crate::node::render::text_of;
 use crate::utils::native::{Native, methods};
 use crate::utils::raw::Name;
+#[cfg(feature = "tls")]
+pub(super) use address::parse_ip;
 use args::{Asked, invoke};
+#[cfg(feature = "tls")]
+pub(super) use socket::{adopt, hears};
+#[cfg(feature = "tls")]
+pub(super) use wire::{Handle, Under, pair};
 pub(super) use wire::{Order, Orders, Shared, Stream, relay, resolve};
 
 /// What a realm that loaded the module keeps.
-struct Net<'js> {
+pub(super) struct Net<'js> {
   handle: Name<'js>,
   tap: Name<'js>,
   connecting: Name<'js>,
   timer: Name<'js>,
   /// The prototypes of the two classes, and what they extend.
-  socket: Object<'js>,
-  server: Object<'js>,
+  pub(super) socket: Object<'js>,
+  pub(super) server: Object<'js>,
   duplex: Value<'js>,
   emitter: Value<'js>,
   on_end: Value<'js>,
@@ -52,7 +58,7 @@ unsafe impl<'js> JsLifetime<'js> for Loaded<'js> {
   type Changed<'to> = Loaded<'to>;
 }
 
-fn net<'js>(ctx: &Ctx<'js>) -> Result<Rc<Net<'js>>> {
+pub(super) fn net<'js>(ctx: &Ctx<'js>) -> Result<Rc<Net<'js>>> {
   if let Some(loaded) = ctx.userdata::<Loaded<'js>>() {
     return Ok(Rc::clone(&loaded.net));
   }

@@ -461,9 +461,9 @@ fn failed<'js>(ctx: &Ctx<'js>, dial: &Dial, failures: Vec<Failure>) -> Result<Va
 }
 
 pub(in crate::node) enum Order<'js> {
-  /// Go on in TLS.
   #[cfg(feature = "tls")]
-  Secure(crate::node::tls::Setup),
+  /// Go on in TLS, with what the script had read already before the rest.
+  Secure(crate::node::tls::Setup<'js>, Vec<u8>),
   Write(Vec<u8>, Function<'js>),
   /// Send what is queued, then say there is no more.
   Finish(Function<'js>),
@@ -598,6 +598,14 @@ impl<'js> Handle<'js> {
     self.option(Order::KeepAlive(how));
   }
 
+  /// Go on in TLS. What arrives before the handshake is over is part of it, and
+  /// never the script's to read: from here on, not when its turn comes.
+  #[cfg(feature = "tls")]
+  pub(in crate::node) fn secure(&self, setup: crate::node::tls::Setup<'js>, ahead: Vec<u8>) {
+    self.shared.set(&self.shared.securing, true);
+    self.order(Order::Secure(setup, ahead));
+  }
+
   pub fn set_type_of_service(&self, to: i32) {
     self.option(Order::TypeOfService(to));
   }
@@ -689,23 +697,6 @@ impl<'js> Handle<'js> {
     self.set_type_of_service(to);
   }
 
-  /// What arrives before a handshake is over is part of it, and never the
-  /// script's to read: from here on, not when its turn comes.
-  pub fn secure(&self, ctx: Ctx<'js>, options: Object<'js>) -> Result<()> {
-    #[cfg(feature = "tls")]
-    {
-      let setup = crate::node::tls::Setup::read(&ctx, &options)?;
-      self.shared.set(&self.shared.securing, true);
-      self.order(Order::Secure(setup));
-      Ok(())
-    }
-    #[cfg(not(feature = "tls"))]
-    {
-      let _ = options;
-      Err(rquickjs::Exception::throw_type(&ctx, "TLS is not part of this build"))
-    }
-  }
-
   pub fn read(&self, ctx: Ctx<'js>, on: bool) {
     self.shared.set(&self.shared.reading, on);
     keep_busy(&ctx, &self.shared);
@@ -735,7 +726,10 @@ pub(in crate::node) enum Stream {
   #[cfg(unix)]
   Unix(UnixStream),
   #[cfg(feature = "tls")]
-  Tls(Box<tokio_rustls::TlsStream<TcpStream>>),
+  Tls(Box<tokio_rustls::TlsStream<Under>>),
+  /// One end of a pair within the process, for TLS over what is no socket.
+  #[cfg(feature = "tls")]
+  Within(tokio::io::DuplexStream),
 }
 
 impl Stream {
@@ -746,7 +740,9 @@ impl Stream {
       #[cfg(unix)]
       Self::Unix(_) => None,
       #[cfg(feature = "tls")]
-      Self::Tls(stream) => Some(stream.get_ref().0),
+      Self::Tls(stream) => stream.get_ref().0.stream.tcp(),
+      #[cfg(feature = "tls")]
+      Self::Within(_) => None,
     }
   }
 
@@ -760,6 +756,8 @@ impl Stream {
       Self::Plain(stream) => Pin::new(stream).poll_read(cx, into),
       #[cfg(unix)]
       Self::Unix(stream) => Pin::new(stream).poll_read(cx, into),
+      #[cfg(feature = "tls")]
+      Self::Within(stream) => Pin::new(stream).poll_read(cx, into),
       #[cfg(feature = "tls")]
       Self::Tls(stream) => Pin::new(stream).poll_read(cx, into).map(|read| match read {
         // Closed without TLS's own goodbye, as many servers do.
@@ -775,6 +773,8 @@ impl Stream {
       #[cfg(unix)]
       Self::Unix(stream) => Pin::new(stream).poll_write(cx, bytes),
       #[cfg(feature = "tls")]
+      Self::Within(stream) => Pin::new(stream).poll_write(cx, bytes),
+      #[cfg(feature = "tls")]
       Self::Tls(stream) => Pin::new(stream).poll_write(cx, bytes),
     }
   }
@@ -784,6 +784,8 @@ impl Stream {
       Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
       #[cfg(unix)]
       Self::Unix(stream) => Pin::new(stream).poll_flush(cx),
+      #[cfg(feature = "tls")]
+      Self::Within(stream) => Pin::new(stream).poll_flush(cx),
       #[cfg(feature = "tls")]
       Self::Tls(stream) => Pin::new(stream).poll_flush(cx),
     }
@@ -795,9 +797,62 @@ impl Stream {
       #[cfg(unix)]
       Self::Unix(stream) => Pin::new(stream).poll_shutdown(cx),
       #[cfg(feature = "tls")]
+      Self::Within(stream) => Pin::new(stream).poll_shutdown(cx),
+      #[cfg(feature = "tls")]
       Self::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
     }
   }
+}
+
+/// What TLS runs over: a stream, and what a script had read of it already.
+#[cfg(feature = "tls")]
+pub(in crate::node) struct Under {
+  ahead: Vec<u8>,
+  stream: Stream,
+}
+
+#[cfg(feature = "tls")]
+impl tokio::io::AsyncRead for Under {
+  fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, into: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    if self.ahead.is_empty() {
+      return self.stream.poll_read(cx, into);
+    }
+    let count = self.ahead.len().min(into.remaining());
+    into.put_slice(&self.ahead[..count]);
+    self.ahead.drain(..count);
+    Poll::Ready(Ok(()))
+  }
+}
+
+#[cfg(feature = "tls")]
+impl tokio::io::AsyncWrite for Under {
+  fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+    self.stream.poll_write(cx, bytes)
+  }
+
+  fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    self.stream.poll_flush(cx)
+  }
+
+  fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    self.stream.poll_shutdown(cx)
+  }
+}
+
+/// Two handles whose sockets, that `hear` them, are connected to each other.
+#[cfg(feature = "tls")]
+pub(in crate::node) fn pair<'js>(ctx: &Ctx<'js>, hear: [Function<'js>; 2]) -> Result<[Class<'js, Handle<'js>>; 2]> {
+  let (one, other) = tokio::io::duplex(CHUNK);
+  let [first, second] = hear;
+  let open = |stream, on_event| {
+    let shared = Shared::open();
+    let (handle, orders) = handle(ctx, &shared, false)?;
+    shared.stream.replace(Some(Stream::Within(stream)));
+    keep_busy(ctx, &shared);
+    crate::background::spawn(ctx, relay(shared, orders, on_event, Vec::new()));
+    Ok::<_, rquickjs::Error>(handle)
+  };
+  Ok([open(one, first)?, open(other, second)?])
 }
 
 impl Shared {
@@ -951,11 +1006,11 @@ pub(in crate::node) async fn relay<'js>(
           continue;
         },
         #[cfg(feature = "tls")]
-        Order::Secure(setup) => {
-          let Some(Stream::Plain(tcp)) = shared.stream.take() else {
+        Order::Secure(setup, ahead) => {
+          let Some(stream) = shared.stream.take() else {
             return;
           };
-          match Box::pin(setup.shake(tcp)).await {
+          match Box::pin(setup.shake(&ctx, Under { ahead, stream })).await {
             Ok((secured, how)) => {
               shared.stream.replace(Some(Stream::Tls(Box::new(secured))));
               shared.set(&shared.securing, false);

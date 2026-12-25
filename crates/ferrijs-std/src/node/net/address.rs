@@ -13,7 +13,7 @@ use crate::node::{check, coded};
 
 /// The text of an address, whose zone names an interface: `IpAddr` has no place
 /// for that.
-pub(super) fn parse_ip(text: &str) -> Option<IpAddr> {
+pub(in crate::node) fn parse_ip(text: &str) -> Option<IpAddr> {
   match text.split_once('%') {
     Some((address, zone))
       if !zone.is_empty() && zone.chars().all(|c| c.is_ascii_alphanumeric() || "-.:".contains(c)) =>

@@ -40,7 +40,7 @@ zstd = ["dep:zstd"]
 # `node:net`, `node:http` and `node:dns`, under the `net` grant.
 net = ["tokio/net"]
 # `node:tls` and `node:https`, on the TLS stack `fetch` uses.
-tls = ["net", "dep:rustls", "dep:rustls-platform-verifier", "dep:tokio-rustls"]
+tls = ["net", "dep:aws-lc-rs", "dep:rustls", "dep:rustls-platform-verifier", "dep:tokio-rustls"]
 # The `URLPattern` global.
 urlpattern = ["dep:urlpattern"]
 # `fs.watch`. Without it that function says it is unavailable.

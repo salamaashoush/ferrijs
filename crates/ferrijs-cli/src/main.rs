@@ -420,7 +420,12 @@ fn main() -> ExitCode {
 
 async fn async_main(stamp: &dyn Fn(&str)) -> ExitCode {
   tracing_subscriber::fmt()
-    .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+    // A certificate that is refused is an error of the script's, which hears of
+    // it, and not one of ours.
+    .with_env_filter(
+      tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("error,rustls_platform_verifier=off")),
+    )
     .with_writer(std::io::stderr)
     .init();
   stamp("tracing installed");

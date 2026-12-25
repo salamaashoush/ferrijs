@@ -45,10 +45,18 @@ fn certificates() -> Value {
     let certificate = params.signed_by(&key, &authority).expect("signed");
     json!({ "cert": certificate.pem(), "key": key.serialize_pem() })
   };
-  json!({ "ca": authority.pem(), "good": signed(2090), "old": signed(2021) })
+  // Its name is in the subject alone, as it was done before there were others.
+  let named = |name: &str| {
+    let key = KeyPair::generate().expect("key");
+    let mut params = CertificateParams::new(Vec::new()).expect("params");
+    params.distinguished_name.push(rcgen::DnType::CommonName, name);
+    let certificate = params.signed_by(&key, &authority).expect("signed");
+    json!({ "cert": certificate.pem(), "key": key.serialize_pem() })
+  };
+  json!({ "ca": authority.pem(), "good": signed(2090), "old": signed(2021), "named": named("plain.test") })
 }
 
-const TLS: &str = "const [{ ca, good, old }] = args; const tls = require('tls'); const https = require('https'); const net = require('net'); const { once } = require('events');
+const TLS: &str = "const [{ ca, good, old, named }] = args; const tls = require('tls'); const https = require('https'); const net = require('net'); const { once } = require('events');
   const serve = async (options, heard) => { const server = tls.createServer(options, heard).listen(0, '127.0.0.1'); await once(server, 'listening'); return server };
   const text = async (stream) => { let all = ''; for await (const part of stream) all += part; return all };
   const dial = (server, options) => new Promise((resolve) => { const socket = tls.connect({ port: server.address().port, host: '127.0.0.1', ...options });
@@ -88,6 +96,81 @@ async fn a_plain_connection_goes_on_in_tls() {
      const secure = tls.connect({{ socket, ca, servername: 'good.test' }}); secure.write('word'); const said = await text(secure); server.close(); return said"
   );
   assert_eq!(eval(loopback(), &source, &[certificates()]).await, json!("secret word"));
+}
+
+#[tokio::test]
+async fn a_session_is_taken_up_again_only_where_it_was_believed() {
+  let source = format!(
+    "{TLS} const server = await serve(good, (socket) => socket.end('in'));
+     const twice = async (options) => {{ const seen = []; for (let i = 0; i < 2; i++) {{
+       const socket = tls.connect({{ port: server.address().port, host: '127.0.0.1', ...options }}); await once(socket, 'secureConnect');
+       seen.push(socket.isSessionReused(), socket.authorized); await text(socket) }} return seen }};
+     const answers = [await twice({{ ca }}), await twice({{ rejectUnauthorized: false }})]; server.close(); return answers"
+  );
+  assert_eq!(
+    eval(loopback(), &source, &[certificates()]).await,
+    json!([[false, true, true, true], [false, false, false, false]])
+  );
+}
+
+#[tokio::test]
+async fn a_server_shows_the_certificate_of_the_name_that_was_asked_for() {
+  let source = format!(
+    "{TLS} const server = await serve(good, (socket) => socket.end(String(socket.servername))); server.addContext('*.plain.test', named);
+     server.addContext('plain.test', tls.createSecureContext(named));
+     const chosen = await serve({{ SNICallback: (name, done) => name === 'plain.test' ? done(null, tls.createSecureContext(named)) : done(new Error('none')) }}, (socket) => socket.end('in'));
+     const refused = once(chosen, 'tlsClientError');
+     const answers = [await dial(server, {{ ca, servername: 'plain.test' }}), await dial(server, {{ ca, servername: 'good.test' }}),
+       await dial(server, {{ ca, servername: 'a.plain.test' }}), await dial(chosen, {{ ca, servername: 'plain.test' }})];
+     await dial(chosen, {{ ca, servername: 'other.test' }}); answers.push((await refused)[0].message);
+     server.close(); chosen.close(); return answers"
+  );
+  assert_eq!(
+    eval(loopback(), &source, &[certificates()]).await,
+    json!([
+      [true, null, "plain.test"],
+      [true, null, "good.test"],
+      "ERR_TLS_CERT_ALTNAME_INVALID",
+      [true, null, "in"],
+      "none"
+    ])
+  );
+}
+
+#[tokio::test]
+async fn tls_goes_over_any_stream() {
+  let source = format!(
+    "{TLS} const {{ duplexPair }} = require('stream'); const [near, far] = duplexPair();
+     const server = tls.createServer(good, (socket) => socket.pipe(socket)); server.emit('connection', far);
+     const secure = tls.connect({{ socket: near, ca, servername: 'good.test' }}); secure.end('through a pair');
+     const said = await text(secure); const failed = new tls.TLSSocket(duplexPair()[0]);
+     failed.destroy(new Error('gone')); const [error] = await once(failed, 'error');
+     return [said, secure.authorized, secure.getProtocol(), error.message]"
+  );
+  assert_eq!(
+    eval(loopback(), &source, &[certificates()]).await,
+    json!(["through a pair", true, "TLSv1.3", "gone"])
+  );
+}
+
+#[tokio::test]
+async fn only_the_named_ciphers_are_spoken_and_a_key_fits_its_certificate() {
+  let source = format!(
+    "{TLS} const server = await serve({{ ...good, maxVersion: 'TLSv1.2', ciphers: 'ECDHE-ECDSA-AES128-GCM-SHA256' }}, (socket) => socket.end(socket.getCipher().name));
+     const threw = (call) => {{ try {{ call(); return 'made' }} catch (error) {{ return error.code }} }};
+     const answers = [await dial(server, {{ ca }}), await dial(server, {{ ca, ciphers: 'ECDHE-ECDSA-AES256-GCM-SHA384', maxVersion: 'TLSv1.2' }}) !== null,
+       threw(() => tls.createSecureContext({{ ciphers: 'RC4-MD5' }})), threw(() => tls.createSecureContext({{ cert: good.cert, key: old.key }}))];
+     server.close(); return answers"
+  );
+  assert_eq!(
+    eval(loopback(), &source, &[certificates()]).await,
+    json!([
+      [true, null, "ECDHE-ECDSA-AES128-GCM-SHA256"],
+      true,
+      "ERR_SSL_NO_CIPHER_MATCH",
+      "ERR_OSSL_X509_KEY_VALUES_MISMATCH"
+    ])
+  );
 }
 
 // One connection counts: the last is refused before the server is done with it.

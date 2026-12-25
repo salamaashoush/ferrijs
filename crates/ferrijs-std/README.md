@@ -70,8 +70,9 @@ make aborts the process, which no script may do to its host.
 - `process.on('uncaughtException')` hears what a timer, a tick or a listener
   throws. What the script's own body throws goes to the host as the run's
   result, and `unhandledRejection` is not emitted.
-- `net` and `tls` connect over TCP only, not to a local socket path, and `tls`
-  speaks TLS 1.2 and 1.3 with PEM keys, not PFX.
+- `tls` speaks TLS 1.2 and 1.3 with PEM keys, not PFX. A certificate from
+  before X.509 version 3 is never `authorized`, though a socket with
+  `rejectUnauthorized: false` still talks to whoever has its key.
 - `PerformanceObserver`, the resource and navigation entries, and Node's
   `eventLoopUtilization` and `nodeTiming` are missing. Nothing evicts marks: a
   program that marks in a loop has to call `clearMarks`.

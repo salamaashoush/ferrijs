@@ -171,7 +171,7 @@ fn own_buffer<'js>(ctx: &Ctx<'js>, onread: &Object<'js>) -> Result<Value<'js>> {
 
 /// Give a socket its connection, with what was asked of it before there was
 /// one.
-pub(super) fn adopt<'js>(net: &Net<'js>, socket: &Object<'js>, handle: &Value<'js>) -> Result<()> {
+pub(in crate::node) fn adopt<'js>(net: &Net<'js>, socket: &Object<'js>, handle: &Value<'js>) -> Result<()> {
   let ctx = socket.ctx();
   socket.set(net.handle.atom(), handle.clone())?;
   let Some(handle) = handle.as_object() else {
@@ -219,7 +219,7 @@ fn settle<'js>(net: &Net<'js>, socket: &Object<'js>) -> Result<()> {
 
 /// A function that hears for `socket`. The owner, which it holds, is where a TLS
 /// socket that takes the connection over puts itself.
-pub(super) fn hears<'js>(ctx: &Ctx<'js>, socket: &Object<'js>) -> Result<Function<'js>> {
+pub(in crate::node) fn hears<'js>(ctx: &Ctx<'js>, socket: &Object<'js>) -> Result<Function<'js>> {
   let owner = Object::new(ctx.clone())?;
   owner.set("socket", socket.clone())?;
   hide(socket, "_owner", owner.clone())?;
@@ -246,6 +246,9 @@ pub(super) fn hears<'js>(ctx: &Ctx<'js>, socket: &Object<'js>) -> Result<Functio
       },
       "error" => {
         socket.set("connecting", false)?;
+        if socket.get::<_, Value<'_>>("_failed")?.is_function() {
+          invoke(&socket, "_failed", std::slice::from_ref(&detail))?;
+        }
         invoke(&socket, "destroy", &[detail])?;
       },
       "lookup" => {
