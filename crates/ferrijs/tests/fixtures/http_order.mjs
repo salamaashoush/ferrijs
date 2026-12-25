@@ -17,6 +17,6 @@ const run=async(name,srv,cli)=>{log.length=0;const s=http.createServer(srv);awai
  for(const how of ['abort','destroy','destroy err'])await run('request '+how,(q,r)=>{setTimeout(()=>r.end(),20)},p=>new Promise(r=>{const q=http.get({port:p,host:'127.0.0.1',agent:false});ev(q,'out ',['abort','error','close','socket']);how=='abort'?q.abort():q.destroy(how=='destroy err'?new Error('mine'):undefined);log.push(q.destroyed,q.aborted);setTimeout(r,30)}));
  await run('late abort',(q,r)=>{},p=>new Promise(r=>{const q=http.get({port:p,host:'127.0.0.1',agent:false});ev(q,'out ',['abort','error','close']);setTimeout(()=>q.abort(),10);setTimeout(r,30)}));
  for(const e of [new Error('Oops'),undefined])await run('socket dies '+!!e,()=>{},p=>new Promise(r=>{const q=http.get({createConnection(){const s=new net.Socket();process.nextTick(()=>s.destroy(e));return s}});ev(q,'out ',['abort','error','close']);q.abort();setTimeout(r,20)}));
- await run('refused',()=>{},p=>new Promise(r=>{const q=http.get({port:1,host:'127.0.0.1',agent:false});ev(q,'out ',['error','close']);setTimeout(r,20)}));
+ await run('refused',()=>{},p=>new Promise(r=>{const q=http.get({port:1,host:'127.0.0.1',agent:false});ev(q,'out ',['error','close']);q.on('close',()=>setTimeout(r,20))}));
  await run('write after end',(q,r)=>{ev(r,'res ',['error','finish','close']);r.end('a');log.push(r.write('b',L('cb')));r.end(L('end again'))},p=>get(p));
 export default seen;

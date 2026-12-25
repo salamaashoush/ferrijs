@@ -74,7 +74,7 @@ fn may(path: &Path, mode: i32) -> io::Result<()> {
 fn may(path: &Path, mode: i32) -> io::Result<()> {
   let readonly = std::fs::metadata(path)?.permissions().readonly();
   if mode & asked::WRITE != 0 && readonly {
-    return Err(io::Error::from_raw_os_error(libc::EACCES));
+    return Err(crate::node::system_error::of(libc::EACCES));
   }
   Ok(())
 }
@@ -462,7 +462,7 @@ fn first_missing(path: &Path) -> Option<PathBuf> {
 /// directory open to the world.
 pub(super) fn create_dir(path: &Path, recursive: bool, mode: u32) -> io::Result<()> {
   if recursive && std::fs::metadata(path).is_ok_and(|found| !found.is_dir()) {
-    return Err(io::Error::from_raw_os_error(libc::EEXIST));
+    return Err(crate::node::system_error::of(libc::EEXIST));
   }
   let mut builder = std::fs::DirBuilder::new();
   builder.recursive(recursive);
@@ -700,7 +700,7 @@ fn remove(path: &Path, force: bool, recursive: bool, (most, delay): (u64, u64)) 
       return Ok(());
     };
     let passing = matches!(
-      error.raw_os_error(),
+      crate::node::system_error::number(&error),
       Some(libc::EBUSY | libc::EMFILE | libc::ENFILE | libc::ENOTEMPTY | libc::EPERM)
     );
     if !passing || tried >= most {
@@ -840,7 +840,7 @@ pub(super) fn copy(from: &Path, to: &Path, exclusive: bool) -> io::Result<()> {
   let mut source = File::open(from)?;
   let metadata = source.metadata()?;
   if metadata.is_dir() {
-    return Err(io::Error::from_raw_os_error(libc::EISDIR));
+    return Err(crate::node::system_error::of(libc::EISDIR));
   }
   let mut target = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
   io::copy(&mut source, &mut target)?;

@@ -138,7 +138,7 @@ impl<'js> Spec<'js> {
     let detached = flag("detached")?;
     let (uid, gid) = (id("uid")?, id("gid")?);
     if cfg!(not(unix)) && (uid.is_some() || gid.is_some()) {
-      let error = std::io::Error::from_raw_os_error(libc::ENOSYS);
+      let error = crate::node::system_error::of(libc::ENOSYS);
       return Err(crate::node::system_error::throw_call(ctx, &error, "spawn"));
     }
     let shell = read("shell")?;
@@ -325,7 +325,7 @@ pub(super) fn failure<'js>(
 }
 
 pub(super) fn errno_of(error: &std::io::Error) -> i32 {
-  error.raw_os_error().unwrap_or(match error.kind() {
+  crate::node::system_error::number(error).unwrap_or(match error.kind() {
     std::io::ErrorKind::NotFound => libc::ENOENT,
     std::io::ErrorKind::PermissionDenied => libc::EACCES,
     std::io::ErrorKind::InvalidInput => libc::EINVAL,

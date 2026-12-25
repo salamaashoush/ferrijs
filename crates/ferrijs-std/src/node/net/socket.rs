@@ -94,7 +94,7 @@ const SOCKET: Native = |call| {
   if handle.is_undefined() && !fd.is_undefined() {
     // The descriptors a script may name are files of this realm's.
     check::integer(ctx, &fd, "options.fd", 0.0)?;
-    let error = std::io::Error::from_raw_os_error(libc::EINVAL);
+    let error = crate::node::system_error::of(libc::EINVAL);
     return Err(ctx.throw(system_error::call(ctx, &error, "open")?));
   }
   hide(&socket, "_noDelay", is(&options, "noDelay")?)?;

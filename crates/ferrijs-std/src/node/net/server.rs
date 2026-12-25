@@ -237,7 +237,7 @@ fn listen_as_asked<'js>(
   let fd: Value<'js> = options.read("fd")?;
   if fd.as_number().is_some_and(|fd| fd >= 0.0) {
     // The descriptors a script may name are files of this realm's.
-    let error = std::io::Error::from_raw_os_error(libc::EINVAL);
+    let error = crate::node::system_error::of(libc::EINVAL);
     let error = crate::node::system_error::call(ctx, &error, "listen")?;
     return say_later(server, Some(&error));
   }

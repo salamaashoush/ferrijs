@@ -309,7 +309,51 @@ pub(super) fn space(path: &std::path::Path) -> std::io::Result<Space> {
   ]))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(super) fn space(path: &std::path::Path) -> std::io::Result<Space> {
+  use std::os::windows::ffi::OsStrExt as _;
+  use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceW;
+
+  // It is asked of a directory, and Node answers for a file too.
+  let directory = if std::fs::metadata(path)?.is_dir() {
+    path
+  } else {
+    path.parent().unwrap_or(path)
+  };
+  let mut name: Vec<u16> = directory.as_os_str().encode_wide().collect();
+  if !name.ends_with(&[u16::from(b'\\')]) {
+    name.push(u16::from(b'\\'));
+  }
+  name.push(0);
+  let (mut sectors, mut bytes, mut free, mut all) = (0, 0, 0, 0);
+  // SAFETY: a path that ends in a zero, and room for each of the answers.
+  #[allow(unsafe_code)]
+  let is_known = unsafe {
+    GetDiskFreeSpaceW(
+      name.as_ptr(),
+      &raw mut sectors,
+      &raw mut bytes,
+      &raw mut free,
+      &raw mut all,
+    )
+  };
+  if is_known == 0 {
+    return Err(std::io::Error::last_os_error());
+  }
+  let block = u64::from(sectors) * u64::from(bytes);
+  Ok(Space([
+    ("type", 0),
+    ("bsize", block),
+    ("frsize", block),
+    ("blocks", all.into()),
+    ("bfree", free.into()),
+    ("bavail", free.into()),
+    ("files", 0),
+    ("ffree", 0),
+  ]))
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(super) fn space(_: &std::path::Path) -> std::io::Result<Space> {
   Err(std::io::ErrorKind::Unsupported.into())
 }

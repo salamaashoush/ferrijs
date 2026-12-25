@@ -67,7 +67,7 @@ fn watch(ctx: &Ctx<'_>, name: &str, number: i32) -> Result<()> {
       // Of `SIGKILL` and `SIGSTOP` it is not the system that says so.
       let error = match error.raw_os_error() {
         Some(_) => error,
-        None => std::io::Error::from_raw_os_error(libc::EINVAL),
+        None => crate::node::system_error::of(libc::EINVAL),
       };
       Err(ctx.throw(system_error::call(ctx, &error, "uv_signal_start")?))
     },

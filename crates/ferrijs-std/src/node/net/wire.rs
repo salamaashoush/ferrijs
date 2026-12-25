@@ -190,7 +190,7 @@ fn address<'js>(ctx: &Ctx<'js>, address: SocketAddr) -> Result<Object<'js>> {
 
 fn blocked(ip: IpAddr) -> io::Result<()> {
   if ferrijs_permissions::is_metadata_ip(ip) {
-    return Err(io::Error::from_raw_os_error(libc::EACCES));
+    return Err(crate::node::system_error::of(libc::EACCES));
   }
   Ok(())
 }
@@ -661,13 +661,13 @@ impl<'js> Handle<'js> {
     match &*self.shared.stream.borrow() {
       Some(Stream::Unix(stream)) => stream.as_fd().try_clone_to_owned(),
       Some(Stream::Plain(stream)) => stream.as_fd().try_clone_to_owned(),
-      _ => Err(io::Error::from_raw_os_error(libc::EBADF)),
+      _ => Err(crate::node::system_error::of(libc::EBADF)),
     }
   }
 
   #[cfg(not(unix))]
   pub(in crate::node) fn share(&self) -> io::Result<crate::node::child_process::Descriptor> {
-    Err(io::Error::from_raw_os_error(libc::EBADF))
+    Err(crate::node::system_error::of(libc::EBADF))
   }
 
   /// Whether anything came that nobody has read, by what the system knows now.

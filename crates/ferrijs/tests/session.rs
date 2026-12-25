@@ -786,7 +786,7 @@ async fn node_url_module_serves_the_path_and_host_helpers() {
       "const url = require('node:url');\n\
        const opts = url.urlToHttpOptions(new URL('https://ex.com:8443/a?b=1'));\n\
        return {\n\
-         path: url.fileURLToPath('file:///tmp/a b.txt'),\n\
+         path: url.fileURLToPath(process.platform === 'win32' ? 'file:///C:/tmp/a b.txt' : 'file:///tmp/a b.txt'),\n\
          href: url.pathToFileURL('/tmp/a b.txt').href,\n\
          ascii: url.domainToASCII('bücher.de'),\n\
          unicode: url.domainToUnicode('xn--bcher-kva.de'),\n\
@@ -802,7 +802,7 @@ async fn node_url_module_serves_the_path_and_host_helpers() {
   // On Windows a file URL carries a drive letter, and which one depends on the
   // checkout, so the shape is checked there instead of the literal.
   if cfg!(target_os = "windows") {
-    assert_eq!(v["path"], serde_json::json!("\\tmp\\a b.txt"), "{v}");
+    assert_eq!(v["path"], serde_json::json!("C:\\tmp\\a b.txt"), "{v}");
     let href = v["href"].as_str().expect("href");
     assert!(
       href.starts_with("file:///") && href.ends_with("/tmp/a%20b.txt"),

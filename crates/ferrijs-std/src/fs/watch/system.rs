@@ -185,7 +185,7 @@ fn watch_system(
   let failed = |error: notify::Error| match error.kind {
     notify::ErrorKind::Io(error) => error,
     notify::ErrorKind::PathNotFound => std::io::ErrorKind::NotFound.into(),
-    notify::ErrorKind::MaxFilesWatch => std::io::Error::from_raw_os_error(libc::ENOSPC),
+    notify::ErrorKind::MaxFilesWatch => crate::node::system_error::of(libc::ENOSPC),
     _ => std::io::Error::other(error.to_string()),
   };
   let mut watcher = notify::recommended_watcher(told).map_err(failed)?;

@@ -90,7 +90,7 @@ fn numbered<'js>(ctx: &Ctx<'js>, fd: i32) -> Result<Slot<'js>> {
   }
   let copied = crate::fs::file_of(ctx, fd).and_then(|file| file.try_clone().ok());
   let Some(file) = copied else {
-    let error = std::io::Error::from_raw_os_error(libc::EBADF);
+    let error = crate::node::system_error::of(libc::EBADF);
     return Err(crate::node::system_error::throw_call(ctx, &error, "spawn"));
   };
   Ok(Slot::Other(file.into(), None))

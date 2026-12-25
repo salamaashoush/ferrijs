@@ -47,7 +47,7 @@ impl Process {
     match self.state.get() {
       State::Running => {},
       State::Over => return Ok(()),
-      State::Told => return Err(io::Error::from_raw_os_error(libc::ESRCH)),
+      State::Told => return Err(crate::node::system_error::of(libc::ESRCH)),
     }
     // SAFETY: takes any number; that of the process has not been waited for.
     #[allow(unsafe_code)]
@@ -64,7 +64,7 @@ impl Process {
     match self.state.get() {
       State::Running => {},
       State::Over => return Ok(()),
-      State::Told => return Err(io::Error::from_raw_os_error(libc::ESRCH)),
+      State::Told => return Err(crate::node::system_error::of(libc::ESRCH)),
     }
     if number == 0 {
       return Ok(());
@@ -498,7 +498,7 @@ fn launch<'js>(child: &Object<'js>, mut command: Command, slots: Vec<Slot<'js>>,
     Err(error) => {
       let errno = errno_of(&error);
       if !is_told_later(errno) {
-        let thrown = crate::node::system_error::throw_call(ctx, &io::Error::from_raw_os_error(errno), "spawn");
+        let thrown = crate::node::system_error::throw_call(ctx, &crate::node::system_error::of(errno), "spawn");
         return Err(thrown);
       }
       let errno = errno.into_js(ctx)?;
@@ -745,7 +745,7 @@ const KILL: Native = |call| {
       child.set("killed", true)?;
       call.answer(true)
     },
-    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => call.answer(false),
+    Err(error) if crate::node::system_error::number(&error) == Some(libc::ESRCH) => call.answer(false),
     Err(error) => Err(crate::node::system_error::throw_call(ctx, &error, "kill")),
   }
 };

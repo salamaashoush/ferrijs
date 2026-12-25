@@ -47,7 +47,8 @@ impl AsyncRead for Failing {
 
 impl AsyncWrite for Failing {
   fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
-    Poll::Ready(Err(io::Error::from_raw_os_error(28)))
+    let disk_is_full = if cfg!(windows) { 112 } else { 28 };
+    Poll::Ready(Err(io::Error::from_raw_os_error(disk_is_full)))
   }
 
   fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {

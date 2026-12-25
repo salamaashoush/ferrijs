@@ -76,7 +76,8 @@ async fn what_is_wrong_is_said_as_in_node() {
        () => new URLSearchParams([['a']]), () => fileURLToPath('https://example.com/'),
        () => fileURLToPath('file://host/x'), () => fileURLToPath('file:///a%2Fb'), () => fileURLToPath(5),
        () => { for (const pair of { __proto__: new URLSearchParams('a=1') }) return pair },
-       () => fileURLToPath('file:///C:/a%20b', { windows: true }), () => pathToFileURL('/a b/../c#d').href].map(code);",
+       () => fileURLToPath('file:///C:/a%20b', { windows: true }), () => pathToFileURL('/a b/../c#d').href.replace(/^file:[/]{3}[A-Z]:/, 'file://'),
+       () => fileURLToPath('file:///a', { windows: true })].map(code);",
   )
   .await;
   assert_eq!(
@@ -99,7 +100,8 @@ async fn what_is_wrong_is_said_as_in_node() {
       "ERR_INVALID_ARG_TYPE",
       "ERR_INVALID_THIS",
       "C:\\a b",
-      "file:///c%23d"
+      "file:///c%23d",
+      "ERR_INVALID_FILE_URL_PATH"
     ])
   );
 }

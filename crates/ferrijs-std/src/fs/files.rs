@@ -57,7 +57,7 @@ pub(super) fn remove(ctx: &Ctx<'_>, fd: i32) -> Option<Arc<File>> {
 }
 
 pub(super) fn bad() -> io::Error {
-  io::Error::from_raw_os_error(libc::EBADF)
+  crate::node::system_error::of(libc::EBADF)
 }
 
 /// Do something with a file, if the descriptor was one.

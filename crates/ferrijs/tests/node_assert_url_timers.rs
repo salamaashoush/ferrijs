@@ -117,7 +117,8 @@ async fn url_process_and_timers_modules() {
       import os from 'node:os';
 
       const encoded = pathToFileURL('/tmp/a b#c.txt');
-      const decoded = fileURLToPath('file:///tmp/a%20b%23c.txt');
+      const root = process.platform === 'win32' ? 'file:///C:' : 'file://';
+      const decoded = fileURLToPath(`${root}/tmp/a%20b%23c.txt`);
 
       let badScheme = null;
       try { fileURLToPath('https://example.com/x'); } catch (e) { badScheme = e.message; }
@@ -149,7 +150,7 @@ async fn url_process_and_timers_modules() {
   // rather than the literal. The escaping is the point either way: a space
   // becomes %20 and a `#` becomes %23 instead of starting a fragment.
   if cfg!(target_os = "windows") {
-    assert_eq!(value["decoded"], "\\tmp\\a b#c.txt");
+    assert_eq!(value["decoded"], "C:\\tmp\\a b#c.txt");
     let href = value["encodedHref"].as_str().expect("href");
     assert!(
       href.starts_with("file:///") && href.ends_with("/tmp/a%20b%23c.txt"),

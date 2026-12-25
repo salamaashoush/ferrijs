@@ -97,7 +97,84 @@ const RARE: &[(i32, &str, &str)] = &[
   (4095, "EOF", "end of file"),
 ];
 #[cfg(not(unix))]
-const RARE: &[(i32, &str, &str)] = &[];
+const RARE: &[(i32, &str, &str)] = &[
+  (libc::ESRCH, "ESRCH", "no such process"),
+  (libc::ENOSYS, "ENOSYS", "function not implemented"),
+  (libc::EAGAIN, "EAGAIN", "resource temporarily unavailable"),
+  (libc::EALREADY, "EALREADY", "connection already in progress"),
+  (libc::ECANCELED, "ECANCELED", "operation canceled"),
+  (libc::EFAULT, "EFAULT", "bad address in system call argument"),
+  (libc::EISCONN, "EISCONN", "socket is already connected"),
+  (libc::EMSGSIZE, "EMSGSIZE", "message too long"),
+  (libc::ENOBUFS, "ENOBUFS", "no buffer space available"),
+  (libc::ENOTSOCK, "ENOTSOCK", "socket operation on non-socket"),
+  (libc::ENOTSUP, "ENOTSUP", "operation not supported on socket"),
+  (libc::EPROTONOSUPPORT, "EPROTONOSUPPORT", "protocol not supported"),
+  (libc::E2BIG, "E2BIG", "argument list too long"),
+];
+
+/// What Windows and its sockets number their errors, as libuv takes them.
+#[cfg(windows)]
+const WINDOWS: &[(i32, &[i32])] = &[
+  (libc::ENOENT, &[2, 3, 15, 123, 126, 161, 203, 267, 4392, 11001, 11004]),
+  (libc::EEXIST, &[80, 183]),
+  (libc::EISDIR, &[1]),
+  (libc::ENOTEMPTY, &[145]),
+  (libc::EACCES, &[740, 1920, 10013]),
+  (libc::EPERM, &[5, 1314]),
+  (libc::EBADF, &[6, 1004]),
+  (libc::EINVAL, &[13, 87, 122, 1464, 10022, 10046]),
+  (libc::ELOOP, &[1921]),
+  (libc::EXDEV, &[17]),
+  (libc::EMFILE, &[4, 10024]),
+  (libc::EROFS, &[19]),
+  (libc::ENOSPC, &[39, 82, 112, 277, 1129]),
+  (libc::EBUSY, &[32, 33, 231]),
+  (libc::ENAMETOOLONG, &[206]),
+  (libc::EIO, &[23, 31, 110, 1117]),
+  (libc::ENOMEM, &[8, 14]),
+  (libc::ECONNREFUSED, &[1225, 10061]),
+  (libc::ECONNRESET, &[64, 10054]),
+  (libc::ECONNABORTED, &[1236, 10053]),
+  (libc::EADDRINUSE, &[1227, 10048]),
+  (libc::EADDRNOTAVAIL, &[10049]),
+  (libc::EAFNOSUPPORT, &[10047]),
+  (libc::EHOSTUNREACH, &[1232, 10065]),
+  (libc::ENETUNREACH, &[1231, 10051]),
+  (libc::ENOTCONN, &[2250, 10057]),
+  (libc::EPIPE, &[109, 230, 232, 233, 10058]),
+  (libc::ETIMEDOUT, &[121, 10060]),
+  (libc::EAGAIN, &[10035]),
+  (libc::EALREADY, &[10037]),
+  (libc::ECANCELED, &[995, 10004]),
+  (libc::EFAULT, &[998, 10014]),
+  (libc::EISCONN, &[10056]),
+  (libc::EMSGSIZE, &[10040]),
+  (libc::ENOBUFS, &[10055]),
+  (libc::ENOTSOCK, &[10038]),
+  (libc::ENOTSUP, &[50, 10045]),
+  (libc::EPROTONOSUPPORT, &[10043]),
+  (libc::E2BIG, &[208]),
+];
+
+/// The system's error of this number, for what fails without the system being asked.
+/// Windows has other numbers, so there it is told from its own by its sign.
+pub(crate) fn of(errno: i32) -> io::Error {
+  io::Error::from_raw_os_error(if cfg!(windows) { -errno } else { errno })
+}
+
+/// The number of an error by the names of C, on every system.
+pub(crate) fn number(error: &io::Error) -> Option<i32> {
+  let raw = error.raw_os_error()?;
+  #[cfg(windows)]
+  if raw >= 0 {
+    return WINDOWS
+      .iter()
+      .find(|(_, theirs)| theirs.contains(&raw))
+      .map(|(errno, _)| *errno);
+  }
+  Some(raw.abs())
+}
 
 /// The name and the message of the error Node numbers `number`.
 pub(crate) fn known(number: i32) -> Option<(&'static str, &'static str)> {
@@ -121,22 +198,20 @@ pub(crate) fn names<'js>(ctx: &Ctx<'js>) -> Result<Array<'js>> {
   Ok(entries)
 }
 
-fn describe(error: &io::Error) -> (&'static str, &'static str) {
-  // Windows reports errors of its own numbering, which only the kind names.
-  let errno = match error.kind() {
+/// The number of an error, or 0, its name and what is said of it.
+fn describe(error: &io::Error) -> (i32, &'static str, &'static str) {
+  let errno = number(error).unwrap_or(match error.kind() {
     io::ErrorKind::NotFound => libc::ENOENT,
     io::ErrorKind::AlreadyExists => libc::EEXIST,
     io::ErrorKind::NotADirectory => libc::ENOTDIR,
     io::ErrorKind::IsADirectory => libc::EISDIR,
     io::ErrorKind::DirectoryNotEmpty => libc::ENOTEMPTY,
     io::ErrorKind::InvalidInput => libc::EINVAL,
-    _ => match error.raw_os_error() {
-      Some(errno) if cfg!(unix) => errno,
-      _ if error.kind() == io::ErrorKind::PermissionDenied => libc::EPERM,
-      _ => 0,
-    },
-  };
-  known(-errno).unwrap_or(("UNKNOWN", "unknown error"))
+    io::ErrorKind::PermissionDenied => libc::EPERM,
+    _ => 0,
+  });
+  let (name, message) = known(-errno).unwrap_or(("UNKNOWN", "unknown error"));
+  (errno, name, message)
 }
 
 /// Throw `error` as Node reports a failed call on a path.
@@ -176,7 +251,7 @@ pub(crate) fn blank<'js>(ctx: &Ctx<'js>, message: &str) -> Result<Object<'js>> {
 }
 
 fn build(ctx: &Ctx<'_>, error: &io::Error, syscall: &str, path: Option<&str>, dest: Option<&str>) -> rquickjs::Error {
-  let (code, reason) = describe(error);
+  let (errno, code, reason) = describe(error);
   let mut message = format!("{code}: {reason}, {syscall}");
   if let Some(path) = path {
     let _ = write!(message, " '{path}'");
@@ -186,8 +261,8 @@ fn build(ctx: &Ctx<'_>, error: &io::Error, syscall: &str, path: Option<&str>, de
   }
   let built: Result<Object<'_>> = (|| {
     let exception = blank(ctx, &message)?;
-    if let Some(errno) = error.raw_os_error() {
-      exception.set("errno", -errno.abs())?;
+    if errno != 0 {
+      exception.set("errno", -errno)?;
     }
     exception.set("code", code)?;
     exception.set("syscall", syscall)?;
@@ -225,9 +300,8 @@ fn failed<'js>(
 
 /// The error of a call on a connected socket, as a value.
 pub(crate) fn call<'js>(ctx: &Ctx<'js>, error: &io::Error, syscall: &str) -> Result<Value<'js>> {
-  let (code, _) = describe(error);
-  let errno = -error.raw_os_error().unwrap_or_default();
-  failed(ctx, &format!("{syscall} {code}"), errno, code, syscall, &[])
+  let (errno, code, _) = describe(error);
+  failed(ctx, &format!("{syscall} {code}"), -errno, code, syscall, &[])
 }
 
 /// The error of connecting to an address or listening on one.
@@ -237,8 +311,7 @@ pub(crate) fn connection<'js>(
   syscall: &str,
   address: std::net::SocketAddr,
 ) -> Result<Value<'js>> {
-  let (code, reason) = describe(error);
-  let errno = -error.raw_os_error().unwrap_or_default();
+  let (errno, code, reason) = describe(error);
   let ip = address.ip().to_string();
   let port = address.port();
   let message = if syscall == "listen" {
@@ -247,19 +320,18 @@ pub(crate) fn connection<'js>(
     format!("{syscall} {code} {ip}:{port}")
   };
   let more = [("address", ip.into_js(ctx)?), ("port", i32::from(port).into_js(ctx)?)];
-  failed(ctx, &message, errno, code, syscall, &more)
+  failed(ctx, &message, -errno, code, syscall, &more)
 }
 
 /// The error of connecting to a socket that is a file or listening on one.
 pub(crate) fn on_file<'js>(ctx: &Ctx<'js>, error: &io::Error, syscall: &str, path: &str) -> Result<Value<'js>> {
-  let (code, reason) = describe(error);
-  let errno = -error.raw_os_error().unwrap_or_default();
+  let (errno, code, reason) = describe(error);
   let message = if syscall == "listen" {
     format!("listen {code}: {reason} {path}")
   } else {
     format!("{syscall} {code} {path}")
   };
-  failed(ctx, &message, errno, code, syscall, &[("address", path.into_js(ctx)?)])
+  failed(ctx, &message, -errno, code, syscall, &[("address", path.into_js(ctx)?)])
 }
 
 /// The error of a name that has no address.

@@ -689,7 +689,7 @@ fn directory_of(ctx: &Ctx<'_>, filename: &Value<'_>) -> rquickjs::Result<PathBuf
     None => filename.clone(),
   };
   let given = given.as_string().ok_or_else(wrong)?.to_string()?;
-  let path = if Path::new(&given).is_absolute() {
+  let path = if Path::new(&given).is_absolute() || (cfg!(windows) && given.starts_with(['/', '\\'])) {
     PathBuf::from(&given)
   } else {
     let url = url::Url::parse(&given).ok().filter(|url| url.scheme() == "file");

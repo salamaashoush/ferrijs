@@ -445,6 +445,8 @@ async fn create_require_takes_a_file_and_nothing_else() {
   let realm = Runtime::builder().build().await.expect("runtime");
   let run = realm.eval_script(source, &[], RunOptions::default()).await;
   let wrong = "ERR_INVALID_ARG_VALUE";
-  let expected = serde_json::json!(["fine", "fine", "fine", wrong, wrong, wrong]);
+  // A file URL names a drive on Windows.
+  let url = if cfg!(windows) { wrong } else { "fine" };
+  let expected = serde_json::json!(["fine", url, url, wrong, wrong, wrong]);
   assert_eq!(run.result.expect("the script runs"), expected);
 }
