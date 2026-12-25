@@ -10,6 +10,7 @@ use super::state::AUTO_DESTROY;
 use super::utils::look;
 use super::{K, Rec, finished, readable, with, within};
 use crate::utils::kept::Record;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Call, methods, native};
 use crate::utils::raw::{Own, Ref};
 
@@ -37,7 +38,7 @@ pub(super) fn iterator<'a, 'js>(k: K<'a, 'js>, stream: Ref<'_, '_>, options: Opt
   let mut stream = k.here(stream).to_own();
   if !look(k, stream.by_ref()).can(k.s.n.read.id())? {
     let mode = Object::new(k.ctx.clone())?;
-    mode.set("objectMode", true)?;
+    mode.write("objectMode", true)?;
     stream = readable::wrapped(k, stream.by_ref(), Some(&mode))?;
   }
   let record = k
@@ -45,7 +46,7 @@ pub(super) fn iterator<'a, 'js>(k: K<'a, 'js>, stream: Ref<'_, '_>, options: Opt
     .records
     .make(k.engine(), Ref::of(k.s.iterator.as_value()), Record::new(7))?;
   if let Some(options) = options {
-    let destroys: Value<'js> = options.get("destroyOnReturn")?;
+    let destroys: Value<'js> = options.read("destroyOnReturn")?;
     record.mark(KEEP, destroys.as_bool() == Some(false));
   }
   record.slot(STREAM).put(stream.by_ref().to_own());

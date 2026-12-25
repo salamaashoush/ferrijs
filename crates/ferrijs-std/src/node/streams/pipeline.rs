@@ -13,6 +13,7 @@ use super::{K, Rec, compose, duplex, iterate, with, within};
 use crate::events::event_target::follow_abort;
 use crate::node::{check, coded};
 use crate::utils::iterate::Iterated;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Call, apply, caught, native, native_raw};
 use crate::utils::raw::{Own, Ref};
 use crate::utils::routine::{self, settle};
@@ -221,12 +222,12 @@ pub(super) fn pipeline<'a, 'js>(
   record.slot(CLEANUPS).put(engine.list(&[])?);
   let controller: Constructor<'js> = k.ctx.globals().get("AbortController")?;
   let controller: Object<'js> = controller.construct(())?;
-  let signal: Value<'js> = controller.get("signal")?;
+  let signal: Value<'js> = controller.read("signal")?;
   record
     .slot(CONTROLLER)
     .put(Own::from_value(controller.into_value(), engine));
   let given = Object::new(k.ctx.clone())?;
-  given.set("signal", signal)?;
+  given.write("signal", signal)?;
   let given = Own::from_value(given.into_value(), engine);
 
   let abort = k.over(&record, 0, |call| {
@@ -363,7 +364,7 @@ fn through<'a>(
   }
   // The last one: what it comes to is what the pipeline comes to.
   let options = Object::new(k.ctx.clone())?;
-  options.set("objectMode", true)?;
+  options.write("objectMode", true)?;
   let pass = Own::from_value(duplex::pass_through(k, Some(&options))?.into_value(), k.engine());
   if made_ref.is_object() && look(k, made_ref).can(k.s.n.then.id())? {
     record.add(1);
@@ -468,7 +469,7 @@ fn pipe<'a>(k: K<'a, '_>, record: &Rec<'_>, source: Ref<'_, '_>, dest: Ref<'_, '
   })?;
   k.on(dest, &n.close, closed.by_ref())?;
   let options = Object::new(k.ctx.clone())?;
-  options.set("end", false)?;
+  options.write("end", false)?;
   k.here(source)
     .invoke(n.pipe.id(), &[dest, Ref::of(options.as_value())])?;
   if end {
@@ -628,18 +629,18 @@ async fn write_all<'js>(
   let Some(target) = stream.as_object() else {
     return Ok(());
   };
-  if check::truthy(&target.get("writableNeedDrain")?)? {
+  if check::truthy(&target.read("writableNeedDrain")?)? {
     wait(ctx, gate).await?;
   }
   let mut chunks = Iterated::of(ctx, from)?;
   while let Some(chunk) = chunks.next().await? {
-    let more = apply(&target.get("write")?, stream, &[chunk])?;
+    let more = apply(&target.read("write")?, stream, &[chunk])?;
     if !check::truthy(&more)? {
       wait(ctx, gate).await?;
     }
   }
   if end {
-    apply(&target.get("end")?, stream, &[])?;
+    apply(&target.read("end")?, stream, &[])?;
     wait(ctx, gate).await?;
   }
   Ok(())
@@ -664,10 +665,10 @@ fn pump_to_web<'js>(k: K<'_, 'js>, record: &Rec<'_>, from: Ref<'_, '_>, stream: 
     let write = async || -> Result<()> {
       let mut chunks = Iterated::of(&ctx, &from)?;
       while let Some(chunk) = chunks.next().await? {
-        settle(writer.get("ready")?).await?;
+        settle(writer.read("ready")?).await?;
         quietly(&ask("write", &[chunk])?)?;
       }
-      settle(writer.get("ready")?).await?;
+      settle(writer.read("ready")?).await?;
       if end {
         settle(ask("close", &[])?).await?;
       }
@@ -745,8 +746,8 @@ fn later<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
         && !is_web(k, Ref::of(last))?
         && let Some(given) = streams.pop().and_then(Value::into_object)
       {
-        options.signal = check::abort_signal(k.ctx, &given.get("signal")?, "options.signal")?;
-        options.end = given.get::<_, Value<'js>>("end")?.as_bool() != Some(false);
+        options.signal = check::abort_signal(k.ctx, &given.read("signal")?, "options.signal")?;
+        options.end = given.read::<Value<'js>>("end")?.as_bool() != Some(false);
       }
       let last = match streams.as_slice() {
         [only] if only.is_array() => match only.as_array() {
@@ -811,5 +812,5 @@ pub(super) fn define<'js>(exports: &Object<'js>, promises: &Object<'js>) -> Resu
     later.clone(),
   )?;
   promises.set("pipeline", later)?;
-  exports.set("pipeline", make)
+  exports.write("pipeline", make)
 }

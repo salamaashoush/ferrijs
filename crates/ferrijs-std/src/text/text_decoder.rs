@@ -4,6 +4,7 @@ use std::cell::RefCell;
 
 use rquickjs::{Class, Coerced, Ctx, FromJs as _, Object, Result, Value};
 
+use crate::buffer::coding::utf8_text;
 use crate::node::check::{self, truthy};
 use crate::node::coded;
 use crate::utils::instance::instance;
@@ -177,7 +178,7 @@ impl Decoding {
         if self.fatal && std::str::from_utf8(bytes).is_err() {
           return Ok(None);
         }
-        engine.text(String::from_utf8_lossy(bytes).as_bytes()).map(Some)
+        utf8_text(engine, bytes).map(Some)
       },
       Kind::Windows1252 => {
         if bytes.is_ascii() {

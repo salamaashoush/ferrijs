@@ -13,6 +13,7 @@ use super::{K, Rec, duplex, readable, with, writable};
 use crate::events::event_target::follow_abort;
 use crate::node::check;
 use crate::stream_web::{self, Standing};
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Call, Native, apply, methods, native, native_raw};
 use crate::utils::raw::{Own, Ref};
 use crate::utils::routine::{self, settle};
@@ -83,7 +84,7 @@ fn known<'a>(k: K<'a, '_>, error: Ref<'_, '_>) -> Result<Own<'a>> {
     let code = k.here(error).get(k.s.n.code.id())?.into_value(k.ctx);
     if code.is_string() && crate::node::render::text_of(&code)? == "ERR_STREAM_PREMATURE_CLOSE" {
       let cause = Object::new(k.ctx.clone())?;
-      cause.set("reason", error.to_value(k.ctx))?;
+      cause.write("reason", error.to_value(k.ctx))?;
       return k.abort_error(Some(Ref::of(cause.as_value())));
     }
   }
@@ -139,7 +140,7 @@ fn writable_to_web<'js>(k: K<'_, 'js>, stream: Ref<'_, '_>) -> Result<Value<'js>
   let stream = k.here(stream);
   let mark = stream.get(k.s.n.writable_high_water_mark.id())?.into_value(k.ctx);
   let mut strategy = Object::new(k.ctx.clone())?;
-  strategy.set("highWaterMark", mark)?;
+  strategy.write("highWaterMark", mark)?;
   if of.is(n.writable_object_mode.id())? {
     strategy = construct(k, "CountQueuingStrategy", &[strategy.into_value()])?;
   } else {
@@ -192,7 +193,7 @@ fn writable_to_web<'js>(k: K<'_, 'js>, stream: Ref<'_, '_>) -> Result<Value<'js>
   k.on(stream, &n.drain, drained.by_ref())?;
 
   let sink = Object::new(k.ctx.clone())?;
-  sink.set("start", start(k, &record)?)?;
+  sink.write("start", start(k, &record)?)?;
   let parts: &[(&str, Native)] = &[
     ("write", |call| {
       with!(call, k, {
@@ -330,7 +331,7 @@ fn write_methods<'js>(k: K<'_, 'js>, options: &Object<'js>, writer: &Object<'js>
     then_done(call.ctx(), promise, call.arg(2), None, true);
     call.undefined()
   })?;
-  options.set("write", write)?;
+  options.write("write", write)?;
   let writev = native(k.ctx, "writev", 2, &held, |call| {
     let writer: Object<'_> = call.held_as(0)?;
     let mut promises = Vec::new();
@@ -339,17 +340,17 @@ fn write_methods<'js>(k: K<'_, 'js>, options: &Object<'js>, writer: &Object<'js>
     }
     let all: Object<'_> = call.ctx().globals().get("Promise")?;
     let promise: Value<'_> = all
-      .get::<_, Function<'_>>("all")?
+      .read::<Function<'_>>("all")?
       .call((rquickjs::function::This(all.clone()), promises))?;
     then_done(call.ctx(), promise, call.arg(1), None, true);
     call.undefined()
   })?;
-  options.set("writev", writev)
+  options.write("writev", writev)
 }
 
 /// Follow the `closed` promise of a reader or writer.
 fn watch<'js>(k: K<'_, 'js>, lock: &Object<'js>, record: &Rec<'_>, kept: Native, broken: Native) -> Result<()> {
-  let closed: Value<'js> = lock.get("closed")?;
+  let closed: Value<'js> = lock.read("closed")?;
   let (kept, broken) = (k.over(record, 0, kept)?, k.over(record, 1, broken)?);
   Ref::of(&closed).then(kept.by_ref(), broken.by_ref())?;
   Ok(())
@@ -428,7 +429,7 @@ const DESTROY: Native = |call| {
       k.call(Ref::of(&done), &[Ref::of(&error)])?;
     } else {
       let all: Object<'_> = k.ctx.globals().get("Promise")?;
-      let settled: Function<'_> = all.get("allSettled")?;
+      let settled: Function<'_> = all.read("allSettled")?;
       let promise: Value<'_> = settled.call((rquickjs::function::This(all), waits))?;
       then_done(k.ctx, promise, done, Some(error), false);
     }
@@ -487,8 +488,8 @@ pub(super) fn writable_from<'a, 'js>(
   let record = k.record(3)?;
   record.slot(WRITER).put(Ref::of(writer.as_value()).to_own());
   write_methods(k, &options, &writer)?;
-  options.set("final", k.over(&record, 1, FINAL)?.into_value(k.ctx))?;
-  options.set("destroy", k.over(&record, 2, DESTROY)?.into_value(k.ctx))?;
+  options.write("final", k.over(&record, 1, FINAL)?.into_value(k.ctx))?;
+  options.write("destroy", k.over(&record, 2, DESTROY)?.into_value(k.ctx))?;
   let made = Object::new_proto(k.ctx.clone(), Some(&k.s.writable))?;
   writable::init(k, &made, Some(&options))?;
   let made = Own::from_value(made.into_value(), k.engine());
@@ -518,8 +519,8 @@ pub(super) fn readable_from<'a, 'js>(
     .get()?;
   let record = k.record(3)?;
   record.slot(READER).put(Ref::of(reader.as_value()).to_own());
-  options.set("read", k.over(&record, 1, READ)?.into_value(k.ctx))?;
-  options.set("destroy", k.over(&record, 2, DESTROY)?.into_value(k.ctx))?;
+  options.write("read", k.over(&record, 1, READ)?.into_value(k.ctx))?;
+  options.write("destroy", k.over(&record, 2, DESTROY)?.into_value(k.ctx))?;
   let made = Object::new_proto(k.ctx.clone(), Some(&k.s.readable))?;
   readable::init(k, &made, Some(&options))?;
   let made = Own::from_value(made.into_value(), k.engine());
@@ -560,7 +561,7 @@ pub(super) fn duplex_from<'a, 'js>(k: K<'a, 'js>, pair: Ref<'_, '_>, given: Opti
     ],
   )?;
   if given.is_none_or(|given| !given.contains_key("allowHalfOpen").unwrap_or(false)) {
-    options.set("allowHalfOpen", false)?;
+    options.write("allowHalfOpen", false)?;
   }
   let writer: Object<'js> = w.by_ref().invoke(n.get_writer.id(), &[])?.into_value(k.ctx).get()?;
   let reader: Object<'js> = r.by_ref().invoke(n.get_reader.id(), &[])?.into_value(k.ctx).get()?;
@@ -568,9 +569,9 @@ pub(super) fn duplex_from<'a, 'js>(k: K<'a, 'js>, pair: Ref<'_, '_>, given: Opti
   record.slot(READER).put(Ref::of(reader.as_value()).to_own());
   record.slot(WRITER).put(Ref::of(writer.as_value()).to_own());
   write_methods(k, &options, &writer)?;
-  options.set("final", k.over(&record, 1, FINAL)?.into_value(k.ctx))?;
-  options.set("read", k.over(&record, 1, READ)?.into_value(k.ctx))?;
-  options.set("destroy", k.over(&record, 2, DESTROY)?.into_value(k.ctx))?;
+  options.write("final", k.over(&record, 1, FINAL)?.into_value(k.ctx))?;
+  options.write("read", k.over(&record, 1, READ)?.into_value(k.ctx))?;
+  options.write("destroy", k.over(&record, 2, DESTROY)?.into_value(k.ctx))?;
   let made = Own::from_value(duplex::new(k, Some(&options))?.into_value(), k.engine());
   record.slot(STREAM).put(made.by_ref().to_own());
   watch(k, &writer, &record, WRITER_CLOSED, LOCK_FAILED)?;
@@ -593,7 +594,7 @@ fn readable_to_web<'js>(k: K<'_, 'js>, stream: Ref<'_, '_>, given: Option<&Objec
     ));
   }
   let kind: Value<'js> = match given {
-    Some(given) => given.get("type")?,
+    Some(given) => given.read("type")?,
     None => Value::new_undefined(k.ctx.clone()),
   };
   let bytes = !kind.is_undefined();
@@ -613,9 +614,9 @@ fn readable_to_web<'js>(k: K<'_, 'js>, stream: Ref<'_, '_>, given: Option<&Objec
   record.mark(BYTES, bytes);
   let source = Object::new(k.ctx.clone())?;
   if bytes {
-    source.set("type", "bytes")?;
+    source.write("type", "bytes")?;
   }
-  source.set("start", start(k, &record)?)?;
+  source.write("start", start(k, &record)?)?;
   let cancel = k.over(&record, 1, |call| {
     with!(call, k, {
       let record = k.recorded(&call)?;
@@ -625,7 +626,7 @@ fn readable_to_web<'js>(k: K<'_, 'js>, stream: Ref<'_, '_>, given: Option<&Objec
     });
     call.undefined()
   })?;
-  source.set("cancel", cancel.into_value(k.ctx))?;
+  source.write("cancel", cancel.into_value(k.ctx))?;
   let reads = is_readable(k, stream)? == Some(true);
   let mut args = Vec::new();
   if reads {
@@ -636,14 +637,14 @@ fn readable_to_web<'js>(k: K<'_, 'js>, stream: Ref<'_, '_>, given: Option<&Objec
       });
       call.undefined()
     })?;
-    source.set("pull", pull.into_value(k.ctx))?;
+    source.write("pull", pull.into_value(k.ctx))?;
     let mark = Object::new(k.ctx.clone())?;
     mark.set(
       "highWaterMark",
       stream.get(n.readable_high_water_mark.id())?.into_value(k.ctx),
     )?;
     let own: Value<'js> = match given {
-      Some(given) => given.get("strategy")?,
+      Some(given) => given.read("strategy")?,
       None => Value::new_undefined(k.ctx.clone()),
     };
     args.push(if bytes {
@@ -678,7 +679,7 @@ fn readable_to_web<'js>(k: K<'_, 'js>, stream: Ref<'_, '_>, given: Option<&Objec
           if record.has(BYTES) {
             let controller: Object<'_> = controller.to_value(k.ctx).get()?;
             // Whoever waits with a buffer of its own is told there is no more.
-            if let Some(request) = controller.get::<_, Option<Object<'_>>>("byobRequest")? {
+            if let Some(request) = controller.read::<Option<Object<'_>>>("byobRequest")? {
               call_on(&request, "respond", &[Value::new_int(k.ctx.clone(), 0)])?;
             }
           }
@@ -707,7 +708,7 @@ fn readable_to_web<'js>(k: K<'_, 'js>, stream: Ref<'_, '_>, given: Option<&Objec
         }
         let controller: Object<'_> = record.slot(CONTROLLER).get(k.engine()).into_value(k.ctx).get()?;
         call_on(&controller, "enqueue", &[chunk])?;
-        if controller.get::<_, Option<f64>>("desiredSize")?.unwrap_or(0.0) <= 0.0 {
+        if controller.read::<Option<f64>>("desiredSize")?.unwrap_or(0.0) <= 0.0 {
           stream.by_ref().invoke(k.s.n.pause.id(), &[])?;
         }
       });
@@ -731,12 +732,12 @@ fn duplex_to_web<'js>(k: K<'_, 'js>, stream: Ref<'_, '_>, given: Option<&Object<
   }
   let options = Object::new(k.ctx.clone())?;
   if let Some(given) = given {
-    let mut kind: Value<'js> = given.get("readableType")?;
+    let mut kind: Value<'js> = given.read("readableType")?;
     if kind.is_undefined() || kind.is_null() {
-      kind = given.get("type")?;
+      kind = given.read("type")?;
     }
     if !kind.is_undefined() && !kind.is_null() {
-      options.set("type", kind)?;
+      options.write("type", kind)?;
     }
   }
   let dead = is_destroyed(k, stream)? == Some(true);
@@ -755,8 +756,8 @@ fn duplex_to_web<'js>(k: K<'_, 'js>, stream: Ref<'_, '_>, given: Option<&Object<
     closed.into_value()
   };
   let pair = Object::new(k.ctx.clone())?;
-  pair.set("readable", readable)?;
-  pair.set("writable", writable)?;
+  pair.write("readable", readable)?;
+  pair.write("writable", writable)?;
   Ok(pair.into_value())
 }
 

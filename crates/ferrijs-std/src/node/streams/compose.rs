@@ -12,6 +12,7 @@ use super::utils::{
 };
 use super::{K, Rec, duplex, iterate, pipeline, readable, web, with};
 use crate::node::{check, coded};
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Call, Native, apply, caught, native, native_raw};
 use crate::utils::raw::{Own, Ref};
 use crate::utils::routine::{self, settle};
@@ -63,7 +64,7 @@ pub(super) fn duplexify<'a>(k: K<'a, '_>, body: Ref<'_, '_>, name: &str) -> Resu
   }
   if is_blob(k, body)? {
     let object: Object<'_> = body.to_value(k.ctx).get()?;
-    let buffer = apply(&object.get("arrayBuffer")?, object.as_value(), &[])?;
+    let buffer = apply(&object.read("arrayBuffer")?, object.as_value(), &[])?;
     return duplexify(k, Ref::of(&buffer), name);
   }
   if is_iterable(k, body, false)? {
@@ -119,7 +120,7 @@ fn is_blob(k: K<'_, '_>, value: Ref<'_, '_>) -> Result<bool> {
 fn from_promise<'a>(k: K<'a, '_>, body: Ref<'_, '_>) -> Result<Own<'a>> {
   let options = options(k, &[("objectMode", true), ("writable", false)])?;
   let nothing = native_raw(k.engine(), c"read", 0, &[], |call| call.undefined())?;
-  options.set("read", nothing.into_value(k.ctx))?;
+  options.write("read", nothing.into_value(k.ctx))?;
   let made = own(k, duplex::new(k, Some(&options))?);
   let kept = native_raw(k.engine(), c"", 1, &[made.by_ref()], |call| {
     with!(call, k, {
@@ -219,7 +220,7 @@ fn from_function<'a>(k: K<'a, '_>, body: Ref<'_, '_>, name: &str) -> Result<Own<
   let record = k.record(5)?;
   let controller: Constructor<'_> = k.ctx.globals().get("AbortController")?;
   let controller: Object<'_> = controller.construct(())?;
-  let signal: Value<'_> = controller.get("signal")?;
+  let signal: Value<'_> = controller.read("signal")?;
   record
     .slot(CONTROLLER)
     .put(Own::from_value(controller.into_value(), k.engine()));
@@ -232,7 +233,7 @@ fn from_function<'a>(k: K<'a, '_>, body: Ref<'_, '_>, name: &str) -> Result<Own<
     native(k.ctx, "[Symbol.asyncIterator]", 0, &[], |call| Ok(call.this()))?,
   )?;
   let given = Object::new(k.ctx.clone())?;
-  given.set("signal", signal)?;
+  given.write("signal", signal)?;
   let value = k.call(body, &[Ref::of(written.as_value()), Ref::of(given.as_value())])?;
   let value = value.by_ref();
   if is_duplex_node(k, value)? {
@@ -280,7 +281,7 @@ fn from_function<'a>(k: K<'a, '_>, body: Ref<'_, '_>, name: &str) -> Result<Own<
     call.undefined()
   })?;
   if is_iterable(k, value, false)? {
-    options.set("final", last.into_value(k.ctx))?;
+    options.write("final", last.into_value(k.ctx))?;
     return duplex::from_iterable(k, value, Some(&options));
   }
   if !value.is_object() || !look(k, value).can(k.s.n.then.id())? {
@@ -316,7 +317,7 @@ fn from_function<'a>(k: K<'a, '_>, body: Ref<'_, '_>, name: &str) -> Result<Own<
   })?;
   let promise = value.invoke(k.s.n.then.id(), &[kept.by_ref(), broken.by_ref()])?;
   state.slot(1).put(promise);
-  options.set("readable", false)?;
+  options.write("readable", false)?;
   let held = [state.object(), last.by_ref()];
   options.set(
     "final",
@@ -738,8 +739,8 @@ fn write_to_web(k: K<'_, '_>, record: &Rec<'_>, made: Ref<'_, '_>, writer: Ref<'
     let writer: Object<'_> = call.held_as(1)?;
     routine::start(call.ctx(), async move {
       let wrote = async || -> Result<()> {
-        settle(writer.get("ready")?).await?;
-        pipeline::quietly(&apply(&writer.get("write")?, writer.as_value(), &[chunk])?)
+        settle(writer.read("ready")?).await?;
+        pipeline::quietly(&apply(&writer.read("write")?, writer.as_value(), &[chunk])?)
       };
       tell(&ctx, &done, wrote().await);
     });
@@ -751,8 +752,8 @@ fn write_to_web(k: K<'_, '_>, record: &Rec<'_>, made: Ref<'_, '_>, writer: Ref<'
     let writer: Object<'_> = call.held_as(1)?;
     routine::start(call.ctx(), async move {
       let closed = async || -> Result<()> {
-        settle(writer.get("ready")?).await?;
-        pipeline::quietly(&apply(&writer.get("close")?, writer.as_value(), &[])?)?;
+        settle(writer.read("ready")?).await?;
+        pipeline::quietly(&apply(&writer.read("close")?, writer.as_value(), &[])?)?;
         let streams = super::streams(&ctx)?;
         let k = K { ctx: &ctx, s: &streams };
         if let Some(record) = k.s.records.of(Ref::of(&record).to_own()) {
@@ -788,12 +789,12 @@ fn read_from_web(k: K<'_, '_>, made: Ref<'_, '_>, reader: Ref<'_, '_>) -> Result
     routine::start(call.ctx(), async move {
       let read = async || -> Result<()> {
         loop {
-          let step = settle(apply(&reader.get("read")?, reader.as_value(), &[])?).await?;
+          let step = settle(apply(&reader.read("read")?, reader.as_value(), &[])?).await?;
           let Some(step) = step.as_object() else {
             return Ok(());
           };
-          let done = check::truthy(&step.get("done")?)?;
-          let value: Value<'_> = step.get("value")?;
+          let done = check::truthy(&step.read("done")?)?;
+          let value: Value<'_> = step.read("value")?;
           let streams = super::streams(&ctx)?;
           let k = K { ctx: &ctx, s: &streams };
           if done {
@@ -821,7 +822,7 @@ pub(super) fn compose_onto<'a, 'js>(k: K<'a, 'js>, call: &Call<'_, 'js>) -> Resu
   let mut signal = None;
   if !given.is_undefined() && !given.is_null() {
     let options = check::object(k.ctx, &given, "options")?;
-    let value: Value<'js> = options.get("signal")?;
+    let value: Value<'js> = options.read("signal")?;
     if !value.is_null() {
       signal = check::abort_signal(k.ctx, &value, "options.signal")?;
     }

@@ -8,6 +8,7 @@ use crate::node::check;
 use crate::node::process::process_object;
 use crate::node::render::text_of;
 use crate::node::util::inspect_function;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Args, Call, Native, apply, caught, class, finally, knowing_itself, methods, native};
 use crate::utils::raw::{Id, Name, Own, Ref};
 
@@ -76,6 +77,11 @@ impl<'js> Emitters<'js> {
     Ok(table)
   }
 
+  /// Whether nothing it inherits has state of its own, for [`Self::init_fresh`].
+  pub(crate) fn is_fresh(&self, target: Ref<'_, '_>) -> Result<bool> {
+    Ok(target.get(self.events.id())?.by_ref().is_undefined() && target.get(self.most.id())?.by_ref().is_undefined())
+  }
+
   /// [`Self::init`] with no options, for an object `new` has just made of a
   /// class whose prototypes hold no state of their own.
   pub(crate) fn init_fresh(&self, target: Ref<'_, '_>) -> Result<()> {
@@ -108,7 +114,7 @@ impl<'js> Emitters<'js> {
       target.set(self.most.atom(), rquickjs::Undefined)?;
     }
     if let Some(options) = options.as_object() {
-      let capture: Value<'js> = options.get("captureRejections")?;
+      let capture: Value<'js> = options.read("captureRejections")?;
       if check::truthy(&capture)? {
         let capture = check::boolean(target.ctx(), &capture, "options.captureRejections")?;
         return target.set(self.capture.atom(), capture);
@@ -140,7 +146,7 @@ impl<'js> Emitters<'js> {
       let Some(promise) = answer.as_object() else {
         return Ok(());
       };
-      let then: Value<'js> = promise.get("then")?;
+      let then: Value<'js> = promise.read("then")?;
       if !then.is_function() {
         return Ok(());
       }
@@ -403,7 +409,7 @@ pub(super) const EVENT_TARGET: Named = Named {
 pub(super) fn warn<'js>(target: &Object<'js>, kind: &Value<'js>, count: usize, most: f64, named: &Named) -> Result<()> {
   let ctx = target.ctx();
   let shallow = Object::new(ctx.clone())?;
-  shallow.set("depth", -1)?;
+  shallow.write("depth", -1)?;
   let shown: String = inspect_function(ctx)?.call((target.clone(), shallow))?;
   let name = match kind.as_symbol() {
     Some(symbol) => symbol_text(symbol)?,
@@ -419,14 +425,14 @@ pub(super) fn warn<'js>(target: &Object<'js>, kind: &Value<'js>, count: usize, m
   );
   let error: rquickjs::function::Constructor<'js> = ctx.globals().get("Error")?;
   let warning: Object<'js> = error.construct((message,))?;
-  warning.set("name", "MaxListenersExceededWarning")?;
+  warning.write("name", "MaxListenersExceededWarning")?;
   warning.set(*property, target.clone())?;
-  warning.set("type", kind.clone())?;
-  warning.set("count", count)?;
+  warning.write("type", kind.clone())?;
+  warning.write("count", count)?;
   let Ok(process) = process_object(ctx) else {
     return Ok(());
   };
-  let warn: Function<'js> = process.get("emitWarning")?;
+  let warn: Function<'js> = process.read("emitWarning")?;
   warn.call((rquickjs::function::This(process), warning))
 }
 
@@ -484,7 +490,7 @@ fn unheard(ctx: &Ctx<'_>, args: Args<'_>) -> rquickjs::Error {
       &format!("Unhandled error. ({shown})"),
     )?;
     if let Some(object) = made.as_object() {
-      object.set("context", error)?;
+      object.write("context", error)?;
     }
     Ok(made)
   });
@@ -756,10 +762,7 @@ pub(super) fn build<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
     let own = Ref::of(made.as_value());
     // What `new` made has nothing of its own, and the usual one inherits
     // nothing either.
-    let fresh = call.arg_ref(0).is_undefined()
-      && !call.this_ref().is(own)
-      && own.get(emitters.events.id())?.by_ref().is_undefined()
-      && own.get(emitters.most.id())?.by_ref().is_undefined();
+    let fresh = call.arg_ref(0).is_undefined() && !call.this_ref().is(own) && emitters.is_fresh(own)?;
     if fresh {
       emitters.init_fresh(own)?;
     } else {

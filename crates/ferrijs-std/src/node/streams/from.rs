@@ -6,6 +6,7 @@ use super::readable::call_push;
 use super::utils::look;
 use super::{K, Rec, duplex, readable, with};
 use crate::node::check;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::caught;
 use crate::utils::raw::{Own, Ref};
 use crate::utils::routine;
@@ -28,10 +29,10 @@ pub(super) fn from<'a, 'js>(
 ) -> Result<Own<'a>> {
   let source = k.here(source);
   let given = Object::new(k.ctx.clone())?;
-  given.set("objectMode", true)?;
+  given.write("objectMode", true)?;
   let whole = source.is_string() || k.is_buffer(source)?;
   if !whole {
-    given.set("highWaterMark", 1)?;
+    given.write("highWaterMark", 1)?;
   }
   if let Some(options) = options {
     for entry in options.props::<Value<'js>, Value<'js>>() {
@@ -60,7 +61,7 @@ pub(super) fn from<'a, 'js>(
       });
       call.undefined()
     })?;
-    given.set("read", read.into_value(k.ctx))?;
+    given.write("read", read.into_value(k.ctx))?;
     return Ok(Own::from_value(make(&given)?.into_value(), k.engine()));
   }
   let symbols = &k.s.symbols;
@@ -300,8 +301,8 @@ async fn let_go<'js>(iterator: &Value<'js>, error: &Value<'js>) -> Result<()> {
         "the iterator's result is not an object",
       ));
     };
-    let done = check::truthy(&step.get("done")?)?;
-    routine::settle(step.get("value")?).await?;
+    let done = check::truthy(&step.read("done")?)?;
+    routine::settle(step.read("value")?).await?;
     Ok(Some(done))
   };
   if !error.is_undefined() && !error.is_null() && ask("throw", std::slice::from_ref(error)).await? == Some(true) {

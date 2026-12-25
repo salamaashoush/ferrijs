@@ -10,6 +10,7 @@ use super::{K, Stated, streams, with};
 use crate::node::render::text_of;
 use crate::node::{check, coded};
 use crate::utils::kept::{Held, Slot};
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Call, Native, accessor, class, methods};
 use crate::utils::raw::{Engine, Own, Ref};
 
@@ -327,7 +328,13 @@ impl State {
 }
 
 /// The options of a side: `highWaterMark`, or for a duplex `key`.
-fn mark<'js>(k: K<'_, 'js>, options: Option<&Object<'js>>, key: &str, duplex: bool, objects: bool) -> Result<f64> {
+fn mark<'js>(
+  k: K<'_, 'js>,
+  options: Option<&Object<'js>>,
+  key: &'static str,
+  duplex: bool,
+  objects: bool,
+) -> Result<f64> {
   let default = if objects {
     k.s.mark_objects.get()
   } else {
@@ -338,7 +345,7 @@ fn mark<'js>(k: K<'_, 'js>, options: Option<&Object<'js>>, key: &str, duplex: bo
   };
   let mut given: Value<'js> = options.get(k.s.n.high_water_mark.atom())?;
   if (given.is_undefined() || given.is_null()) && duplex {
-    given = options.get(key)?;
+    given = options.read(key)?;
   }
   if given.is_undefined() || given.is_null() {
     return Ok(default);
@@ -383,8 +390,9 @@ pub(super) fn make<'a, 'js>(
     ("writableHighWaterMark", &k.s.n.writable_object_mode)
   };
   if let Some(options) = options {
-    let is =
-      |name: &str, value: bool| Ok::<_, rquickjs::Error>(options.get::<_, Value<'js>>(name)?.as_bool() == Some(value));
+    let is = |name: &'static str, value: bool| {
+      Ok::<_, rquickjs::Error>(options.read::<Value<'js>>(name)?.as_bool() == Some(value))
+    };
     let objects =
       check::truthy(&options.get(k.s.n.object_mode.atom())?)? || (duplex && check::truthy(&options.get(mode.atom())?)?);
     state.put(OBJECT_MODE, objects);
@@ -409,7 +417,7 @@ pub(super) fn make<'a, 'js>(
     state,
   )?;
   if let Some(options) = options {
-    let encoding: Value<'js> = options.get("defaultEncoding")?;
+    let encoding: Value<'js> = options.read("defaultEncoding")?;
     if !encoding.is_undefined() && !encoding.is_null() {
       if !k.is_encoding(Ref::of(&encoding))? {
         return Err(k.unknown_encoding(Ref::of(&encoding)));
@@ -699,12 +707,12 @@ pub(super) fn writes<'js>(k: K<'_, 'js>, state: &State) -> Result<Value<'js>> {
   let list = rquickjs::Array::new(k.ctx.clone())?;
   for (at, [chunk, encoding, callback]) in all.into_iter().enumerate() {
     let one = Object::new(k.ctx.clone())?;
-    one.set("chunk", chunk)?;
-    one.set("encoding", encoding)?;
+    one.write("chunk", chunk)?;
+    one.write("encoding", encoding)?;
     if callback.is_undefined() {
-      one.set("callback", nop(k.ctx)?)?;
+      one.write("callback", nop(k.ctx)?)?;
     } else {
-      one.set("callback", callback)?;
+      one.write("callback", callback)?;
     }
     list.set(at, one)?;
   }

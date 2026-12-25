@@ -58,3 +58,20 @@ async fn the_classes_are_reached_through_the_module_not_globals() {
     .await;
   assert_eq!(run.result.unwrap(), serde_json::json!(["undefined", "function"]));
 }
+
+#[tokio::test]
+async fn a_stream_has_the_limit_of_listeners_that_its_class_says() {
+  let out = module(
+    "import { Readable, Writable } from 'node:stream';
+     class Few extends Readable {}
+     Few.prototype._maxListeners = 4;
+     export default [
+       new Few().getMaxListeners(),
+       new Few({ read() {} }).getMaxListeners(),
+       new Readable({ read() {} }).getMaxListeners(),
+       new Writable({ captureRejections: true }).getMaxListeners(),
+     ];",
+  )
+  .await;
+  assert_eq!(out, serde_json::json!([4, 4, 10, 10]));
+}

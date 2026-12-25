@@ -9,6 +9,7 @@ use super::utils::{
 use super::{K, Rec, with, within};
 use crate::events::event_target::follow_abort;
 use crate::node::check;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Native, native, native_raw};
 use crate::utils::raw::{Name, Own, Ref};
 
@@ -414,8 +415,8 @@ fn read_options<'js>(k: K<'_, 'js>, given: &Value<'js>) -> Result<Options<'js>> 
     readable: side("readable")?,
     writable: side("writable")?,
   };
-  options.errors = given.get::<_, Value<'js>>("error")?.as_bool() != Some(false);
-  options.signal = check::abort_signal(k.ctx, &given.get("signal")?, "options.signal")?;
+  options.errors = given.read::<Value<'js>>("error")?.as_bool() != Some(false);
+  options.signal = check::abort_signal(k.ctx, &given.read("signal")?, "options.signal")?;
   Ok(options)
 }
 
@@ -437,7 +438,7 @@ pub(super) fn define<'js>(exports: &Object<'js>, promises: &Object<'js>) -> Resu
       let given = call.arg(1);
       let mut cleans = false;
       if let Some(options) = given.as_object() {
-        let cleanup: Value<'_> = options.get("cleanup")?;
+        let cleanup: Value<'_> = options.read("cleanup")?;
         if check::truthy(&cleanup)? {
           cleans = check::boolean(k.ctx, &cleanup, "cleanup")?;
         }
@@ -483,6 +484,6 @@ pub(super) fn define<'js>(exports: &Object<'js>, promises: &Object<'js>) -> Resu
     later.clone(),
   )?;
   promises.set("finished", later)?;
-  exports.set("finished", finished)?;
+  exports.write("finished", finished)?;
   Ok(())
 }

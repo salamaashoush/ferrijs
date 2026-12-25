@@ -565,7 +565,7 @@ const PROCESS_CHUNK: Native = |call| {
   };
   let bytes = Ref::of(&chunk).bytes().unwrap_or_default().to_vec();
   close(&this)?;
-  match all_with(&mut engine, &bytes, most, flush) {
+  match all_with(&mut engine, &bytes, most, flush, &mut Vec::new()) {
     Ok(Some((_, taken))) if strict && taken < bytes.len() => Err(trailing_junk(ctx)),
     Ok(Some((out, taken))) => {
       this.set("bytesWritten", taken)?;

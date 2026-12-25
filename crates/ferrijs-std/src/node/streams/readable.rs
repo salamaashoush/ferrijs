@@ -14,6 +14,7 @@ use super::state::{
 };
 use super::{K, Rec, Stated, from, iterate, state, utils, with, within, writable};
 use crate::node::{check, coded};
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Call, Native, accessor, class, methods, native};
 use crate::utils::raw::{Own, Ref};
 
@@ -1017,7 +1018,7 @@ fn wrap<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
         if let Some(method) = method.as_function()
           && ours.get::<_, Value<'js>>(name.as_str())?.is_undefined()
         {
-          let bind: Function<'js> = method.get("bind")?;
+          let bind: Function<'js> = method.read("bind")?;
           let bound: Value<'js> = bind.call((rquickjs::function::This(method.clone()), theirs.clone()))?;
           ours.set(name, bound)?;
         }
@@ -1048,12 +1049,12 @@ pub(super) fn take_methods<'js>(
   k: K<'_, 'js>,
   made: &Object<'js>,
   options: &Object<'js>,
-  list: &[(&str, &str)],
+  list: &[(&'static str, &'static str)],
 ) -> Result<()> {
   for (option, method) in list {
-    let given: Value<'js> = options.get(*option)?;
+    let given: Value<'js> = options.read(option)?;
     if given.is_function() {
-      made.set(*method, given)?;
+      made.write(method, given)?;
     }
   }
   let signal: Value<'js> = options.get(k.s.n.signal.atom())?;
@@ -1066,16 +1067,16 @@ pub(super) fn take_methods<'js>(
 /// Make it an emitter, and construct it.
 pub(super) fn finish_init<'js>(k: K<'_, 'js>, made: &Object<'js>, options: Option<&Object<'js>>) -> Result<()> {
   let this = Ref::of(made.as_value());
-  let known = this.get(k.s.n.events.id())?;
-  match options {
-    None if known.by_ref().is_undefined() => k.s.emitters.init_fresh(this)?,
-    options => {
-      let options = options.map_or_else(
-        || Value::new_undefined(k.ctx.clone()),
-        |options| options.clone().into_value(),
-      );
-      k.s.emitters.init(made, &options)?;
-    },
+  let emitters = &k.s.emitters;
+  let says_nothing = match options {
+    Some(options) => !check::truthy(&options.read("captureRejections")?)?,
+    None => true,
+  };
+  if says_nothing && emitters.is_fresh(this)? {
+    emitters.init_fresh(this)?;
+  } else {
+    let options = options.map(|options| options.clone().into_value());
+    emitters.init(made, &options.unwrap_or_else(|| Value::new_undefined(k.ctx.clone())))?;
   }
   construct(k, this)
 }
@@ -1210,7 +1211,7 @@ pub(super) fn wrapped<'a, 'js>(k: K<'a, 'js>, source: Ref<'_, '_>, options: Opti
   let made = Object::new_proto(k.ctx.clone(), Some(&k.s.readable))?;
   init(k, &made, Some(&given))?;
   let wrap = Ref::of(k.s.readable.as_value()).to_value(k.ctx);
-  let wrap: Value<'js> = wrap.get::<Object<'js>>()?.get("wrap")?;
+  let wrap: Value<'js> = wrap.get::<Object<'js>>()?.read("wrap")?;
   Ref::of(&wrap).call(Ref::of(made.as_value()), &[source])?;
   Ok(Own::from_value(made.into_value(), k.engine()))
 }

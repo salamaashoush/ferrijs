@@ -7,6 +7,7 @@ use rquickjs::{Object, Result};
 use super::state::MARKS;
 use super::{K, finished, with};
 use crate::node::check;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Call, Native, methods, native_raw};
 use crate::utils::raw::{Id, Own, Ref};
 
@@ -264,7 +265,7 @@ fn is_server_response(k: K<'_, '_>, stream: Ref<'_, '_>) -> Result<bool> {
   let object = stream.to_value(k.ctx);
   let sent = object.as_object().map_or(Ok(false), |object| {
     object
-      .get::<_, rquickjs::Value<'_>>("_sent100")
+      .read::<rquickjs::Value<'_>>("_sent100")
       .map(|sent| sent.is_bool())
   })?;
   Ok(sent && is_outgoing(k, stream)?)
@@ -279,11 +280,9 @@ pub(super) fn is_server_request(k: K<'_, '_>, stream: Ref<'_, '_>) -> Result<boo
   if !is("_consuming")? || !is("_dumped")? {
     return Ok(false);
   }
-  let request: rquickjs::Value<'_> = object.get("req")?;
+  let request: rquickjs::Value<'_> = object.read("req")?;
   Ok(match request.as_object() {
-    Some(request) => request
-      .get::<_, rquickjs::Value<'_>>("upgradeOrConnect")?
-      .is_undefined(),
+    Some(request) => request.read::<rquickjs::Value<'_>>("upgradeOrConnect")?.is_undefined(),
     None => true,
   })
 }
@@ -334,7 +333,7 @@ fn is_disturbed(k: K<'_, '_>, stream: Ref<'_, '_>) -> Result<bool> {
     let object = stream.to_value(k.ctx);
     return object
       .as_object()
-      .map_or(Ok(false), |object| check::truthy(&object.get("disturbed")?));
+      .map_or(Ok(false), |object| check::truthy(&object.read("disturbed")?));
   }
   Ok(of.is(n.readable_did_read.id())? || of.is(n.readable_aborted.id())?)
 }

@@ -14,6 +14,7 @@ use super::state::{
 };
 use super::{K, Stated, state, with, within};
 use crate::node::coded;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Call, Native, accessor, class, methods, native, native_raw};
 use crate::utils::raw::{Own, Ref};
 
@@ -733,8 +734,8 @@ const METHODS: &[(&str, i32, Native)] = &[
         ));
       }
       let one = Object::new(k.ctx.clone())?;
-      one.set("chunk", call.arg(0))?;
-      one.set("encoding", call.arg(1))?;
+      one.write("chunk", call.arg(0))?;
+      one.write("encoding", call.arg(1))?;
       let list = k.engine().list(&[Ref::of(one.as_value())])?;
       writev.by_ref().call(stream, &[list.by_ref(), call.arg_ref(2)])?;
     });

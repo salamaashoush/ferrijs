@@ -207,6 +207,14 @@ impl Engine {
     match &mut self.coder {
       // What it works with is the larger part of it, and can stay.
       Coder::Deflate(deflate) if self.setup.dictionary.is_empty() => deflate.reset(),
+      // It knows of no window but the largest, and of no other header.
+      Coder::Inflate(inflate)
+        if self.setup.dictionary.is_empty()
+          && self.setup.window == 15
+          && matches!(self.setup.mode, Mode::Inflate | Mode::InflateRaw) =>
+      {
+        inflate.reset(self.setup.mode == Mode::Inflate);
+      },
       coder => *coder = Self::coder(&self.setup)?,
     }
     self.is_gzip = self.setup.mode == Mode::Gunzip;
@@ -687,33 +695,39 @@ pub(crate) fn crc32c(start: u32, bytes: &[u8]) -> u32 {
 }
 
 /// Everything `input` comes to, and how much of it that took. `None` once it is more
-/// than `most`.
+/// than `most`. It goes through `room`, of which there is some afterwards.
 pub(crate) fn all_with(
   engine: &mut Engine,
   input: &[u8],
   most: usize,
   flush: i32,
+  room: &mut Vec<u8>,
 ) -> Result<Option<(Vec<u8>, usize)>, Fault> {
-  const FIRST: usize = 16 * 1024;
   let limit = most.saturating_add(1);
-  let mut out = vec![0; FIRST.max(input.len() / 2).min(limit)];
-  let (mut taken, mut given) = (0, 0);
-  loop {
-    let moved = engine.run(&input[taken..], &mut out[given..], flush)?;
-    taken += moved.taken;
-    given += moved.given;
+  if room.is_empty() {
+    room.resize(16 * 1024, 0);
+  }
+  let first = room.len().min(limit);
+  let mut moved = engine.run(input, &mut room[..first], flush)?;
+  let (mut taken, mut given) = (moved.taken, moved.given);
+  if given < first {
+    return Ok((given <= most).then(|| (room[..given].to_vec(), taken)));
+  }
+  let mut out = room[..first].to_vec();
+  while given == out.len() {
     if given > most {
       return Ok(None);
     }
-    if given < out.len() {
-      out.truncate(given);
-      return Ok(Some((out, taken)));
-    }
-    let more = (out.len() * 2).min(limit) - out.len();
+    let more = (out.len() * 2).max(input.len() / 2).min(limit) - out.len();
     let room = out.try_reserve_exact(more);
     room.map_err(|_| Fault::new("insufficient memory", -4, "Z_MEM_ERROR"))?;
     out.resize(out.len() + more, 0);
+    moved = engine.run(&input[taken..], &mut out[given..], flush)?;
+    taken += moved.taken;
+    given += moved.given;
   }
+  out.truncate(given);
+  Ok((given <= most).then_some((out, taken)))
 }
 
 #[cfg(test)]
@@ -779,17 +793,30 @@ mod tests {
         &vec![0; 1 << 20],
         usize::MAX,
         forth.family().flushes()[1],
+        &mut Vec::new(),
       )
       .expect("packed")
       .expect("fits")
       .0;
       assert_eq!(
-        all_with(&mut pack(back), &packed, (1 << 20) - 1, back.family().flushes()[1]),
+        all_with(
+          &mut pack(back),
+          &packed,
+          (1 << 20) - 1,
+          back.family().flushes()[1],
+          &mut Vec::new()
+        ),
         Ok(None)
       );
-      let whole = all_with(&mut pack(back), &packed, 1 << 20, back.family().flushes()[1])
-        .expect("unpacked")
-        .expect("fits");
+      let whole = all_with(
+        &mut pack(back),
+        &packed,
+        1 << 20,
+        back.family().flushes()[1],
+        &mut Vec::new(),
+      )
+      .expect("unpacked")
+      .expect("fits");
       assert_eq!(whole.0.len(), 1 << 20);
     }
   }

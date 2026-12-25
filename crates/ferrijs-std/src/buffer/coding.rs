@@ -132,6 +132,14 @@ const SIXES: [u8; 256] = {
 /// As Node does, which never fails: both alphabets, no other character, up to the first
 /// `=`.
 pub(crate) fn from_base64(text: &[u8]) -> Vec<u8> {
+  // Most of it is as it should be.
+  let whole = match text {
+    [.., b'='] => base64_simd::STANDARD.decode_to_vec(text),
+    _ => base64_simd::STANDARD_NO_PAD.decode_to_vec(text),
+  };
+  if let Ok(bytes) = whole {
+    return bytes;
+  }
   let mut out = Vec::with_capacity(text.len() / 4 * 3 + 3);
   let mut fours = text.as_chunks::<4>().0.iter();
   let mut read = 0;
@@ -244,11 +252,20 @@ pub(crate) fn text_length(bytes: &[u8], coding: Coding) -> usize {
   }
 }
 
+/// The text of what should be UTF-8.
+pub(crate) fn utf8_text<'c>(engine: Engine<'c>, bytes: &[u8]) -> Result<Own<'c>> {
+  // Mending goes byte by byte even where there is nothing to mend.
+  if bytes.is_ascii() || std::str::from_utf8(bytes).is_ok() {
+    return engine.text(bytes);
+  }
+  engine.text(String::from_utf8_lossy(bytes).as_bytes())
+}
+
 /// The text of `bytes`.
 pub(crate) fn decoded<'c>(engine: Engine<'c>, bytes: &[u8], coding: Coding) -> Result<Own<'c>> {
   match coding {
     Coding::Utf8 | Coding::Latin1 | Coding::Ascii if bytes.is_ascii() => engine.text(bytes),
-    Coding::Utf8 => engine.text(String::from_utf8_lossy(bytes).as_bytes()),
+    Coding::Utf8 => utf8_text(engine, bytes),
     Coding::Latin1 => {
       let text: String = bytes.iter().map(|byte| char::from(*byte)).collect();
       engine.text(text.as_bytes())

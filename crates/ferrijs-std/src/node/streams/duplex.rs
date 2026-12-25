@@ -6,6 +6,7 @@ use super::readable::{call_push, finish_init, made, take_methods};
 use super::state::{self, DESTROYED, OBJECT_MODE, make, reading, writing};
 use super::{K, compose, from, with, within, writable};
 use crate::node::coded;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Native, accessor, class, methods, native_raw};
 use crate::utils::raw::{Own, Ref};
 
@@ -137,11 +138,11 @@ fn init_transform<'js>(k: K<'_, 'js>, made: &Object<'js>, options: Option<&Objec
       let (name, value) = entry?;
       copy.set(name, value)?;
     }
-    copy.set("highWaterMark", rquickjs::Null)?;
-    copy.set("readableHighWaterMark", 0)?;
-    let own: Value<'js> = options.get("writableHighWaterMark")?;
+    copy.write("highWaterMark", rquickjs::Null)?;
+    copy.write("readableHighWaterMark", 0)?;
+    let own: Value<'js> = options.read("writableHighWaterMark")?;
     if own.is_undefined() || own.is_null() {
-      copy.set("writableHighWaterMark", 0)?;
+      copy.write("writableHighWaterMark", 0)?;
     }
     given = Some(copy);
     mark = Some(0.0);
@@ -388,7 +389,7 @@ const PAIR: &[(&str, i32, Native)] = &[
         let theirs = theirs
           .into_value(k.ctx)
           .get::<Object<'_>>()?
-          .get::<_, Value<'_>>("record")?;
+          .read::<Value<'_>>("record")?;
         if let Some(theirs) = k.s.records.of(Own::from_value(theirs, k.engine())) {
           theirs.slot(WAITS).put(call.arg_ref(2).to_own());
         }

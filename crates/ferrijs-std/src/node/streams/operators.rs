@@ -13,6 +13,7 @@ use super::{K, from};
 use crate::abort::AbortSignal;
 use crate::node::{check, coded};
 use crate::utils::iterate::Iterated;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Call, Native, apply, caught, native, native_raw};
 use crate::utils::raw::Ref;
 use crate::utils::routine::{self, Bell, settle};
@@ -22,7 +23,7 @@ fn signal_of<'js>(ctx: &Ctx<'js>, given: &Value<'js>) -> Result<Option<Object<'j
   let Some(options) = options_of(ctx, given)? else {
     return Ok(None);
   };
-  let signal: Value<'js> = options.get("signal")?;
+  let signal: Value<'js> = options.read("signal")?;
   if signal.is_null() {
     return Ok(None);
   }
@@ -88,7 +89,7 @@ async fn read_all<'js>(
   shared: Rc<Mapping<'js>>,
 ) {
   let given = Object::new(ctx.clone()).and_then(|given| {
-    given.set("signal", signal.clone())?;
+    given.write("signal", signal.clone())?;
     Ok(given.into_value())
   });
   let read = async || -> Result<()> {
@@ -406,8 +407,8 @@ fn reduce<'js>(call: &Call<'_, 'js>) -> Result<Value<'js>> {
     let class: rquickjs::function::Constructor<'js> = ctx.globals().get("AbortController")?;
     let controller: Object<'js> = class.construct(())?;
     let options = Object::new(ctx.clone())?;
-    options.set("signal", controller.get::<_, Value<'js>>("signal")?)?;
-    let abort = controller.get::<_, Value<'js>>("abort")?;
+    options.write("signal", controller.read::<Value<'js>>("signal")?)?;
+    let abort = controller.read::<Value<'js>>("abort")?;
     let stop = native(&ctx, "", 0, &[controller.clone().into_value(), abort], |call| {
       apply(&call.held(1), &call.held(0), &[])
     })?

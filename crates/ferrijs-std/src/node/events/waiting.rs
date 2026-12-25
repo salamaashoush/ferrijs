@@ -11,6 +11,7 @@ use super::emitter::invoke;
 use super::method;
 use crate::events::event_target::follow_abort;
 use crate::node::check;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Call, Native, caught, native};
 use crate::utils::raw::{Engine, Id, Own, Ref};
 
@@ -29,7 +30,7 @@ fn listen<'js>(target: &Value<'js>, name: &Value<'js>, listener: &Value<'js>, on
     )?;
   } else if method(target, "addEventListener")?.is_some() {
     let flags = Object::new(ctx.clone())?;
-    flags.set("once", once)?;
+    flags.write("once", once)?;
     invoke(
       target,
       "addEventListener",
@@ -122,7 +123,7 @@ fn over<'js>(call: &Call<'_, 'js>) -> Result<Option<[Value<'js>; PARTS]>> {
   for at in 0..PARTS {
     parts.push(state.get::<Value<'js>>(at)?);
   }
-  state.as_object().set("length", 0)?;
+  state.as_object().write("length", 0)?;
   let Ok(parts) = <[Value<'js>; PARTS]>::try_from(parts) else {
     return Ok(None);
   };
@@ -142,7 +143,7 @@ fn wait_once<'js>(call: &Call<'_, 'js>, resolve: Function<'js>, reject: &Functio
   let ctx = call.ctx();
   let (target, name) = (call.arg(0), call.arg(1));
   let signal = match check::options(ctx, &call.arg(2), "options")? {
-    Some(options) => check::abort_signal(ctx, &options.get("signal")?, "options.signal")?,
+    Some(options) => check::abort_signal(ctx, &options.read("signal")?, "options.signal")?,
     None => None,
   };
   if check::is_aborted(signal.as_ref())? {
@@ -380,7 +381,7 @@ pub(crate) fn iterate<'js>(
   firsts: bool,
 ) -> Result<Value<'js>> {
   let signal = match &options {
-    Some(options) => check::abort_signal(ctx, &options.get("signal")?, "options.signal")?,
+    Some(options) => check::abort_signal(ctx, &options.read("signal")?, "options.signal")?,
     None => None,
   };
   if check::is_aborted(signal.as_ref())? {
@@ -417,7 +418,7 @@ pub(crate) fn iterate<'js>(
     wanted.push((target.clone(), error, failed));
   }
   if let Some(options) = &options
-    && let Some(ends) = options.get::<_, Value<'js>>("close")?.as_array()
+    && let Some(ends) = options.read::<Value<'js>>("close")?.as_array()
   {
     for end in ends.iter() {
       wanted.push((target.clone(), end?, closed.clone()));

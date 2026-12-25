@@ -284,7 +284,7 @@ enum Outcome {
 
 impl Whole {
   fn run(mut self) -> Outcome {
-    match all_with(&mut self.engine, &self.input, self.most, self.flush) {
+    match all_with(&mut self.engine, &self.input, self.most, self.flush, &mut Vec::new()) {
       Ok(Some((_, taken))) if self.strict && taken < self.input.len() => Outcome::Junk,
       Ok(Some((bytes, taken))) => Outcome::Bytes(bytes, taken),
       Ok(None) => Outcome::TooLong(self.most),
@@ -338,7 +338,9 @@ const AT_ONCE: Native = |call| {
   let bytes = input(ctx, &call.arg(0), "buffer", ANY)?;
   if options.is_undefined() && bytes.len() <= SMALL && mode.can_wait() {
     let [_, end, _] = mode.family().flushes();
-    let made = with_idle(ctx, mode, |engine| all_with(engine, &bytes, asked.most, end));
+    let made = with_idle(ctx, mode, |engine, room| {
+      all_with(engine, &bytes, asked.most, end, room)
+    });
     return match made.and_then(|made| made) {
       Ok(Some((out, _))) => Buffer(out).into_js(ctx),
       Ok(None) => Err(buffer_too_large(ctx, asked.most)),
@@ -448,24 +450,30 @@ struct Loaded<'js> {
   /// One of each that is done with, for calls that ask for nothing special: what it
   /// works with takes longer to set up than a small input to go through it.
   idle: RefCell<[Option<Engine>; 12]>,
+  /// Where what they give goes first.
+  room: RefCell<Vec<u8>>,
 }
 
 /// More than this is not worth keeping one for.
 const SMALL: usize = 256 * 1024;
 
-fn with_idle<T>(ctx: &Ctx<'_>, mode: Mode, body: impl FnOnce(&mut Engine) -> T) -> std::result::Result<T, Fault> {
+fn with_idle<T>(
+  ctx: &Ctx<'_>,
+  mode: Mode,
+  body: impl FnOnce(&mut Engine, &mut Vec<u8>) -> T,
+) -> std::result::Result<T, Fault> {
   let at = mode as usize;
-  let idle = ctx
-    .userdata::<Loaded<'_>>()
-    .and_then(|loaded| loaded.idle.borrow_mut()[at].take());
+  let loaded = ctx.userdata::<Loaded<'_>>();
+  let idle = loaded.as_ref().and_then(|loaded| loaded.idle.borrow_mut()[at].take());
   let mut engine = match idle {
     Some(engine) => engine,
     None => Engine::new(engine::Setup::new(mode))?,
   };
-  let done = body(&mut engine);
-  if engine.reset().is_ok()
-    && let Some(loaded) = ctx.userdata::<Loaded<'_>>()
-  {
+  let Some(loaded) = loaded else {
+    return Ok(body(&mut engine, &mut Vec::new()));
+  };
+  let done = body(&mut engine, &mut loaded.room.borrow_mut());
+  if engine.reset().is_ok() {
     loaded.idle.borrow_mut()[at] = Some(engine);
   }
   Ok(done)
@@ -545,6 +553,7 @@ pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     Loaded {
       module: module.clone(),
       idle: RefCell::default(),
+      room: RefCell::default(),
     },
   );
   Ok(module)
