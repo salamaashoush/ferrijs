@@ -67,13 +67,11 @@ make aborts the process, which no script may do to its host.
 
 - `networkInterfaces()` marks link-local and multicast addresses internal too,
   where Node marks only loopback.
-- `Buffer.poolSize` is missing.
-- `AsyncLocalStorage` keeps its store through timers, microtasks and
-  `.then`, but not past an `await`: the engine reports nothing when one
-  resumes. The store reads as unset there, never as another run's.
+- `async_hooks` carries stores and nothing else: a hook made by `createHook` is never
+  called. Where the intrinsics are frozen, a store does not last past an `await`.
 - `process.on('uncaughtException')` hears what a timer, a tick or a listener
   throws. What the script's own body throws goes to the host as the run's
-  result, and `unhandledRejection` is not emitted.
+  result.
 - `child_process.fork` speaks Node's JSON channel with either runtime at the
   other end, and passes no sockets over it. `serialization: 'advanced'` is
   refused. A host says what `process.execPath` is, whether `process.stdin` is

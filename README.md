@@ -43,7 +43,7 @@ println!("{:?} in {}ms", run.result, run.duration_ms);
   `child_process` (under the `run`
   grant), `stream` (and `stream/promises`, `stream/consumers`),
   `stream/web`, `querystring`, `util/types`, `constants`, `string_decoder`, `timers`, `perf_hooks`, `tty`,
-  `diagnostics_channel`, `process`; `require()` for the CommonJS
+  `diagnostics_channel`, `readline`, `process`; `require()` for the CommonJS
   spelling; `process` with `env`, `cwd()`, `hrtime`, `nextTick`,
   `permission.has()` and `permission.drop()`.
 - **`Intl`**, with the `intl` feature: `Collator`, `NumberFormat`,
@@ -127,7 +127,8 @@ table. A host with per-run globals installs them in the body it hands to
 
 [docs/EMBEDDING.md](docs/EMBEDDING.md) covers the rest of the host API:
 classes, state kept in the realm, callbacks and event pumps, errors, value
-conversions and bundles.
+conversions and bundles. [docs/UPGRADING.md](docs/UPGRADING.md) says what a new
+version asks of a host.
 
 ## Building
 

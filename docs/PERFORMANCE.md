@@ -294,7 +294,7 @@ off.
 them was measured before that, when it saved realm build time and cost
 object-heavy scripts up to 17%. The figures below are from an engine
 patch tried for the same problem.
-`patches/rquickjs-sys-0.14.0-keep-empty-arenas.patch` keeps an emptied
+`patches/rquickjs-sys-0.15.0-keep-empty-arenas.patch` keeps an emptied
 arena on a list of its own, while empties are fewer than the arenas in
 use, and releases them on a GC or a failed allocation; the allocation
 fast path is untouched. quickjs-ng's own tests and test262 fail the

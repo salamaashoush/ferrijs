@@ -82,16 +82,23 @@ build. Naming the root (`.modules(ModulePolicy::new(root))`) skips that.
 ## What to link
 
 `default-features = false` builds a realm without the parts below, and each
-is absent from it rather than present and refusing:
+is absent from it rather than present and refusing. The sizes are of a stripped
+program built with LTO on macOS (arm64), each feature on its own over the 7.9 MB
+of a realm without any. Together they share much, the TLS stack above all: with
+all the default ones it is 17.0 MB.
 
-| Feature | Adds |
-| --- | --- |
-| `crypto` | `node:crypto`, `crypto`, `CryptoKey`, `SubtleCrypto` |
-| `brotli`, `zstd` | those codecs in `node:zlib`; gzip and deflate are always there |
-| `urlpattern` | `URLPattern` |
-| `fetch` | `fetch`, `Headers`, `Request`, `Response`, `WebSocket` |
-| `napi` | native addons, still under the `ffi` grant |
-| `intl` | `Intl`, with the locale data in the binary; not on by default |
+| Feature | Adds | Size |
+| --- | --- | ---: |
+| `fetch` | `fetch`, `Headers`, `Request`, `Response`, `WebSocket` | 4.0 MB |
+| `tls` | `node:tls` and `node:https`, with `net` | 3.9 MB |
+| `crypto` | `node:crypto`, `crypto`, `CryptoKey`, `SubtleCrypto` | 2.5 MB |
+| `urlpattern` | `URLPattern` | 1.3 MB |
+| `brotli` | that codec in `node:zlib`; gzip and deflate are always there | 1.1 MB |
+| `net` | `node:net`, `node:http` and `node:dns`, under the `net` grant | 1.0 MB |
+| `zstd` | that codec in `node:zlib` | 0.5 MB |
+| `napi` | native addons, still under the `ffi` grant | 0.2 MB |
+| `watch` | `fs.watch` | 0.1 MB |
+| `intl` | `Intl`, with the locale data in the binary; not on by default | |
 
 ## An extension
 
