@@ -140,7 +140,7 @@ unsafe impl JsLifetime<'_> for Waiting {
 
 /// Run `future` without keeping the realm busy. In a realm whose loop polls no
 /// background set it is an ordinary one.
-pub(crate) fn spawn<'js>(ctx: &Ctx<'js>, future: impl Future<Output = ()> + 'js) {
+pub fn spawn<'js>(ctx: &Ctx<'js>, future: impl Future<Output = ()> + 'js) {
   let background = ctx.userdata::<Background<'js>>().map(|background| background.clone());
   let Some(background) = background else {
     ctx.spawn(future);

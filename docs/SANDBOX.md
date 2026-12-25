@@ -147,6 +147,14 @@ holds in Rust for a script: buffers, blobs, encoded text, bodies and timers.
 `Limits::timeout` covers a run, and each turn of the loop after it, so a
 timer or a listener that never returns is halted too.
 
+A halt poisons the realm. To stop a call and keep it, give the run a
+`Cancel` and a `grace`: at the deadline, or when the host cancels, the
+script's `AbortSignal` aborts, and only one that does not stop by itself
+within the grace period is halted. `Run::ended` tells which it was.
+
+One native call is never cut short, only the next one is refused. How long
+one may take is bounded by what the memory limit lets it work on.
+
 `RealmOptions` shapes the language:
 
 - `eval: false` replaces `eval`, `Function` and the async and generator

@@ -13,6 +13,8 @@ pub enum ScriptErrorKind {
   Runtime,
   /// Wall-clock timeout was exceeded.
   Timeout,
+  /// The host asked the run to stop.
+  Cancelled,
   /// `QuickJS` memory quota was exceeded.
   MemoryLimit,
   /// Engine-level failure unrelated to user script (binding setup, module loader, etc.).
@@ -25,6 +27,7 @@ impl fmt::Display for ScriptErrorKind {
       Self::Syntax => write!(f, "syntax_error"),
       Self::Runtime => write!(f, "runtime_error"),
       Self::Timeout => write!(f, "timeout"),
+      Self::Cancelled => write!(f, "cancelled"),
       Self::MemoryLimit => write!(f, "memory_limit"),
       Self::Internal => write!(f, "internal_error"),
     }
@@ -119,6 +122,14 @@ impl ScriptError {
     Self {
       name: Some(name.into()),
       ..Self::internal(message)
+    }
+  }
+
+  #[must_use]
+  pub(crate) fn cancelled() -> Self {
+    Self {
+      kind: ScriptErrorKind::Cancelled,
+      ..Self::internal("the run was cancelled")
     }
   }
 

@@ -386,6 +386,7 @@ pub(crate) async fn drive_vm_loop(
   let looping = loop_ctx.async_with(async |ctx| {
     let _ending = ferrijs_std::ending::Ending::new(&ctx);
     let background = ferrijs_std::background::Background::install(&ctx);
+    let _watched = crate::watchdog::Watched::new(&ctx, Arc::clone(&turns));
     let failed = ferrijs_std::uncaught::failed_job(&ctx);
     let mut failure = None;
     loop {
@@ -437,8 +438,11 @@ pub(crate) async fn drive_vm_loop(
   });
   let mut looping = std::pin::pin!(looping);
   let done = std::future::poll_fn(|cx| {
-    turns.next_turn();
-    looping.as_mut().poll(cx)
+    turns.enter();
+    crate::watchdog::wake();
+    let progress = looping.as_mut().poll(cx);
+    turns.leave();
+    progress
   })
   .await;
   if let Some(failure) = done.unwrap_or_else(Some) {

@@ -32,6 +32,12 @@ impl<'js> Signal<'js> {
     }
   }
 
+  /// The realm of it, if there is one.
+  #[must_use]
+  pub fn ctx(&self) -> Option<&Ctx<'js>> {
+    self.0.as_ref().map(|signal| signal.ctx())
+  }
+
   /// Whether there is one and it has aborted.
   #[must_use]
   pub fn is_aborted(&self) -> bool {

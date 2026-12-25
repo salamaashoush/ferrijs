@@ -21,6 +21,7 @@ use rquickjs::context::intrinsic;
 use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Module, Value};
 
 use crate::arena::{Watch, Watched};
+use crate::cancel::{Asked, Cancel};
 use crate::cluster::VmCluster;
 use crate::console::{ConsoleCapture, ConsoleSink};
 use crate::console_fmt::{ConsoleSlot, install_console_slot};
@@ -607,6 +608,18 @@ pub fn registry(ctx: &Ctx<'_>) -> Option<Arc<ModuleRegistry>> {
   ctx.userdata::<RegistryUd>().map(|ud| Arc::clone(&ud.0))
 }
 
+/// How a run came to its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+  /// By itself, with a value or an error.
+  Finished,
+  /// It was asked to stop, and did within its [grace](RunOptions::grace). The realm
+  /// goes on.
+  Stopped,
+  /// It had to be stopped, wherever it was. The realm is poisoned.
+  Halted,
+}
+
 /// Outcome of one [`Runtime::run`]: the value or failure, what the run
 /// logged, how long it took, and whether the realm must be discarded.
 #[derive(Debug)]
@@ -619,6 +632,7 @@ pub struct Run<T> {
   /// run anything else on this realm. A plain JS `throw` is NOT
   /// poisoning.
   pub poisoned: bool,
+  pub ended: Ended,
 }
 
 impl<T> Run<T> {
@@ -639,6 +653,7 @@ impl<T> Run<T> {
       duration_ms: self.duration_ms,
       console: self.console,
       poisoned: self.poisoned,
+      ended: self.ended,
     }
   }
 }
@@ -714,6 +729,16 @@ impl Drop for ParkedLease<'_> {
       busy.store(false, Ordering::Release);
     }
   }
+}
+
+/// What the loop answers with, around what the body does.
+type Outcome<T> = Result<Result<T, ScriptError>, ScriptError>;
+
+/// How a run is asked to stop.
+struct Asking {
+  timeout: Option<Duration>,
+  grace: Duration,
+  cancel: Option<Cancel>,
 }
 
 struct RunGuard<'a> {
@@ -1351,6 +1376,7 @@ impl Runtime {
         duration_ms: 0,
         console: Vec::new(),
         poisoned: true,
+        ended: Ended::Finished,
       };
     }
     let reservation = match self.vm.reserve() {
@@ -1361,6 +1387,7 @@ impl Runtime {
           duration_ms: elapsed_ms(started),
           console: Vec::new(),
           poisoned: false,
+          ended: Ended::Finished,
         };
       },
     };
@@ -1393,7 +1420,12 @@ impl Runtime {
       (Some(cap), None)
     };
     // A budget no `Instant` can hold is no budget, rather than a panic.
-    let deadline = timeout.and_then(|limit| started.checked_add(limit));
+    let grace = match (options.grace, &options.cancel) {
+      (Some(grace), _) => Some(grace),
+      (None, Some(_)) => Some(self.config.limits.backstop_grace),
+      (None, None) => None,
+    };
+    let deadline = timeout.and_then(|limit| started.checked_add(limit.saturating_add(grace.unwrap_or_default())));
     if deadline.is_none() {
       self.timeout.begin_unbounded();
     }
@@ -1431,6 +1463,16 @@ impl Runtime {
       .map(|limit| (limit, limit.saturating_add(self.config.limits.backstop_grace)))
       .filter(|(_, backstop)| started.checked_add(*backstop).is_some());
     crate::uncaught::begin(&self.uncaught);
+    if let Some(grace) = grace {
+      let asking = Asking {
+        timeout,
+        grace,
+        cancel: options.cancel,
+      };
+      let done = self.run_asking(fut, started, asking).await;
+      drop(parked_lease);
+      return self.finish_asked(done, guard, started, console.as_deref(), timeout);
+    }
     let raced = match backstop {
       Some((limit, backstop)) => Budget::starting_at(self.timeout.clock(), backstop, started)
         .run_once_parked(parked, fut)
@@ -1463,6 +1505,85 @@ impl Runtime {
     };
     guard.settle();
     self.finish(outcome, started, console.as_deref(), timeout)
+  }
+
+  /// Drive a run that is asked to stop before it is made to.
+  async fn run_asking<F: Future>(
+    &self,
+    fut: F,
+    started: Instant,
+    asking: Asking,
+  ) -> (Option<F::Output>, Option<Asked>) {
+    let mut fut = std::pin::pin!(fut);
+    let clock = self.timeout.clock();
+    let expired = async {
+      match asking.timeout.filter(|limit| started.checked_add(*limit).is_some()) {
+        Some(limit) => Budget::starting_at(clock, limit, started).run_out().await,
+        None => std::future::pending().await,
+      }
+    };
+    let cancelled = async {
+      match &asking.cancel {
+        Some(cancel) => cancel.asked().await,
+        None => std::future::pending().await,
+      }
+    };
+    let why = tokio::select! {
+      biased;
+      done = &mut fut => return (Some(done), None),
+      () = cancelled => Asked::Cancelled,
+      () = expired => Asked::Expired,
+    };
+    if let Some(cancel) = &asking.cancel {
+      cancel.ask(why);
+    }
+    // A script that waits for nothing is halted by this, one that waits by the other.
+    let asked = Instant::now();
+    let token = asked.checked_add(asking.grace).map(|end| self.timeout.arm(end));
+    let done = Budget::starting_at(clock, asking.grace, asked).run(fut).await.ok();
+    if let Some(token) = token {
+      self.timeout.disarm(token);
+    }
+    (done, Some(why))
+  }
+
+  fn finish_asked<T>(
+    &self,
+    (done, asked): (Option<Outcome<T>>, Option<Asked>),
+    mut guard: RunGuard<'_>,
+    started: Instant,
+    console: Option<&ConsoleCapture>,
+    timeout: Option<Duration>,
+  ) -> Run<T> {
+    let uncaught = crate::uncaught::end(&self.uncaught)
+      .then(|| self.uncaught.take())
+      .flatten();
+    guard.settle();
+    let Some(why) = asked else {
+      let outcome = done.map_or_else(
+        || Err(ScriptError::internal("the run has no outcome")),
+        |done| done.and_then(|inner| inner),
+      );
+      return self.finish(uncaught.map_or(outcome, Err), started, console, timeout);
+    };
+    let is_halted = done.is_none() || self.timeout.timed_out.load(Ordering::Relaxed) || self.vm.is_closed();
+    if is_halted {
+      // What the script still waits for must not wake it.
+      self.poisoned.store(true, Ordering::Relaxed);
+      self.timeout.cancelled.store(true, Ordering::Relaxed);
+    }
+    let duration_ms = elapsed_ms(started);
+    let limit_ms = timeout.map_or(duration_ms, |limit| limit.as_millis().try_into().unwrap_or(u64::MAX));
+    Run {
+      result: Err(match why {
+        Asked::Cancelled => ScriptError::cancelled(),
+        Asked::Expired => ScriptError::timeout(duration_ms, limit_ms),
+      }),
+      duration_ms,
+      console: console.map_or_else(Vec::new, ConsoleCapture::drain),
+      poisoned: is_halted,
+      ended: if is_halted { Ended::Halted } else { Ended::Stopped },
+    }
   }
 
   /// Whether nothing in the realm is pending: no timer, no request, no queued job.
@@ -1526,6 +1647,7 @@ impl Runtime {
         console: drained,
         // A callback may have been halted while this run waited for its turn.
         poisoned: self.poisoned.load(Ordering::Relaxed) || self.timeout.timed_out.load(Ordering::Relaxed),
+        ended: Ended::Finished,
       },
       Err(mut err) => {
         let timed_out = self.timeout.timed_out.load(Ordering::Relaxed);
@@ -1551,6 +1673,7 @@ impl Runtime {
           duration_ms,
           console: drained,
           poisoned,
+          ended: if timed_out { Ended::Halted } else { Ended::Finished },
         }
       },
     }
@@ -1575,6 +1698,7 @@ impl Runtime {
       duration_ms,
       console: console.map_or_else(Vec::new, ConsoleCapture::drain),
       poisoned,
+      ended: Ended::Halted,
     }
   }
 

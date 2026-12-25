@@ -106,6 +106,15 @@ pub struct RunOptions {
   /// for a realm with one run at a time; a realm of a
   /// [`VmCluster`](crate::VmCluster) shares its engine and ignores it.
   pub until_idle: bool,
+  /// Stops the run from outside. See [`Cancel`](crate::Cancel).
+  pub cancel: Option<crate::Cancel>,
+  /// How long the script may take to stop by itself once its time is up or it was
+  /// cancelled. If it does, the realm goes on, and so do the other runs in it. If
+  /// not, it is halted, which poisons the realm.
+  ///
+  /// `None` halts it at the deadline. With a [`cancel`](Self::cancel), it is
+  /// [`Limits::backstop_grace`].
+  pub grace: Option<Duration>,
 }
 
 impl RunOptions {
@@ -205,6 +214,8 @@ pub(crate) struct TimeoutState {
   unbounded: AtomicU32,
   /// Goes up each time the realm's loop is entered.
   turn: AtomicU32,
+  /// Goes up when the loop is entered and when it is left, so it is odd inside.
+  inside: AtomicU32,
   /// The turn the interrupt handler saw last, and when it first saw it.
   seen_turn: AtomicU32,
   seen_at_ms: AtomicU64,
@@ -241,6 +252,7 @@ impl TimeoutState {
       timed_out: AtomicBool::new(false),
       unbounded: AtomicU32::new(0),
       turn: AtomicU32::new(1),
+      inside: AtomicU32::new(0),
       seen_turn: AtomicU32::new(0),
       seen_at_ms: AtomicU64::new(0),
       turn_limit_ms: turn_limit.map_or(Self::DISARMED, |limit| {
@@ -321,6 +333,39 @@ impl TimeoutState {
     // Written by the loop alone.
     let turn = self.turn.load(Ordering::Relaxed).wrapping_add(1);
     self.turn.store(turn, Ordering::Relaxed);
+  }
+
+  /// The realm's thread enters its loop. Scripts run only inside.
+  pub fn enter(&self) {
+    self.next_turn();
+    let inside = self.inside.load(Ordering::Relaxed).wrapping_add(1);
+    self.inside.store(inside, Ordering::Relaxed);
+  }
+
+  pub fn leave(&self) {
+    let inside = self.inside.load(Ordering::Relaxed).wrapping_add(1);
+    self.inside.store(inside, Ordering::Relaxed);
+  }
+
+  /// Which time inside its loop the realm is at, if it is.
+  pub fn inside(&self) -> Option<u32> {
+    let inside = self.inside.load(Ordering::Relaxed);
+    (inside % 2 == 1).then_some(inside)
+  }
+
+  /// Whether the interpreter should have stopped, seen from another thread, when it is
+  /// inside for `busy` now.
+  pub fn is_late(&self, busy: Duration) -> bool {
+    if self.expired() {
+      return true;
+    }
+    let is_armed = self.fast_ms.load(Ordering::Relaxed) != Self::DISARMED
+      || self.earliest_ms.load(Ordering::Relaxed) != Self::DISARMED;
+    // A realm that a debugger may hold is left to the interrupt handler.
+    !is_armed
+      && self.never_parks
+      && self.unbounded.load(Ordering::Relaxed) == 0
+      && u64::try_from(busy.as_millis()).unwrap_or(u64::MAX) >= self.turn_limit_ms
   }
 
   /// A run without a budget begins.
@@ -510,7 +555,12 @@ impl<'a> Budget<'a> {
     }
   }
 
-  async fn run<F: std::future::Future>(self, fut: F) -> Result<F::Output, Timedout> {
+  /// Wait until it is over.
+  pub(crate) async fn run_out(self) {
+    let _ = self.run(std::future::pending::<()>()).await;
+  }
+
+  pub(crate) async fn run<F: std::future::Future>(self, fut: F) -> Result<F::Output, Timedout> {
     let Self {
       clock,
       limit,

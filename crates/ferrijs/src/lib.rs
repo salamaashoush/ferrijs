@@ -39,6 +39,7 @@
 pub mod access;
 pub mod alloc;
 mod arena;
+mod cancel;
 pub mod cluster;
 pub mod console;
 pub mod console_fmt;
@@ -65,6 +66,7 @@ mod to_json;
 pub mod uncaught;
 pub mod value;
 pub mod vm;
+mod watchdog;
 #[cfg(feature = "fetch")]
 pub mod web;
 
@@ -73,6 +75,7 @@ pub use ferrijs_macros::{class, methods, mixin};
 #[doc(hidden)]
 pub use rquickjs as __engine;
 
+pub use cancel::Cancel;
 pub use cluster::VmCluster;
 pub use console::{ConsoleCapture, ConsoleSink};
 pub use error::{JsResultExt, ScriptError, ScriptErrorKind};
@@ -94,8 +97,8 @@ pub use realm::RealmOptions;
 pub use redact::{Redactor, Secrets};
 pub use result::{ConsoleEntry, ConsoleLevel, Outcome, ScriptResult, ScriptSuccess};
 pub use runtime::{
-  Builder, Config, ConsoleOptions, ProcessOptions, Run, RunBody, Runtime, eval_bytecode, install_args, module_body,
-  script_body, vm_handle,
+  Builder, Config, ConsoleOptions, Ended, ProcessOptions, Run, RunBody, Runtime, eval_bytecode, install_args,
+  module_body, script_body, vm_handle,
 };
 pub use sharded::{ShardedRuntime, ShardedRuntimeBuilder};
 pub use source_map::{CompiledModule, LazyMap, SourceMapper};

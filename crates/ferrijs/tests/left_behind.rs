@@ -157,3 +157,36 @@ async fn a_run_that_breaks_after_a_timer_ends_at_once() {
     assert_eq!(realm.poisoned(), kind == ScriptErrorKind::MemoryLimit, "{source}");
   }
 }
+
+/// The engine sees such a call as one step of ten thousand between two looks at the
+/// clock.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_calls_do_not_outlast_the_deadline() {
+  for source in [
+    "const items = Array.from({ length: 1e5 }, (_, at) => (at * 7919) % 100003); while (true) items.sort()",
+    "const items = Array.from({ length: 1e5 }, (_, at) => (at * 7919) % 100003); while (true) { try { items.sort() } catch {} }",
+    "const items = new Uint8Array(1 << 24); while (true) items.indexOf(1)",
+    "setTimeout(() => { const items = new Uint8Array(1 << 24); while (true) items.indexOf(1) }, 5); await new Promise(() => {})",
+  ] {
+    let realm = realm(brief()).await;
+    let started = Instant::now();
+    let run = eval(&realm, source).await;
+    assert_eq!(run.result.expect_err(source).kind, ScriptErrorKind::Timeout, "{source}");
+    assert!(run.poisoned && realm.poisoned());
+    assert!(
+      started.elapsed() < Duration::from_secs(8),
+      "{:?} {source}",
+      started.elapsed()
+    );
+    drop(realm);
+  }
+  // Outside a run too.
+  let realm = realm(brief()).await;
+  let left = "setTimeout(() => { const items = new Uint8Array(1 << 24); while (true) items.indexOf(1) }, 20)";
+  assert!(eval(&realm, left).await.result.is_ok());
+  let started = Instant::now();
+  while !realm.poisoned() {
+    assert!(started.elapsed() < Duration::from_secs(8));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+}
