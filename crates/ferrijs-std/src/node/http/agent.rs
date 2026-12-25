@@ -172,7 +172,8 @@ const FREE: Native = |call| {
     .set(name.as_str(), free.clone())?;
   socket.set("_httpMessage", Value::new_null(ctx.clone()))?;
   invoke(&agent, "removeSocket", &[socket.clone().into_value(), options])?;
-  listen(&socket, "once", "error", http(ctx)?.free_failed.clone())?;
+  let http = http(ctx)?;
+  http.listen(&socket, true, &http.n.on_error, &http.free_failed)?;
   guard(&socket)?;
   push(&free, &socket)?;
   call.undefined()
@@ -482,8 +483,12 @@ fn follow<'js>(agent: &Object<'js>, socket: &Object<'js>, options: Value<'js>) -
   ];
   const LISTENERS: [(&str, Native); 4] = [
     ("free", |call| {
-      let agent: Object<'_> = call.held_as(0)?;
-      emit(&agent, ("free", call.held(1), call.held(2)))?;
+      let http = http(call.ctx())?;
+      http.say(
+        &call.held_as(0)?,
+        &http.n.on_free,
+        &[call.held_ref(1), call.held_ref(2)],
+      )?;
       call.undefined()
     }),
     ("close", |call| lose(&call)),
@@ -692,8 +697,8 @@ const METHODS: &[(&str, i32, Native)] = &[
   ("keepSocketAlive", 1, KEEP_SOCKET_ALIVE),
   ("reuseSocket", 2, |call| {
     let socket: Object<'_> = call.arg(0).get()?;
-    let failed = http(call.ctx())?.free_failed.clone();
-    listen(&socket, "removeListener", "error", failed)?;
+    let http = http(call.ctx())?;
+    http.listen(&socket, false, &http.n.on_error, &http.free_failed)?;
     if !socket.get::<_, Value<'_>>("_tap")?.is_undefined() {
       socket.set("_tap", Value::new_null(call.ctx().clone()))?;
     }

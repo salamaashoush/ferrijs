@@ -36,8 +36,12 @@ pub(super) fn max_header(options: &Object<'_>) -> Result<usize> {
   Ok(if most == 0 { MAX_HEADER } else { most })
 }
 
-/// Hold a head to `maxHeadersCount`, of a server or of a request.
+/// Read as a server or a request says: `maxHeadersCount`, and how strictly.
 pub(super) fn allow_fields(of: &Object<'_>, reading: &mut Reading) -> Result<()> {
+  let how: Value<'_> = of.get("httpValidation")?;
+  if is(of, "insecureHTTPParser")? || (how.is_string() && text_of(&how)? != "strict") {
+    reading.is_lenient();
+  }
   let most: Value<'_> = of.get("maxHeadersCount")?;
   #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // It saturates.
   match most.as_number() {
@@ -312,6 +316,18 @@ pub struct Conversation<'js> {
   on_pending: RefCell<Option<Value<'js>>>,
 }
 
+impl Conversation<'_> {
+  /// Read on where somebody else stopped.
+  pub(super) fn go_on_from(&self, reading: Reading) {
+    let begun = reading.is_within();
+    self.reading.replace(reading);
+    if begun {
+      self.has_head.set(true);
+      self.since.set(Some(time()));
+    }
+  }
+}
+
 impl<'js> Trace<'js> for Conversation<'js> {
   fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
     self.server.trace(tracer);
@@ -397,13 +413,6 @@ pub(super) fn converse<'js>(
 ) -> Result<Held<'js>> {
   let mut reading = Reading::new(true, max_header(server)?);
   allow_fields(server, &mut reading)?;
-  let last = match &begun {
-    Some((_, response)) => !is(response, "shouldKeepAlive")?,
-    None => false,
-  };
-  if last {
-    reading.is_last();
-  }
   let conversation = Class::instance(
     ctx.clone(),
     Conversation {
@@ -464,7 +473,12 @@ pub(super) fn converse<'js>(
     adopt(&http, &conversation, server, &response)?;
     socket.set(http.n.message.atom(), response.clone())?;
     invoke(socket, "on", &["close".into_js(ctx)?, http.lost.clone()])?;
-    invoke(&response, "on", &["finish".into_js(ctx)?, http.answered.clone()])?;
+    // Before whoever listens already: the socket is ended when they hear of it.
+    invoke(
+      &response,
+      "prependListener",
+      &["finish".into_js(ctx)?, http.answered.clone()],
+    )?;
   }
   hear(ctx, socket, &data)?;
   Ok(conversation)
@@ -1093,6 +1107,7 @@ const SERVER: Native = |call| {
     invoke(&server, "on", &["request".into_js(ctx)?, listener])?;
   }
   invoke(&server, "on", &["connection".into_js(ctx)?, http.connected.clone()])?;
+  invoke(&server, "on", &["listening".into_js(ctx)?, http.listens.clone()])?;
   Ok(server.into_value())
 };
 
@@ -1138,6 +1153,8 @@ fn is_usual<'js>(http: &Http<'js>, server: &Object<'js>) -> Result<bool> {
       && !has("strictContentLength")?
       && !has("rejectNonStandardBodyWrites")?
       && !has("maxHeadersCount")?
+      && !has("insecureHTTPParser")?
+      && !has("httpValidation")?
       && !has("_uniqueHeaders")?
       && !has("_optimizesEmpty")?
       && !has("httpAllowHalfOpen")?
@@ -1148,6 +1165,29 @@ fn is_usual<'js>(http: &Http<'js>, server: &Object<'js>) -> Result<bool> {
   )
 }
 
+/// Forget how long a server had to close.
+fn keep_open(server: &Object<'_>) -> Result<()> {
+  if let Some(known) = server.get::<_, Value<'_>>("_closing")?.as_array() {
+    clear(server.ctx(), "clearTimeout", known.get(0)?)?;
+    invoke(
+      server,
+      "removeListener",
+      &["close".into_js(server.ctx())?, known.get(2)?],
+    )?;
+    server.remove("_closing")?;
+  }
+  Ok(())
+}
+
+/// `server.on("listening")`
+pub(super) const LISTENING: Native = |call| {
+  let server = this(&call)?;
+  if is(&server, "listening")? {
+    keep_open(&server)?;
+  }
+  call.undefined()
+};
+
 /// `close([options][, callback])`, over the `close` of what the server extends.
 pub(super) fn close<'js>(
   server: &Object<'js>,
@@ -1157,6 +1197,10 @@ pub(super) fn close<'js>(
 ) -> Result<()> {
   let ctx = server.ctx();
   let mut limit = None;
+  if is(server, "listening")? {
+    // It listens again since it was last told to close, which was another time.
+    keep_open(server)?;
+  }
   if options.is_function() {
     callback = std::mem::replace(&mut options, Value::new_undefined(ctx.clone()));
   } else if let Some(options) = options.as_object() {
@@ -1171,12 +1215,14 @@ pub(super) fn close<'js>(
   let Some(limit) = limit else { return Ok(()) };
   let until = time() + limit;
   let known: Value<'js> = server.get("_closing")?;
+  let listener: Value<'js>;
   if let Some(known) = known.as_array() {
     // The earliest wins.
     if until >= known.get::<f64>(1)? {
       return Ok(());
     }
     clear(ctx, "clearTimeout", known.get(0)?)?;
+    listener = known.get(2)?;
   } else {
     let closed = native(ctx, "", 0, &[server.clone().into_value()], |call| {
       let server: Object<'_> = call.held_as(0)?;
@@ -1186,10 +1232,13 @@ pub(super) fn close<'js>(
       }
       call.undefined()
     })?;
+    listener = closed.clone().into_value();
     once(server, "close", closed)?;
   }
   let late = native(ctx, "", 0, &[server.clone().into_value()], |call| {
-    invoke(&call.held_as(0)?, "closeAllConnections", &[])
+    let server: Object<'_> = call.held_as(0)?;
+    keep_open(&server)?;
+    invoke(&server, "closeAllConnections", &[])
   })?;
   let set: Function<'js> = ctx.globals().get("setTimeout")?;
   let timer: Object<'js> = set.call((late, limit))?;
@@ -1197,6 +1246,7 @@ pub(super) fn close<'js>(
   let kept = Array::new(ctx.clone())?;
   kept.set(0, timer)?;
   kept.set(1, until)?;
+  kept.set(2, listener)?;
   server.prop("_closing", Property::from(kept).writable().configurable())
 }
 

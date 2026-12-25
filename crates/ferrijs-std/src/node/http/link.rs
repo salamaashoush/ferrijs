@@ -49,11 +49,18 @@ pub struct HttpLink<'js> {
   hears: RefCell<Option<Function<'js>>>,
   /// The request being answered, and its answer.
   exchange: RefCell<Option<Exchange<'js>>>,
+  /// The listeners that socket has for as long as this has the connection.
+  own: RefCell<Vec<Value<'js>>>,
+  /// Who has it after this, once a script uses the socket for more than to ask
+  /// what it is.
+  next: RefCell<Option<Class<'js, Conversation<'js>>>>,
   /// Whether the answer in progress is all written.
   done: Cell<bool>,
   /// Whether the connection outlives it.
   keep: Cell<bool>,
   idle: Cell<bool>,
+  /// Whether nobody listened when the answer in progress ended.
+  unheard: Cell<bool>,
   /// Whether nothing more comes of the connection.
   over: Cell<bool>,
   /// How much waits to be written.
@@ -71,6 +78,12 @@ impl<'js> Trace<'js> for HttpLink<'js> {
     }
     if let Some(hears) = &*self.hears.borrow() {
       hears.trace(tracer);
+    }
+    for listener in self.own.borrow().iter() {
+      listener.trace(tracer);
+    }
+    if let Some(next) = &*self.next.borrow() {
+      next.trace(tracer);
     }
     if let Some(exchange) = &*self.exchange.borrow() {
       exchange.request.trace(tracer);
@@ -178,9 +191,104 @@ fn real<'js>(ctx: &Ctx<'js>, link: &Class<'js, HttpLink<'js>>) -> Result<Object<
     }
     call.undefined()
   })?;
-  invoke(&socket, "on", &["error".into_js(ctx)?, quiet.into_value()])?;
-  invoke(&socket, "on", &["timeout".into_js(ctx)?, late.into_value()])?;
+  for (event, listener) in [("error", quiet.into_value()), ("timeout", late.into_value())] {
+    invoke(&socket, "on", &[event.into_js(ctx)?, listener.clone()])?;
+    link.borrow().own.borrow_mut().push(listener);
+  }
+  socket.prop("_link", Property::from(link.clone()).configurable())?;
+  socket.set_prototype(Some(&http(ctx)?.linked))?;
   Ok(socket)
+}
+
+/// Let a [`Conversation`] have the connection from here on, and the request in
+/// progress with it. [`Talk`] finds out when it has its turn.
+fn take_over<'js>(ctx: &Ctx<'js>, link: &Class<'js, HttpLink<'js>>) -> Result<()> {
+  if link.borrow().over.get() || link.borrow().next.borrow().is_some() {
+    return Ok(());
+  }
+  let socket = real(ctx, link)?;
+  let http = http(ctx)?;
+  socket.set_prototype(Some(&http.plain_socket))?;
+  let (server, own, exchange, done) = {
+    let link = link.borrow();
+    let exchange = link.exchange.take();
+    (link.server.clone(), link.own.take(), exchange, link.done.get())
+  };
+  for (event, listener) in ["error", "timeout"].into_iter().zip(own) {
+    invoke(&socket, "removeListener", &[event.into_js(ctx)?, listener])?;
+  }
+  server::connections(&server)?.borrow().remove(link.as_value());
+  let begun = exchange
+    .filter(|_| !done)
+    .map(|Exchange { request, response }| (request, response));
+  let next = server::converse(ctx, &server, &socket, begun)?;
+  let link = link.borrow();
+  link.next.replace(Some(next));
+  link.shared.changed.notify_waiters();
+  Ok(())
+}
+
+/// The link of a socket that a script was given, by the socket.
+fn link_under<'js>(socket: &Value<'js>) -> Result<Option<Class<'js, HttpLink<'js>>>> {
+  match socket.as_object() {
+    Some(socket) => Ok(instance(&socket.get("_link")?)),
+    None => Ok(None),
+  }
+}
+
+/// What a script does with a socket that takes more than a link: the method it
+/// calls is the socket's own, once the connection is a conversation's.
+fn linked<'js>(ctx: &Ctx<'js>, plain: &Object<'js>) -> Result<Object<'js>> {
+  const THROUGH: Native = |call| {
+    // To hear that it is closed, or late, takes nothing that a link has not.
+    let quiet = call.held_ref(1).is_true()
+      && match call.arg(0).as_string() {
+        Some(event) => matches!(event.to_string()?.as_str(), "close" | "error" | "finish" | "timeout"),
+        None => false,
+      };
+    if !quiet && let Some(link) = link_under(&call.this())? {
+      take_over(call.ctx(), &link)?;
+    }
+    Ok(call.give(call.pass_on(call.held_ref(0), call.this_ref(), 0)?))
+  };
+  let linked = Object::new_proto(ctx.clone(), Some(plain))?;
+  for (name, listens) in [
+    ("on", true),
+    ("addListener", true),
+    ("once", true),
+    ("prependListener", true),
+    ("prependOnceListener", true),
+    ("cork", false),
+    ("pause", false),
+    ("resume", false),
+    ("pipe", false),
+    ("read", false),
+    ("unshift", false),
+  ] {
+    let held = [plain.get(name)?, Value::new_bool(ctx.clone(), listens)];
+    let through = native(ctx, name, 0, &held, THROUGH)?;
+    linked.prop(name, Property::from(through).writable().configurable())?;
+  }
+  let emit = native(ctx, "emit", 1, &[plain.get("emit")?], |call| {
+    // An error that a script makes up is dealt with as one of the connection's.
+    let failed = match call.arg(0).as_string() {
+      Some(event) => event.to_string()? == "error",
+      None => false,
+    };
+    if failed && let Some(link) = link_under(&call.this())? {
+      take_over(call.ctx(), &link)?;
+    }
+    Ok(call.give(call.pass_on(call.held_ref(0), call.this_ref(), 0)?))
+  })?;
+  linked.prop("emit", Property::from(emit).writable().configurable())?;
+  getter(&linked, false, "parser", |call| {
+    if let Some(link) = link_under(&call.this())? {
+      take_over(call.ctx(), &link)?;
+      return call.this().get::<Object<'_>>()?.get("parser");
+    }
+    call.undefined()
+  })?;
+  Ok(linked)
 }
 
 /// The socket of a link, where one was made.
@@ -188,9 +296,14 @@ fn known_of<'js>(value: &Value<'js>) -> Option<Object<'js>> {
   link_of(value).and_then(|link| link.borrow().real.borrow().clone())
 }
 
+/// The socket's own `method`, where there is a socket: not what a script calls,
+/// which takes the connection over.
 fn pass_on<'js>(call: &Call<'_, 'js>, method: &str) -> Result<Value<'js>> {
   match known_of(&call.this()) {
-    Some(real) => invoke(&real, method, &[]),
+    Some(real) => {
+      let own: Value<'js> = http(call.ctx())?.plain_socket.get(method)?;
+      crate::utils::native::apply(&own, real.as_value(), &[])
+    },
     None => call.undefined(),
   }
 }
@@ -244,13 +357,14 @@ const LINK_READS: &[(&str, Native)] = &[
   }),
 ];
 
-pub(super) fn define<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+/// The prototypes of links, and of sockets that have one under them.
+pub(super) fn define<'js>(ctx: &Ctx<'js>, plain: &Object<'js>) -> Result<[Object<'js>; 2]> {
   let prototype = Object::new(ctx.clone())?;
   methods(&prototype, false, LINK)?;
   for (name, read) in LINK_READS {
     getter(&prototype, false, name, *read)?;
   }
-  Ok(prototype)
+  Ok([prototype, linked(ctx, plain)?])
 }
 
 /// Send some of an answer. Answers whether there is room for more.
@@ -341,8 +455,8 @@ pub(super) fn settle(m: &Message<'_, '_>) -> Result<()> {
       &[Ref::of(m.object.as_value())],
     )?;
   } else {
-    m.set(&n.destroyed, true)?;
-    m.set(&n.closed, true)?;
+    // There may be somebody yet, before the script that ended it is done.
+    link.borrow().unheard.set(true);
   }
   let keep = !m.is(&n.last)?;
   link.borrow().finish(keep);
@@ -620,9 +734,12 @@ impl<'js> Talk<'js> {
         real: RefCell::default(),
         hears: RefCell::default(),
         exchange: RefCell::default(),
+        own: RefCell::default(),
+        next: RefCell::default(),
         done: Cell::new(false),
         keep: Cell::new(true),
         idle: Cell::new(false),
+        unheard: Cell::new(false),
         over: Cell::new(false),
         pending: Cell::new(0),
         idles: idles.as_secs_f64() * 1000.0,
@@ -664,9 +781,18 @@ impl<'js> Talk<'js> {
     let clock = tokio::time::sleep_until(since + self.heads.max(Duration::from_secs(1)));
     tokio::pin!(clock);
     loop {
+      if self.is_taken() {
+        return Box::pin(self.hand_over(shared, orders, bytes.split_off(at))).await;
+      }
       // An answer that is out makes way for the next request.
       if current.is_some() && self.is_done() {
         let Some(exchange) = current.take() else { break };
+        if self.link.borrow().unheard.replace(false) {
+          self.report(self.settle_late(&exchange));
+          if self.is_taken() {
+            continue;
+          }
+        }
         self.link.borrow().exchange.replace(None);
         let request = &exchange.request;
         if self.reading.is_within() {
@@ -685,7 +811,8 @@ impl<'js> Talk<'js> {
           break;
         }
         since = Instant::now();
-        self.link.borrow().idle.set(true);
+        // Unless the next has begun already.
+        self.link.borrow().idle.set(at == bytes.len());
         // Whatever held the reading back is over with.
         shared.reading.set(true);
       }
@@ -699,7 +826,7 @@ impl<'js> Talk<'js> {
         };
         match self.reading.read(&bytes[at..], &mut sink) {
           Ok(Ok((_, Flow::Refuse))) => {
-            return Box::pin(self.hand_over(shared, orders, bytes.split_off(at), None)).await;
+            return Box::pin(self.hand_over(shared, orders, bytes.split_off(at))).await;
           },
           Ok(Ok((read, flow))) => {
             at += read;
@@ -713,7 +840,7 @@ impl<'js> Talk<'js> {
           },
           // The conversation finds the same wrong with it, and has the words.
           Ok(Err(_)) if !self.reading.is_within() => {
-            return Box::pin(self.hand_over(shared, orders, bytes.split_off(at), None)).await;
+            return Box::pin(self.hand_over(shared, orders, bytes.split_off(at))).await;
           },
           Ok(Err(fault)) => {
             self.fault(fault, current.take());
@@ -733,7 +860,7 @@ impl<'js> Talk<'js> {
         && !self.reading.is_within()
         && bytes[at..].iter().any(|byte| !matches!(byte, b'\r' | b'\n'))
       {
-        return Box::pin(self.hand_over(shared, orders, bytes.split_off(at), current.take())).await;
+        return Box::pin(self.hand_over(shared, orders, bytes.split_off(at))).await;
       }
 
       let waiting = current.is_some();
@@ -752,7 +879,7 @@ impl<'js> Talk<'js> {
       let next = {
         let shared = &shared;
         let queue = &mut orders.queue;
-        let changed = shared.until(|shared| shared.closed.get() || (waiting && self.is_done()));
+        let changed = shared.until(|shared| shared.closed.get() || self.is_taken() || (waiting && self.is_done()));
         tokio::pin!(changed);
         poll_fn(|cx| {
           if changed.as_mut().poll(cx).is_ready() {
@@ -818,7 +945,7 @@ impl<'js> Talk<'js> {
           // Node takes a client that has finished sending for one that left.
           let short = self.reading.is_within() || !bytes.is_empty();
           if short && current.is_none() {
-            return Box::pin(self.hand_over(shared, orders, bytes, None)).await;
+            return Box::pin(self.hand_over(shared, orders, bytes)).await;
           }
           self.lost(current.take(), None);
           break;
@@ -862,32 +989,44 @@ impl<'js> Talk<'js> {
     invoke(&self.server, "_emitCloseIfDrained", &[]).map(drop)
   }
 
-  /// The conversation that goes on where this stops.
-  fn converse(&self, begun: Option<Exchange<'js>>) -> Result<Class<'js, Conversation<'js>>> {
-    server::connections(&self.server)?.borrow().remove(self.link.as_value());
-    let socket = real(&self.ctx, &self.link)?;
-    // It has listeners of its own for both.
-    for event in ["error", "timeout"] {
-      invoke(&socket, "removeAllListeners", &[event.into_js(&self.ctx)?])?;
+  /// An answer that nobody listened to as it ended is over. Whoever has come since
+  /// hears of it as if they had been there.
+  fn settle_late(&self, exchange: &Exchange<'js>) -> Result<()> {
+    let m = Message {
+      ctx: &self.ctx,
+      http: &self.http,
+      object: &exchange.response,
+    };
+    let n = &self.http.n;
+    let request = &exchange.request;
+    if check::truthy(&request.get(n.started.atom())?)? && incoming::is_unread(&self.http, request)? {
+      incoming::dump(&self.http, request)?;
     }
-    let begun = begun.map(|Exchange { request, response }| (request, response));
-    server::converse(&self.ctx, &self.server, &socket, begun)
+    m.emit(&n.on_finish)?;
+    outgoing::close(&self.ctx, &exchange.response)
   }
 
-  /// Let a [`Conversation`] go on with the connection from its next message.
-  async fn hand_over(self, shared: Rc<Shared>, orders: Orders<'js>, unread: Vec<u8>, begun: Option<Exchange<'js>>) {
-    let heard = self.converse(begun).map(|_| self.link.borrow().hears.borrow().clone());
-    match heard {
-      Ok(Some(listener)) => {
-        drop(self);
-        relay(shared, orders, listener, unread).await;
-      },
-      Ok(None) => shared.close(),
-      Err(error) => {
-        shared.close();
-        self.report(Err(error));
-      },
-    }
+  fn is_taken(&self) -> bool {
+    self.link.borrow().next.borrow().is_some()
+  }
+
+  /// Let a [`Conversation`] go on with the connection from where this is in it.
+  async fn hand_over(self, shared: Rc<Shared>, orders: Orders<'js>, unread: Vec<u8>) {
+    let taken = take_over(&self.ctx, &self.link);
+    let (next, listener) = {
+      let link = self.link.borrow();
+      (link.next.borrow().clone(), link.hears.borrow().clone())
+    };
+    let (Ok(()), Some(next), Some(listener)) = (&taken, next, listener) else {
+      shared.close();
+      self.report(taken);
+      return;
+    };
+    next.borrow().go_on_from(self.reading);
+    // From here on it is a socket like any other, and waited for like one.
+    shared.exclusive.set(false);
+    shared.changed.notify_waiters();
+    relay(shared, orders, listener, unread).await;
   }
 
   /// Answer what cannot be read, unless its answer has begun.

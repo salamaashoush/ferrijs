@@ -790,14 +790,10 @@ impl<'js> Setup<'js> {
   pub(super) fn client(ctx: &Ctx<'js>, options: &Object<'js>, host: String) -> Result<Self> {
     let wanted = Wanted::read(ctx, options)?;
     let config = kept(ctx, |made| &made.clients, &wanted, || wanted.client(ctx))?;
-    let name = ServerName::try_from(host).map_err(|_| {
-      coded(
-        ctx,
-        "TypeError",
-        "ERR_INVALID_ARG_VALUE",
-        "The property 'options.servername' is invalid",
-      )
-    })?;
+    // What no certificate can be for is no reason to throw: the host is not found,
+    // or whoever answers for it is not believed.
+    let name = ServerName::try_from(host)
+      .unwrap_or_else(|_| ServerName::IpAddress(std::net::IpAddr::from(std::net::Ipv4Addr::UNSPECIFIED).into()));
     Ok(Self::Client(config, name))
   }
 

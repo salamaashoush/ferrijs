@@ -127,7 +127,7 @@ pub(super) fn reason(status: i32) -> Option<&'static str> {
 }
 
 /// The longest line that gives a chunk's size, extensions and all.
-const CHUNK_LINE: usize = 1024;
+const CHUNK_LINE: usize = 16 * 1024;
 
 const fn token_table() -> [bool; 256] {
   let mut table = [false; 256];
@@ -186,6 +186,7 @@ enum State {
 const MOST_FIELDS: usize = 1000;
 
 /// Where in a connection's messages the reading is.
+#[allow(clippy::struct_excessive_bools)] // Each something a message or its reader said.
 pub(super) struct Reading {
   request: bool,
   /// The most a head may come to.
@@ -197,6 +198,8 @@ pub(super) struct Reading {
   most_fields: usize,
   /// Whether the last message said that it is the last.
   last: bool,
+  /// Whether a value may have control characters in it.
+  lenient: bool,
   /// How much of what came was well-formed, once something was not.
   parsed: usize,
 }
@@ -297,6 +300,7 @@ impl Reading {
       bodiless: false,
       most_fields: MOST_FIELDS,
       last: false,
+      lenient: false,
       parsed: 0,
     }
   }
@@ -316,14 +320,14 @@ impl Reading {
     ends
   }
 
+  /// Take values as they come, but for what would end their line.
+  pub(super) fn is_lenient(&mut self) {
+    self.lenient = true;
+  }
+
   /// Allow a head this many fields.
   pub(super) fn allow(&mut self, fields: usize) {
     self.most_fields = fields;
-  }
-
-  /// What comes after the message in progress is not one.
-  pub(super) fn is_last(&mut self) {
-    self.last = true;
   }
 
   pub(super) fn parsed(&self) -> usize {
@@ -385,6 +389,9 @@ impl Reading {
           }
           let rest = &bytes[at..];
           let Some(end) = memchr::memmem::find(rest, b"\r\n\r\n").filter(|end| *end <= self.most) else {
+            if !self.request && !rest.starts_with(b"HTTP/") && !b"HTTP/".starts_with(rest) {
+              fail!("HPE_INVALID_CONSTANT", "Expected HTTP/, RTSP/ or ICE/");
+            }
             if self.request && !may_be_method(rest) {
               self.parsed = at + method_part(rest);
               return Ok(Err(("HPE_INVALID_METHOD", "Invalid method encountered")));
@@ -414,6 +421,7 @@ impl Reading {
           match sink.head(head)? {
             Flow::Refuse => {
               self.state = State::Head;
+              self.last = false;
               return Ok(Ok((at, Flow::Refuse)));
             },
             Flow::Stop => {
@@ -447,7 +455,7 @@ impl Reading {
             if memchr::memchr(b'\n', rest).is_some_and(|feed| feed <= CHUNK_LINE) {
               fail!("HPE_CR_EXPECTED", "Missing expected CR after chunk size");
             }
-            hold!(CHUNK_LINE, "HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size");
+            hold!(CHUNK_LINE, "HPE_CHUNK_EXTENSIONS_OVERFLOW", "Chunk extensions overflow");
           };
           let Some(size) = chunk_size(&rest[..end]) else {
             fail!("HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size");
@@ -490,7 +498,7 @@ impl Reading {
               hold!(self.most, "HPE_HEADER_OVERFLOW", "Header overflow");
             };
             for line in lines(&rest[..end]) {
-              match field(line) {
+              match field(line, self.lenient) {
                 Ok(field) => trailers.push(field),
                 Err(fault) => {
                   self.parsed = at;
@@ -548,7 +556,7 @@ impl Reading {
     let (mut close, mut keep, mut upgrades, mut upgrade) = (false, false, false, false);
     let (mut host, mut expect) = (false, None);
     for line in lines {
-      let (name, value) = field(line)?;
+      let (name, value) = field(line, self.lenient)?;
       if fields.len() == self.most_fields {
         return Err(("HPE_HEADER_OVERFLOW", "Header overflow"));
       }
@@ -707,7 +715,7 @@ fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// A header line. Folded ones and those with a space before the colon have no
 /// name that is a token, and so are none.
-fn field(line: &[u8]) -> std::result::Result<(&[u8], &[u8]), Fault> {
+fn field(line: &[u8], lenient: bool) -> std::result::Result<(&[u8], &[u8]), Fault> {
   const TOKEN: Fault = ("HPE_INVALID_HEADER_TOKEN", "Invalid header token");
   let colon = memchr::memchr(b':', line).ok_or(TOKEN)?;
   let (name, value) = (&line[..colon], &line[colon + 1..]);
@@ -715,7 +723,7 @@ fn field(line: &[u8]) -> std::result::Result<(&[u8], &[u8]), Fault> {
     return Err(TOKEN);
   }
   let value = trimmed(value);
-  if is_value(value) {
+  if is_value(value) || (lenient && !value.iter().any(|byte| matches!(byte, b'\0' | b'\r' | b'\n'))) {
     return Ok((name, value));
   }
   // Half of a line's end, which somebody on the way may have taken for all of it.

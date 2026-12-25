@@ -265,6 +265,7 @@ const SECURED: Native = |call| {
   let options: Object<'_> = socket.get("_tls")?;
   let is_server = is(&options, "isServer")?;
   socket.set("secureConnecting", false)?;
+  hide(&socket, "_secureEstablished", true)?;
   hide(&socket, "_how", how.clone())?;
   let alpn: Value<'_> = how.get("alpn")?;
   socket.set("alpnProtocol", or_false(alpn))?;

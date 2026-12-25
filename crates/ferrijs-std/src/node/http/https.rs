@@ -256,6 +256,7 @@ const SERVER: Native = |call| {
     server.as_value(),
     &[options.into_value(), http.connected.clone()],
   )?;
+  invoke(&server, "on", &["listening".into_js(ctx)?, http.listens.clone()])?;
   if check::truthy(&listener)? {
     invoke(&server, "on", &["request".into_js(ctx)?, listener])?;
   }

@@ -64,7 +64,7 @@ names! {
   strict: "strictContentLength", trailer: "_trailer", unique: "_uniqueHeaders", url: "url", writable: "writable",
   write_head: "writeHead", written: "_written", on: "on", remove_listener: "removeListener",
   on_close: "close", on_drain: "drain", on_end: "end", on_error: "error",
-  on_finish: "finish", on_timeout: "timeout",
+  on_finish: "finish", on_free: "free", on_prefinish: "prefinish", on_response: "response", on_socket: "socket", on_timeout: "timeout",
 }
 
 /// What a realm that loaded the module keeps.
@@ -81,18 +81,26 @@ struct Http<'js> {
   request: Object<'js>,
   server: Object<'js>,
   link: Object<'js>,
+  /// Of sockets: the one they have, and the one while there is a link under them.
+  plain_socket: Object<'js>,
+  linked: Object<'js>,
   #[cfg(feature = "tls")]
   secure_agent: Object<'js>,
   #[cfg(feature = "tls")]
   secure_server: Object<'js>,
   /// Listeners that are the same for every object of theirs.
   freed: Value<'js>,
+  /// `on` and `removeListener` of emitters, and of streams.
+  own_on: [Value<'js>; 2],
+  own_off: [Value<'js>; 2],
+  emitters: Rc<super::events::emitter::Emitters<'js>>,
   agent_listened: Value<'js>,
   free_failed: Value<'js>,
   client: client::Listeners<'js>,
   answered: Value<'js>,
   lost: Value<'js>,
   connected: Value<'js>,
+  listens: Value<'js>,
   no_encoding: Value<'js>,
   /// Methods that are looked for before they are called.
   add_line: Value<'js>,
@@ -141,12 +149,34 @@ fn nothing<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 }
 
 impl<'js> Http<'js> {
-  /// `object.on(event, listener)`, or `removeListener`.
+  /// `object.on(event, listener)`, or `removeListener`: without the call where the
+  /// method is the emitter's own, which for these events does nothing else.
   fn listen(&self, object: &Object<'js>, on: bool, event: &Name<'js>, listener: &Value<'js>) -> Result<()> {
-    let how = if on { &self.n.on } else { &self.n.remove_listener };
+    let (how, own) = if on {
+      (&self.n.on, &self.own_on)
+    } else {
+      (&self.n.remove_listener, &self.own_off)
+    };
     let object = Ref::of(object.as_value());
-    object.invoke(how.id(), &[Ref::of(event.value()), Ref::of(listener)])?;
-    Ok(())
+    let method = object.get(how.id())?;
+    let args = [Ref::of(event.value()), Ref::of(listener)];
+    if !own.iter().any(|own| method.by_ref().is_same(Ref::of(own))) {
+      return method.by_ref().call(object, &args).map(drop);
+    }
+    let ctx = listener.ctx();
+    if on {
+      self.emitters.add(ctx, object, args[0], args[1], false)
+    } else {
+      self.emitters.remove(ctx, object, args[0], args[1])
+    }
+  }
+
+  /// `object.emit(event, ...args)`, in the same way. Answers whether it was heard.
+  fn say(&self, object: &Object<'js>, event: &Name<'js>, args: &[Ref<'_, '_>]) -> Result<bool> {
+    let ctx = object.ctx();
+    let streams = super::streams::streams(ctx)?;
+    let k = super::streams::K { ctx, s: &streams };
+    k.emit(Ref::of(object.as_value()), event, args)
   }
 
   /// A copy of `options` that has what is its own and nothing else.
@@ -186,6 +216,16 @@ fn view<'js>(ctx: &Ctx<'js>, value: &Value<'js>, name: &str) -> Result<(*mut u8,
   Ok((bytes.as_ptr().cast_mut(), bytes.len()))
 }
 
+/// Refuse to write to the memory of an immutable `ArrayBuffer`.
+fn may_write<'js>(ctx: &Ctx<'js>, view: &Value<'js>, name: &str) -> Result<()> {
+  let under: Object<'js> = view.get::<Object<'js>>()?.get("buffer")?;
+  if check::truthy(&under.get("immutable")?)? {
+    let reason = "must not be backed by an immutable ArrayBuffer";
+    return Err(check::invalid_value(ctx, "TypeError", name, view, reason));
+  }
+  Ok(())
+}
+
 fn mask_of<'js>(ctx: &Ctx<'js>, key: &Value<'js>) -> Result<[u8; 4]> {
   let (at, length) = view(ctx, key, "mask")?;
   if length != 4 {
@@ -211,6 +251,13 @@ fn mask_into(from: *const u8, to: *mut u8, length: usize, mask: [u8; 4]) {
   // SAFETY: both are `length` bytes of live views, and nothing runs meanwhile that
   // could take them away.
   unsafe {
+    if (to as usize) > from as usize && (to as usize) < from as usize + length {
+      // From the end, where the one would be written over before it was read.
+      for at in (0..length).rev() {
+        *to.add(at) = *from.add(at) ^ mask[at % 4];
+      }
+      return;
+    }
     for at in (0..whole).step_by(8) {
       let part = from.add(at).cast::<u64>().read_unaligned();
       to.add(at).cast::<u64>().write_unaligned(part ^ wide);
@@ -272,6 +319,7 @@ const FUNCTIONS: &[(&str, i32, Native)] = &[
     let source = view(ctx, &call.arg(0), "source")?;
     let mask = mask_of(ctx, &call.arg(1))?;
     let output = view(ctx, &call.arg(2), "output")?;
+    may_write(ctx, &call.arg(2), "output")?;
     #[allow(clippy::cast_precision_loss)] // The length of something in memory.
     let (room, most) = (output.1 as f64, source.1 as f64);
     let offset = check::between(ctx, &call.arg(3), "offset", 0.0, room)?;
@@ -286,7 +334,9 @@ const FUNCTIONS: &[(&str, i32, Native)] = &[
   }),
   ("websocketUnmask", 2, |call| {
     let buffer = view(call.ctx(), &call.arg(0), "buffer")?;
-    mask_into(buffer.0, buffer.0, buffer.1, mask_of(call.ctx(), &call.arg(1))?);
+    let mask = mask_of(call.ctx(), &call.arg(1))?;
+    may_write(call.ctx(), &call.arg(0), "buffer")?;
+    mask_into(buffer.0, buffer.0, buffer.1, mask);
     call.undefined()
   }),
   ("validateHeaderName", 2, |call| {
@@ -327,6 +377,8 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let agent = under(&prototype(&emitter)?)?;
   let outgoing = under(&prototype(&stream)?)?;
   let (response, request) = (under(&outgoing)?, under(&outgoing)?);
+  let plain_socket = prototype(&net.get("Socket")?)?;
+  let [link, linked] = link::define(ctx, &plain_socket)?;
   let mut http = Http {
     n: Names::new(ctx)?,
     #[cfg(feature = "tls")]
@@ -339,7 +391,15 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     response,
     request,
     server: under(&prototype(&net.get("Server")?)?)?,
-    link: link::define(ctx)?,
+    link,
+    linked,
+    plain_socket,
+    own_on: [prototype(&emitter)?.get("on")?, readable.get("on")?],
+    own_off: [
+      prototype(&emitter)?.get("removeListener")?,
+      readable.get("removeListener")?,
+    ],
+    emitters: super::events::emitter::emitters(ctx)?,
     emitter: emitter.into_value(),
     readable: readable.get("constructor")?,
     freed,
@@ -349,6 +409,7 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     answered: own(server::ANSWERED)?,
     lost: own(response::LOST)?,
     connected: own(server::CONNECTED)?,
+    listens: own(server::LISTENING)?,
     no_encoding: own(server::NO_ENCODING)?,
     add_line: incoming::add_line(ctx)?,
     get_name: agent::get_name(ctx)?,

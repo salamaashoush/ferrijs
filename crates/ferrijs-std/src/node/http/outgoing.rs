@@ -84,9 +84,9 @@ impl<'js> Message<'_, 'js> {
     Ok(!self.get(&self.http.n.events)?.is_undefined())
   }
 
-  pub fn emit(&self, event: &str) -> Result<()> {
+  pub fn emit(&self, event: &Name<'js>) -> Result<()> {
     if self.is_heard()? {
-      emit(self.object, (event,))?;
+      self.http.say(self.object, event, &[])?;
     }
     Ok(())
   }
@@ -1195,7 +1195,7 @@ pub(super) fn finished<'js>(m: &Message<'_, 'js>, error: &Value<'js>) -> Result<
   m.set(&n.done, true)?;
   super::link::end_socket(m)?;
   call_ends(m, &Value::new_null(m.ctx.clone()))?;
-  m.emit("finish")?;
+  m.emit(&n.on_finish)?;
   super::link::settle(m)
 }
 
@@ -1436,7 +1436,7 @@ pub(super) fn close<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Result<()> {
   }
   m.set(&http.n.destroyed, true)?;
   m.set(&http.n.closed, true)?;
-  m.emit("close")
+  m.emit(&http.n.on_close)
 }
 
 const METHODS: &[(&str, i32, Native)] = &[
@@ -1527,7 +1527,7 @@ const METHODS: &[(&str, i32, Native)] = &[
     })
   }),
   ("_finish", 0, |call| {
-    message!(call, m, m.emit("prefinish"))?;
+    message!(call, m, m.emit(&m.http.n.on_prefinish))?;
     call.undefined()
   }),
   ("_flush", 0, |call| {

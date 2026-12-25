@@ -286,3 +286,41 @@ async fn a_request_may_arrive_in_any_two_pieces() {
   .await;
   assert_eq!(out, json!(["b:abcde"]));
 }
+
+/// A handler may ask for the socket only to look at it, or use it as the stream it
+/// is, before, during and after its answer.
+#[tokio::test]
+async fn a_handler_may_use_the_socket_of_its_request() {
+  let out = eval(
+    loopback(),
+    r"const heard = []; const uses = {
+        '/look': (q, r) => r.end(q.socket.remoteAddress),
+        '/late': (q, r) => { r.end('x'); r.on('finish', () => heard.push('finish')).on('close', () => heard.push('close')) },
+        '/cork': (q, r) => { q.socket.cork(); r.write('a'); r.end('b'); q.socket.uncork() },
+        '/data': (q, r) => { const all = []; q.socket.on('data', (part) => all.push(part)); q.on('end', () => r.end(`${Buffer.concat(all)}`)).resume() },
+        '/fail': (q, r) => { q.socket.on('error', () => {}).emit('error', new Error('made up')) },
+        '/pause': (q, r) => { q.socket.pause(); setImmediate(() => { q.socket.resume(); r.end(String(q.socket.parser !== null)) }) } };
+      const server = await serve((q, r) => uses[q.url](q, r));
+      const send = async (path, body = '') => (await raw(server, `POST ${path} HTTP/1.1\r\nHost: a\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`)).split('\r\n\r\n').slice(1).join('|');
+      const out = []; for (const path of Object.keys(uses)) out.push([path, await send(path, 'body')]);
+      // And the connection serves on after each of them.
+      const twice = await raw(server, ['/cork', '/look', '/pause'].map((path) => `GET ${path} HTTP/1.1\r\nHost: a\r\n\r\n`).join('') + 'GET /look HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n');
+      server.close(); return [out, heard, twice.match(/200 OK/g).length]",
+  )
+  .await;
+  assert_eq!(
+    out,
+    json!([
+      [
+        ["/look", "127.0.0.1"],
+        ["/late", "x"],
+        ["/cork", "1\r\na\r\n1\r\nb\r\n0|"],
+        ["/data", ""],
+        ["/fail", ""],
+        ["/pause", "true"]
+      ],
+      ["finish", "close"],
+      4
+    ])
+  );
+}

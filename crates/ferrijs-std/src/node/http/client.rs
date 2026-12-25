@@ -692,6 +692,18 @@ const ANSWER_ENDED: Native = |call| {
   call.undefined()
 };
 
+/// The request is over, and its connection the agent's again.
+fn let_go(ctx: &Ctx<'_>, args: &[Ref<'_, '_>]) -> Result<()> {
+  let http = http(ctx)?;
+  let request: Object<'_> = args[0].to_value(ctx).get()?;
+  request.set(http.n.closed.atom(), true)?;
+  http.say(&request, &http.n.on_close, &[])?;
+  match request.get::<_, Value<'_>>(http.n.socket.atom())?.as_object() {
+    Some(socket) => http.say(socket, &http.n.on_free, &[]).map(drop),
+    None => Ok(()),
+  }
+}
+
 /// Both halves are done: the connection can serve another request.
 fn keep<'js>(ctx: &Ctx<'js>, request: &Object<'js>) -> Result<()> {
   let http = http(ctx)?;
@@ -709,19 +721,7 @@ fn keep<'js>(ctx: &Ctx<'js>, request: &Object<'js>) -> Result<()> {
   ] {
     http.listen(&socket, false, event, listener)?;
   }
-  tick(
-    ctx,
-    |ctx, args| {
-      let request: Object<'_> = args[0].to_value(ctx).get()?;
-      request.set("_closed", true)?;
-      emit(&request, ("close",))?;
-      match request.get::<_, Value<'_>>("socket")?.as_object() {
-        Some(socket) => emit(socket, ("free",)),
-        None => Ok(()),
-      }
-    },
-    &[Ref::of(request.as_value())],
-  )?;
+  tick(ctx, let_go, &[Ref::of(request.as_value())])?;
   request.set(http.n.destroyed.atom(), true)?;
   if let Some(answer) = request.get::<_, Value<'js>>("res")?.as_object() {
     // Whoever still has the answer is not to reach what comes next.
@@ -742,7 +742,7 @@ struct Turn<'a, 'js> {
 
 impl<'js> Turn<'_, 'js> {
   fn begin(&mut self, head: &Head<'_>) -> Result<Flow> {
-    let (ctx, request, socket) = (self.ctx, &self.request, &self.socket);
+    let (request, socket) = (&self.request, &self.socket);
     if is(socket, "destroyed")? {
       return Ok(Flow::Stop);
     }
@@ -783,11 +783,9 @@ impl<'js> Turn<'_, 'js> {
       .http
       .listen(socket, true, &self.http.n.on_timeout, &own.answer_late)?;
     let heard = !is(request, "aborted")?
-      && check::truthy(&invoke(
-        request,
-        "emit",
-        &["response".into_js(ctx)?, answer.clone().into_value()],
-      )?)?;
+      && self
+        .http
+        .say(request, &self.http.n.on_response, &[Ref::of(answer.as_value())])?;
     if !heard {
       invoke(&answer, "_dump", &[])?;
     }
@@ -1048,7 +1046,7 @@ fn begin<'js>(ctx: &Ctx<'js>, request: &Object<'js>, socket: &Object<'js>) -> Re
     follow_timeout(&http, request)?;
   }
   hear(ctx, socket, &data)?;
-  emit(request, ("socket", socket.clone()))?;
+  http.say(request, &http.n.on_socket, &[Ref::of(socket.as_value())])?;
   invoke(request, "_flush", &[]).map(drop)
 }
 

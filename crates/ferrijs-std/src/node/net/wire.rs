@@ -62,7 +62,7 @@ pub(in crate::node) struct Shared {
   /// Whether something waits for it on the realm's behalf.
   kept: Cell<bool>,
   /// Whether whoever has it always waits: a listener, and `node:http`.
-  exclusive: Cell<bool>,
+  pub exclusive: Cell<bool>,
   /// Whether it is to end with a reset rather than a goodbye.
   resets: Cell<bool>,
   /// How much is read at once, where that is less than usual.

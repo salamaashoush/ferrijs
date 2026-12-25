@@ -131,7 +131,7 @@ fn write_head<'js>(m: &Message<'_, 'js>, status: &Value<'js>, reason: Value<'js>
   }
   let usual = wire::reason(code);
   let said = m.get(&n.reason)?;
-  let keeps_empty = told && text_is_empty(&said);
+  let keeps_empty = text_is_empty(&said) && check::truthy(&m.object.get("_sendingHeaders")?)?;
   if !explicit && !check::truthy(&said)? && !keeps_empty {
     m.set(&n.reason, usual.unwrap_or("unknown"))?;
   }
