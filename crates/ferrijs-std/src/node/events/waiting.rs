@@ -12,7 +12,7 @@ use super::method;
 use crate::events::event_target::follow_abort;
 use crate::node::check;
 use crate::utils::native::{Call, Native, caught, native};
-use crate::utils::raw::Ref;
+use crate::utils::raw::{Engine, Id, Own, Ref};
 
 fn text<'js>(ctx: &Ctx<'js>, text: &str) -> Result<Value<'js>> {
   Ok(rquickjs::String::from_str(ctx.clone(), text)?.into_value())
@@ -231,17 +231,17 @@ unsafe impl<'js> JsLifetime<'js> for Walk<'js> {
 }
 
 fn result<'js>(ctx: &Ctx<'js>, value: Value<'js>, done: bool) -> Result<Object<'js>> {
+  let engine = Engine::new(ctx);
   let result = Object::new(ctx.clone())?;
-  result.set("value", value)?;
-  result.set("done", done)?;
+  let of = Ref::of(result.as_value());
+  of.define(Id::known(PredefinedAtom::Value), Own::from_value(value, engine))?;
+  of.define(Id::known(PredefinedAtom::Done), engine.bool(done))?;
   Ok(result)
 }
 
 fn settled<'js>(ctx: &Ctx<'js>, value: Value<'js>, fulfilled: bool) -> Result<Value<'js>> {
-  let (promise, resolve, reject) = Promise::new(ctx)?;
-  let settle = if fulfilled { resolve } else { reject };
-  settle.call::<_, ()>((value,))?;
-  Ok(promise.into_value())
+  let promise = Engine::new(ctx).settled(Ref::of(&value), fulfilled)?;
+  Ok(promise.into_value(ctx))
 }
 
 fn walk<'js>(call: &Call<'_, 'js>) -> Result<Class<'js, Walk<'js>>> {

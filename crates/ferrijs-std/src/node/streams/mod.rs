@@ -467,6 +467,13 @@ pub(crate) fn writes_nothing<'js>(ctx: &Ctx<'js>, stream: &Object<'js>) -> Resul
   )
 }
 
+/// Whether it is a stream that takes what is written, of Node's or alike.
+pub(crate) fn can_write<'js>(ctx: &Ctx<'js>, stream: &Value<'js>) -> Result<bool> {
+  super::stream::stream_namespace(ctx)?;
+  let streams = streams(ctx)?;
+  Ok(utils::is_writable(K { ctx, s: &streams }, Ref::of(stream))? == Some(true))
+}
+
 /// Fail a stream as its own code would, for code outside of here.
 pub(crate) fn error_or_destroy<'js>(ctx: &Ctx<'js>, stream: &Object<'js>, error: &Value<'js>) -> Result<()> {
   let streams = streams(ctx)?;
@@ -555,7 +562,8 @@ pub(super) fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     told_bytes: Cell::new(false),
     mark_objects: Cell::new(16.0),
   };
-  let _ = (nothing, ctx.store_userdata(Loaded(Rc::new(streams))));
+  crate::utils::userdata::keep(ctx, Loaded(Rc::new(streams)));
+  drop(nothing);
 
   let exports = stream.as_object().ok_or(rquickjs::Error::Unknown)?.clone();
   utils::define(&exports)?;

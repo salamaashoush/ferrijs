@@ -534,6 +534,16 @@ pub fn modules() -> Vec<NodeModule> {
       namespace: perf_hooks_namespace,
     },
     NodeModule {
+      specifiers: &["readline", "node:readline"],
+      declare: declare_fn::<crate::node::readline::ReadlineModule>(),
+      namespace: crate::node::readline::namespace,
+    },
+    NodeModule {
+      specifiers: &["readline/promises", "node:readline/promises"],
+      declare: declare_fn::<crate::node::readline::ReadlinePromisesModule>(),
+      namespace: crate::node::readline::promises_namespace,
+    },
+    NodeModule {
       specifiers: &["tty", "node:tty"],
       declare: declare_fn::<crate::tty::TtyModule>(),
       namespace: tty_namespace,

@@ -26,6 +26,7 @@ pub mod net;
 pub mod path;
 pub mod process;
 pub mod querystring;
+pub(crate) mod readline;
 pub(crate) mod render;
 pub mod require_resolve;
 pub mod stream;
