@@ -340,15 +340,12 @@ struct HybridKeyPair {
 }
 
 fn shake256(input: &[u8], output_length: usize) -> Vec<u8> {
-  // SHAKE is an XOF, so the digest length is the caller's choice rather than
-  // the algorithm's. AWS-LC implements SHA-3 but exposes no XOF, so this one
-  // stays on a pure-Rust implementation.
-  use shake::{ExtendableOutput, Update, XofReader};
+  use crate::crypto::own::keccak::{Sponge, Strength};
 
   let mut output = vec![0; output_length];
-  let mut hash = shake::Shake256::default();
-  hash.update(input);
-  hash.finalize_xof().read(&mut output);
+  let mut sponge = Sponge::shake(Strength::Of256);
+  sponge.absorb(input);
+  sponge.squeeze(&mut output);
   output
 }
 

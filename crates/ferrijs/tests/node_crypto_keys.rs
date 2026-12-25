@@ -1,6 +1,6 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 //! `KeyObject`, signing and the rest of `node:crypto`'s key API, held to
-//! Node: each scenario logs what it sees and the log must be what Node 24
+//! Node: each scenario logs what it sees and the log must be what Node 27
 //! logged for the same module. The keys are fixed JWKs and a certificate
 //! made for one of them, so every encoding and every deterministic
 //! signature is compared byte for byte; the ECDSA and RSA-PSS signatures
@@ -34,9 +34,9 @@ async fn every_scenario_logs_what_node_logs() {
 }
 
 #[tokio::test]
-async fn import_and_require_share_one_instance_with_the_vendored_members() {
+async fn import_and_require_share_one_instance() {
   let out = module(
-    "import crypto, { KeyObject, createHash, Md5, Crc32 } from 'node:crypto';
+    "import crypto, { KeyObject, createHash } from 'node:crypto';
      import * as bare from 'crypto';
      const required = require('crypto');
      const key = required.createSecretKey(Buffer.from('k'));
@@ -45,17 +45,12 @@ async fn import_and_require_share_one_instance_with_the_vendored_members() {
        bare.default === crypto,
        key instanceof KeyObject,
        required.createHash === createHash,
-       typeof Md5,
-       typeof Crc32,
        crypto.webcrypto === globalThis.crypto,
        typeof crypto.randomUUID(),
      ];",
   )
   .await;
-  assert_eq!(
-    out,
-    serde_json::json!([true, true, true, true, "function", "function", true, "string"])
-  );
+  assert_eq!(out, serde_json::json!([true, true, true, true, true, "string"]));
 }
 
 /// What AWS-LC cannot do is refused with a code a caller can test for,

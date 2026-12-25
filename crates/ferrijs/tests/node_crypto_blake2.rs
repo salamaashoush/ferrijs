@@ -1,6 +1,6 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 //! `createHash('blake2b512')` and `createHash('blake2s256')`, held to
-//! Node: each scenario logs what it sees and the log must be what Node 24
+//! Node: each scenario logs what it sees and the log must be what Node 27
 //! logged for the same module. That covers the names and their spellings,
 //! the input and output encodings, the finalized-hash errors and
 //! `outputLength`, which Node accepts only at the digest's own length.

@@ -1,37 +1,21 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod crc32;
+pub(crate) mod digest;
 pub(crate) mod hash;
+mod own;
+pub(crate) mod provider;
+pub(crate) mod random;
 pub(crate) mod subtle;
 
-pub(crate) mod provider;
-
-use std::slice;
-
-use crate::buffer::Buffer;
-use crate::context::CtxExtension;
-use crate::encoding::{bytes_to_b64_string, bytes_to_hex_string};
-use crate::exceptions::DOMException;
-use crate::node::coded;
-use crate::utils::alloc::zeroed;
-use crate::utils::{
-  bytes::{ObjectBytes, get_start_end_indexes},
-  error::ErrorExtensions,
-  error_messages::ERROR_MSG_ARRAY_BUFFER_DETACHED,
-  module::export_default,
-  result::ResultExt,
-};
-use rand::RngExt;
-use rquickjs::prelude::Async;
-use rquickjs::{
-  ArrayBuffer, Class, Ctx, Error, Exception, Function, IntoJs, Null, Object, Result, Value,
-  atom::PredefinedAtom,
-  function::{Constructor, Opt},
-  module::{Declarations, Exports, ModuleDef},
-  prelude::{Func, Rest},
-};
 use std::sync::LazyLock;
+
+use rquickjs::atom::PredefinedAtom;
+use rquickjs::prelude::{Async, Func};
+use rquickjs::{Class, Ctx, Exception, Result};
+
+use crate::utils::native::{Native, methods};
+pub(crate) use random::bytes as random_byte_array;
 pub use subtle::CryptoKey;
 use subtle::{
   SubtleCrypto, subtle_decapsulate_bits, subtle_decapsulate_key, subtle_decrypt, subtle_derive_bits, subtle_derive_key,
@@ -39,212 +23,7 @@ use subtle::{
   subtle_generate_key, subtle_import_key, subtle_sign, subtle_unwrap_key, subtle_verify, subtle_wrap_key,
 };
 
-use self::{
-  crc32::{Crc32, Crc32c},
-  hash::{Hash, HashAlgorithm, Hmac},
-};
-
 pub(crate) static CRYPTO_PROVIDER: LazyLock<provider::DefaultProvider> = LazyLock::new(|| provider::DefaultProvider {});
-
-fn encoded_bytes<'js>(ctx: &Ctx<'js>, bytes: &[u8], encoding: &str) -> Result<Option<Value<'js>>> {
-  match encoding {
-    "hex" => {
-      let hex = bytes_to_hex_string(bytes);
-      let hex = rquickjs::String::from_str(ctx.clone(), &hex)?;
-      Ok(Some(Value::from_string(hex)))
-    },
-    "base64" => {
-      let b64 = bytes_to_b64_string(bytes);
-      let b64 = rquickjs::String::from_str(ctx.clone(), &b64)?;
-      Ok(Some(Value::from_string(b64)))
-    },
-    _ => Ok(None),
-  }
-}
-
-#[inline]
-#[must_use]
-pub fn random_byte_array(length: usize) -> Vec<u8> {
-  let mut vec = vec![0u8; length];
-  rand::rng().fill(&mut vec[..]);
-  vec
-}
-
-fn get_random_bytes(ctx: Ctx<'_>, length: usize) -> Result<Value<'_>> {
-  let mut bytes = zeroed(&ctx, "size", length)?;
-  rand::rng().fill(&mut bytes[..]);
-  Buffer(bytes).into_js(&ctx)
-}
-
-/// The widest range `randomInt` draws from, as Node has it.
-const MAX_RANDOM_RANGE: i64 = (1 << 48) - 1;
-
-fn get_random_int(ctx: Ctx<'_>, first: i64, second: Opt<i64>) -> Result<i64> {
-  let (min, max) = second.0.map_or((0, first), |max| (first, max));
-  let out_of_range = |message: &str| coded(&ctx, "RangeError", "ERR_OUT_OF_RANGE", message);
-  if max <= min {
-    return Err(out_of_range(&format!(
-      "The value of \"max\" is out of range. It must be greater than the value of \"min\" ({min}). Received {max}"
-    )));
-  }
-  if max.checked_sub(min).is_none_or(|range| range > MAX_RANDOM_RANGE) {
-    return Err(out_of_range(&format!(
-      "The value of \"max - min\" is out of range. It must be <= {MAX_RANDOM_RANGE}"
-    )));
-  }
-  Ok(rand::rng().random_range(min..max))
-}
-
-fn random_fill<'js>(ctx: Ctx<'js>, obj: Object<'js>, args: Rest<Value<'js>>) -> Result<()> {
-  let args_iter = args.0.into_iter();
-  let mut args_iter = args_iter.rev();
-
-  let callback: Function<'_> = args_iter
-    .next()
-    .and_then(rquickjs::Value::into_function)
-    .or_throw_msg(&ctx, "Callback required")?;
-  let size = args_iter.next().and_then(|arg| arg.as_int()).map(|i| i as usize);
-  let offset = args_iter.next().and_then(|arg| arg.as_int()).map(|i| i as usize);
-
-  ctx.clone().spawn_exit(async move {
-    if let Err(err) = random_fill_sync(ctx.clone(), obj.clone(), Opt(offset), Opt(size)) {
-      let err = err.into_value(&ctx)?;
-      () = callback.call((err,))?;
-
-      return Ok(());
-    }
-    () = callback.call((Null.into_js(&ctx), obj))?;
-    Ok::<_, Error>(())
-  })?;
-  Ok(())
-}
-
-/// The buffer behind an `ArrayBuffer` or a view of one, with the view's length and offset.
-fn array_buffer_view<'js>(object: &Object<'js>) -> Result<Option<(ArrayBuffer<'js>, usize, usize)>> {
-  match ObjectBytes::from_array_buffer(object)? {
-    Some(bytes) => bytes.get_array_buffer(),
-    None => Ok(None),
-  }
-}
-
-fn random_fill_sync<'js>(ctx: Ctx<'js>, obj: Object<'js>, offset: Opt<usize>, size: Opt<usize>) -> Result<Object<'js>> {
-  let offset = offset.unwrap_or(0);
-
-  let Some((array_buffer, source_length, source_offset)) = array_buffer_view(&obj)? else {
-    return Err(coded(
-      &ctx,
-      "TypeError",
-      "ERR_INVALID_ARG_TYPE",
-      "The \"buf\" argument must be an instance of ArrayBuffer or ArrayBufferView",
-    ));
-  };
-  {
-    let raw = array_buffer
-      .as_raw()
-      .ok_or(ERROR_MSG_ARRAY_BUFFER_DETACHED)
-      .or_throw(&ctx)?;
-
-    if offset > source_length {
-      return Err(Exception::throw_range(&ctx, "The value of \"offset\" is out of range"));
-    }
-    if let Some(size) = size.0
-      && size > source_length - offset
-    {
-      return Err(Exception::throw_range(
-        &ctx,
-        "The value of \"size + offset\" is out of range",
-      ));
-    }
-
-    let (start, end) = get_start_end_indexes(source_length, size.0, offset);
-
-    // SAFETY: source_offset..+source_length stays in the backing buffer;
-    // start/end are clamped to it above.
-    let bytes = unsafe { slice::from_raw_parts_mut(raw.cast::<u8>().as_ptr().add(source_offset), source_length) };
-
-    rand::rng().fill(&mut bytes[start..end]);
-  }
-
-  Ok(obj)
-}
-
-fn get_random_values<'js>(ctx: Ctx<'js>, obj: Object<'js>) -> Result<Object<'js>> {
-  let not_a_view = || {
-    coded(
-      &ctx,
-      "TypeError",
-      "ERR_INVALID_ARG_TYPE",
-      "Failed to execute 'getRandomValues' on 'Crypto': 1st argument is not an ArrayBufferView.",
-    )
-  };
-  let object_bytes = ObjectBytes::from_array_buffer(&obj)?.ok_or_else(not_a_view)?;
-  {
-    if matches!(
-      object_bytes,
-      ObjectBytes::F64Array(_) | ObjectBytes::F32Array(_) | ObjectBytes::F16Array(_) | ObjectBytes::DataView(_, _, _)
-    ) {
-      return Err(DOMException::type_mismatch_error(
-        &ctx,
-        "getRandomValues requires an integer TypedArray",
-      ));
-    }
-
-    let (array_buffer, source_length, source_offset) = object_bytes.get_array_buffer()?.ok_or_else(not_a_view)?;
-    let raw = array_buffer
-      .as_raw()
-      .ok_or(ERROR_MSG_ARRAY_BUFFER_DETACHED)
-      .or_throw(&ctx)?;
-
-    if source_length > 0x10000 {
-      return Err(DOMException::quota_exceeded_error(
-        &ctx,
-        "The requested length exceeds 65,536 bytes",
-      ));
-    }
-
-    let bytes = unsafe { std::slice::from_raw_parts_mut(raw.cast::<u8>().as_ptr().add(source_offset), source_length) };
-
-    rand::rng().fill(bytes);
-  }
-
-  Ok(obj)
-}
-
-fn uuidv4() -> String {
-  let uuid = rand::random::<u128>() & 0xFFFF_FFFF_FFFF_4FFF_BFFF_FFFF_FFFF_FFFF | 0x4000_8000_0000_0000_0000;
-
-  static HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
-  let bytes = uuid.to_be_bytes();
-
-  let mut buf = [0u8; 36];
-
-  // Precomputed positions for 32 hex digits (excluding hyphens)
-  static HEX_POS: [usize; 32] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 14, 15, 16, 17, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
-    35,
-  ];
-
-  // Map each byte to its hex representation
-  let mut hex_idx = 0;
-  for &byte in &bytes[..] {
-    let high = HEX_CHARS[(byte >> 4) as usize];
-    let low = HEX_CHARS[(byte & 0x0f) as usize];
-
-    buf[HEX_POS[hex_idx]] = high;
-    buf[HEX_POS[hex_idx + 1]] = low;
-    hex_idx += 2;
-  }
-
-  // Insert hyphens at standard positions
-  buf[8] = b'-';
-  buf[13] = b'-';
-  buf[18] = b'-';
-  buf[23] = b'-';
-
-  // SAFETY: The buffer only contains valid UTF-8 characters (hex digits and hyphens)
-  // that were explicitly set from the HEX_CHARS array and hyphen literals
-  unsafe { String::from_utf8_unchecked(buf.to_vec()) }
-}
 
 #[rquickjs::class]
 #[derive(rquickjs::JsLifetime, rquickjs::class::Trace)]
@@ -269,14 +48,13 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   Class::<Crypto>::define(&globals)?;
   let crypto = Class::instance(ctx.clone(), Crypto {})?;
 
-  crypto.set("createHash", Func::from(Hash::new))?;
-  crypto.set("createHmac", Func::from(Hmac::new))?;
-  crypto.set("randomBytes", Func::from(get_random_bytes))?;
-  crypto.set("randomInt", Func::from(get_random_int))?;
-  crypto.set("randomUUID", Func::from(uuidv4))?;
-  crypto.set("randomFillSync", Func::from(random_fill_sync))?;
-  crypto.set("randomFill", Func::from(random_fill))?;
-  crypto.set("getRandomValues", Func::from(get_random_values))?;
+  if let Some(prototype) = Class::<Crypto>::prototype(ctx)? {
+    const FUNCTIONS: &[(&str, i32, Native)] = &[
+      ("getRandomValues", 1, crate::node::crypto::random::VALUES),
+      ("randomUUID", 0, |call| call.answer(random::uuid())),
+    ];
+    methods(&prototype, true, FUNCTIONS)?;
+  }
 
   Class::<SubtleCrypto>::define(&globals)?;
   Class::<CryptoKey<'_>>::define(&globals)?;
@@ -303,69 +81,4 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   globals.set("crypto", crypto)?;
 
   Ok(())
-}
-
-pub struct CryptoModule;
-
-impl ModuleDef for CryptoModule {
-  fn declare(declare: &Declarations<'_>) -> Result<()> {
-    declare.declare("createHash")?;
-    declare.declare("createHmac")?;
-    declare.declare("Crc32")?;
-    declare.declare("Crc32c")?;
-    declare.declare("randomBytes")?;
-    declare.declare("randomUUID")?;
-    declare.declare("randomInt")?;
-    declare.declare("randomFillSync")?;
-    declare.declare("randomFill")?;
-    declare.declare("getRandomValues")?;
-
-    for algorithm in HashAlgorithm::iter() {
-      declare.declare(algorithm.class_name())?;
-    }
-
-    declare.declare("crypto")?;
-    declare.declare("webcrypto")?;
-    declare.declare("default")?;
-
-    Ok(())
-  }
-
-  fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-    export_default(ctx, exports, |default| {
-      for algorithm in HashAlgorithm::iter() {
-        let class_name: &str = algorithm.class_name();
-        let algo_name = String::from(algorithm.as_str());
-
-        let ctor =
-          Constructor::new_class::<Hash, _, _>(ctx.clone(), move |ctx: Ctx<'js>, secret: Opt<ObjectBytes<'js>>| {
-            match secret.0 {
-              Some(secret) => Hash::new_hmac(ctx, algo_name.clone(), secret),
-              None => Hash::new(ctx, algo_name.clone()),
-            }
-          })?;
-
-        default.set(class_name, ctor)?;
-      }
-
-      let crypto: Object<'_> = ctx.globals().get("crypto")?;
-
-      Class::<Crc32>::define(default)?;
-      Class::<Crc32c>::define(default)?;
-
-      default.set("createHash", Func::from(Hash::new))?;
-      default.set("createHmac", Func::from(Hmac::new))?;
-      default.set("randomBytes", Func::from(get_random_bytes))?;
-      default.set("randomInt", Func::from(get_random_int))?;
-      default.set("randomUUID", Func::from(uuidv4))?;
-      default.set("randomFillSync", Func::from(random_fill_sync))?;
-      default.set("randomFill", Func::from(random_fill))?;
-      default.set("getRandomValues", Func::from(get_random_values))?;
-      default.set("crypto", crypto.clone())?;
-      default.set("webcrypto", crypto)?;
-      Ok(())
-    })?;
-
-    Ok(())
-  }
 }

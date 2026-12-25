@@ -2,13 +2,13 @@
 //! and evaluated into a realm only when the realm first asks for it, so a
 //! realm that never imports it pays nothing.
 
-#[cfg(any(feature = "crypto", feature = "net"))]
+#[cfg(feature = "net")]
 use std::sync::OnceLock;
 
-#[cfg(any(feature = "crypto", feature = "net"))]
+#[cfg(feature = "net")]
 use rquickjs::{Ctx, Module, Result, Value, WriteOptions, WriteOptionsEndianness};
 
-#[cfg(any(feature = "crypto", feature = "net"))]
+#[cfg(feature = "net")]
 pub(crate) struct Bundled {
   name: &'static str,
   source: &'static str,
@@ -17,7 +17,7 @@ pub(crate) struct Bundled {
   bytecode: OnceLock<Vec<u8>>,
 }
 
-#[cfg(any(feature = "crypto", feature = "net"))]
+#[cfg(feature = "net")]
 impl Bundled {
   pub(crate) const fn new(name: &'static str, source: &'static str) -> Self {
     Self {
@@ -35,7 +35,7 @@ impl Bundled {
     let bytes = module.write(WriteOptions {
       endianness: WriteOptionsEndianness::Native,
       // A realm reads back every byte it loads, and the source text and
-      // line tables are a tenth of what `node:crypto`'s loading costs.
+      // line tables are a tenth of what loading them costs.
       // Stacks through these modules keep their function names.
       strip_source: true,
       strip_debug: true,

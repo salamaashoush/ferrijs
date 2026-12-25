@@ -9,11 +9,11 @@
 use rquickjs::{Ctx, Object, Result, Value};
 
 use super::der;
+use super::fault::{Fault, Outcome};
 use crate::crypto::CRYPTO_PROVIDER;
 use crate::crypto::provider::{CryptoError, CryptoProvider, EcJwkImport, OkpJwkImport, RsaJwkImport};
 use crate::crypto::subtle::EllipticCurve;
 use crate::encoding::{bytes_from_b64, bytes_to_b64_string, bytes_to_b64_url_safe_string};
-use crate::node::coded;
 
 const RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 const RSASSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
@@ -27,6 +27,7 @@ const ED448: &[u8] = &[0x2b, 0x65, 0x71];
 const X448: &[u8] = &[0x2b, 0x65, 0x6f];
 const SECP256K1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x0a];
 
+#[derive(Clone)]
 pub(super) enum Material {
   Secret(Vec<u8>),
   Rsa {
@@ -48,35 +49,22 @@ pub(super) enum Material {
   },
 }
 
-/// Why a key could not be read or used, thrown with the code Node's
-/// OpenSSL layer gives the same failure.
-pub(super) enum KeyError {
-  /// Not a key this runtime can read: a format or algorithm it does not
-  /// decode, or bytes that are not a key at all.
-  Unsupported(String),
-  /// A key whose structure is wrong.
-  Malformed(String),
-  InvalidJwk,
+type KeyResult<T> = Outcome<T>;
+
+fn malformed(_what: &str) -> Fault {
+  Fault::undecodable()
 }
 
-impl KeyError {
-  pub(super) fn throw(self, ctx: &Ctx<'_>) -> rquickjs::Error {
-    match self {
-      Self::Unsupported(message) => coded(ctx, "Error", "ERR_OSSL_UNSUPPORTED", &message),
-      Self::Malformed(message) => coded(ctx, "Error", "ERR_OSSL_ASN1_WRONG_TAG", &message),
-      Self::InvalidJwk => coded(ctx, "TypeError", "ERR_CRYPTO_INVALID_JWK", "Invalid JWK data"),
-    }
-  }
+fn unsupported(message: impl Into<String>) -> Fault {
+  Fault::coded("Error", "ERR_OSSL_UNSUPPORTED", message)
 }
 
-type KeyResult<T> = std::result::Result<T, KeyError>;
-
-fn malformed(what: &str) -> KeyError {
-  KeyError::Malformed(format!("{what} is not a valid DER encoding"))
+fn from_provider(_: CryptoError) -> Fault {
+  Fault::undecodable()
 }
 
-fn from_provider(error: CryptoError) -> KeyError {
-  KeyError::Malformed(error.to_string())
+fn wrong_jwk(what: &str) -> Fault {
+  Fault::coded("TypeError", "ERR_CRYPTO_INVALID_JWK", what)
 }
 
 pub(super) fn curve_width(curve: EllipticCurve) -> usize {
@@ -100,8 +88,8 @@ fn curve_from_oid(oid: &[u8]) -> KeyResult<EllipticCurve> {
     P256 => Ok(EllipticCurve::P256),
     P384 => Ok(EllipticCurve::P384),
     P521 => Ok(EllipticCurve::P521),
-    SECP256K1 => Err(KeyError::Unsupported("the secp256k1 curve is not supported".into())),
-    _ => Err(KeyError::Unsupported("unsupported elliptic curve".into())),
+    SECP256K1 => Err(unsupported("the secp256k1 curve is not supported")),
+    _ => Err(unsupported("unsupported elliptic curve")),
   }
 }
 
@@ -124,7 +112,7 @@ pub(super) fn curve_from_name(name: &str) -> Option<EllipticCurve> {
   }
 }
 
-fn unsupported_algorithm(oid: &[u8]) -> KeyError {
+fn unsupported_algorithm(oid: &[u8]) -> Fault {
   let name = match oid {
     RSASSA_PSS => "RSA-PSS keys are",
     X25519 => "X25519 keys are",
@@ -132,7 +120,7 @@ fn unsupported_algorithm(oid: &[u8]) -> KeyError {
     X448 => "X448 keys are",
     _ => "this key algorithm is",
   };
-  KeyError::Unsupported(format!("{name} not supported"))
+  unsupported(format!("{name} not supported"))
 }
 
 impl Material {
@@ -323,20 +311,20 @@ pub(super) fn pem(der: &[u8], label: &str) -> String {
 
 /// The first PEM block in `text`: its label and decoded body.
 fn unpem(text: &str) -> KeyResult<(String, Vec<u8>)> {
-  let unsupported = || KeyError::Unsupported("error:1E08010C:DECODER routines::unsupported".into());
-  let start = text.find("-----BEGIN ").ok_or_else(unsupported)?;
+  let undecodable = Fault::undecodable;
+  let start = text.find("-----BEGIN ").ok_or_else(undecodable)?;
   let rest = &text[start + 11..];
-  let label_end = rest.find("-----").ok_or_else(unsupported)?;
+  let label_end = rest.find("-----").ok_or_else(undecodable)?;
   let label = &rest[..label_end];
   let body = &rest[label_end + 5..];
   let end_marker = format!("-----END {label}-----");
-  let end = body.find(&end_marker).ok_or_else(unsupported)?;
+  let end = body.find(&end_marker).ok_or_else(undecodable)?;
   let body = &body[..end];
   if label.contains("ENCRYPTED") || body.contains("Proc-Type:") {
-    return Err(KeyError::Unsupported("encrypted private keys are not supported".into()));
+    return Err(unsupported("encrypted private keys are not supported"));
   }
   let compact: Vec<u8> = body.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-  let bytes = bytes_from_b64(compact).map_err(|_| unsupported())?;
+  let bytes = bytes_from_b64(compact).map_err(|_| undecodable())?;
   Ok((label.to_string(), bytes))
 }
 
@@ -532,7 +520,7 @@ pub(super) fn from_der(bytes: &[u8], type_name: &str, private: bool) -> KeyResul
     ("pkcs1", true) => rsa_private(bytes),
     ("pkcs8", true) => pkcs8(bytes),
     ("sec1", true) => sec1(bytes, None),
-    _ => Err(KeyError::Unsupported("unsupported key encoding".into())),
+    _ => Err(unsupported("unsupported key encoding")),
   }
 }
 
@@ -547,113 +535,118 @@ pub(super) fn from_pem(text: &str) -> KeyResult<Material> {
     "PRIVATE KEY" => pkcs8(&bytes),
     "RSA PRIVATE KEY" => rsa_private(&bytes),
     "EC PRIVATE KEY" => sec1(&bytes, None),
-    _ => Err(KeyError::Unsupported(
-      "error:1E08010C:DECODER routines::unsupported".into(),
-    )),
+    _ => Err(Fault::undecodable()),
   }
 }
 
-fn jwk_field(jwk: &Object<'_>, name: &str) -> KeyResult<Option<Vec<u8>>> {
-  match jwk.get::<_, Value<'_>>(name) {
-    Ok(value) if value.is_undefined() => Ok(None),
-    Ok(value) => {
-      let text = value
-        .as_string()
-        .and_then(|s| s.to_string().ok())
-        .ok_or(KeyError::InvalidJwk)?;
-      bytes_from_b64(text.into_bytes())
-        .map(Some)
-        .map_err(|_| KeyError::InvalidJwk)
-    },
-    Err(_) => Err(KeyError::InvalidJwk),
-  }
+/// A member that has to be there, from base64url.
+fn jwk_part(jwk: &Object<'_>, name: &str) -> Option<Vec<u8>> {
+  let value: Value<'_> = jwk.get(name).ok()?;
+  bytes_from_b64(value.as_string()?.to_string().ok()?.into_bytes()).ok()
+}
+
+fn jwk_has(jwk: &Object<'_>, name: &str) -> bool {
+  jwk.get::<_, Value<'_>>(name).is_ok_and(|value| !value.is_undefined())
 }
 
 fn jwk_string(jwk: &Object<'_>, name: &str) -> Option<String> {
   jwk.get::<_, Option<String>>(name).ok().flatten()
 }
 
+fn rsa_jwk(jwk: &Object<'_>) -> Option<Material> {
+  let (n, e) = (jwk_part(jwk, "n")?, jwk_part(jwk, "e")?);
+  let private = if jwk_has(jwk, "d") {
+    let mut parts = Vec::with_capacity(6);
+    for name in ["d", "p", "q", "dp", "dq", "qi"] {
+      parts.push(jwk_part(jwk, name)?);
+    }
+    parts
+  } else {
+    Vec::new()
+  };
+  let part = |index: usize| private.get(index).map(Vec::as_slice);
+  let imported = CRYPTO_PROVIDER
+    .import_rsa_jwk(RsaJwkImport {
+      n: &n,
+      e: &e,
+      d: part(0),
+      p: part(1),
+      q: part(2),
+      dp: part(3),
+      dq: part(4),
+      qi: part(5),
+    })
+    .ok()?;
+  if imported.is_private {
+    rsa_private(&imported.key_data).ok()
+  } else {
+    rsa_public(imported.key_data).ok()
+  }
+}
+
+fn ec_jwk(jwk: &Object<'_>, curve: EllipticCurve) -> Option<Material> {
+  let width = curve_width(curve);
+  let x = der::padded(&jwk_part(jwk, "x")?, width)?;
+  let y = der::padded(&jwk_part(jwk, "y")?, width)?;
+  let d = if jwk_has(jwk, "d") {
+    Some(jwk_part(jwk, "d")?)
+  } else {
+    None
+  };
+  let coordinates = EcJwkImport {
+    x: &x,
+    y: &y,
+    d: d.as_deref(),
+  };
+  CRYPTO_PROVIDER.import_ec_jwk(coordinates, curve).ok()?;
+  let point = [&[0x04][..], &x, &y].concat();
+  match d {
+    Some(d) => ec_private(curve, &d, Some(&point)).ok(),
+    None => ec_public(curve, &point).ok(),
+  }
+}
+
+fn okp_jwk(jwk: &Object<'_>) -> Option<Material> {
+  if jwk_string(jwk, "crv")? != "Ed25519" {
+    return None;
+  }
+  let x = jwk_part(jwk, "x")?;
+  let d = if jwk_has(jwk, "d") {
+    Some(jwk_part(jwk, "d")?)
+  } else {
+    None
+  };
+  let parts = OkpJwkImport { x: &x, d: d.as_deref() };
+  CRYPTO_PROVIDER.import_okp_jwk(parts, true).ok()?;
+  let Some(seed) = d else {
+    return ed25519_public(&x).ok();
+  };
+  let key = ed25519_private(&seed).ok()?;
+  match &key {
+    Material::Ed25519 { public, .. } if *public != x => None,
+    _ => Some(key),
+  }
+}
+
 /// A key from a JWK. `private` asks for the private half; a public JWK
 /// then fails.
-#[expect(clippy::many_single_char_names, reason = "RFC 7518 names them so")]
 pub(super) fn from_jwk(jwk: &Object<'_>, private: bool) -> KeyResult<Material> {
-  let required = |name: &str| jwk_field(jwk, name)?.ok_or(KeyError::InvalidJwk);
-  let material = match jwk_string(jwk, "kty").as_deref() {
-    Some("RSA") => {
-      let (n, e) = (required("n")?, required("e")?);
-      let fields = ["d", "p", "q", "dp", "dq", "qi"].map(|name| jwk_field(jwk, name));
-      let [d, p, q, dp, dq, qi] = fields;
-      let (d, p, q, dp, dq, qi) = (d?, p?, q?, dp?, dq?, qi?);
-      if d.is_some() && [&p, &q, &dp, &dq, &qi].iter().any(|v| v.is_none()) {
-        return Err(KeyError::InvalidJwk);
-      }
-      let imported = CRYPTO_PROVIDER
-        .import_rsa_jwk(RsaJwkImport {
-          n: &n,
-          e: &e,
-          d: d.as_deref(),
-          p: p.as_deref(),
-          q: q.as_deref(),
-          dp: dp.as_deref(),
-          dq: dq.as_deref(),
-          qi: qi.as_deref(),
-        })
-        .map_err(|_| KeyError::InvalidJwk)?;
-      if imported.is_private {
-        rsa_private(&imported.key_data)?
-      } else {
-        rsa_public(imported.key_data)?
-      }
+  let kind = jwk_string(jwk, "kty").ok_or_else(|| wrong_jwk("Invalid JWK format"))?;
+  let material = match kind.as_str() {
+    "RSA" => rsa_jwk(jwk).ok_or_else(|| wrong_jwk("Invalid JWK RSA key"))?,
+    "EC" => {
+      let name = jwk_string(jwk, "crv").ok_or_else(|| wrong_jwk("Invalid JWK EC key"))?;
+      let curve = curve_from_name(&name).ok_or_else(|| {
+        let message = "Invalid EC curve name";
+        Fault::coded("TypeError", "ERR_CRYPTO_INVALID_CURVE", message)
+      })?;
+      ec_jwk(jwk, curve).ok_or_else(|| wrong_jwk("Invalid JWK EC key"))?
     },
-    Some("EC") => {
-      let curve = jwk_string(jwk, "crv")
-        .as_deref()
-        .and_then(curve_from_name)
-        .ok_or(KeyError::InvalidJwk)?;
-      let width = curve_width(curve);
-      let x = der::padded(&required("x")?, width).ok_or(KeyError::InvalidJwk)?;
-      let y = der::padded(&required("y")?, width).ok_or(KeyError::InvalidJwk)?;
-      let d = jwk_field(jwk, "d")?;
-      CRYPTO_PROVIDER
-        .import_ec_jwk(
-          EcJwkImport {
-            x: &x,
-            y: &y,
-            d: d.as_deref(),
-          },
-          curve,
-        )
-        .map_err(|_| KeyError::InvalidJwk)?;
-      let point = [&[0x04][..], &x, &y].concat();
-      match d {
-        Some(d) => ec_private(curve, &d, Some(&point))?,
-        None => ec_public(curve, &point)?,
-      }
-    },
-    Some("OKP") => {
-      if jwk_string(jwk, "crv").as_deref() != Some("Ed25519") {
-        return Err(KeyError::Unsupported("only Ed25519 OKP keys are supported".into()));
-      }
-      let x = required("x")?;
-      let d = jwk_field(jwk, "d")?;
-      CRYPTO_PROVIDER
-        .import_okp_jwk(OkpJwkImport { x: &x, d: d.as_deref() }, true)
-        .map_err(|_| KeyError::InvalidJwk)?;
-      match d {
-        Some(seed) => {
-          let key = ed25519_private(&seed)?;
-          if matches!(&key, Material::Ed25519 { public, .. } if *public != x) {
-            return Err(KeyError::InvalidJwk);
-          }
-          key
-        },
-        None => ed25519_public(&x)?,
-      }
-    },
-    _ => return Err(KeyError::InvalidJwk),
+    "OKP" => okp_jwk(jwk).ok_or_else(|| wrong_jwk("Invalid JWK OKP key"))?,
+    other => return Err(wrong_jwk(&format!("{other} is not a supported JWK key type"))),
   };
   if private && !material.is_private() {
-    return Err(KeyError::InvalidJwk);
+    return Err(wrong_jwk("JWK does not contain private key material"));
   }
   Ok(material)
 }

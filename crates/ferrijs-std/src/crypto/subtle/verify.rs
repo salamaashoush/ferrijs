@@ -11,7 +11,6 @@ use crate::crypto::CRYPTO_PROVIDER;
 use super::{
   algorithm_invalid_access_error,
   crypto_key::{CryptoKey, KeyKind},
-  digest,
   key_algorithm::KeyAlgorithm,
   rsa_hash_digest, rsa_pss_salt_length_is_valid,
   sign_algorithm::SigningAlgorithm,
@@ -91,7 +90,7 @@ fn verify(
         return algorithm_invalid_access_error(ctx, "ECDSA");
       };
 
-      let digest = digest::digest(*hash, data);
+      let digest = crate::crypto::digest::digest((*hash).into(), data);
 
       crate::crypto::CRYPTO_PROVIDER
         .ecdsa_verify(*curve, handle, signature, &digest)

@@ -66,7 +66,7 @@ fn sign(ctx: &Ctx<'_>, algorithm: &SigningAlgorithm, key: &CryptoKey<'_>, data: 
         return algorithm_invalid_access_error(ctx, "ECDSA");
       };
 
-      let digest = crate::crypto::subtle::digest::digest(*hash, data);
+      let digest = crate::crypto::digest::digest((*hash).into(), data);
 
       crate::crypto::CRYPTO_PROVIDER
         .ecdsa_sign(*curve, handle, &digest)

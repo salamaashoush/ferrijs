@@ -37,7 +37,7 @@ await scenario('empty and multi-block input', (log) => {
 await scenario('inputs', (log) => {
   log.push(createHash('blake2s256').update('68656c6c6f', 'hex').digest('hex'));
   log.push(createHash('blake2s256').update('aGVsbG8=', 'base64').digest('hex'));
-  log.push(createHash('blake2s256').update('hello', 'nope').digest('hex'));
+  log.push(caught(() => createHash('blake2s256').update('hello', 'nope').digest('hex')));
   log.push(createHash('blake2b512').update(new Uint8Array([1, 2, 3])).update('é', 'latin1').digest('hex'));
   log.push(createHash('blake2b512').update(Buffer.from('hello')).digest('hex'));
   log.push(createHash('blake2b512').update(new DataView(new ArrayBuffer(3))).digest('hex'));
@@ -54,7 +54,7 @@ await scenario('outputs', (log) => {
   log.push(createHash('blake2s256').update('abc').digest('base64url'));
   log.push(createHash('blake2s256').update('abc').digest('latin1').length);
   log.push(Buffer.isBuffer(createHash('blake2s256').digest('buffer')));
-  log.push(Buffer.isBuffer(createHash('blake2s256').digest('nope')));
+  log.push(caught(() => Buffer.isBuffer(createHash('blake2s256').digest('nope'))));
 });
 
 await scenario('finalized', (log) => {

@@ -16,22 +16,13 @@ default = ["brotli", "crypto", "net", "tls", "urlpattern", "watch", "zstd"]
 crypto = [
   "dep:aes-gcm",
   "dep:aws-lc-rs",
-  "dep:blake2",
   "dep:const-oid",
-  "dep:crc32c",
-  "dep:crc32fast",
-  "dep:cshake",
   "dep:der",
-  "dep:hmac",
-  "dep:keccak",
-  "dep:md-5",
   "dep:ml-dsa",
   "dep:ml-kem",
   "dep:pkcs1",
   "dep:pkcs8",
-  "dep:shake",
   "dep:spki",
-  "dep:sponge-cursor",
 ]
 # The brotli and zstd functions of `node:zlib`. Without one the module still
 # serves gzip and deflate, and the functions of the other are absent.
@@ -54,14 +45,8 @@ either = { workspace = true }
 base64 = { workspace = true }
 # WebCrypto and `node:crypto`.
 const-oid = { version = "0.10", features = ["db"], default-features = false, optional = true }
-cshake = { version = "0.2", features = ["alloc"], default-features = false, optional = true }
-crc32c = { version = "0.6", default-features = false, optional = true }
-crc32fast = { version = "1", default-features = false, optional = true }
 der = { version = "0.8", features = ["derive", "alloc"], default-features = false, optional = true }
-keccak = { version = "0.2", default-features = false, optional = true }
 aes-gcm = { version = "0.11", features = ["alloc", "aes", "hazmat"], default-features = false, optional = true }
-hmac = { workspace = true, optional = true }
-md-5 = { version = "0.11", features = ["alloc", "oid"], default-features = false, optional = true }
 ml-dsa = { version = "0.1", features = ["alloc", "pkcs8", "rand_core"], default-features = false, optional = true }
 ml-kem = { version = "0.3", features = ["alloc", "pkcs8"], default-features = false, optional = true }
 # The one C crypto library in the tree. A host that also speaks TLS links the
@@ -72,12 +57,7 @@ pkcs1 = { version = "0.8", features = ["alloc"], default-features = false, optio
 pkcs8 = { version = "0.11", features = ["alloc"], default-features = false, optional = true }
 rand = { version = "0.10", features = ["std", "std_rng", "thread_rng"], default-features = false }
 spki = { version = "0.8", features = ["alloc"], default-features = false, optional = true }
-shake = { version = "0.1", default-features = false, optional = true }
-sponge-cursor = { version = "0.1", default-features = false, optional = true }
 
-# `node:crypto`'s `blake2b512` / `blake2s256`, which the WebCrypto
-# provider does not carry. On the same `digest` release as the hashes above.
-blake2 = { version = "0.11", default-features = false, optional = true }
 
 base64-simd = { version = "0.8", features = ["alloc"], default-features = false }
 hex-simd = { version = "0.8", features = ["alloc"], default-features = false }

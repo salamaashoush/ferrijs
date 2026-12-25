@@ -27,13 +27,6 @@ use aws_lc_rs::{
   agreement as lc_agreement, digest as lc_digest, hkdf as lc_hkdf, hmac as lc_hmac, pbkdf2 as lc_pbkdf2, rsa as lc_rsa,
   signature as lc_signature,
 };
-use hmac::{Hmac as HmacImpl, Mac, digest::KeyInit as _};
-use md5::Digest as Md5Digest;
-
-// AWS-LC has no MD5. It is the one hash this runtime exposes that has to come
-// from somewhere else, so it is named once here rather than spelled out at
-// each use.
-type HmacMd5 = HmacImpl<md5::Md5>;
 
 use crate::crypto::{
   hash::HashAlgorithm,
@@ -100,8 +93,6 @@ fn lc_digest_algorithm(algorithm: HashAlgorithm) -> &'static lc_digest::Algorith
     HashAlgorithm::Sha256 => &lc_digest::SHA256,
     HashAlgorithm::Sha384 => &lc_digest::SHA384,
     HashAlgorithm::Sha512 => &lc_digest::SHA512,
-    // The caller handles MD5 before it reaches here.
-    HashAlgorithm::Md5 => &lc_digest::SHA256,
   }
 }
 
@@ -111,7 +102,6 @@ fn lc_hmac_algorithm(algorithm: HashAlgorithm) -> lc_hmac::Algorithm {
     HashAlgorithm::Sha256 => lc_hmac::HMAC_SHA256,
     HashAlgorithm::Sha384 => lc_hmac::HMAC_SHA384,
     HashAlgorithm::Sha512 => lc_hmac::HMAC_SHA512,
-    HashAlgorithm::Md5 => lc_hmac::HMAC_SHA256,
   }
 }
 
@@ -121,7 +111,6 @@ fn lc_hkdf_algorithm(algorithm: HashAlgorithm) -> Result<lc_hkdf::Algorithm, Cry
     HashAlgorithm::Sha256 => Ok(lc_hkdf::HKDF_SHA256),
     HashAlgorithm::Sha384 => Ok(lc_hkdf::HKDF_SHA384),
     HashAlgorithm::Sha512 => Ok(lc_hkdf::HKDF_SHA512),
-    HashAlgorithm::Md5 => Err(CryptoError::UnsupportedAlgorithm),
   }
 }
 
@@ -131,7 +120,6 @@ fn lc_pbkdf2_algorithm(algorithm: HashAlgorithm) -> Result<lc_pbkdf2::Algorithm,
     HashAlgorithm::Sha256 => Ok(lc_pbkdf2::PBKDF2_HMAC_SHA256),
     HashAlgorithm::Sha384 => Ok(lc_pbkdf2::PBKDF2_HMAC_SHA384),
     HashAlgorithm::Sha512 => Ok(lc_pbkdf2::PBKDF2_HMAC_SHA512),
-    HashAlgorithm::Md5 => Err(CryptoError::UnsupportedAlgorithm),
   }
 }
 
@@ -161,7 +149,7 @@ fn rsa_pss_encoding(
     HashAlgorithm::Sha256 => Ok((&lc_signature::RSA_PSS_SHA256, &lc_digest::SHA256)),
     HashAlgorithm::Sha384 => Ok((&lc_signature::RSA_PSS_SHA384, &lc_digest::SHA384)),
     HashAlgorithm::Sha512 => Ok((&lc_signature::RSA_PSS_SHA512, &lc_digest::SHA512)),
-    HashAlgorithm::Sha1 | HashAlgorithm::Md5 => Err(CryptoError::UnsupportedAlgorithm),
+    HashAlgorithm::Sha1 => Err(CryptoError::UnsupportedAlgorithm),
   }
 }
 
@@ -178,7 +166,7 @@ fn rsa_pkcs1_encoding(
     HashAlgorithm::Sha256 => Ok((&lc_signature::RSA_PKCS1_SHA256, &lc_digest::SHA256)),
     HashAlgorithm::Sha384 => Ok((&lc_signature::RSA_PKCS1_SHA384, &lc_digest::SHA384)),
     HashAlgorithm::Sha512 => Ok((&lc_signature::RSA_PKCS1_SHA512, &lc_digest::SHA512)),
-    HashAlgorithm::Sha1 | HashAlgorithm::Md5 => Err(CryptoError::UnsupportedAlgorithm),
+    HashAlgorithm::Sha1 => Err(CryptoError::UnsupportedAlgorithm),
   }
 }
 
@@ -189,7 +177,7 @@ fn rsa_pss_params(
     HashAlgorithm::Sha256 => Ok((&lc_signature::RSA_PSS_2048_8192_SHA256, &lc_digest::SHA256)),
     HashAlgorithm::Sha384 => Ok((&lc_signature::RSA_PSS_2048_8192_SHA384, &lc_digest::SHA384)),
     HashAlgorithm::Sha512 => Ok((&lc_signature::RSA_PSS_2048_8192_SHA512, &lc_digest::SHA512)),
-    HashAlgorithm::Sha1 | HashAlgorithm::Md5 => Err(CryptoError::UnsupportedAlgorithm),
+    HashAlgorithm::Sha1 => Err(CryptoError::UnsupportedAlgorithm),
   }
 }
 
@@ -204,7 +192,6 @@ fn rsa_pkcs1_params(
     HashAlgorithm::Sha256 => Ok((&lc_signature::RSA_PKCS1_2048_8192_SHA256, &lc_digest::SHA256)),
     HashAlgorithm::Sha384 => Ok((&lc_signature::RSA_PKCS1_2048_8192_SHA384, &lc_digest::SHA384)),
     HashAlgorithm::Sha512 => Ok((&lc_signature::RSA_PKCS1_2048_8192_SHA512, &lc_digest::SHA512)),
-    HashAlgorithm::Md5 => Err(CryptoError::UnsupportedAlgorithm),
   }
 }
 
@@ -214,7 +201,6 @@ fn rsa_oaep_algorithm(hash_alg: HashAlgorithm) -> Result<&'static LcOaepAlgorith
     HashAlgorithm::Sha256 => Ok(&lc_rsa::OAEP_SHA256_MGF1SHA256),
     HashAlgorithm::Sha384 => Ok(&lc_rsa::OAEP_SHA384_MGF1SHA384),
     HashAlgorithm::Sha512 => Ok(&lc_rsa::OAEP_SHA512_MGF1SHA512),
-    HashAlgorithm::Md5 => Err(CryptoError::UnsupportedAlgorithm),
   }
 }
 
@@ -536,42 +522,36 @@ fn aes_ctr_apply(key: &[u8], iv: &[u8], counter_length: u32, data: &[u8]) -> Res
 
 pub enum RustDigest {
   Lc(lc_digest::Context),
-  Md5(md5::Md5),
 }
 
 impl SimpleDigest for RustDigest {
   fn update(&mut self, data: &[u8]) {
     match self {
       RustDigest::Lc(ctx) => ctx.update(data),
-      RustDigest::Md5(hasher) => Md5Digest::update(hasher, data),
     }
   }
 
   fn finalize(self) -> Vec<u8> {
     match self {
       RustDigest::Lc(ctx) => ctx.finish().as_ref().to_vec(),
-      RustDigest::Md5(hasher) => hasher.finalize().to_vec(),
     }
   }
 }
 
 pub enum RustHmac {
   Lc(Box<lc_hmac::Context>),
-  Md5(HmacMd5),
 }
 
 impl HmacProvider for RustHmac {
   fn update(&mut self, data: &[u8]) {
     match self {
       RustHmac::Lc(ctx) => ctx.update(data),
-      RustHmac::Md5(mac) => Mac::update(mac, data),
     }
   }
 
   fn finalize(self) -> Vec<u8> {
     match self {
       RustHmac::Lc(ctx) => ctx.sign().as_ref().to_vec(),
-      RustHmac::Md5(mac) => mac.finalize().into_bytes().to_vec(),
     }
   }
 }
@@ -585,21 +565,12 @@ impl CryptoProvider for RustCryptoProvider {
   type Hmac = RustHmac;
 
   fn digest(&self, algorithm: HashAlgorithm) -> Self::Digest {
-    match algorithm {
-      HashAlgorithm::Md5 => RustDigest::Md5(md5::Md5::new()),
-      other => RustDigest::Lc(lc_digest::Context::new(lc_digest_algorithm(other))),
-    }
+    RustDigest::Lc(lc_digest::Context::new(lc_digest_algorithm(algorithm)))
   }
 
-  #[expect(clippy::expect_used, reason = "HMAC takes a key of any length")]
   fn hmac(&self, algorithm: HashAlgorithm, key: &[u8]) -> Self::Hmac {
-    match algorithm {
-      HashAlgorithm::Md5 => RustHmac::Md5(HmacMd5::new_from_slice(key).expect("HMAC accepts a key of any length")),
-      other => {
-        let key = lc_hmac::Key::new(lc_hmac_algorithm(other), key);
-        RustHmac::Lc(Box::new(lc_hmac::Context::with_key(&key)))
-      },
-    }
+    let key = lc_hmac::Key::new(lc_hmac_algorithm(algorithm), key);
+    RustHmac::Lc(Box::new(lc_hmac::Context::with_key(&key)))
   }
 
   fn ecdsa_sign(&self, curve: EllipticCurve, private_key_der: &[u8], digest: &[u8]) -> Result<Vec<u8>, CryptoError> {

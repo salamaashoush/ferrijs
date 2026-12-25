@@ -1,0 +1,118 @@
+#![allow(clippy::expect_used)]
+//! `node:crypto` beyond its keys: hashes and signatures as streams, and the
+//! functions that make and compare bytes.
+
+use ferrijs::{RunOptions, Runtime};
+use serde_json::json;
+
+async fn run(source: &str) -> serde_json::Value {
+  let realm = Runtime::builder().build().await.expect("runtime");
+  let run = realm.eval_script(source, &[], RunOptions::default()).await;
+  run.result.unwrap_or_else(|error| panic!("{error}\n{:?}", error.stack))
+}
+
+#[tokio::test]
+async fn a_hash_is_a_stream_whether_or_not_there_were_any() {
+  let value = run(
+    r"const crypto = require('crypto');
+      const hash = crypto.createHash('md5');
+      const early = [typeof hash.pipe, 'on' in hash, hash instanceof crypto.Hash];
+      hash.write('a'); hash.end('bc');
+      const read = hash.read().toString('hex');
+      const { Transform, Writable, Readable } = require('stream');
+      const { pipeline } = require('stream/promises');
+      const kinds = [hash instanceof Transform, crypto.createHmac('md5', 'k') instanceof Transform,
+        crypto.createSign('sha256') instanceof Writable, crypto.createSign('sha256') instanceof Transform];
+      let piped; await pipeline(Readable.from(['a', 'bc']), crypto.createHash('md5').setEncoding('hex'),
+        async (parts) => { for await (const part of parts) piped = part });
+      return [early, read, kinds, piped]",
+  )
+  .await;
+  let abc = "900150983cd24fb0d6963f7d28e17f72";
+  assert_eq!(
+    value,
+    json!([["function", true, true], abc, [true, true, true, false], abc])
+  );
+}
+
+#[tokio::test]
+async fn what_was_piped_into_a_signature_is_what_it_signs() {
+  let value = run(
+    r"const crypto = require('crypto'); const { finished } = require('stream/promises');
+      const { publicKey, privateKey } = await require('util').promisify(crypto.generateKeyPair)('ec', { namedCurve: 'P-256' });
+      const sign = crypto.createSign('sha256'); sign.write('one'); sign.end('two'); await finished(sign);
+      const signature = sign.sign(privateKey, 'hex');
+      const again = (() => { try { return sign.sign(privateKey) } catch (error) { return error.code } })();
+      return [crypto.createVerify('sha256').update('onetwo').verify(publicKey, signature, 'hex'),
+        crypto.createVerify('sha256').update('other').verify(publicKey, signature, 'hex'), again]",
+  )
+  .await;
+  assert_eq!(value, json!([true, false, "ERR_CRYPTO_INVALID_STATE"]));
+}
+
+#[tokio::test]
+async fn hashes_are_copied_extended_and_made_at_once() {
+  let value = run(
+    r"const crypto = require('crypto');
+      class Own extends crypto.Hash { constructor() { super('md5') } hex() { return this.digest('hex') } }
+      const first = crypto.createHash('md5').update('ab'); const copy = first.copy(); first.update('x');
+      const threw = (call) => { try { return call() } catch (error) { return error.code ?? error.message } };
+      return [new Own().update('abc').hex(), copy.update('c').digest('hex'), crypto.hash('md5', 'abc'),
+        crypto.createHash('shake128', { outputLength: 2 }).update('').digest('hex'),
+        threw(() => crypto.createHash('shake128')), threw(() => crypto.createHash('nope')), threw(() => copy.digest())]",
+  )
+  .await;
+  let abc = "900150983cd24fb0d6963f7d28e17f72";
+  assert_eq!(
+    value,
+    json!([
+      abc,
+      abc,
+      abc,
+      "7f9c",
+      "ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH",
+      "Digest method not supported",
+      "ERR_CRYPTO_HASH_FINALIZED"
+    ])
+  );
+}
+
+#[tokio::test]
+async fn a_key_is_refused_rather_than_made_otherwise_than_asked() {
+  let value = run(
+    r"const crypto = require('crypto');
+      const threw = (kind, options) => { try { crypto.generateKeyPairSync(kind, options); return 'made' } catch (error) { return error.code } };
+      return [threw('ec', { namedCurve: 'P-256', paramEncoding: 'explicit' }), threw('ec', { namedCurve: 'P-256', paramEncoding: 'named' }),
+        threw('ec', { namedCurve: 'nope' }), threw('rsa', { modulusLength: 2048, publicExponent: 3 }), threw('x25519')]",
+  )
+  .await;
+  let unavailable = "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
+  assert_eq!(
+    value,
+    json!([
+      unavailable,
+      "made",
+      "ERR_CRYPTO_INVALID_CURVE",
+      unavailable,
+      unavailable
+    ])
+  );
+}
+
+#[tokio::test]
+async fn callbacks_get_random_bytes_numbers_and_secrets() {
+  let value = run(
+    r"const crypto = require('crypto');
+      const later = (name, ...args) => new Promise((resolve) => crypto[name](...args, (error, value) => resolve([error ?? null, value])));
+      const view = new Uint16Array(4);
+      const [bytes, many, filled, number, secret] = await Promise.all([later('randomBytes', 5), later('randomBytes', 100000),
+        later('randomFill', view, 1, 2), later('randomInt', 3), later('generateKey', 'aes', { length: 256 })]);
+      return [bytes[0], bytes[1].length, many[1].length, many[1].some((byte) => byte > 0), filled[1] === view, view[0], view[3],
+        number[1] < 3, secret[1].symmetricKeySize, typeof globalThis.crypto.createHash]",
+  )
+  .await;
+  assert_eq!(
+    value,
+    json!([null, 5, 100_000, true, true, 0, 0, true, 32, "undefined"])
+  );
+}

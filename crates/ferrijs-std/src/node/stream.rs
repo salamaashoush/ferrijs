@@ -54,7 +54,15 @@ fn instance<'js>(ctx: &Ctx<'js>) -> Result<(Object<'js>, Object<'js>)> {
     stream: stream.clone(),
     promises: promises.clone(),
   });
+  #[cfg(feature = "crypto")]
+  super::crypto::streams_are_made(ctx)?;
   Ok((stream, promises))
+}
+
+/// Whether the realm has it already.
+#[cfg(feature = "crypto")]
+pub(super) fn is_loaded(ctx: &Ctx<'_>) -> bool {
+  ctx.userdata::<Instance<'_>>().is_some()
 }
 
 /// `require('stream')`: the `Stream` constructor, as in Node.

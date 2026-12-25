@@ -1,69 +1,104 @@
+//! `crypto.subtle.digest`.
+
 use std::future::Future;
 
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0
-use crate::utils::bytes::ObjectBytes;
-use aws_lc_rs::digest as lc_digest;
 use rquickjs::{ArrayBuffer, Ctx, Exception, Object, Result, Value};
-
-use crate::crypto::{
-  CRYPTO_PROVIDER,
-  hash::HashAlgorithm,
-  provider::{CryptoProvider, SimpleDigest},
-};
 
 use super::{
   algorithm_not_supported_error, enforce_range_u8, enforce_range_u32, get_optional_dictionary_value,
   get_required_dictionary_value, to_name_and_maybe_object,
 };
+use crate::crypto::digest::{Kind, digest};
+use crate::crypto::own::keccak::{Sponge, Strength, kangaroo_twelve};
+use crate::exceptions::DOMException;
+use crate::utils::bytes::ObjectBytes;
 
-enum DigestAlgorithmName {
-  Fixed(HashAlgorithm),
-  Sha3_256,
-  Sha3_384,
-  Sha3_512,
-  CShake(u16),
-  TurboShake(u16),
+/// What a name stands for. Those after the first come at any length.
+enum Named {
+  Fixed(Kind),
+  Customized(Strength),
+  Turbo(Strength),
+  Kangaroo(Strength),
 }
 
-impl TryFrom<&str> for DigestAlgorithmName {
-  type Error = ();
-
-  fn try_from(name: &str) -> std::result::Result<Self, Self::Error> {
-    let name = name.to_ascii_uppercase();
-    Ok(match name.as_str() {
-      "CSHAKE128" => Self::CShake(128),
-      "CSHAKE256" => Self::CShake(256),
-      "TURBOSHAKE128" => Self::TurboShake(128),
-      "TURBOSHAKE256" => Self::TurboShake(256),
-      "SHA3-256" => Self::Sha3_256,
-      "SHA3-384" => Self::Sha3_384,
-      "SHA3-512" => Self::Sha3_512,
-      _ => Self::Fixed(HashAlgorithm::from_strict_str(&name).map_err(|_| ())?),
+impl Named {
+  fn of(name: &str) -> Option<Self> {
+    Some(match name.to_ascii_uppercase().as_str() {
+      "SHA-1" => Self::Fixed(Kind::Sha1),
+      "SHA-256" => Self::Fixed(Kind::Sha256),
+      "SHA-384" => Self::Fixed(Kind::Sha384),
+      "SHA-512" => Self::Fixed(Kind::Sha512),
+      "SHA3-256" => Self::Fixed(Kind::Sha3Of256),
+      "SHA3-384" => Self::Fixed(Kind::Sha3Of384),
+      "SHA3-512" => Self::Fixed(Kind::Sha3Of512),
+      "CSHAKE128" => Self::Customized(Strength::Of128),
+      "CSHAKE256" => Self::Customized(Strength::Of256),
+      "TURBOSHAKE128" => Self::Turbo(Strength::Of128),
+      "TURBOSHAKE256" => Self::Turbo(Strength::Of256),
+      "KT128" => Self::Kangaroo(Strength::Of128),
+      "KT256" => Self::Kangaroo(Strength::Of256),
+      _ => return None,
     })
   }
 }
 
-enum DigestAlgorithm {
-  Fixed(HashAlgorithm),
-  Sha3_256,
-  Sha3_384,
-  Sha3_512,
-  CShake {
-    strength: u16,
-    output_length: u32,
-    function_name: Vec<u8>,
+enum Algorithm {
+  Fixed(Kind),
+  Customized {
+    strength: Strength,
+    bits: u32,
+    name: Vec<u8>,
     customization: Vec<u8>,
   },
-  TurboShake {
-    strength: u16,
-    output_length: u32,
-    domain_separation: u8,
+  Turbo {
+    strength: Strength,
+    bits: u32,
+    domain: u8,
+  },
+  Kangaroo {
+    strength: Strength,
+    bits: u32,
+    customization: Vec<u8>,
   },
 }
 
-fn sha3_digest(algorithm: &'static lc_digest::Algorithm, input: &[u8]) -> Vec<u8> {
-  lc_digest::digest(algorithm, input).as_ref().to_vec()
+impl Algorithm {
+  fn digest(&self, ctx: &Ctx<'_>, input: &[u8]) -> Result<Vec<u8>> {
+    match self {
+      Self::Fixed(kind) => Ok(digest(*kind, input)),
+      Self::Customized {
+        strength,
+        bits,
+        name,
+        customization,
+      } => {
+        let mut out = room(ctx, *bits)?;
+        let mut sponge = Sponge::cshake(*strength, name, customization);
+        sponge.absorb(input);
+        sponge.squeeze(&mut out);
+        if let Some(last) = out.last_mut().filter(|_| !bits.is_multiple_of(8)) {
+          *last &= u8::MAX << (8 - bits % 8);
+        }
+        Ok(out)
+      },
+      Self::Turbo { strength, bits, domain } => {
+        let mut out = room(ctx, *bits)?;
+        let mut sponge = Sponge::turbo(*strength, *domain);
+        sponge.absorb(input);
+        sponge.squeeze(&mut out);
+        Ok(out)
+      },
+      Self::Kangaroo {
+        strength,
+        bits,
+        customization,
+      } => {
+        let mut out = room(ctx, *bits)?;
+        kangaroo_twelve(*strength, input, customization, &mut out);
+        Ok(out)
+      },
+    }
+  }
 }
 
 pub fn subtle_digest<'js>(
@@ -88,86 +123,63 @@ pub fn subtle_digest<'js>(
       Err(Ok(thrown)) => return Err(ctx.throw(thrown)),
       Err(Err(e)) => return Err(e),
     };
-    let bytes = match algorithm {
-      DigestAlgorithm::Fixed(hash) => digest(hash, &input),
-      DigestAlgorithm::Sha3_256 => sha3_digest(&lc_digest::SHA3_256, &input),
-      DigestAlgorithm::Sha3_384 => sha3_digest(&lc_digest::SHA3_384, &input),
-      DigestAlgorithm::Sha3_512 => sha3_digest(&lc_digest::SHA3_512, &input),
-      DigestAlgorithm::CShake {
-        strength,
-        output_length,
-        function_name,
-        customization,
-      } => cshake_digest(&ctx, strength, output_length, &function_name, &customization, &input)?,
-      DigestAlgorithm::TurboShake {
-        strength,
-        output_length,
-        domain_separation,
-      } => turbo_shake_digest(&ctx, strength, output_length, domain_separation, &input)?,
-    };
-    ArrayBuffer::new(ctx, bytes)
+    ArrayBuffer::new(ctx.clone(), algorithm.digest(&ctx, &input)?)
   }
 }
 
-fn prepare_digest<'js>(
-  ctx: &Ctx<'js>,
-  algorithm: Value<'js>,
-  data: ObjectBytes<'js>,
-) -> Result<(DigestAlgorithm, Vec<u8>)> {
+/// `outputLength`, for those that make whole bytes and no fewer than one.
+fn whole_length<'js>(ctx: &Ctx<'js>, object: &Object<'js>, name: &str) -> Result<u32> {
+  let value = get_required_dictionary_value(object, "outputLength", "algorithm")?;
+  let bits = enforce_range_u32(ctx, value, "outputLength")?;
+  if bits == 0 || !bits.is_multiple_of(8) {
+    let message = format!("{name} outputLength must be a positive multiple of 8");
+    return Err(DOMException::operation_error(ctx, message));
+  }
+  Ok(bits)
+}
+
+fn prepare_digest<'js>(ctx: &Ctx<'js>, algorithm: Value<'js>, data: ObjectBytes<'js>) -> Result<(Algorithm, Vec<u8>)> {
   let (name, object) = to_name_and_maybe_object(ctx, algorithm)?;
-  let Ok(name) = DigestAlgorithmName::try_from(name.as_str()) else {
-    return algorithm_not_supported_error(ctx);
-  };
-  let algorithm = match name {
-    DigestAlgorithmName::CShake(strength) => {
+  let algorithm = match Named::of(&name) {
+    None => return algorithm_not_supported_error(ctx),
+    Some(Named::Fixed(kind)) => Algorithm::Fixed(kind),
+    Some(Named::Customized(strength)) => {
       let object = object?;
       let value = get_required_dictionary_value(&object, "outputLength", "algorithm")?;
-      let output_length = enforce_range_u32(ctx, value, "outputLength")?;
-      if u64::from(output_length).div_ceil(8) * 8 > u64::from(u32::MAX) {
-        return Err(crate::exceptions::DOMException::operation_error(
-          ctx,
-          "Invalid cSHAKE outputLength",
-        ));
+      let bits = enforce_range_u32(ctx, value, "outputLength")?;
+      if u64::from(bits).div_ceil(8) * 8 > u64::from(u32::MAX) {
+        return Err(DOMException::operation_error(ctx, "Invalid cSHAKE outputLength"));
       }
-      let function_name = optional_bytes(ctx, &object, "functionName")?;
-      let customization = optional_bytes(ctx, &object, "customization")?;
-      DigestAlgorithm::CShake {
+      Algorithm::Customized {
         strength,
-        output_length,
-        function_name,
-        customization,
+        bits,
+        name: optional_bytes(ctx, &object, "functionName")?,
+        customization: optional_bytes(ctx, &object, "customization")?,
       }
     },
-    DigestAlgorithmName::TurboShake(strength) => {
+    Some(Named::Turbo(strength)) => {
       let object = object?;
-      let value = get_required_dictionary_value(&object, "outputLength", "algorithm")?;
-      let output_length = enforce_range_u32(ctx, value, "outputLength")?;
-      if output_length == 0 || !output_length.is_multiple_of(8) {
-        return Err(crate::exceptions::DOMException::operation_error(
-          ctx,
-          "TurboSHAKE outputLength must be a positive multiple of 8",
-        ));
-      }
-      let domain_separation = get_optional_dictionary_value(&object, "domainSeparation")?
+      let bits = whole_length(ctx, &object, "TurboSHAKE")?;
+      let domain = get_optional_dictionary_value(&object, "domainSeparation")?
         .map(|value| enforce_range_u8(ctx, value, "domainSeparation"))
         .transpose()?
         .unwrap_or(0x1f);
-      if !(0x01..=0x7f).contains(&domain_separation) {
-        return Err(crate::exceptions::DOMException::operation_error(
+      if !(0x01..=0x7f).contains(&domain) {
+        return Err(DOMException::operation_error(
           ctx,
           "Invalid TurboSHAKE domainSeparation",
         ));
       }
-      DigestAlgorithm::TurboShake {
+      Algorithm::Turbo { strength, bits, domain }
+    },
+    Some(Named::Kangaroo(strength)) => {
+      let object = object?;
+      Algorithm::Kangaroo {
         strength,
-        output_length,
-        domain_separation,
+        bits: whole_length(ctx, &object, "KangarooTwelve")?,
+        customization: optional_bytes(ctx, &object, "customization")?,
       }
     },
-    DigestAlgorithmName::Sha3_256 => DigestAlgorithm::Sha3_256,
-    DigestAlgorithmName::Sha3_384 => DigestAlgorithm::Sha3_384,
-    DigestAlgorithmName::Sha3_512 => DigestAlgorithm::Sha3_512,
-    DigestAlgorithmName::Fixed(hash) => DigestAlgorithm::Fixed(hash),
   };
   let input = data.as_bytes_opt().map_or_default(<[u8]>::to_vec);
   Ok((algorithm, input))
@@ -189,98 +201,25 @@ fn optional_bytes<'js>(ctx: &Ctx<'js>, object: &Object<'js>, name: &str) -> Resu
   ObjectBytes::from(ctx, &value)?.into_bytes(ctx)
 }
 
-fn try_allocate_digest_output(length: usize) -> std::result::Result<Vec<u8>, std::collections::TryReserveError> {
-  let mut output = Vec::new();
-  output.try_reserve_exact(length)?;
-  output.resize(length, 0);
-  Ok(output)
+/// Memory for a digest as long as a script wants it, which there may not be.
+fn try_room(length: usize) -> std::result::Result<Vec<u8>, std::collections::TryReserveError> {
+  let mut out = Vec::new();
+  out.try_reserve_exact(length)?;
+  out.resize(length, 0);
+  Ok(out)
 }
 
-fn allocate_digest_output(ctx: &Ctx<'_>, length: usize) -> Result<Vec<u8>> {
-  try_allocate_digest_output(length)
-    .map_err(|_| crate::exceptions::DOMException::operation_error(ctx, "Digest output allocation failed"))
-}
-
-fn cshake_digest(
-  ctx: &Ctx<'_>,
-  strength: u16,
-  output_length: u32,
-  function_name: &[u8],
-  customization: &[u8],
-  input: &[u8],
-) -> Result<Vec<u8>> {
-  use cshake::digest::{ExtendableOutput, Update, XofReader};
-
-  let mut output = allocate_digest_output(ctx, (output_length as usize).div_ceil(8))?;
-  if output.is_empty() {
-    return Ok(output);
-  }
-  if strength == 128 {
-    let mut hasher = cshake::CShake128::new_with_function_name(function_name, customization);
-    hasher.update(input);
-    hasher.finalize_xof().read(&mut output);
-  } else {
-    let mut hasher = cshake::CShake256::new_with_function_name(function_name, customization);
-    hasher.update(input);
-    hasher.finalize_xof().read(&mut output);
-  }
-  if !output_length.is_multiple_of(8) {
-    let mask = u8::MAX << (8 - output_length % 8);
-    if let Some(last) = output.last_mut() {
-      *last &= mask;
-    }
-  }
-  Ok(output)
-}
-
-fn turbo_shake_digest(
-  ctx: &Ctx<'_>,
-  strength: u16,
-  output_length: u32,
-  domain_separation: u8,
-  input: &[u8],
-) -> Result<Vec<u8>> {
-  if strength == 128 {
-    turbo_shake::<168>(ctx, domain_separation, input, output_length as usize / 8)
-  } else {
-    turbo_shake::<136>(ctx, domain_separation, input, output_length as usize / 8)
-  }
-}
-
-fn turbo_shake<const RATE: usize>(ctx: &Ctx<'_>, domain: u8, input: &[u8], length: usize) -> Result<Vec<u8>> {
-  use keccak::{Keccak, State1600};
-  use sponge_cursor::SpongeCursor;
-
-  let keccak = Keccak::new();
-  let mut state = State1600::default();
-  let mut cursor: SpongeCursor<RATE> = SpongeCursor::default();
-  keccak.with_p1600::<12>(|permutation| {
-    cursor.absorb_u64_le(&mut state, permutation, input);
-    let position = cursor.pos();
-    state[position / 8] ^= u64::from(domain) << (8 * (position % 8));
-    state[RATE / 8 - 1] ^= 1 << 63;
-  });
-
-  let mut output = allocate_digest_output(ctx, length)?;
-  let mut reader: SpongeCursor<RATE> = SpongeCursor::default();
-  keccak.with_p1600::<12>(|permutation| {
-    reader.squeeze_read_u64_le(&mut state, permutation, &mut output);
-  });
-  Ok(output)
-}
-
-pub fn digest(hash_algorithm: HashAlgorithm, data: &[u8]) -> Vec<u8> {
-  let mut hasher = CRYPTO_PROVIDER.digest(hash_algorithm);
-  hasher.update(data);
-  hasher.finalize()
+fn room(ctx: &Ctx<'_>, bits: u32) -> Result<Vec<u8>> {
+  try_room((bits as usize).div_ceil(8))
+    .map_err(|_| DOMException::operation_error(ctx, "Digest output allocation failed"))
 }
 
 #[cfg(test)]
 mod tests {
-  use super::try_allocate_digest_output;
+  use super::try_room;
 
   #[test]
   fn digest_output_allocation_is_fallible() {
-    assert!(try_allocate_digest_output(usize::MAX).is_err());
+    assert!(try_room(usize::MAX).is_err());
   }
 }

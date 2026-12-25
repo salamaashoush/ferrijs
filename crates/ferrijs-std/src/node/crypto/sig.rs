@@ -9,8 +9,10 @@
 //! replaced.
 
 use super::der;
+use super::fault::{Fault, Outcome};
 use super::keys::{Material, curve_width};
 use crate::crypto::CRYPTO_PROVIDER;
+use crate::crypto::digest::Kind;
 use crate::crypto::hash::HashAlgorithm;
 use crate::crypto::provider::{CryptoError, CryptoProvider};
 
@@ -19,14 +21,6 @@ pub(super) const RSA_PKCS1_PSS_PADDING: i32 = 6;
 pub(super) const RSA_PSS_SALTLEN_DIGEST: i32 = -1;
 pub(super) const RSA_PSS_SALTLEN_MAX_SIGN: i32 = -2;
 
-pub(super) enum SignError {
-  /// What Node reports as `ERR_CRYPTO_UNSUPPORTED_OPERATION`.
-  Operation,
-  /// Something this provider cannot do that Node can.
-  Unsupported(&'static str),
-  Failed(String),
-}
-
 pub(super) struct Options {
   pub padding: Option<i32>,
   pub salt_length: Option<i32>,
@@ -34,20 +28,25 @@ pub(super) struct Options {
   pub dsa_der: bool,
 }
 
-fn digest_length(hash: HashAlgorithm) -> usize {
-  match hash {
-    HashAlgorithm::Md5 => 16,
-    HashAlgorithm::Sha1 => 20,
-    HashAlgorithm::Sha256 => 32,
-    HashAlgorithm::Sha384 => 48,
-    HashAlgorithm::Sha512 => 64,
+fn unavailable(message: &str) -> Fault {
+  Fault::coded("Error", "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", message)
+}
+
+/// What signatures are made with here: AWS-LC's interface has no others.
+pub(super) fn algorithm(kind: Kind) -> Outcome<HashAlgorithm> {
+  match kind {
+    Kind::Sha1 => Ok(HashAlgorithm::Sha1),
+    Kind::Sha256 => Ok(HashAlgorithm::Sha256),
+    Kind::Sha384 => Ok(HashAlgorithm::Sha384),
+    Kind::Sha512 => Ok(HashAlgorithm::Sha512),
+    _ => Err(unavailable("this digest is not supported for signatures")),
   }
 }
 
 /// The PSS salt length to use, or why it cannot be honoured.
-fn pss_salt(material: &Material, hash: HashAlgorithm, salt: Option<i32>, signing: bool) -> Result<usize, SignError> {
-  let digest = digest_length(hash);
-  let refused = Err(SignError::Unsupported(
+fn pss_salt(material: &Material, hash: HashAlgorithm, salt: Option<i32>, signing: bool) -> Outcome<usize> {
+  let digest = hash.digest_len();
+  let refused = Err(unavailable(
     "RSA-PSS salt lengths other than the digest length are not supported",
   ));
   match salt {
@@ -66,12 +65,12 @@ fn pss_salt(material: &Material, hash: HashAlgorithm, salt: Option<i32>, signing
   }
 }
 
-fn fail(error: CryptoError) -> SignError {
+fn fail(error: CryptoError) -> Fault {
   match error {
     // AWS-LC pairs each ECDSA curve with one hash and signs RSA with SHA-2
     // only; Node's OpenSSL takes any pairing.
-    CryptoError::UnsupportedAlgorithm => SignError::Unsupported("this digest is not supported with this key"),
-    error => SignError::Failed(error.to_string()),
+    CryptoError::UnsupportedAlgorithm => unavailable("this digest is not supported with this key"),
+    error => Fault::coded("Error", "ERR_CRYPTO_OPERATION_FAILED", error.to_string()),
   }
 }
 
@@ -94,55 +93,56 @@ fn ecdsa_from_der(signature: &[u8], width: usize) -> Option<Vec<u8>> {
   }
 }
 
-/// Sign a digest made with `hash`.
-pub(super) fn sign_digest(
-  material: &Material,
-  hash: HashAlgorithm,
-  digest: &[u8],
-  options: &Options,
-) -> Result<Vec<u8>, SignError> {
+/// Sign a digest made with `kind`.
+pub(super) fn sign_digest(material: &Material, kind: Kind, digest: &[u8], options: &Options) -> Outcome<Vec<u8>> {
   match material {
-    Material::Rsa { private: Some(key), .. } => match options.padding.unwrap_or(RSA_PKCS1_PADDING) {
-      RSA_PKCS1_PADDING => CRYPTO_PROVIDER.rsa_pkcs1v15_sign(key, digest, hash).map_err(fail),
-      RSA_PKCS1_PSS_PADDING => {
-        let salt = pss_salt(material, hash, options.salt_length, true)?;
-        CRYPTO_PROVIDER.rsa_pss_sign(key, digest, salt, hash).map_err(fail)
-      },
-      _ => Err(SignError::Unsupported("this RSA padding is not supported for signing")),
+    Material::Rsa { private: Some(key), .. } => {
+      let hash = algorithm(kind)?;
+      match options.padding.unwrap_or(RSA_PKCS1_PADDING) {
+        RSA_PKCS1_PADDING => CRYPTO_PROVIDER.rsa_pkcs1v15_sign(key, digest, hash).map_err(fail),
+        RSA_PKCS1_PSS_PADDING => {
+          let salt = pss_salt(material, hash, options.salt_length, true)?;
+          CRYPTO_PROVIDER.rsa_pss_sign(key, digest, salt, hash).map_err(fail)
+        },
+        _ => Err(unavailable("this RSA padding is not supported for signing")),
+      }
     },
     Material::Ec { curve, .. } => {
-      let pkcs8 = material.pkcs8().ok_or(SignError::Operation)?;
+      algorithm(kind)?;
+      let pkcs8 = material.pkcs8().ok_or_else(Fault::unsupported_operation)?;
       let fixed = CRYPTO_PROVIDER.ecdsa_sign(*curve, &pkcs8, digest).map_err(fail)?;
       Ok(if options.dsa_der { ecdsa_to_der(&fixed) } else { fixed })
     },
-    _ => Err(SignError::Operation),
+    _ => Err(Fault::unsupported_operation()),
   }
 }
 
-/// Verify a signature over a digest made with `hash`.
+/// Verify a signature over a digest made with `kind`.
 pub(super) fn verify_digest(
   material: &Material,
-  hash: HashAlgorithm,
+  kind: Kind,
   digest: &[u8],
   signature: &[u8],
   options: &Options,
-) -> Result<bool, SignError> {
+) -> Outcome<bool> {
   match material {
-    Material::Rsa { public, .. } => match options.padding.unwrap_or(RSA_PKCS1_PADDING) {
-      RSA_PKCS1_PADDING => CRYPTO_PROVIDER
-        .rsa_pkcs1v15_verify(public, signature, digest, hash)
-        .map_err(fail),
-      RSA_PKCS1_PSS_PADDING => {
-        let salt = pss_salt(material, hash, options.salt_length, false)?;
-        CRYPTO_PROVIDER
-          .rsa_pss_verify(public, signature, digest, salt, hash)
-          .map_err(fail)
-      },
-      _ => Err(SignError::Unsupported(
-        "this RSA padding is not supported for verifying",
-      )),
+    Material::Rsa { public, .. } => {
+      let hash = algorithm(kind)?;
+      match options.padding.unwrap_or(RSA_PKCS1_PADDING) {
+        RSA_PKCS1_PADDING => CRYPTO_PROVIDER
+          .rsa_pkcs1v15_verify(public, signature, digest, hash)
+          .map_err(fail),
+        RSA_PKCS1_PSS_PADDING => {
+          let salt = pss_salt(material, hash, options.salt_length, false)?;
+          CRYPTO_PROVIDER
+            .rsa_pss_verify(public, signature, digest, salt, hash)
+            .map_err(fail)
+        },
+        _ => Err(unavailable("this RSA padding is not supported for verifying")),
+      }
     },
     Material::Ec { curve, point, .. } => {
+      algorithm(kind)?;
       let width = curve_width(*curve);
       let fixed = if options.dsa_der {
         ecdsa_from_der(signature, width)
@@ -156,22 +156,22 @@ pub(super) fn verify_digest(
         None => Ok(false),
       }
     },
-    _ => Err(SignError::Operation),
+    _ => Err(Fault::unsupported_operation()),
   }
 }
 
 /// Ed25519 over the message itself, as `crypto.sign(null, ...)` does.
-pub(super) fn sign_message(material: &Material, data: &[u8]) -> Result<Vec<u8>, SignError> {
+pub(super) fn sign_message(material: &Material, data: &[u8]) -> Outcome<Vec<u8>> {
   let Material::Ed25519 { seed: Some(_), .. } = material else {
-    return Err(SignError::Operation);
+    return Err(Fault::unsupported_operation());
   };
-  let pkcs8 = material.pkcs8().ok_or(SignError::Operation)?;
+  let pkcs8 = material.pkcs8().ok_or_else(Fault::unsupported_operation)?;
   CRYPTO_PROVIDER.ed25519_sign(&pkcs8, data).map_err(fail)
 }
 
-pub(super) fn verify_message(material: &Material, data: &[u8], signature: &[u8]) -> Result<bool, SignError> {
+pub(super) fn verify_message(material: &Material, data: &[u8], signature: &[u8]) -> Outcome<bool> {
   let Material::Ed25519 { public, .. } = material else {
-    return Err(SignError::Operation);
+    return Err(Fault::unsupported_operation());
   };
   CRYPTO_PROVIDER.ed25519_verify(public, signature, data).map_err(fail)
 }
