@@ -10,6 +10,12 @@ pub fn expand(options: TokenStream, item: TokenStream) -> Result<TokenStream> {
   let mut options = names::parse(options)?;
   let mut item: DeriveInput = syn::parse2(item)?;
   names::translate(&mut item.attrs);
+  if let Data::Struct(data) = &item.data
+    && matches!(data.fields, Fields::Unit)
+  {
+    let message = format!("a class needs braces: `struct {} {{}}`", item.ident);
+    return Err(Error::new_spanned(&item.ident, message));
+  }
   let name = item.ident.clone();
   let has_js = lifetime_of(&item)?;
 

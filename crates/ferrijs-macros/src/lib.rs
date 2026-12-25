@@ -51,6 +51,9 @@ pub fn class(options: TokenStream, item: TokenStream) -> TokenStream {
 /// `#[js(rename = "...")]`. The others for a method are `get`, `set`, `static`,
 /// `constructor`, `prop`, and `skip` for one that no script sees.
 ///
+/// A `Vec<u8>` does not compile, going in or out: a script has bytes as a `Uint8Array`,
+/// which `ferrijs::js::Bytes` is.
+///
 /// `with(LocatorQueries, Closing)` adds the methods of every
 /// [`mixin`](macro@mixin) named.
 #[proc_macro_attribute]

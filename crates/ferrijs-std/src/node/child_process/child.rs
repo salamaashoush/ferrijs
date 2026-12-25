@@ -417,19 +417,44 @@ fn is_told_later(errno: i32) -> bool {
   [libc::EACCES, libc::EAGAIN, libc::EMFILE, libc::ENFILE, libc::ENOENT].contains(&errno)
 }
 
+#[derive(Clone, Copy, Default)]
+struct How {
+  /// Messages to it are serialized as V8 does.
+  advanced: bool,
+  /// It is meant to outlive us.
+  detached: bool,
+}
+
+/// A program that ends with the realm that started it, unless the script said that it
+/// is to go on, by `detached` or by `unref`.
+struct Leashed {
+  child: tokio::process::Child,
+  detached: bool,
+  held: Rc<Shared>,
+}
+
+impl Drop for Leashed {
+  fn drop(&mut self) {
+    if !self.detached && self.held.is_referenced() {
+      // One that is gone already cannot be, and is no matter.
+      let _ = self.child.start_kill();
+    }
+  }
+}
+
 /// Start what `command` says, and make the streams of `child` out of `slots`.
-fn launch<'js>(child: &Object<'js>, mut command: Command, slots: Vec<Slot<'js>>, advanced: bool) -> Result<()> {
+fn launch<'js>(child: &Object<'js>, mut command: Command, slots: Vec<Slot<'js>>, how: How) -> Result<()> {
   let ctx = child.ctx();
   let kinds: Vec<Kind> = slots.iter().map(Kind::of).collect();
   if let Some(at) = kinds.iter().position(|kind| *kind == Kind::Channel) {
     command.env("NODE_CHANNEL_FD", at.to_string());
-    let mode = if advanced { "advanced" } else { "json" };
+    let mode = if how.advanced { "advanced" } else { "json" };
     command.env("NODE_CHANNEL_SERIALIZATION_MODE", mode);
   }
   let mut ends = Vec::new();
   match start(command, slots) {
     Ok(started) => {
-      let mut running = started.child;
+      let running = started.child;
       ends = started.ends;
       for socket in started.given {
         invoke(&socket, "pause", &[])?;
@@ -449,8 +474,13 @@ fn launch<'js>(child: &Object<'js>, mut command: Command, slots: Vec<Slot<'js>>,
       child.set("_handle", Class::instance(ctx.clone(), process)?)?;
       child.set("pid", pid)?;
       let own = child.clone();
+      let mut running = Leashed {
+        child: running,
+        detached: how.detached,
+        held: Rc::clone(&held),
+      };
       crate::background::spawn(ctx, async move {
-        let status = running.wait().await;
+        let status = running.child.wait().await;
         state.set(State::Over);
         crate::background::turn(own.ctx()).await;
         state.set(State::Told);
@@ -596,7 +626,7 @@ const SPAWN_METHOD: Native = |call| {
       }
     }
   }
-  launch(&child, command, slots, false)?;
+  launch(&child, command, slots, How::default())?;
   call.answer(0)
 };
 
@@ -635,7 +665,11 @@ pub(super) fn spawn<'js>(
   let child = new_child(ctx)?;
   child.set("spawnfile", spec.file.as_str())?;
   child.set("spawnargs", spec.shown(ctx)?)?;
-  launch(&child, command, slots, mode == "advanced")?;
+  let how = How {
+    advanced: mode == "advanced",
+    detached: spec.detached,
+  };
+  launch(&child, command, slots, how)?;
 
   let kill = spec.kill_signal.map_or_else(
     || Value::new_undefined(ctx.clone()),

@@ -121,6 +121,30 @@ of_the_call!(CallSite, CallStack);
 /// Going out they are handed over and not copied. Coming in they are copied from any
 /// `ArrayBuffer`, `Buffer`, typed array or `DataView`, so the script may run while
 /// the host has them.
+///
+/// A method cannot answer with a `Vec<u8>`, which would be an array of numbers:
+///
+/// ```compile_fail
+/// # fn main() {}
+/// #[ferrijs::class]
+/// struct File {}
+///
+/// #[ferrijs::methods]
+/// impl File {
+///   pub fn read(&self) -> Vec<u8> { Vec::new() }
+/// }
+/// ```
+///
+/// ```
+/// # fn main() {}
+/// #[ferrijs::class]
+/// struct File {}
+///
+/// #[ferrijs::methods]
+/// impl File {
+///   pub fn read(&self) -> ferrijs::js::Bytes { ferrijs::js::Bytes(Vec::new()) }
+/// }
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bytes(pub Vec<u8>);
 

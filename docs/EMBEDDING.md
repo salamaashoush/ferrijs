@@ -54,6 +54,10 @@ the process the script runs as passes `Builder::on_exit(|code| ...)`:
 the hook hears the code, and the script then stops with an error no
 `try` catches.
 
+Drop the `Runtime` and all that its scripts began ends: timers, requests,
+connections, servers and child processes. A child that the script detached or
+`unref`ed goes on, as in Node.
+
 ## The Tokio runtime under it
 
 A dispatch into a realm is a message to the task that owns it, so what a

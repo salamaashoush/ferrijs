@@ -46,6 +46,10 @@ pub fn expand(options: TokenStream, item: TokenStream) -> Result<TokenStream> {
   for item in &mut item.items {
     if let ImplItem::Fn(method) = item {
       names::translate(&mut method.attrs);
+      let is_skipped = |attr: &syn::Attribute| attr.to_token_stream().to_string().contains("skip");
+      if !method.attrs.iter().any(is_skipped) {
+        refuse_arrays_of_bytes(&method.sig)?;
+      }
     }
   }
   if !names::has(&options, "rename_all") {
@@ -72,6 +76,38 @@ pub fn expand(options: TokenStream, item: TokenStream) -> Result<TokenStream> {
     #[#engine::methods(#(#options),*)]
     #item
   })
+}
+
+/// `Vec<u8>` somewhere in a type.
+fn vec_of_bytes(tokens: TokenStream) -> Option<TokenTree> {
+  let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+  let shown: Vec<String> = tokens.iter().map(ToString::to_string).collect();
+  let at = shown.windows(4).position(|four| four == ["Vec", "<", "u8", ">"]);
+  at.map(|at| tokens[at].clone()).or_else(|| {
+    tokens.into_iter().find_map(|token| match token {
+      TokenTree::Group(group) => vec_of_bytes(group.stream()),
+      _ => None,
+    })
+  })
+}
+
+/// A script would get a plain array with a number for each byte, and could pass
+/// nothing else: no `Uint8Array`, and at some thirty times the memory.
+fn refuse_arrays_of_bytes(signature: &syn::Signature) -> Result<()> {
+  if let Some(token) = vec_of_bytes(signature.output.to_token_stream()) {
+    let message = "a script gets an array of numbers for this: answer with `ferrijs::js::Bytes` for a \
+                   `Uint8Array`, or `ferrijs::js::Buffer`";
+    return Err(Error::new_spanned(token, message));
+  }
+  for input in &signature.inputs {
+    if let syn::FnArg::Typed(input) = input
+      && let Some(token) = vec_of_bytes(input.ty.to_token_stream())
+    {
+      let message = "a script can only pass an array of numbers for this: take `ferrijs::js::Bytes`";
+      return Err(Error::new_spanned(token, message));
+    }
+  }
+  Ok(())
 }
 
 fn dollar(tokens: TokenStream) -> Option<TokenTree> {
