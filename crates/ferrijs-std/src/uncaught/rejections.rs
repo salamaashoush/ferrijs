@@ -10,6 +10,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use rquickjs::atom::PredefinedAtom;
 use rquickjs::{Ctx, Function, JsLifetime, Object, Value, qjs};
 
 use crate::node::events::emitter;
@@ -19,6 +20,8 @@ struct Rejection<'js> {
   number: u64,
   promise: Value<'js>,
   reason: Value<'js>,
+  /// Whether it is that there was no memory left.
+  is_spent: bool,
 }
 
 #[derive(Default)]
@@ -34,6 +37,9 @@ struct Rejections<'js> {
   /// Those among them that got a listener.
   handled: RefCell<Vec<Value<'js>>>,
   is_due: Cell<bool>,
+  /// Whether the memory ran out, which is passed on from promise to promise until one
+  /// has nobody that listens. There may be some again by then.
+  ran_out: Cell<bool>,
 }
 
 struct Kept<'js>(Rc<Rejections<'js>>);
@@ -101,6 +107,11 @@ fn note<'js>(ctx: &Ctx<'js>, promise: Value<'js>, reason: Value<'js>, is_handled
   let Some(kept) = kept else {
     return;
   };
+  let is_spent = !is_handled && {
+    let is_now = is_out_of_memory(&reason);
+    kept.ran_out.set(kept.ran_out.get() || is_now);
+    is_now || (reason.is_null() && kept.ran_out.get())
+  };
   if is_handled {
     let mut new = kept.new.borrow_mut();
     // The last is by far the likeliest: that of an `await` just now.
@@ -120,12 +131,13 @@ fn note<'js>(ctx: &Ctx<'js>, promise: Value<'js>, reason: Value<'js>, is_handled
     drop(told);
     drop(gone);
     kept.handled.borrow_mut().push(promise);
-  } else if kept.fail || emitter::loaded(ctx).is_some() {
+  } else if is_spent || kept.fail || emitter::loaded(ctx).is_some() {
     let number = kept.count.replace(kept.count.get() + 1);
     kept.new.borrow_mut().push(Rejection {
       number,
       promise,
       reason,
+      is_spent,
     });
   } else {
     // Without the emitter nobody can be listening.
@@ -144,6 +156,27 @@ fn note<'js>(ctx: &Ctx<'js>, promise: Value<'js>, reason: Value<'js>, is_handled
       crate::background::turn(&task).await;
       tell(&task, &kept, end);
     });
+  }
+}
+
+/// Whether the engine had no memory left. Nobody waits on purpose for what that broke,
+/// so it is an exception nothing caught whether the host asked for such or not.
+fn is_out_of_memory(reason: &Value<'_>) -> bool {
+  if let Some(error) = reason.as_object().filter(|_| reason.is_error()) {
+    let part = |name: PredefinedAtom| error.get::<_, String>(name).unwrap_or_default();
+    return part(PredefinedAtom::Message) == "out of memory" && part(PredefinedAtom::Name) == "InternalError";
+  }
+  // It throws `null` where there is no room for an error either. So may a script, but
+  // not with next to nothing left.
+  reason.is_null() && {
+    let mut usage = std::mem::MaybeUninit::<qjs::JSMemoryUsage>::zeroed();
+    // SAFETY: a live runtime, which fills in all of it.
+    let usage = unsafe {
+      let runtime = qjs::JS_GetRuntime(reason.ctx().as_raw().as_ptr());
+      qjs::JS_ComputeMemoryUsage(runtime, usage.as_mut_ptr());
+      usage.assume_init()
+    };
+    usage.malloc_limit > 0 && usage.malloc_limit - usage.malloc_size < usage.malloc_limit / 64
   }
 }
 
@@ -171,11 +204,20 @@ fn tell<'js>(ctx: &Ctx<'js>, kept: &Rejections<'js>, end: u64) {
     let later = new.iter().position(|one| one.number >= end).unwrap_or(new.len());
     new.drain(..later).collect()
   };
-  for Rejection { promise, reason, .. } in due {
+  for Rejection {
+    promise,
+    reason,
+    is_spent,
+    ..
+  } in due
+  {
     match emit(ctx, "unhandledRejection", &[reason.clone(), promise.clone()]) {
       Ok(true) => {},
-      Ok(false) if kept.fail => {
-        let thrown = as_error(ctx, reason);
+      Ok(false) if kept.fail || is_spent => {
+        let thrown = match crate::node::system_error::blank(ctx, "out of memory") {
+          Ok(error) if is_spent => error.into_value(),
+          _ => as_error(ctx, reason),
+        };
         super::report_from(ctx, thrown, "unhandledRejection");
       },
       Ok(false) => {},

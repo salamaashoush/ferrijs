@@ -32,7 +32,7 @@ use std::task::Poll;
 
 use futures_util::task::AtomicWaker;
 
-use rquickjs::{AsyncContext, Ctx};
+use rquickjs::{AsyncContext, Ctx, Value};
 use tracing::Instrument;
 
 use crate::error::{ScriptError, ScriptErrorKind};
@@ -389,6 +389,7 @@ pub(crate) async fn drive_vm_loop(
     let _watched = crate::watchdog::Watched::new(&ctx, Arc::clone(&turns));
     let failed = ferrijs_std::uncaught::failed_job(&ctx);
     let mut failure = None;
+    let mut lost = None;
     loop {
       tokio::select! {
         // Polled in order rather than from a random start: the order
@@ -425,6 +426,16 @@ pub(crate) async fn drive_vm_loop(
             failure = Some(job);
             return Poll::Ready(());
           }
+          // Where there is no room to queue what waits for a promise, the engine drops
+          // it and leaves no other sign than this.
+          if ctx.has_exception() {
+            let error = ending(&ctx, ctx.catch());
+            // Any other is what somebody asked and did not look at the answer of.
+            if error.kind == ScriptErrorKind::MemoryLimit {
+              lost = Some(error);
+              return Poll::Ready(());
+            }
+          }
           arenas.settle();
           std::pin::Pin::new(&mut shutdown_rx).poll(cx).map(|_| ())
         }) => break,
@@ -432,7 +443,7 @@ pub(crate) async fn drive_vm_loop(
     }
     #[cfg(feature = "napi")]
     ferrijs_napi::teardown_env(&ctx);
-    failure
+    (failure, lost)
   });
   let mut looping = std::pin::pin!(looping);
   let done = std::future::poll_fn(|cx| {
@@ -443,23 +454,28 @@ pub(crate) async fn drive_vm_loop(
     progress
   })
   .await;
-  if let Some(failure) = done.unwrap_or_else(Some) {
-    // A job of the engine's own failed, which only a halt or a lack of memory can
-    // make it do. Whatever waited for it waits in vain.
-    let error = loop_ctx.with(|ctx| why(&ctx, failure)).await;
-    let _ = ended.0.set(error);
-  }
+  // A job of the engine's own failed, which only a halt or a lack of memory can make it
+  // do. Whatever waited for it waits in vain.
+  let error = match done {
+    Ok((None, None)) => return,
+    Ok((None, Some(lost))) => lost,
+    Ok((Some(failure), _)) | Err(failure) => loop_ctx.with(|ctx| why(&ctx, failure)).await,
+  };
+  let _ = ended.0.set(error);
 }
 
 fn why(ctx: &Ctx<'_>, failure: rquickjs::JobError) -> ScriptError {
-  let thrown = failure.into_value(ctx).ok();
-  let mut error = match thrown.filter(|thrown| !thrown.is_null() && !thrown.is_undefined()) {
-    Some(thrown) => {
-      let error = ctx.throw(thrown);
-      ScriptError::from_caught(ctx, rquickjs::CaughtError::from_error(ctx, error), "")
-    },
+  let thrown = failure.into_value(ctx);
+  ending(ctx, thrown.unwrap_or_else(|_| Value::new_null(ctx.clone())))
+}
+
+fn ending<'js>(ctx: &Ctx<'js>, thrown: Value<'js>) -> ScriptError {
+  let mut error = if thrown.is_null() || thrown.is_undefined() {
     // There was no room for the error itself.
-    None => ScriptError::internal("out of memory"),
+    ScriptError::internal("out of memory")
+  } else {
+    let error = ctx.throw(thrown);
+    ScriptError::from_caught(ctx, rquickjs::CaughtError::from_error(ctx, error), "")
   };
   if error.message.contains("out of memory") {
     error.kind = ScriptErrorKind::MemoryLimit;

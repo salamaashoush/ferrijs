@@ -89,6 +89,25 @@ async fn running_out_of_memory_between_jobs_is_told() {
   assert!(eval(&realm, "return 1").await.poisoned);
 }
 
+/// Where it runs out differs with the last kilobyte. In a queue, in a promise, or before
+/// there is an error to throw: it is told each time, and the run does not wait in vain.
+#[tokio::test(flavor = "multi_thread")]
+async fn running_out_of_memory_is_told_wherever_it_happens() {
+  let source =
+    "const kept = []; const more = () => { kept.push(new Array(1000).fill(1)); return Promise.resolve().then(more) };
+    more(); await new Promise(() => {})";
+  for step in 0..80 {
+    let realm = realm(Limits {
+      memory: (16 << 20) + step * 997,
+      timeout: Some(Duration::from_secs(10)),
+      ..Limits::default()
+    })
+    .await;
+    let error = eval(&realm, source).await.result.expect_err("no memory is left");
+    assert_eq!(error.kind, ScriptErrorKind::MemoryLimit, "at step {step}: {error}");
+  }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_rust_holds_counts_against_the_limit() {
   let hold = |make: &str| {
