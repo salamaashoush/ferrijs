@@ -43,8 +43,10 @@
 //! ```
 
 /// What it can take beside values.
-pub use crate::params::{Bytes, CallSite, CallStack, Options};
+pub use crate::params::{Bytes, CallSite, CallStack, Options, Pattern, RegExp};
 pub use crate::source_map::Position;
+/// `result.or_throw(&ctx)?` for a failure of the host's own.
+pub use crate::value::OrThrow;
 pub use ferrijs_std::abort::Signal;
 /// Bytes that a script has as Node's `Buffer`.
 pub use ferrijs_std::buffer::Buffer;

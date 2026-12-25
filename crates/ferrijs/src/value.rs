@@ -268,6 +268,71 @@ pub fn range_error(ctx: &Ctx<'_>, message: impl AsRef<str>) -> rquickjs::Error {
   throw_error(ctx, "RangeError", None, message.as_ref())
 }
 
+/// Throw an `Error` carrying the whole message.
+pub fn error(ctx: &Ctx<'_>, message: impl AsRef<str>) -> rquickjs::Error {
+  throw_error(ctx, "Error", None, message.as_ref())
+}
+
+/// A failure of the host's own, as what a script catches.
+///
+/// ```
+/// use ferrijs::js::{Ctx, OrThrow, Result};
+///
+/// fn port(ctx: Ctx<'_>, text: String) -> Result<u16> {
+///   text.parse().or_type_error(&ctx)
+/// }
+/// ```
+///
+/// An error of the engine stays the one it is: what a script threw goes on as it was
+/// thrown.
+pub trait OrThrow<T> {
+  /// Throw it as an `Error`.
+  ///
+  /// # Errors
+  ///
+  /// The failure, thrown.
+  fn or_throw(self, ctx: &Ctx<'_>) -> rquickjs::Result<T>;
+
+  /// Throw it as a `TypeError`: what was passed is of the wrong kind.
+  ///
+  /// # Errors
+  ///
+  /// The failure, thrown.
+  fn or_type_error(self, ctx: &Ctx<'_>) -> rquickjs::Result<T>;
+
+  /// Throw it as a `RangeError`: what was passed is of the right kind, and too much
+  /// or too little.
+  ///
+  /// # Errors
+  ///
+  /// The failure, thrown.
+  fn or_range_error(self, ctx: &Ctx<'_>) -> rquickjs::Result<T>;
+}
+
+fn thrown<E: std::fmt::Display + 'static>(ctx: &Ctx<'_>, class: &str, failure: E) -> rquickjs::Error {
+  let mut failure = Some(failure);
+  let engines = (&mut failure as &mut dyn std::any::Any).downcast_mut::<Option<rquickjs::Error>>();
+  if let Some(error) = engines.and_then(Option::take) {
+    return error;
+  }
+  let message = failure.map_or_default(|failure| failure.to_string());
+  throw_error(ctx, class, None, &message)
+}
+
+impl<T, E: std::fmt::Display + 'static> OrThrow<T> for Result<T, E> {
+  fn or_throw(self, ctx: &Ctx<'_>) -> rquickjs::Result<T> {
+    self.map_err(|failure| thrown(ctx, "Error", failure))
+  }
+
+  fn or_type_error(self, ctx: &Ctx<'_>) -> rquickjs::Result<T> {
+    self.map_err(|failure| thrown(ctx, "TypeError", failure))
+  }
+
+  fn or_range_error(self, ctx: &Ctx<'_>) -> rquickjs::Result<T> {
+    self.map_err(|failure| thrown(ctx, "RangeError", failure))
+  }
+}
+
 /// `value`, awaited when it is a promise; any other value as it is. For a
 /// host calling back into script: `settle(&ctx, func.call(args)?).await?`.
 ///

@@ -163,3 +163,47 @@ async fn bytes_come_out_of_every_byte_shaped_value() {
   assert!(out.0.iter().all(|bytes| bytes == &[1, 2, 3]), "{:?}", out.0);
   assert_eq!(out.1.as_deref(), Some("TypeError"));
 }
+
+#[tokio::test]
+async fn a_failure_of_the_hosts_is_thrown_and_one_of_the_scripts_goes_on() {
+  use ferrijs::js::{OrThrow, Pattern, RegExp};
+
+  fn install(ctx: &Ctx<'_>) -> ferrijs::js::Result<()> {
+    let globals = ctx.globals();
+    let number = |ctx: Ctx<'_>, text: String| text.parse::<u8>().or_type_error(&ctx);
+    globals.set("number", Function::new(ctx.clone(), number)?)?;
+    let file = |ctx: Ctx<'_>| Err::<(), _>(std::io::Error::other("no such thing")).or_throw(&ctx);
+    globals.set("file", Function::new(ctx.clone(), file)?)?;
+    let call = |ctx: Ctx<'_>, callback: Function<'_>| callback.call::<_, ()>(()).or_range_error(&ctx);
+    globals.set("call", Function::new(ctx.clone(), call)?)?;
+    let kind = |pattern: Pattern| match pattern {
+      Pattern::Text(text) => format!("text {text}"),
+      Pattern::RegExp(RegExp { source, flags }) => format!("source {source} flags {flags}"),
+    };
+    globals.set("kind", Function::new(ctx.clone(), kind)?)
+  }
+
+  let realm = Runtime::builder()
+    .extension(FnExtension::new("failing", install))
+    .build()
+    .await
+    .expect("runtime");
+  let source = "
+    const said = (body) => { try { return body() } catch (error) { return error?.name + ': ' + error?.message } };
+    return [number('5'), said(() => number('x')), said(() => file()), said(() => call(() => { throw new SyntaxError('own') })),
+      kind('a'), kind(/a\\/b/gi), said(() => kind({ source: 'a', flags: '' })), said(() => kind(1))]";
+  let run = realm.eval_script(source, &[], RunOptions::default()).await;
+  assert_eq!(
+    run.result.expect("runs"),
+    serde_json::json!([
+      5,
+      "TypeError: invalid digit found in string",
+      "Error: no such thing",
+      "SyntaxError: own",
+      "text a",
+      "source a\\/b flags gi",
+      "TypeError: expected a string or a RegExp",
+      "TypeError: expected a string or a RegExp"
+    ])
+  );
+}

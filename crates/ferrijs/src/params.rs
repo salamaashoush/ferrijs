@@ -135,3 +135,63 @@ impl<'js> FromJs<'js> for Bytes {
     ferrijs_std::node::bytes::buffer_source_bytes(ctx, &value).map(Self)
   }
 }
+
+/// A `RegExp` a script passed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegExp {
+  pub source: String,
+  pub flags: String,
+}
+
+impl RegExp {
+  /// `None` for anything else, an object that only looks like one included.
+  ///
+  /// # Errors
+  ///
+  /// What a getter that a script put on it throws.
+  pub fn of(value: &Value<'_>) -> Result<Option<Self>> {
+    // SAFETY: a live value, only looked at.
+    #[allow(unsafe_code)]
+    let is_one = unsafe { rquickjs::qjs::JS_IsRegExp(value.as_raw()) };
+    let Some(object) = value.as_object().filter(|_| is_one) else {
+      return Ok(None);
+    };
+    Ok(Some(Self {
+      source: object.get("source")?,
+      flags: object.get("flags")?,
+    }))
+  }
+}
+
+impl<'js> FromJs<'js> for RegExp {
+  fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+    Self::of(&value)?.ok_or_else(|| crate::value::type_error(ctx, "expected a RegExp"))
+  }
+}
+
+/// `string | RegExp`, as something to compare with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pattern {
+  Text(String),
+  RegExp(RegExp),
+}
+
+impl Pattern {
+  /// `None` for anything else.
+  ///
+  /// # Errors
+  ///
+  /// As [`RegExp::of`].
+  pub fn of(value: &Value<'_>) -> Result<Option<Self>> {
+    match value.as_string() {
+      Some(text) => text.to_string().map(|text| Some(Self::Text(text))),
+      None => Ok(RegExp::of(value)?.map(Self::RegExp)),
+    }
+  }
+}
+
+impl<'js> FromJs<'js> for Pattern {
+  fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+    Self::of(&value)?.ok_or_else(|| crate::value::type_error(ctx, "expected a string or a RegExp"))
+  }
+}
