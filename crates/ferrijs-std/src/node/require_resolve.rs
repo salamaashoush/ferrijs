@@ -115,16 +115,21 @@ fn as_directory(path: &Path, mode: ResolveMode) -> Option<PathBuf> {
     return None;
   }
   if let Some(entry) = manifest_entry(path, None, mode)
-    && let Some(found) = as_file_or_directory(&path.join(entry), mode)
+    && let Some(found) = as_entry(&path.join(entry))
   {
     return Some(found);
   }
-  for stem in INDEX_STEMS {
-    if let Some(found) = as_file(&path.join(stem)) {
-      return Some(found);
-    }
-  }
-  None
+  as_index(path)
+}
+
+/// What a manifest points at. Its own is not asked again if that is a directory,
+/// which may be the one it is in.
+fn as_entry(path: &Path) -> Option<PathBuf> {
+  as_file(path).or_else(|| as_index(path))
+}
+
+fn as_index(path: &Path) -> Option<PathBuf> {
+  INDEX_STEMS.iter().find_map(|stem| as_file(&path.join(stem)))
 }
 
 /// The file a package's `package.json` points at (root or `./subpath`).
@@ -169,17 +174,36 @@ fn export_target(exports: &serde_json::Value, subpath: Option<&str>, mode: Resol
     Some(sub) => format!("./{sub}"),
     None => ".".to_string(),
   };
-  let root = match exports.get(key.as_str()) {
-    Some(v) => v,
-    None if subpath.is_none() => exports,
-    None => return None,
-  };
-  select_condition(root, &conditions)
+  if let Some(exact) = exports.get(key.as_str()) {
+    return select_condition(exact, &conditions);
+  }
+  if subpath.is_none() {
+    return select_condition(exports, &conditions);
+  }
+  let (target, matched) = pattern(exports.as_object()?, &key)?;
+  Some(select_condition(target, &conditions)?.replace('*', matched))
+}
+
+/// The entry with a `*` in it that fits `key` most closely, and what that stands for.
+fn pattern<'a, 'k>(
+  exports: &'a serde_json::Map<String, serde_json::Value>,
+  key: &'k str,
+) -> Option<(&'a serde_json::Value, &'k str)> {
+  let fitting = exports.iter().filter_map(|(name, target)| {
+    let (before, after) = name.split_once('*')?;
+    let matched = key.strip_prefix(before)?.strip_suffix(after)?;
+    (!matched.is_empty()).then_some(((before.len(), after.len()), target, matched))
+  });
+  let closest = fitting.max_by_key(|(length, ..)| *length);
+  closest.map(|(_, target, matched)| (target, matched))
 }
 
 fn select_condition(node: &serde_json::Value, conditions: &[&str]) -> Option<String> {
   if let Some(direct) = node.as_str() {
     return Some(direct.to_string());
+  }
+  if let Some(several) = node.as_array() {
+    return several.iter().find_map(|one| select_condition(one, conditions));
   }
   for &condition in conditions {
     if let Some(value) = node.get(condition) {
@@ -207,7 +231,7 @@ fn from_node_modules(base_dir: &Path, specifier: &str, mode: ResolveMode) -> Opt
     let found = match subpath {
       Some(sub) => {
         if let Some(mapped) = manifest_entry(&candidate, Some(sub), mode) {
-          as_file_or_directory(&candidate.join(mapped), mode)
+          as_entry(&candidate.join(mapped))
         } else {
           as_file_or_directory(&candidate.join(sub), mode)
         }
@@ -264,6 +288,45 @@ mod tests {
     let tmp = tree();
     let found = resolve(tmp.path(), "./sibling").expect("resolve");
     assert_eq!(found.file_name().expect("name"), "sibling.ts");
+  }
+
+  #[test]
+  fn a_manifest_that_points_at_its_own_directory_is_no_way_round() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    for (name, manifest) in [
+      ("empty", r#"{"main":""}"#),
+      ("here", r#"{"main":"."}"#),
+      ("exports", r#"{"exports":"./"}"#),
+      ("round", r#"{"main":"../round"}"#),
+    ] {
+      let package = tmp.path().join("node_modules").join(name);
+      std::fs::create_dir_all(&package).expect("mkdir");
+      std::fs::write(package.join("package.json"), manifest).expect("write");
+      assert!(resolve_cjs(tmp.path(), name).is_err(), "{name}");
+      std::fs::write(package.join("index.js"), b"").expect("write");
+      let found = resolve_cjs(tmp.path(), name).expect(name);
+      assert_eq!(found.file_name().expect("name"), "index.js");
+    }
+  }
+
+  #[test]
+  fn a_subpath_is_found_by_the_closest_pattern() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let package = tmp.path().join("node_modules/acme");
+    std::fs::create_dir_all(package.join("dist/deep")).expect("mkdir");
+    for file in ["dist/a.cjs", "dist/deep/b.cjs", "dist/c.js"] {
+      std::fs::write(package.join(file), b"").expect("write");
+    }
+    let manifest = r#"{"exports":{
+      "./*": {"import": "./none.js", "require": "./dist/*.cjs"},
+      "./deep/*.js": "./dist/deep/*.cjs",
+      "./c": ["./dist/c.js", "./none.js"]
+    }}"#;
+    std::fs::write(package.join("package.json"), manifest).expect("write");
+    for (asked, file) in [("acme/a", "a.cjs"), ("acme/deep/b.js", "b.cjs"), ("acme/c", "c.js")] {
+      let found = resolve_cjs(tmp.path(), asked).expect(asked);
+      assert_eq!(found.file_name().expect("name"), file);
+    }
   }
 
   /// An extension is APPENDED, not substituted: `./chart.min` is not a
