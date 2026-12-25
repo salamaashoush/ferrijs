@@ -4,7 +4,9 @@
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
-use ferrijs::js::{Bytes, CallSite, CallStack, Class, Ctx, Error, Function, Opt, Options, Result, This, Value};
+use ferrijs::js::{
+  Bytes, CallSignal, CallSite, CallStack, Class, Coerced, Ctx, Error, Function, Opt, Options, Result, This, Value,
+};
 use ferrijs::{FnExtension, RunOptions, Runtime};
 use serde_json::json;
 
@@ -407,4 +409,72 @@ async fn a_key_has_one_object_for_as_long_as_a_script_holds_it() {
     .await;
   assert_eq!(run.result.expect("runs"), json!("new"));
   assert_eq!(made.load(std::sync::atomic::Ordering::Relaxed), 3);
+}
+
+#[ferrijs::class]
+struct Waiter {}
+
+#[ferrijs::methods]
+impl Waiter {
+  /// It parses its options itself, which still have the signal in them.
+  pub async fn wait(&self, _text: Coerced<String>, options: Opt<Value<'_>>, signal: CallSignal<'_>) -> Result<bool> {
+    let has_it = match options.0.as_ref().and_then(Value::as_object) {
+      Some(options) => options.contains_key("signal")?,
+      None => false,
+    };
+    let done = async {
+      tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+      Ok(has_it)
+    };
+    signal.0.race(done).await
+  }
+
+  pub fn ignores(&self, _options: Value<'_>) {}
+
+  pub fn is_given(&self, signal: CallSignal<'_>) -> bool {
+    signal.0.ctx().is_some()
+  }
+}
+
+#[tokio::test]
+async fn a_call_knows_the_signal_it_was_given() {
+  fn install(ctx: &Ctx<'_>) -> Result<()> {
+    let waiter = Class::instance(ctx.clone(), Waiter {})?;
+    CallSignal::prepare::<Waiter>(ctx)?;
+    ctx.globals().set("waiter", waiter)
+  }
+
+  let realm = Runtime::builder()
+    .extension(FnExtension::new("waiter", install))
+    .build()
+    .await
+    .expect("a realm");
+  let source = "
+    const said = (promise) => promise.catch((error) => [error.name, error.cause]);
+    const signal = AbortSignal.abort('early'), live = new AbortController();
+    const late = said(waiter.wait('', { signal: live.signal })); live.abort('late');
+    // Reading the first argument makes a call of its own, before this one has its signal.
+    const nested = { toString() { seen.push(waiter.isGiven({ a: 1 }), waiter.isGiven({ signal })); return ''; } }, seen = [];
+    const outer = said(waiter.wait(nested, { signal }));
+    waiter.ignores({ signal });
+    return [await waiter.wait('', {}), await waiter.wait('', { signal: new AbortController().signal }),
+      await waiter.wait('', { signal: 'text' }), await late, await outer, seen, waiter.isGiven(),
+      waiter.isGiven({ signal }, null, 'x'), waiter.wait.name, waiter.wait.length, Object.keys(waiter)]";
+  let run = realm.eval_script(source, &[], RunOptions::default()).await;
+  assert_eq!(
+    run.result.expect("runs"),
+    json!([
+      false,
+      true,
+      true,
+      ["AbortError", "late"],
+      ["AbortError", "early"],
+      [false, true],
+      false,
+      true,
+      "wait",
+      1,
+      []
+    ])
+  );
 }

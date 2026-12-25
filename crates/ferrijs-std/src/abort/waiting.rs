@@ -11,6 +11,12 @@ use crate::node::check;
 #[derive(Clone, Default)]
 pub struct Signal<'js>(Option<Class<'js, AbortSignal<'js>>>);
 
+impl<'js> From<Class<'js, AbortSignal<'js>>> for Signal<'js> {
+  fn from(signal: Class<'js, AbortSignal<'js>>) -> Self {
+    Self(Some(signal))
+  }
+}
+
 impl<'js> Signal<'js> {
   /// Of `options.signal`, if the script passed one there.
   ///

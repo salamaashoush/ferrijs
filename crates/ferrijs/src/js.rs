@@ -47,7 +47,7 @@ pub use crate::params::{Bytes, CallSite, CallStack, Options, Pattern, RegExp};
 pub use crate::source_map::Position;
 /// `result.or_throw(&ctx)?` for a failure of the host's own.
 pub use crate::value::OrThrow;
-pub use ferrijs_std::abort::Signal;
+pub use ferrijs_std::abort::{CallSignal, Signal};
 /// Bytes that a script has as Node's `Buffer`.
 pub use ferrijs_std::buffer::Buffer;
 pub use ferrijs_std::exceptions::DOMExceptionName;

@@ -8,8 +8,10 @@ pub use self::{abort_controller::AbortController, abort_signal::AbortSignal};
 
 mod abort_controller;
 mod abort_signal;
+mod passed;
 mod waiting;
 
+pub use passed::CallSignal;
 pub use waiting::Signal;
 
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
