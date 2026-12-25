@@ -24,6 +24,11 @@ ferrijs-permissions  the policy: Permissions, Allow, Deny, Container, PathRule, 
 ferrijs-fetch        WHATWG fetch model + reqwest send loop + NetGuard (SSRF)
 ferrijs-bundle       oxc + oxc_resolver -> bytecode, BytecodeCache
 ferrijs-cli          `ferrijs run` / `ferrijs eval`
+ferrijs-macros       the attributes that make a Rust type a script's class
+ferrijs-intl         ECMA-402 `Intl` on ICU4X, behind the `intl` feature
+ferrijs-napi         Node-API engine for native addons
+ferrijs-serde        serde over a script's values
+ferrijs-test         test runner core; ferrijs-testjs its JS frontend, ferrijs-expect its matchers
 ```
 
 Dependency flow: cli -> bundle -> ferrijs -> std -> permissions; ferrijs

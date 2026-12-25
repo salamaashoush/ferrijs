@@ -87,6 +87,12 @@ Java's stack-inspection model was removed) are in
 | `ferrijs-intl`        | ECMA-402 `Intl` on ICU4X, behind the runtime's `intl` feature      |
 | `ferrijs-bundle`      | `oxc` + `oxc_resolver` to bytecode, cached on disk under an ABI tag |
 | `ferrijs-cli`         | `ferrijs run file.ts --allow-net api.example.com`                  |
+| `ferrijs-macros`      | `#[ferrijs::class]`, `methods` and `mixin`, reached through `ferrijs` |
+| `ferrijs-napi`        | the Node-API engine that loads native `.node` addons               |
+| `ferrijs-serde`       | serde over a script's values                                       |
+| `ferrijs-test`        | the core of a Playwright-compatible test runner                    |
+| `ferrijs-testjs`      | its TypeScript and JavaScript frontend                             |
+| `ferrijs-expect`      | the matchers of its `expect`                                       |
 
 For many scripts, `ferrijs batch a.js b.ts ...` runs each file in a realm
 of its own inside one process, as many at once as there are cores (or

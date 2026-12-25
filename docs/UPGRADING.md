@@ -21,6 +21,8 @@
   a limit that was just enough may be too small now. Running out ends the run as
   `MemoryLimit` at once, wherever it happens; within a chain of promises it used to
   wait for the deadline and end as `Timeout`.
+- **mimalloc is 3.7.** Cargo links one copy of it, so a host that depends on
+  `mimalloc` or `libmimalloc-sys` itself has to ask for `3.7` as well.
 - **Children end with their realm** unless the script detached or `unref`'d them.
 - **Features.** With `default-features = false`, name what you use: `crypto`,
   `brotli`, `zstd`, `net`, `tls`, `fetch`, `napi`, `urlpattern` and `watch` are each
@@ -37,6 +39,8 @@
   `TextDecoder` refuses `hex`, `base64` and `buffer`, which are no encodings of text.
 - **Errors of the system** no longer list `message` among their own members, so
   `Object.keys(error)`, a spread and `JSON.stringify(error)` are without it, as in Node.
+- **`atob` and `btoa`** throw an `InvalidCharacterError` `DOMException`, where it was a
+  `TypeError`.
 - **TLS errors are told apart.** What was always `UNABLE_TO_VERIFY_LEAF_SIGNATURE` may
   be `SELF_SIGNED_CERT_IN_CHAIN`, `UNABLE_TO_GET_ISSUER_CERT_LOCALLY` or
   `INVALID_PURPOSE`.
