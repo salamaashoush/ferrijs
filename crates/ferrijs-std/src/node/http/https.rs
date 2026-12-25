@@ -148,7 +148,10 @@ const GET_NAME: Native = |call| {
     let value: Value<'_> = options.get(*option)?;
     let given = match counts {
       Counts::Given => !value.is_undefined(),
-      Counts::Server => !value.is_undefined() && !value.is_null() && value != options.read("host")?,
+      Counts::Server => {
+        let host: Value<'_> = options.read("host")?;
+        !value.is_undefined() && !value.is_null() && !Ref::of(&value).is(Ref::of(&host))
+      },
       _ => check::truthy(&value)?,
     };
     if given {

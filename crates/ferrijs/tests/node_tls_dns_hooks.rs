@@ -360,3 +360,24 @@ async fn what_is_wrong_with_a_chain_has_the_code_that_node_gives_it() {
     ])
   );
 }
+
+#[tokio::test]
+async fn a_connection_is_kept_under_the_name_its_agent_gives_it() {
+  let out = eval(
+    Permissions::none().allow_net(["localhost"]).expect("rule"),
+    "const https = require('https'); const { Duplex } = require('stream');
+     const name = (options) => {
+       const agent = new https.Agent();
+       agent.createConnection = () => new Duplex({ read() {}, write(chunk, encoding, done) { done() } });
+       https.get({ port: 7, agent, ...options }).on('error', () => {}).destroy();
+       return Object.keys(agent.sockets)[0].replace(/:+$/, '');
+     };
+     return [name({}), name({ host: 'localhost' }), name({ headers: { host: 'c.example' } })];",
+    &[],
+  )
+  .await;
+  assert_eq!(
+    out,
+    json!(["localhost:7", "localhost:7", "localhost:7::::::::s9:c.example"])
+  );
+}
