@@ -530,7 +530,7 @@ fn ask_for<'js>(
   asker.borrow_mut().pending += 1;
   let subject = about.unwrap_or_else(|| name.clone());
   let ctx = ctx.clone();
-  ctx.clone().spawn(async move {
+  crate::background::start(&ctx.clone(), async move {
     let servers = match servers {
       Some(servers) => servers,
       None => tokio::task::spawn_blocking(system_servers).await.unwrap_or_default(),
@@ -1033,7 +1033,7 @@ fn look_up<'js>(ctx: &Ctx<'js>, host: &Value<'js>, options: &Value<'js>, reply: 
     return reply.refuse(ctx, error);
   }
   let ctx = ctx.clone();
-  ctx.clone().spawn(async move {
+  crate::background::start(&ctx.clone(), async move {
     let mut addresses = match known {
       Some(_) => Vec::new(),
       None => super::net::resolve(host.clone()).await.unwrap_or_default(),

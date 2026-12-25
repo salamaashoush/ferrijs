@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use rquickjs::{Ctx, Function, IntoJs as _, Result, Value};
 
 use super::args::Given;
-use crate::node::{async_context, check, coded, system_error};
+use crate::node::{check, coded, system_error};
 use crate::utils::native::{Call, caught};
 
 /// Why something failed.
@@ -245,7 +245,7 @@ pub(super) fn promised_as<'js>(
     Ok(work) => {
       let running = work.elsewhere(ctx.clone());
       let ctx = ctx.clone();
-      ctx.clone().spawn(async move {
+      crate::background::start(&ctx.clone(), async move {
         let done = running.await.and_then(|values| answer(&ctx, values));
         let told = match done {
           Ok(value) => keep.call::<_, ()>((value,)),
@@ -296,9 +296,8 @@ pub(super) fn take_callback<'js>(ctx: &Ctx<'js>, args: &mut Vec<Value<'js>>) -> 
 /// Call `callback` with `null` and the outcome, or with the error.
 pub(super) fn tell_when_done<'js>(ctx: &Ctx<'js>, work: Work<'js>, callback: Function<'js>) {
   let running = work.elsewhere(ctx.clone());
-  let frame = async_context::frame(ctx);
   let ctx = ctx.clone();
-  ctx.clone().spawn(async move {
+  crate::background::start(&ctx.clone(), async move {
     let args = match running.await {
       Ok(mut values) => {
         values.insert(0, Value::new_null(ctx.clone()));
@@ -307,11 +306,7 @@ pub(super) fn tell_when_done<'js>(ctx: &Ctx<'js>, work: Work<'js>, callback: Fun
       Err(error) => caught(&ctx, error).map(|error| vec![error]),
     };
     let nothing = Value::new_undefined(ctx.clone());
-    let told = args.and_then(|args| {
-      async_context::within(&ctx, frame, || {
-        crate::utils::native::apply(callback.as_value(), &nothing, &args)
-      })
-    });
+    let told = args.and_then(|args| crate::utils::native::apply(callback.as_value(), &nothing, &args));
     if let Err(error) = told {
       crate::uncaught::report_error(&ctx, &error);
     }

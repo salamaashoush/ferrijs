@@ -1,10 +1,13 @@
 //! `node:async_hooks`, and the context it carries from a callback's
 //! registration to its call.
 //!
-//! The engine reports nothing when an `await` resumes, so a store does not
-//! last past one: it reads as unset there, and never as the store of whatever
-//! ran before. Timers and microtasks keep it through [`Frame`], and `.then`
-//! through a wrapper of its own.
+//! Timers and microtasks keep it through [`Frame`], promises through `follow`.
+//! Where nothing carries it, a store reads as unset, and never as the store of
+//! whatever ran before.
+
+mod follow;
+
+pub(crate) use follow::{behind, constructor_of, unwatched};
 
 use std::cell::{Cell, RefCell};
 
@@ -12,8 +15,8 @@ use rquickjs::function::Constructor;
 use rquickjs::object::Property;
 use rquickjs::{Array, Ctx, Function, JsLifetime, Object, Persistent, Result, Value};
 
-use super::bundled::bundled_module;
-use super::{check, coded, render::text_of};
+use crate::node::bundled::bundled_module;
+use crate::node::{check, coded, render::text_of};
 use crate::utils::native::{Call, apply, class, finally, getter, methods, native};
 use crate::web::timers::CallbackPolicy;
 
@@ -23,8 +26,6 @@ struct Current<'js> {
   /// its store. Setting a store makes a new one, so that holding a frame is all
   /// it takes to come back to it. Only `disable` changes one, as in Node.
   frame: RefCell<Value<'js>>,
-  /// Whether `then` carries frames yet.
-  following: Cell<bool>,
   last_id: Cell<i32>,
   /// The resource whose scope is running, and the one that made it.
   running: RefCell<(Value<'js>, Value<'js>)>,
@@ -135,7 +136,7 @@ fn place<'js>(frame: &Value<'js>, storage: &Value<'js>) -> Result<Option<usize>>
 
 /// Make a frame that is the one in force but for `storage`, and enter it.
 fn enter_with<'js>(ctx: &Ctx<'js>, storage: &Value<'js>, store: Value<'js>) -> Result<()> {
-  follow(ctx)?;
+  follow::follow(ctx)?;
   let outer = current(ctx);
   let frame = Array::new(ctx.clone())?;
   if let Some(outer) = outer.as_array() {
@@ -151,48 +152,6 @@ fn enter_with<'js>(ctx: &Ctx<'js>, storage: &Value<'js>, store: Value<'js>) -> R
   frame.set(at, store)?;
   swap(ctx, frame.into_value());
   Ok(())
-}
-
-/// A callback that runs in the frame it was given to `then` in.
-fn carry<'js>(ctx: &Ctx<'js>, callback: Value<'js>, frame: &Value<'js>) -> Result<Value<'js>> {
-  if !callback.is_function() {
-    return Ok(callback);
-  }
-  let carried = native(ctx, "", 1, &[callback, frame.clone()], |call| {
-    inside(call.ctx(), call.held(1), &call.held(0), &call.this(), &[call.arg(0)])
-  })?;
-  Ok(carried.into_value())
-}
-
-/// Have `then` carry frames. Until a store is set there is nothing to carry,
-/// and it is left alone.
-fn follow(ctx: &Ctx<'_>) -> Result<()> {
-  if ctx
-    .userdata::<Current<'_>>()
-    .is_none_or(|current| current.following.replace(true))
-  {
-    return Ok(());
-  }
-  let globals = ctx.globals();
-  let prototype: Object<'_> = globals.get::<_, Object<'_>>("Promise")?.get("prototype")?;
-  let object: Object<'_> = globals.get("Object")?;
-  let describe: Function<'_> = object.get("getOwnPropertyDescriptor")?;
-  let known: Option<Object<'_>> = describe.call((prototype.clone(), "then"))?;
-  // A realm with frozen intrinsics keeps its own, and carries less.
-  if !known.is_some_and(|known| known.get::<_, bool>("configurable").unwrap_or(false)) {
-    return Ok(());
-  }
-  let then = native(ctx, "then", 2, &[prototype.get("then")?], |call| {
-    let ctx = call.ctx();
-    let (mut kept, mut refused) = (call.arg(0), call.arg(1));
-    let frame = current(ctx);
-    if !frame.is_undefined() {
-      kept = carry(ctx, kept, &frame)?;
-      refused = carry(ctx, refused, &frame)?;
-    }
-    apply(&call.held(0), &call.this(), &[kept, refused])
-  })?;
-  prototype.prop("then", Property::from(then).writable().configurable())
 }
 
 fn instance<'js>(call: &Call<'_, 'js>) -> Result<Object<'js>> {
@@ -399,7 +358,15 @@ const STORAGE: &[(&str, i32, crate::utils::native::Native)] = &[
     run(call.ctx(), &call.this(), nothing, &call.arg(0), &call.args(1))
   }),
   ("enterWith", 1, |call| {
-    enter_with(call.ctx(), &call.this(), call.arg(0))?;
+    let ctx = call.ctx();
+    enter_with(ctx, &call.this(), call.arg(0))?;
+    // It is for what the script does from here on, and not for another task.
+    let over = native(ctx, "", 0, &[], |call| {
+      let nothing = call.undefined()?;
+      swap(call.ctx(), nothing.clone());
+      Ok(nothing)
+    })?;
+    crate::uncaught::queue(ctx, &over, &[])?;
     call.undefined()
   }),
   ("getStore", 0, |call| stored(call.ctx(), &call.this())),
@@ -484,7 +451,6 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     ctx,
     Current {
       frame: RefCell::new(Value::new_undefined(ctx.clone())),
-      following: Cell::new(false),
       last_id: Cell::new(1),
       running: RefCell::new((Value::new_int(ctx.clone(), 1), Value::new_int(ctx.clone(), 0))),
       keys: Keys {

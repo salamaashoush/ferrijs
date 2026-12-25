@@ -15,6 +15,8 @@ use std::task::{Context, Poll};
 use futures_util::stream::{FuturesUnordered, Stream as _};
 use rquickjs::{Ctx, JsLifetime};
 
+use crate::node::async_context;
+
 type Task<'js> = Pin<Box<dyn Future<Output = ()> + 'js>>;
 
 #[derive(Default)]
@@ -138,18 +140,37 @@ unsafe impl JsLifetime<'_> for Waiting {
   type Changed<'to> = Waiting;
 }
 
+/// What a script is told once this is done, it hears in the frame it asked in.
+fn framed<'js>(ctx: &Ctx<'js>, future: impl Future<Output = ()> + 'js) -> impl Future<Output = ()> + 'js {
+  let frame = async_context::frame(ctx);
+  let frame = (!frame.is_undefined()).then(|| (ctx.clone(), frame));
+  async move {
+    let mut future = std::pin::pin!(future);
+    let poll = |cx: &mut Context<'_>| match &frame {
+      Some((ctx, frame)) => async_context::within(ctx, frame.clone(), || future.as_mut().poll(cx)),
+      None => future.as_mut().poll(cx),
+    };
+    std::future::poll_fn(poll).await;
+  }
+}
+
+/// Run `future`, for which the realm waits.
+pub fn start<'js>(ctx: &Ctx<'js>, future: impl Future<Output = ()> + 'js) {
+  ctx.spawn(framed(ctx, future));
+}
+
 /// Run `future` without keeping the realm busy. In a realm whose loop polls no
 /// background set it is an ordinary one.
 pub fn spawn<'js>(ctx: &Ctx<'js>, future: impl Future<Output = ()> + 'js) {
   let background = ctx.userdata::<Background<'js>>().map(|background| background.clone());
   let Some(background) = background else {
-    ctx.spawn(future);
+    start(ctx, future);
     return;
   };
   // Tokio gives a task so much I/O a turn, and all of these are one task: the
   // first few would use it up and the rest wait. The set takes turns itself,
   // and lets the realm's thread go in between.
-  let future = tokio::task::unconstrained(future);
+  let future = tokio::task::unconstrained(framed(ctx, future));
   background.0.added.borrow_mut().push(Box::pin(future));
   background.0.any.set(true);
   // The loop looks again when an ordinary future finishes, and this one does

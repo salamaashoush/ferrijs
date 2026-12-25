@@ -92,7 +92,7 @@ pub(crate) fn after_a_turn<'js>(
 ) {
   let object = object.clone();
   let ctx = object.ctx().clone();
-  ctx.clone().spawn(async move {
+  crate::background::start(&ctx.clone(), async move {
     crate::background::turn(&ctx).await;
     if let Err(error) = body(&object, detail) {
       crate::uncaught::report_error(&ctx, &error);

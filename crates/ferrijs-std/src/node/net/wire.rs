@@ -671,7 +671,7 @@ impl<'js> Handle<'js> {
   }
 
   /// Whether anything came that nobody has read, by what the system knows now.
-  #[cfg(unix)]
+  #[cfg(all(unix, feature = "net"))]
   #[allow(unsafe_code)]
   pub(in crate::node) fn has_pending_read(&self) -> bool {
     use std::os::fd::AsRawFd as _;
@@ -691,7 +691,7 @@ impl<'js> Handle<'js> {
     self.shared.arriving.get() || count > 0
   }
 
-  #[cfg(not(unix))]
+  #[cfg(all(not(unix), feature = "net"))]
   pub(in crate::node) fn has_pending_read(&self) -> bool {
     self.shared.arriving.get()
   }

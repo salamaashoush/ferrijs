@@ -149,7 +149,7 @@ fn promised<'js>(call: &Call<'_, 'js>, work: Result<Work<'js>>) -> Result<Value<
       let (promise, keep, fail) = rquickjs::Promise::new(ctx)?;
       let running = tokio::task::spawn_blocking(run);
       let ctx = ctx.clone();
-      ctx.clone().spawn(async move {
+      crate::background::start(&ctx.clone(), async move {
         let done = running.await.unwrap_or(Err(FAILED));
         crate::background::turn(&ctx).await;
         let told = match finished(&ctx, done, finish) {

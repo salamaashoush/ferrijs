@@ -13,7 +13,7 @@ use rquickjs::{Ctx, IntoJs as _, JsLifetime, Object, Result, Value};
 
 use crate::buffer::Buffer;
 use crate::buffer::coding::{Coding, bytes_of};
-use crate::node::{async_context, check, coded};
+use crate::node::{check, coded};
 use crate::utils::bytes::ObjectBytes;
 use crate::utils::native::{Call, Native, apply, caught, class, constructible, native};
 use crate::utils::raw::Ref;
@@ -392,9 +392,8 @@ const LATER: Native = |call| {
     input: bytes,
   };
   let info = info(&call, name, &options, &asked)?;
-  let frame = async_context::frame(ctx);
   let ctx = ctx.clone();
-  ctx.clone().spawn(async move {
+  crate::background::start(&ctx.clone(), async move {
     let outcome = tokio::task::spawn_blocking(move || whole.run()).await;
     crate::background::turn(&ctx).await;
     let answer = match outcome {
@@ -406,7 +405,7 @@ const LATER: Native = |call| {
       Err(error) => caught(&ctx, error).map(|error| vec![error]),
     };
     let nothing = Value::new_undefined(ctx.clone());
-    let told = args.and_then(|args| async_context::within(&ctx, frame, || apply(&callback, &nothing, &args)));
+    let told = args.and_then(|args| apply(&callback, &nothing, &args));
     if let Err(error) = told {
       crate::uncaught::report_error(&ctx, &error);
     }

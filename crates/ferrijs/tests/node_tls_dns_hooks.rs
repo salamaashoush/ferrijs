@@ -253,12 +253,11 @@ async fn a_store_follows_callbacks_and_never_leaks() {
     const each = await Promise.all([1, 2, 3].map((n) => store.run(n, () => wait((done) => setTimeout(() => done(store.getStore()), 4 - n)))));
     const resource = store.run('resource', () => new AsyncResource('T')); const inside = resource.runInAsyncScope(() => store.getStore());
     const nested = store.run(1, () => [store.run(2, () => store.getStore()), store.getStore()]);
-    const awaited = await store.run('lost', async () => { await null; return store.getStore() ?? 'nothing' });
+    const awaited = await store.run('kept', async () => { await null; return store.getStore() ?? 'nothing' });
     return [timer, then, each, inside, nested, awaited, store.getStore() ?? 'nothing']";
   assert_eq!(
     eval(Permissions::none(), source, &[]).await,
-    // After an `await` there is no store, where Node still has one.
-    json!(["timer", "then", [1, 2, 3], "resource", [2, 1], "nothing", "nothing"])
+    json!(["timer", "then", [1, 2, 3], "resource", [2, 1], "kept", "nothing"])
   );
 }
 

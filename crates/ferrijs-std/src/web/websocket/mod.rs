@@ -248,7 +248,7 @@ fn make<'js>(call: Call<'_, 'js>, dial: &Rc<dyn Dial>) -> Result<Value<'js>> {
     socket,
     given,
   };
-  ctx.spawn(talk.run(answering, key, offered));
+  crate::background::start(ctx, talk.run(answering, key, offered));
   Ok(object.into_value())
 }
 

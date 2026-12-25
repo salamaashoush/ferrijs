@@ -13,6 +13,7 @@ use rquickjs::atom::PredefinedAtom;
 use rquickjs::function::This;
 use rquickjs::{Ctx, Function, JsLifetime, Object, Result, Value, qjs};
 
+use super::async_context::behind;
 use super::inspect::strip_ansi;
 
 /// How deep a value is followed when a script asks for all of it. Every level
@@ -860,7 +861,8 @@ impl<'js> Printer<'js> {
     let mut holder = Some(object.clone());
     while let Some(current) = holder {
       if let Some(constructor) = slot(&current, own_atom(PredefinedAtom::Constructor))?
-        && let Some(function) = constructor.value.as_function()
+        && let class = behind(&constructor.getter).unwrap_or(constructor.value)
+        && let Some(function) = class.as_function()
       {
         let name: Value<'js> = function.as_object().map_or_else(
           || Ok(Value::new_undefined(self.ctx.clone())),
@@ -1253,11 +1255,10 @@ impl<'js> Printer<'js> {
       return Ok(String::new());
     };
     let state = promise.state();
-    let result = match (state, promise.result::<Value<'js>>()) {
-      (PromiseState::Pending, _) | (_, None) => return Ok(self.style(SPECIAL, "<pending>")),
-      (_, Some(Ok(value))) => value,
-      // Reading a rejection leaves it pending in the context.
-      (_, Some(Err(_))) => self.ctx.catch(),
+    // Not by `Promise::result`, after which nobody hears that it was refused.
+    let result = match crate::utils::raw::Ref::of(object.as_value()).outcome() {
+      None => return Ok(self.style(SPECIAL, "<pending>")),
+      Some(Ok(value) | Err(value)) => value.into_value(&self.ctx),
     };
     let printed = self.indented(2, |printer| printer.print(&result, level + 1))?;
     Ok(if state == PromiseState::Rejected {

@@ -740,7 +740,7 @@ const IF_ERROR: Native = |call| {
   };
   if let Some(object) = error.as_object().filter(|_| own.is_string()) {
     let said = text_of(&own)?;
-    let class: Value<'_> = object.get("constructor")?;
+    let class = crate::node::async_context::constructor_of(object)?;
     match class.as_object().filter(|_| said.is_empty()) {
       Some(class) => message.push_str(&text_of(&class.get("name")?)?),
       None => message.push_str(&said),

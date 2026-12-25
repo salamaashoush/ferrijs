@@ -106,7 +106,7 @@ impl<'c, 'js> Cloning<'c, 'js> {
       });
     }
     let name = value.as_object().and_then(|object| {
-      let class: Object<'js> = object.get(PredefinedAtom::Constructor).ok()?;
+      let class = crate::node::async_context::constructor_of(object).ok()?.into_object()?;
       class.get::<_, String>(PredefinedAtom::Name).ok()
     });
     if name.is_none() {

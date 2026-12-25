@@ -16,7 +16,7 @@ use super::{Http, http, incoming, instance_warning};
 use crate::buffer::Buffer;
 use crate::node::net::args::{emit, flag, invoke, is, made, number, once, this};
 use crate::node::render::text_of;
-use crate::node::{check, coded};
+use crate::node::{async_context, check, coded};
 use crate::uncaught::{report_error, tick};
 use crate::utils::instance::instance;
 use crate::utils::literal::Literal as _;
@@ -468,10 +468,13 @@ pub struct Answering<'js> {
   /// Whether what is being read only comes before the answer.
   interim: Cell<bool>,
   data: RefCell<Option<Value<'js>>>,
+  /// That of the request: the socket may have been made for another.
+  frame: Value<'js>,
 }
 
 impl<'js> Trace<'js> for Answering<'js> {
   fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
+    self.frame.trace(tracer);
     self.request.trace(tracer);
     self.socket.trace(tracer);
     if let Some(incoming) = &*self.incoming.borrow() {
@@ -1018,6 +1021,7 @@ fn begin<'js>(ctx: &Ctx<'js>, request: &Object<'js>, socket: &Object<'js>) -> Re
       incoming: RefCell::default(),
       interim: Cell::new(false),
       data: RefCell::default(),
+      frame: async_context::frame(ctx),
     },
   )?;
   request.write("parser", answering.clone())?;
@@ -1027,7 +1031,8 @@ fn begin<'js>(ctx: &Ctx<'js>, request: &Object<'js>, socket: &Object<'js>) -> Re
   let data = native(ctx, "socketOnData", 1, &[answering.clone().into_value()], |call| {
     let answering: Held<'_> = call.held_as(0)?;
     let chunk = call.arg_ref(0).bytes().unwrap_or_default().to_vec();
-    feed(call.ctx(), &answering, &chunk)?;
+    let frame = answering.borrow().frame.clone();
+    async_context::within(call.ctx(), frame, || feed(call.ctx(), &answering, &chunk))?;
     call.undefined()
   })?
   .into_value();

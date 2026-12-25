@@ -373,10 +373,9 @@ pub(crate) fn received(ctx: &Ctx<'_>, value: &Value<'_>) -> String {
     return format!("function {name}");
   }
   if let Some(object) = value.as_object() {
-    let constructor = object
-      .get::<_, Option<Object<'_>>>("constructor")
+    let constructor = super::async_context::constructor_of(object)
       .ok()
-      .flatten()
+      .and_then(Value::into_object)
       .and_then(|constructor| constructor.get::<_, Option<String>>("name").ok().flatten());
     if let Some(name) = constructor {
       return format!("an instance of {name}");

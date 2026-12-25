@@ -210,9 +210,15 @@ impl<'c> Comparison<'c, '_> {
 
   fn is_of_one_class(&self, a: Ref<'_, 'c>, b: Ref<'_, 'c>) -> Result<bool> {
     let name = Id::known(PredefinedAtom::Constructor);
-    let class = a.get(name)?;
+    let class_of = |value: Ref<'_, 'c>| {
+      if value.is_promise() {
+        return super::async_context::unwatched(self.ctx, || value.get(name));
+      }
+      value.get(name)
+    };
+    let class = class_of(a)?;
     if !class.by_ref().is_undefined() && a.own(name)?.is_none() {
-      return Ok(class.by_ref().is(b.get(name)?.by_ref()));
+      return Ok(class.by_ref().is(class_of(b)?.by_ref()));
     }
     Ok(a.prototype()?.by_ref().is(b.prototype()?.by_ref()))
   }

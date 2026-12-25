@@ -10,8 +10,8 @@ use super::engine::{Engine, Fault, Moved, all_with};
 use super::options::{Options, buffer_too_large, small};
 use super::{throw, trailing_junk};
 use crate::buffer::Buffer;
+use crate::node::check;
 use crate::node::net::args::{invoke, is, made};
-use crate::node::{async_context, check};
 use crate::utils::native::{Native, apply, caught, getter, methods, spread};
 use crate::utils::raw::Ref;
 
@@ -382,11 +382,10 @@ fn later<'js>(
 ) {
   let (stream, held) = (stream.clone(), held.clone());
   let ctx = stream.ctx().clone();
-  let frame = async_context::frame(&ctx);
-  ctx.clone().spawn(async move {
+  crate::background::start(&ctx.clone(), async move {
     let done = work.await;
     crate::background::turn(&ctx).await;
-    let told = async_context::within(&ctx, frame, || {
+    let told = (|| {
       let (engine, made, fault) =
         done.map_err(|error| rquickjs::Exception::throw_internal(&ctx, &error.to_string()))?;
       if held.borrow().is_closed {
@@ -415,7 +414,7 @@ fn later<'js>(
         Some(pass) => go_on(&stream, &held, pass),
         None => Ok(()),
       }
-    });
+    })();
     if let Err(error) = told {
       crate::uncaught::report_error(&ctx, &error);
     }

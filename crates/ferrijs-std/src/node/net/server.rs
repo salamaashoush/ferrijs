@@ -347,7 +347,7 @@ fn listen_on_name<'js>(
     None
   };
   let (ctx, server) = (ctx.clone(), server.clone());
-  ctx.clone().spawn(async move {
+  crate::background::start(&ctx.clone(), async move {
     let found: Result<Vec<IpAddr>> = match asked {
       Some(asked) => asked.await.and_then(|found| {
         let addresses = found.into_iter().map(|one| one.read::<String>("address"));

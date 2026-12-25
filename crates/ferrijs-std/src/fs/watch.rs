@@ -178,7 +178,7 @@ fn run<'js, T: 'static>(
     }
   };
   if keeps {
-    ctx.spawn(work);
+    crate::background::start(ctx, work);
   } else {
     crate::background::spawn(ctx, work);
   }

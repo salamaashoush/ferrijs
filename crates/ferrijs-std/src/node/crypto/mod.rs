@@ -29,7 +29,7 @@ use std::rc::Rc;
 use rquickjs::module::{Declarations, Exports, ModuleDef};
 use rquickjs::{Ctx, JsLifetime, Object, Result, Value};
 
-use super::{async_context, coded};
+use super::coded;
 use crate::utils::native::{Call, Native, apply, caught, methods};
 use fault::{Outcome, Thrown as _};
 use lazy::Base;
@@ -324,9 +324,9 @@ type Finish<'js> = Box<dyn FnOnce(&Ctx<'js>, Box<dyn Any + Send>) -> Result<Vec<
 /// The one body of [`job`] that a task is made of, whatever is done in it.
 fn aside<'js>(ctx: &Ctx<'js>, callback: &Value<'js>, run: Run, finish: Finish<'js>) {
   let running = tokio::task::spawn_blocking(run);
-  let (frame, callback) = (async_context::frame(ctx), callback.clone());
+  let callback = callback.clone();
   let ctx = ctx.clone();
-  ctx.clone().spawn(async move {
+  crate::background::start(&ctx.clone(), async move {
     let done = running.await;
     crate::background::turn(&ctx).await;
     let done = done
@@ -341,7 +341,7 @@ fn aside<'js>(ctx: &Ctx<'js>, callback: &Value<'js>, run: Run, finish: Finish<'j
       Err(error) => caught(&ctx, error).map(|error| vec![error]),
     };
     let nothing = Value::new_undefined(ctx.clone());
-    let told = args.and_then(|args| async_context::within(&ctx, frame, || apply(&callback, &nothing, &args)));
+    let told = args.and_then(|args| apply(&callback, &nothing, &args));
     if let Err(error) = told {
       crate::uncaught::report_error(&ctx, &error);
     }

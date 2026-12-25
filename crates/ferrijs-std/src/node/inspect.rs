@@ -361,7 +361,7 @@ fn has_builtin_to_string(object: &Object<'_>) -> rquickjs::Result<bool> {
       if current == *object {
         return Ok(false);
       }
-      let constructor: Option<Object<'_>> = current.get(PredefinedAtom::Constructor)?;
+      let constructor = super::async_context::constructor_of(&current)?.into_object();
       let name = constructor.map(|constructor| constructor.get::<_, String>(PredefinedAtom::Name));
       return Ok(matches!(name, Some(Ok(name)) if BUILTIN.contains(&name.as_str())));
     }
