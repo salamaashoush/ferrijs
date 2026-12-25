@@ -195,7 +195,7 @@ impl Grants {
     if self.no_builtins {
       modules = modules.no_builtins();
     }
-    let mut builder = Runtime::builder();
+    let mut builder = Runtime::builder().fail_on_unhandled_rejection(true);
     if stream {
       // One program and the process it runs as, so ending it is the script's
       // call to make. A batch is several.

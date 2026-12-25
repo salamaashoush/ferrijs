@@ -53,6 +53,15 @@ fn routines<'js>(ctx: &Ctx<'js>) -> Rc<Routines<'js>> {
   made
 }
 
+/// Let go of every block that waits, for the end of the realm.
+pub(crate) fn stop<'js>(ctx: &Ctx<'js>) {
+  let loaded = ctx.userdata::<Loaded<'js>>().map(|loaded| Rc::clone(&loaded.0));
+  if let Some(routines) = loaded {
+    let waiting = routines.waiting.take();
+    drop(waiting);
+  }
+}
+
 /// Run a block up to where it first waits, and from there on as what it waits
 /// for settles.
 pub fn start<'js>(ctx: &Ctx<'js>, block: impl Future<Output = ()> + 'js) {

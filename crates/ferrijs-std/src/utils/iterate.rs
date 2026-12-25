@@ -64,8 +64,11 @@ impl Drop for Iterated<'_> {
     if self.over {
       return;
     }
-    // The error that led here is still pending, and is the one to tell of.
     let ctx = self.iterator.ctx().clone();
+    if crate::ending::is_over(&ctx) {
+      return;
+    }
+    // The error that led here is still pending, and is the one to tell of.
     let pending = ctx.catch();
     if let Ok(Some(end)) = self.iterator.get::<_, Value<'_>>("return").map(Value::into_function) {
       let _ = end.call::<_, Value<'_>>((This(self.iterator.clone()),));

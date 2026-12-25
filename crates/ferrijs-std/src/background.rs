@@ -72,6 +72,15 @@ impl<'js> Background<'js> {
   }
 }
 
+/// Let go of them all, for the end of the realm.
+pub(crate) fn stop<'js>(ctx: &Ctx<'js>) {
+  let background = ctx.userdata::<Background<'js>>().map(|background| background.clone());
+  if let Some(background) = background {
+    let (running, added) = (background.0.running.take(), background.0.added.take());
+    drop((running, added));
+  }
+}
+
 /// Wait until no microtask is queued.
 ///
 /// What a script is told from outside, it is told once it has finished what it was

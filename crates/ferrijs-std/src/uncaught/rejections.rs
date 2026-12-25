@@ -1,0 +1,223 @@
+//! Promises that were rejected and that nobody listens to, after Node 27's
+//! `lib/internal/process/promises.js`.
+//!
+//! The engine says when a promise is rejected without a listener, and when it gets
+//! one after all. In between the script may still be at what it was doing, so what
+//! is left is looked at once its microtasks are done. `process` is told first, by
+//! `unhandledRejection`; where nobody listens to that either, it is an exception
+//! nothing caught, if the host wants to know of such.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use rquickjs::{Ctx, Function, JsLifetime, Object, Value, qjs};
+
+use crate::node::events::emitter;
+
+#[derive(Default)]
+struct Rejections<'js> {
+  /// Whether one that nobody listens to is an exception nothing caught.
+  fail: bool,
+  /// Since the microtasks were done last: the promise, and why.
+  new: RefCell<Vec<(Value<'js>, Value<'js>)>>,
+  /// Those that `process` was told of, while somebody waits for `rejectionHandled`.
+  told: RefCell<Vec<Value<'js>>>,
+  /// Those among them that got a listener.
+  handled: RefCell<Vec<Value<'js>>>,
+  is_due: Cell<bool>,
+}
+
+struct Kept<'js>(Rc<Rejections<'js>>);
+
+// SAFETY: the values are of the context the userdata is stored on; `Changed` only
+// renames that lifetime.
+unsafe impl<'js> JsLifetime<'js> for Kept<'js> {
+  type Changed<'to> = Kept<'to>;
+}
+
+/// Follow the realm's rejections. With `fail` one that nobody listens to is an
+/// exception nothing caught, and without it only `process` hears of it.
+pub fn track(ctx: &Ctx<'_>, fail: bool) {
+  let rejections = Rejections {
+    fail,
+    ..Rejections::default()
+  };
+  let _ = ctx.store_userdata(Kept(Rc::new(rejections)));
+  // SAFETY: a live runtime; the function takes nothing but what it is given.
+  unsafe {
+    let runtime = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+    qjs::JS_SetHostPromiseRejectionTracker(runtime, Some(changed), std::ptr::null_mut());
+  }
+}
+
+/// Follow them no more: the realm ends.
+pub(crate) fn stop<'js>(ctx: &Ctx<'js>) {
+  // SAFETY: a live runtime.
+  unsafe {
+    let runtime = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+    qjs::JS_SetHostPromiseRejectionTracker(runtime, None, std::ptr::null_mut());
+  }
+  let kept = ctx.userdata::<Kept<'js>>().map(|kept| Rc::clone(&kept.0));
+  if let Some(kept) = kept {
+    drop((kept.new.take(), kept.told.take(), kept.handled.take()));
+  }
+}
+
+unsafe extern "C" fn changed(
+  ctx: *mut qjs::JSContext,
+  promise: qjs::JSValue,
+  reason: qjs::JSValue,
+  is_handled: bool,
+  _: *mut std::ffi::c_void,
+) {
+  let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let Some(raw) = std::ptr::NonNull::new(ctx) else {
+      return;
+    };
+    // SAFETY: the engine calls with its live context and values it holds on to for
+    // as long as the call takes.
+    unsafe {
+      let ctx = Ctx::from_raw(raw);
+      let value = |value| Value::from_raw(ctx.clone(), qjs::JS_DupValue(raw.as_ptr(), value));
+      note(&ctx, value(promise), value(reason), is_handled);
+    }
+  }));
+  if done.is_err() {
+    tracing::error!(target: "ferrijs::uncaught", "following a rejection panicked");
+  }
+}
+
+fn note<'js>(ctx: &Ctx<'js>, promise: Value<'js>, reason: Value<'js>, is_handled: bool) {
+  let kept = ctx.userdata::<Kept<'js>>().map(|kept| Rc::clone(&kept.0));
+  let Some(kept) = kept else {
+    return;
+  };
+  if is_handled {
+    let mut new = kept.new.borrow_mut();
+    // The last is by far the likeliest: that of an `await` just now.
+    if let Some(at) = new.iter().rposition(|(one, _)| *one == promise) {
+      let gone = new.remove(at);
+      // What it was the last to hold on to may be rejected as it goes.
+      drop(new);
+      drop(gone);
+      return;
+    }
+    drop(new);
+    let mut told = kept.told.borrow_mut();
+    let Some(at) = told.iter().position(|one| *one == promise) else {
+      return;
+    };
+    let gone = told.remove(at);
+    drop(told);
+    drop(gone);
+    kept.handled.borrow_mut().push(promise);
+  } else if kept.fail || emitter::loaded(ctx).is_some() {
+    kept.new.borrow_mut().push((promise, reason));
+  } else {
+    // Without the emitter nobody can be listening.
+    return;
+  }
+  if !kept.is_due.replace(true) {
+    let task = ctx.clone();
+    ctx.spawn(async move {
+      crate::background::turn(&task).await;
+      // A binding that is an `async` function takes the promise it was given when
+      // it is first polled, which for one called just now is in this round.
+      once_more().await;
+      crate::background::turn(&task).await;
+      kept.is_due.set(false);
+      tell(&task, &kept);
+    });
+  }
+}
+
+/// Let the others that are ready be polled first.
+async fn once_more() {
+  let mut is_over = false;
+  std::future::poll_fn(|cx| {
+    if std::mem::replace(&mut is_over, true) {
+      return std::task::Poll::Ready(());
+    }
+    cx.waker().wake_by_ref();
+    std::task::Poll::Pending
+  })
+  .await;
+}
+
+fn tell<'js>(ctx: &Ctx<'js>, kept: &Rejections<'js>) {
+  for promise in kept.handled.take() {
+    if let Err(error) = emit(ctx, "rejectionHandled", &[promise]) {
+      super::report_error(ctx, &error);
+    }
+  }
+  for (promise, reason) in kept.new.take() {
+    match emit(ctx, "unhandledRejection", &[reason.clone(), promise.clone()]) {
+      Ok(true) => {},
+      Ok(false) if kept.fail => {
+        let thrown = as_error(ctx, reason);
+        super::report_from(ctx, thrown, "unhandledRejection");
+      },
+      Ok(false) => {},
+      Err(error) => super::report_error(ctx, &error),
+    }
+    if listens(ctx, "rejectionHandled").unwrap_or(false) {
+      kept.told.borrow_mut().push(promise);
+    }
+  }
+}
+
+fn listens(ctx: &Ctx<'_>, event: &str) -> rquickjs::Result<bool> {
+  match emitter::loaded(ctx) {
+    Some(emitters) => emitters.listens(&crate::node::process::process_object(ctx)?, event),
+    None => Ok(false),
+  }
+}
+
+/// Tell `process`. Whether anybody listened.
+fn emit<'js>(ctx: &Ctx<'js>, event: &str, args: &[Value<'js>]) -> rquickjs::Result<bool> {
+  if !listens(ctx, event)? {
+    return Ok(false);
+  }
+  let process = crate::node::process::process_object(ctx)?;
+  let emit: Function<'js> = process.get("emit")?;
+  let name = rquickjs::String::from_str(ctx.clone(), event)?.into_value();
+  let args = [&[name], args].concat();
+  crate::utils::native::apply(emit.as_value(), process.as_value(), &args)?;
+  Ok(true)
+}
+
+/// Why a promise was rejected as something to throw: an error as it is, and one
+/// that says so of anything else.
+fn as_error<'js>(ctx: &Ctx<'js>, reason: Value<'js>) -> Value<'js> {
+  let has_stack = |object: &Object<'js>| {
+    object.contains_key("stack").unwrap_or_else(|_| {
+      ctx.catch();
+      false
+    })
+  };
+  if reason.is_error() || reason.as_object().is_some_and(has_stack) {
+    return reason;
+  }
+  let shown = if let Some(symbol) = reason.as_symbol() {
+    let said = symbol
+      .description()
+      .and_then(|said| crate::node::render::text_of(&said));
+    format!(
+      "Symbol({})",
+      said.ok().filter(|said| said != "undefined").unwrap_or_default()
+    )
+  } else if reason.is_object() {
+    "#<Object>".to_owned()
+  } else {
+    crate::node::render::text_of(&reason).unwrap_or_default()
+  };
+  let message = format!(
+    "This error originated either by throwing inside of an async function without a catch block, or by rejecting a \
+     promise which was not handled with .catch(). The promise rejected with the reason \"{shown}\"."
+  );
+  let made = crate::node::make_error(ctx, "Error", Some("ERR_UNHANDLED_REJECTION"), &message);
+  if let Some(error) = made.as_ref().ok().and_then(Value::as_object) {
+    let _ = error.set("name", "UnhandledPromiseRejection");
+  }
+  made.unwrap_or(reason)
+}

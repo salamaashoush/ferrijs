@@ -1,6 +1,6 @@
 //! What a realm does with an exception nothing caught: a throw from a
-//! timer callback or a queued one. Unhandled rejections are not tracked;
-//! see [`ferrijs_std::uncaught`].
+//! timer callback or a queued one, and a rejection nobody listens to where the
+//! host asked for that ([`crate::Builder::fail_on_unhandled_rejection`]).
 //!
 //! During a run the first one fails the run, the way Node exits on it,
 //! even when the body itself finishes. A run waiting on work the throw

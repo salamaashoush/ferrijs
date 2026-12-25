@@ -356,6 +356,7 @@ pub(crate) async fn drive_vm_loop(
 ) {
   let _ = loop_ctx
     .async_with(async |ctx| {
+      let _ending = ferrijs_std::ending::Ending::new(&ctx);
       let background = ferrijs_std::background::Background::install(&ctx);
       loop {
         tokio::select! {

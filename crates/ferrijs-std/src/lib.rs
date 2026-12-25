@@ -45,6 +45,7 @@ pub mod context;
 #[cfg(feature = "crypto")]
 mod crypto;
 mod encoding;
+pub mod ending;
 pub mod events;
 pub mod exceptions;
 pub mod fs;

@@ -184,6 +184,9 @@ pub struct Config {
   /// Hears an uncaught exception that no run was there to fail. See
   /// [`crate::uncaught`].
   pub on_uncaught: Option<crate::uncaught::UncaughtHook>,
+  /// Whether a promise rejected with nobody listening is an uncaught exception.
+  /// See [`Builder::fail_on_unhandled_rejection`].
+  pub fail_on_unhandled_rejection: bool,
   /// What `process.exit(code)` calls. See [`Builder::on_exit`].
   pub on_exit: Option<ferrijs_std::node::process::ExitHook>,
 }
@@ -262,6 +265,7 @@ impl Default for Builder {
         napi: true,
         extensions: Vec::new(),
         on_uncaught: None,
+        fail_on_unhandled_rejection: false,
         on_exit: None,
       },
       modules: None,
@@ -482,6 +486,16 @@ impl Builder {
   /// first one fails the run instead. Without a hook these are logged.
   pub fn on_uncaught(mut self, hook: impl Fn(ScriptError) + Send + Sync + 'static) -> Self {
     self.config.on_uncaught = Some(Arc::new(hook));
+    self
+  }
+
+  /// Take a promise that is rejected with nobody listening for an uncaught
+  /// exception, as Node does. `process.on('unhandledRejection')` hears of it
+  /// first in any case. Off unless asked for, since a script that was fine with a
+  /// promise it forgot would fail its run.
+  #[must_use]
+  pub fn fail_on_unhandled_rejection(mut self, fail: bool) -> Self {
+    self.config.fail_on_unhandled_rejection = fail;
     self
   }
 
@@ -994,6 +1008,7 @@ impl Runtime {
     let uncaught_timeout = Arc::clone(&timeout);
     let on_uncaught = config.on_uncaught.clone();
     let uncaught_redactor = config.redactor.clone();
+    let fail_on_unhandled_rejection = config.fail_on_unhandled_rejection;
 
     let installed: Result<Result<(), ScriptError>, ScriptError> = vm_with!(vm => |ctx| {
       let _ = ctx.store_userdata(VmHandleUd(ud_vm));
@@ -1011,6 +1026,7 @@ impl Runtime {
       ferrijs_std::identity::set(&ctx, identity);
       crate::script_cache::install(&ctx, script_cache);
       crate::uncaught::install(&ctx, install_uncaught, uncaught_timeout, on_uncaught, uncaught_redactor);
+      ferrijs_std::uncaught::rejections::track(&ctx, fail_on_unhandled_rejection);
 
       let fail =
         |what: &str, e: rquickjs::Error| ScriptError::internal(format!("failed to install {what}: {}", thrown(&ctx, e)));

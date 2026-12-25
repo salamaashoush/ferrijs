@@ -56,6 +56,17 @@ pub struct ScriptError {
   pub source_snippet: Option<String>,
 }
 
+/// Something thrown that is no error, as `console.log` has it.
+fn shown(value: &rquickjs::Value<'_>) -> String {
+  let mut out = String::new();
+  let inspector = ferrijs_std::node::inspect::Inspector::new(false);
+  if inspector.args(&mut out, std::slice::from_ref(value)).is_err() {
+    value.ctx().catch();
+    return format!("{value:?}");
+  }
+  out
+}
+
 impl ScriptError {
   /// Replace redacted values everywhere this error carries text.
   ///
@@ -193,7 +204,19 @@ impl ScriptError {
           source_snippet: None,
         };
       },
-      rquickjs::CaughtError::Value(v) => (None, format!("{v:?}"), None, None, None),
+      rquickjs::CaughtError::Value(v) => {
+        // A `DOMException` is no `Error` to the engine, and says as much as one.
+        let text = |name: &str| v.as_object()?.get::<_, String>(name).ok();
+        match text("message") {
+          Some(message) => {
+            let stack = text("stack").filter(|stack| !stack.is_empty());
+            let at = stack.as_deref().and_then(crate::source_map::innermost_frame);
+            let (line, column) = at.map(|(_, line, column)| (line, column)).unzip();
+            (text("name"), message, stack, line, column)
+          },
+          None => (None, shown(&v), None, None, None),
+        }
+      },
       rquickjs::CaughtError::Error(e) => (None, format!("{e}"), None, None, None),
     };
     let kind = if name.as_deref() == Some("SyntaxError") {

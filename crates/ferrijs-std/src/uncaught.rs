@@ -9,12 +9,12 @@
 //! function rather than through a JS or rquickjs function, so a
 //! microtask costs what `Function::defer` did.
 //!
-//! Unhandled rejections are not tracked. rquickjs reads a settled
-//! promise without marking its rejection handled, so every Rust caller
-//! that awaits an already-rejected promise would read as having left it
-//! unhandled.
+//! A promise that is rejected with nobody listening is another; see
+//! [`rejections`].
 
 #![allow(unsafe_code)]
+
+pub mod rejections;
 
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -42,7 +42,7 @@ pub fn set_handler(ctx: &Ctx<'_>, handler: Handler) {
 /// Whether the script took an exception itself, as Node lets
 /// `process.on('uncaughtException')` do. One that its listener throws is not
 /// given to it again.
-fn heard_by_script<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> bool {
+fn heard_by_script<'js>(ctx: &Ctx<'js>, value: &Value<'js>, origin: &str) -> bool {
   // Without the emitter nothing can be listening, and `process` need not be
   // made to find that out.
   let Some(emitters) = crate::node::events::emitter::loaded(ctx) else {
@@ -53,13 +53,13 @@ fn heard_by_script<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> bool {
     let emit: Function<'js> = process.get("emit")?;
     let this = || rquickjs::function::This(process.clone());
     let kind = "uncaughtException";
-    emit.call::<_, Value<'js>>((this(), "uncaughtExceptionMonitor", value.clone(), kind))?;
+    emit.call::<_, Value<'js>>((this(), "uncaughtExceptionMonitor", value.clone(), origin))?;
     if process.get::<_, bool>(HANDLING).unwrap_or(false) || !emitters.listens(&process, kind)? {
       return Ok(false);
     }
     let handling = |on: bool| process.prop(HANDLING, rquickjs::object::Property::from(on).configurable());
     handling(true)?;
-    let heard = emit.call::<_, Value<'js>>((this(), kind, value.clone(), kind));
+    let heard = emit.call::<_, Value<'js>>((this(), kind, value.clone(), origin));
     handling(false)?;
     heard.map(|_| true)
   })();
@@ -75,7 +75,12 @@ const HANDLING: &str = "_handlingUncaught";
 
 /// Report `value` as uncaught.
 pub fn report<'js>(ctx: &Ctx<'js>, value: Value<'js>) {
-  if !heard_by_script(ctx, &value) {
+  report_from(ctx, value, "uncaughtException");
+}
+
+/// The same, with where it came from, which a listener is told.
+fn report_from<'js>(ctx: &Ctx<'js>, value: Value<'js>, origin: &str) {
+  if !heard_by_script(ctx, &value, origin) {
     tell_host(ctx, value);
   }
 }
