@@ -155,7 +155,7 @@ async fn settled_call<'js>(
   let settled_expect = base.with_subject(&ctx, receiver.clone());
   // `toThrow` under a settled chain reads the value as the thrown error
   // instead of calling it (Playwright's `createThrowMatcher(_, true)`).
-  if name == "toThrow" {
+  if matches!(name.as_str(), "toThrow" | "toThrowError") {
     let thrown = if receiver.is_error() {
       let (message, class_name) = extract_error(&receiver);
       Some(ThrownError { message, class_name })

@@ -223,6 +223,7 @@ pub const BUILTIN_MATCHER_NAMES: &[&str] = &[
   "toPass",
   "toStrictEqual",
   "toThrow",
+  "toThrowError",
 ];
 
 #[must_use]

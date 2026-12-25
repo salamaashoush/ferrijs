@@ -25,6 +25,16 @@ test.describe("group", () => {
   });
 });
 
+test("knows Jest's name for toThrow", async () => {
+  const fails = () => { throw new TypeError("no"); };
+  await expect(fails).toThrowError(/no/);
+  await expect(() => 1).not.toThrowError();
+  await expect(Promise.reject(new Error("late"))).rejects.toThrowError("late");
+  const own = expect.extend({ toThrowError: () => ({ pass: true, message: () => "" }) });
+  own(1).toThrowError();
+  await expect(fails).toThrowError("no");
+});
+
 const withThing = test.extend<{ thing: number }>({
   thing: async ({}, use) => {
     await use(41);
@@ -111,7 +121,7 @@ async fn a_typescript_spec_runs_through_the_runner() {
     .await
     .expect("plan")
     .expect("tests found");
-  assert_eq!(plan.total_tests, 6);
+  assert_eq!(plan.total_tests, 7);
 
   let code = TestRunner::new(config, CliOverrides::default()).run(plan).await;
   sessions.teardown().await;
@@ -125,6 +135,7 @@ async fn a_typescript_spec_runs_through_the_runner() {
       ("an auto fixture may provide no value".to_string(), "passed".to_string()),
       ("compares objects".to_string(), "failed".to_string()),
       ("is skipped".to_string(), "skipped".to_string()),
+      ("knows Jest's name for toThrow".to_string(), "passed".to_string()),
       ("rounds left of the point".to_string(), "passed".to_string()),
       ("uses a fixture".to_string(), "passed".to_string()),
     ]

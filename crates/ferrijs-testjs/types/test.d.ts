@@ -298,6 +298,8 @@ declare module "ferrijs/test" {
     toMatchObject(subset: object): void;
     toBeInstanceOf(ctor: Function): void;
     toThrow(matcher?: string | RegExp | Function | { message?: string | RegExp; name?: string }): void | Promise<void>;
+    /** The same as `toThrow`, under the other name Jest has for it. */
+    toThrowError(matcher?: string | RegExp | Function | { message?: string | RegExp; name?: string }): void | Promise<void>;
     /** A string compares line by line with its baseline, bytes exactly. */
     toMatchSnapshot(name?: string | ReadonlyArray<string>): void;
     toMatchSnapshot(options?: { name?: string | ReadonlyArray<string> }): void;

@@ -624,6 +624,16 @@ impl ExpectJs {
     .await
   }
 
+  /// Jest's other name for `toThrow`.
+  ///
+  /// # Errors
+  ///
+  /// As `toThrow`.
+  #[qjs(rename = "toThrowError")]
+  pub async fn to_throw_error<'js>(&self, ctx: Ctx<'js>, matcher: Opt<Value<'js>>) -> rquickjs::Result<()> {
+    self.to_throw(ctx, matcher).await
+  }
+
   // ── Retrying function matcher ──────────────────────────────────────
 
   /// Playwright: `expect(callback).toPass(options?: { intervals?, timeout? })`.
