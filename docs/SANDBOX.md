@@ -139,9 +139,13 @@ default). Excess submissions fail immediately with `VM job capacity
 exhausted`, before changing run limits or console capture. Waiting for
 capacity could deadlock a callback behind the run awaiting it. Hosts
 must leave capacity for callbacks and handle overload errors. This is a
-job count, not a byte budget: captured request bodies, native buffers,
-JavaScript promises and tasks spawned directly through `Ctx::spawn`
-need their own limits.
+job count, not a byte budget: what a job captured and tasks spawned
+directly through `Ctx::spawn` need their own limits.
+
+`Limits::memory` covers the engine's heap and what the standard library
+holds in Rust for a script: buffers, blobs, encoded text, bodies and timers.
+`Limits::timeout` covers a run, and each turn of the loop after it, so a
+timer or a listener that never returns is halted too.
 
 `RealmOptions` shapes the language:
 
@@ -153,10 +157,12 @@ need their own limits.
   offer this: it sets no limits on code at the same privilege level.
   ferrijs offers it because an embedder that hands a realm bytecode it
   compiled itself may want no other way to make code.
-- `freeze_intrinsics` deep-freezes what a program reaches from
-  `globalThis` without naming a host global, so a script cannot change
-  what another script in the same realm sees. Off by default because
-  code that patches a prototype on load stops working.
+- `freeze_intrinsics` freezes what the language has, by name or by syntax
+  only, and every class and function among the globals, so a script cannot
+  change what another script in the same realm sees. Plain objects such as
+  `console` stay as they are; `value::freeze` does the same to one of the
+  host's. Off by default because code that patches a prototype on load stops
+  working.
 - `clock_resolution` quantises `Date.now()`, `new Date()`,
   `performance.now()` and `process.hrtime()` to a resolution. A
   high-resolution clock is the instrument of a timing side channel;

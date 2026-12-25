@@ -7,6 +7,7 @@ use crate::encoding::Encoder;
 use crate::iterable_enum;
 use crate::node::coded;
 use crate::utils::alloc::zeroed;
+use crate::utils::weight;
 use crate::utils::{
   bytes::{ObjectBytes, get_array_bytes, get_start_end_indexes},
   error_messages::{ERROR_MSG_ARRAY_BUFFER_DETACHED, ERROR_MSG_NOT_ARRAY_BUFFER},
@@ -69,7 +70,7 @@ fn resolve_view_bytes<'js>(
 
 impl<'js> IntoJs<'js> for Buffer {
   fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-    let array_buffer = ArrayBuffer::new(ctx.clone(), self.0)?;
+    let array_buffer = weight::buffer(ctx, self.0)?;
     Self::from_array_buffer(ctx, array_buffer)
   }
 }

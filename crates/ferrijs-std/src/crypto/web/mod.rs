@@ -96,7 +96,7 @@ const MUCH: usize = 128 * 1024;
 
 fn plain<'js>(ctx: &Ctx<'js>, done: Done) -> Result<Value<'js>> {
   match done {
-    Done::Bytes(bytes) => ArrayBuffer::new(ctx.clone(), bytes)?.into_js(ctx),
+    Done::Bytes(bytes) => crate::utils::weight::buffer(ctx, bytes)?.into_js(ctx),
     Done::Truth(truth) => truth.into_js(ctx),
     Done::Keys(public, private) => {
       let pair = Object::new(ctx.clone())?;
@@ -962,9 +962,6 @@ fn subtle<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
   if let Some(subtle) = ctx.userdata::<Subtle<'js>>() {
     return Ok(subtle.0.clone());
   }
-  if let Some(prototype) = Class::<SubtleCrypto>::prototype(ctx)? {
-    methods(&prototype, true, METHODS)?;
-  }
   let made = Class::instance(ctx.clone(), SubtleCrypto {})?.into_js(ctx)?;
   let _ = ctx.store_userdata(Subtle(made.clone()));
   Ok(made)
@@ -977,6 +974,9 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   Class::<CryptoKey<'_>>::define(&globals)?;
   let class: Object<'_> = globals.get("SubtleCrypto")?;
   class.set("supports", native(ctx, "supports", 2, &[], SUPPORTS)?)?;
+  if let Some(prototype) = Class::<SubtleCrypto>::prototype(ctx)? {
+    methods(&prototype, true, METHODS)?;
+  }
   if let Some(prototype) = Class::<Crypto>::prototype(ctx)? {
     getter(&prototype, true, "subtle", |call| subtle(call.ctx()))?;
     const FUNCTIONS: &[(&str, i32, Native)] = &[

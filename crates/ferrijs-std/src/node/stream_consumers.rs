@@ -84,12 +84,12 @@ async fn json<'js>(ctx: Ctx<'js>, stream: Value<'js>) -> Result<Value<'js>> {
 
 async fn array_buffer<'js>(ctx: Ctx<'js>, stream: Value<'js>) -> Result<ArrayBuffer<'js>> {
   let bytes = collect(&ctx, stream, Wanted::Bytes).await?;
-  ArrayBuffer::new(ctx, bytes)
+  crate::utils::weight::buffer(&ctx, bytes)
 }
 
 async fn bytes<'js>(ctx: Ctx<'js>, stream: Value<'js>) -> Result<rquickjs::TypedArray<'js, u8>> {
   let bytes = collect(&ctx, stream, Wanted::Bytes).await?;
-  rquickjs::TypedArray::new(ctx, bytes)
+  crate::utils::weight::view(&ctx, bytes)
 }
 
 async fn buffer<'js>(ctx: Ctx<'js>, stream: Value<'js>) -> Result<Value<'js>> {

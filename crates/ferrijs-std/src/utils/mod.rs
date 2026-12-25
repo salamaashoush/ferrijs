@@ -15,6 +15,8 @@ pub(crate) mod sysinfo;
 
 pub(crate) mod given;
 #[doc(hidden)]
+pub mod harden;
+#[doc(hidden)]
 pub mod instance;
 pub(crate) mod iterate;
 pub(crate) mod kept;
@@ -28,3 +30,5 @@ pub mod stepping;
 /// For the crates beside this one, which have interfaces of the web too.
 #[doc(hidden)]
 pub mod webidl;
+#[doc(hidden)]
+pub mod weight;

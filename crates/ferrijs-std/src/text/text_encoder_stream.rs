@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::cell::Cell;
 
-use rquickjs::{Coerced, Ctx, FromJs as _, Result, TypedArray, Value, atom::PredefinedAtom};
+use rquickjs::{Coerced, Ctx, FromJs as _, Result, Value, atom::PredefinedAtom};
 
 use crate::stream_web::{Outlet, Transformer, transform_stream};
 
@@ -75,7 +75,7 @@ fn give<'js>(ctx: &Ctx<'js>, text: String, out: &Outlet<'js>) -> Result<()> {
   if text.is_empty() {
     return Ok(());
   }
-  out.chunk(&TypedArray::new(ctx.clone(), text.into_bytes())?.into_value())
+  out.chunk(&crate::utils::weight::view(ctx, text.into_bytes())?.into_value())
 }
 
 /// A string's code units. The engine writes out half of a surrogate pair as three

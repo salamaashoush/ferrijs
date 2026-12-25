@@ -13,7 +13,7 @@
 
 use std::cell::RefCell;
 
-use rquickjs::{Class, Coerced, Ctx, TypedArray, Value, class::Trace};
+use rquickjs::{Class, Coerced, Ctx, Value, class::Trace};
 
 use crate::node::util::types::{Class as Kind, class_of};
 use crate::stream_web::{Outlet, Transformer, show, transform_stream};
@@ -100,7 +100,7 @@ fn enqueue<'js>(ctx: &Ctx<'js>, out: &Outlet<'js>, bytes: Vec<u8>) -> rquickjs::
   if bytes.is_empty() {
     return Ok(());
   }
-  out.chunk(&TypedArray::new(ctx.clone(), bytes)?.into_value())
+  out.chunk(&crate::utils::weight::view(ctx, bytes)?.into_value())
 }
 
 fn failure(ctx: &Ctx<'_>, what: &str, why: &str) -> rquickjs::Error {

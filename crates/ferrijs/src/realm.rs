@@ -11,8 +11,8 @@
 //! `Function.prototype.constructor` is reachable from any function and
 //! the async and generator constructors are separate objects.
 
+use ferrijs_std::utils::harden::{harden, harden_classes};
 use ferrijs_std::utils::native::{Call, Native, class, constructible, native};
-use ferrijs_std::utils::raw::Ref;
 use rand::RngExt as _;
 use rquickjs::{Ctx, Function, IntoJs as _, Object, Value, function::Constructor, object::Property};
 
@@ -26,10 +26,13 @@ pub struct RealmOptions {
   /// constructors compile source. Off, each throws an `EvalError`;
   /// modules and the host's own evaluation are unaffected.
   pub eval: bool,
-  /// Freeze the standard intrinsics (`Object.prototype`,
-  /// `Array.prototype`, ...) so a script cannot change what another
-  /// script in the same realm sees. Off by default: it breaks code that
-  /// patches a prototype, which some libraries do on load.
+  /// Freeze what the language has (`Object.prototype`, `Math`, the
+  /// prototype of a generator, ...) and every class and function among the
+  /// globals, those of the web and of a host included, so a script cannot
+  /// change what another script in the same realm sees. A global that is a
+  /// plain object (`process`, `console`, one of the host's) stays as it is:
+  /// see [`freeze`](crate::value::freeze) for that. Off by default: it breaks
+  /// code that patches a prototype, which some libraries do on load.
   pub freeze_intrinsics: bool,
   /// Globals to delete after everything installed, by name: a host that
   /// wants no `fetch`, or no `WeakRef`, names it here rather than
@@ -326,82 +329,25 @@ fn tame_clocks(ctx: &Ctx<'_>, resolution: f64) -> rquickjs::Result<()> {
   process.prop("hrtime", hidden(tamed))
 }
 
-/// Deep-freeze the intrinsics a program can reach from `globalThis`
-/// without naming a host global. The walk is by value, not by name, so
-/// it covers the prototypes behind the constructors too.
+/// Freeze what the language has, by name or by syntax only, and the classes and
+/// functions beside it.
 fn freeze_intrinsics(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-  const ROOTS: &[&str] = &[
-    "Object",
-    "Function",
-    "Array",
-    "Number",
-    "Boolean",
-    "String",
-    "Symbol",
-    "Date",
-    "Promise",
-    "RegExp",
-    "Error",
-    "EvalError",
-    "RangeError",
-    "ReferenceError",
-    "SyntaxError",
-    "TypeError",
-    "URIError",
-    "JSON",
-    "Math",
-    "Reflect",
-    "Map",
-    "Set",
-    "WeakMap",
-    "WeakSet",
-    "ArrayBuffer",
-    "DataView",
-    "Int8Array",
-    "Uint8Array",
-    "Uint8ClampedArray",
-    "Int16Array",
-    "Uint16Array",
-    "Int32Array",
-    "Uint32Array",
-    "Float32Array",
-    "Float64Array",
-    "BigInt",
-    "BigInt64Array",
-    "BigUint64Array",
-  ];
+  const NAMESPACES: [&str; 5] = ["Math", "JSON", "Reflect", "Atomics", "Intl"];
+  // No name leads to these.
+  let unnamed: Vec<Value<'_>> = ctx.eval(
+    "[async function () {}, function* () {}, async function* () {}, [].values(), new Map().values(),
+      new Set().values(), ''[Symbol.iterator](), ''.matchAll(/a/g), [].values().map((one) => one),
+      Iterator.from({ next() {} })].map(Object.getPrototypeOf)",
+  )?;
   let globals = ctx.globals();
-  let mut left: Vec<Value<'_>> = Vec::with_capacity(256);
-  for name in ROOTS {
-    left.push(globals.get(*name)?);
-  }
-  left.extend(unnamed_kinds(ctx)?.map(Object::into_value));
-  let list = rquickjs::Array::new(ctx.clone())?;
-  let values: Function<'_> = list.as_object().get(rquickjs::atom::PredefinedAtom::SymbolIterator)?;
-  let iterator: Object<'_> = values.call((rquickjs::function::This(list),))?;
-  left.extend(iterator.get_prototype().map(Object::into_value));
-
-  let object: Object<'_> = globals.get("Object")?;
-  let (freeze, describe): (Function<'_>, Function<'_>) =
-    (object.get("freeze")?, object.get("getOwnPropertyDescriptor")?);
-  let mut seen = std::collections::HashSet::new();
-  while let Some(value) = left.pop() {
-    let Some(object) = value.as_object() else { continue };
-    if !seen.insert(Ref::of(&value).address()) {
-      continue;
-    }
-    freeze.call::<_, ()>((value.clone(),))?;
-    for name in object.own_keys::<rquickjs::Atom<'_>>(rquickjs::Filter::new().string().symbol()) {
-      let own: Option<Object<'_>> = describe.call((value.clone(), name?.to_value()?))?;
-      for part in ["value", "get", "set"] {
-        if let Some(own) = &own {
-          left.push(own.get(part)?);
-        }
-      }
-    }
-    left.extend(object.get_prototype().map(Object::into_value));
-  }
-  Ok(())
+  let namespaces = NAMESPACES.iter().map(|name| globals.get::<_, Value<'_>>(*name));
+  harden(
+    ctx,
+    unnamed
+      .into_iter()
+      .chain(namespaces.collect::<rquickjs::Result<Vec<_>>>()?),
+  )?;
+  harden_classes(ctx)
 }
 
 /// Whether `globalThis` has a property called `name`.

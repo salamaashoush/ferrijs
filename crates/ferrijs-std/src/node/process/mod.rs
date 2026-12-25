@@ -917,6 +917,19 @@ fn as_status<'js>(ctx: &Ctx<'js>, code: &Value<'js>) -> rquickjs::Result<i32> {
   Ok(number as i64 as i32)
 }
 
+/// That `process.exit` was called.
+struct Exiting;
+
+// SAFETY: it holds nothing.
+#[allow(unsafe_code)]
+unsafe impl rquickjs::JsLifetime<'_> for Exiting {
+  type Changed<'to> = Exiting;
+}
+
+pub(crate) fn is_exiting(ctx: &Ctx<'_>) -> bool {
+  ctx.userdata::<Exiting>().is_some()
+}
+
 /// The error `process.exit` stops the script with once the host's hook
 /// has returned. Uncatchable, as the engine's own interrupt is: a `try`
 /// around the call, or around an `await` it rejects, does not stop it.
@@ -939,6 +952,7 @@ fn uncatchable_exit(ctx: &Ctx<'_>, code: i32) -> rquickjs::Error {
   // SAFETY: `error` is a live `Error` object of this context, and the
   // call only sets a flag on it.
   unsafe { rquickjs::qjs::JS_SetUncatchableError(ctx.as_raw().as_ptr(), error.as_raw()) };
+  let _ = ctx.store_userdata(Exiting);
   crate::uncaught::report(ctx, error.clone());
   ctx.throw(error)
 }

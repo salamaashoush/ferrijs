@@ -174,7 +174,7 @@ pub(in crate::node) fn tell<'js>(on_event: &Function<'js>, name: &str, detail: i
     crate::uncaught::report_error(ctx, &error);
   }
   // Each is a turn of the event loop, and its microtasks end with it.
-  let _ = ctx.drain_jobs();
+  crate::uncaught::drain(ctx);
 }
 
 fn address<'js>(ctx: &Ctx<'js>, address: SocketAddr) -> Result<Object<'js>> {
@@ -1120,7 +1120,7 @@ pub(in crate::node) async fn relay<'js>(
       if let Err(error) = done.call::<_, ()>((error,)) {
         crate::uncaught::report_error(&ctx, &error);
       }
-      let _ = ctx.drain_jobs();
+      crate::uncaught::drain(&ctx);
     }
   };
   tokio::select! {
@@ -1468,7 +1468,7 @@ pub(super) fn listen<'js>(
           if let Err(error) = accept(&ctx, stream, &on_event, shared.referenced.get()) {
             crate::uncaught::report_error(&ctx, &error);
           }
-          let _ = ctx.drain_jobs();
+          crate::uncaught::drain(&ctx);
         },
         // Out of descriptors, most likely: trying again at once would spin.
         Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,

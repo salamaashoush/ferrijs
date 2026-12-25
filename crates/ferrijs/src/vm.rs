@@ -26,8 +26,8 @@
 use crate::arena::Watch;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 
 use futures_util::task::AtomicWaker;
@@ -35,7 +35,8 @@ use futures_util::task::AtomicWaker;
 use rquickjs::{AsyncContext, Ctx};
 use tracing::Instrument;
 
-use crate::error::ScriptError;
+use crate::error::{ScriptError, ScriptErrorKind};
+use crate::limits::TimeoutState;
 
 pub const DEFAULT_VM_CAPACITY: usize = 1024;
 
@@ -58,14 +59,24 @@ pub(crate) enum VmMessage {
 #[derive(Clone)]
 pub struct VmHandle {
   tx: tokio::sync::mpsc::UnboundedSender<VmMessage>,
-  admission: Arc<AtomicUsize>,
+  shared: Arc<Shared>,
 }
 
-struct VmPermit(Arc<AtomicUsize>);
+struct Shared {
+  /// How many more jobs there may be.
+  admission: AtomicUsize,
+  ended: Arc<Ended>,
+}
+
+/// Why the loop ended, when something in the realm ended it.
+#[derive(Default)]
+pub(crate) struct Ended(OnceLock<ScriptError>);
+
+struct VmPermit(Arc<Shared>);
 
 impl Drop for VmPermit {
   fn drop(&mut self) {
-    self.0.fetch_add(1, Ordering::Relaxed);
+    self.0.admission.fetch_add(1, Ordering::Relaxed);
   }
 }
 
@@ -132,19 +143,29 @@ impl VmHandle {
       answer = &mut rx => answer.ok(),
       () = self.tx.closed() => rx.try_recv().ok(),
     };
-    answer.ok_or_else(|| ScriptError::internal("the realm stopped before the job ended"))
+    answer.ok_or_else(|| self.gone("the realm stopped before the job ended"))
+  }
+
+  fn gone(&self, otherwise: &str) -> ScriptError {
+    let known = self.shared.ended.0.get().cloned();
+    known.unwrap_or_else(|| ScriptError::internal(otherwise))
+  }
+
+  pub(crate) fn ended(&self) -> Arc<Ended> {
+    Arc::clone(&self.shared.ended)
   }
 
   pub(crate) fn reserve(&self) -> Result<VmReservation<'_>, ScriptError> {
     // Waiting for capacity here can deadlock a browser callback behind
     // the script that is awaiting that callback.
     self
+      .shared
       .admission
       .try_update(Ordering::Relaxed, Ordering::Relaxed, |available| {
         available.checked_sub(1)
       })
       .map_err(|_| ScriptError::internal("VM job capacity exhausted"))?;
-    let permit = VmPermit(Arc::clone(&self.admission));
+    let permit = VmPermit(Arc::clone(&self.shared));
     Ok(VmReservation { handle: self, permit })
   }
 }
@@ -232,7 +253,7 @@ impl VmReservation<'_> {
       .handle
       .tx
       .send(VmMessage::Inline(job))
-      .map_err(|_| ScriptError::internal("session VM loop is gone".to_string()))?;
+      .map_err(|_| self.handle.gone("session VM loop is gone"))?;
     self.handle.answer(rx).await
   }
 
@@ -303,7 +324,7 @@ impl VmReservation<'_> {
       .handle
       .tx
       .send(VmMessage::Inline(job))
-      .map_err(|_| ScriptError::internal("session VM loop is gone".to_string()))?;
+      .map_err(|_| self.handle.gone("session VM loop is gone"))?;
     self.handle.answer(rx).await
   }
 }
@@ -324,7 +345,10 @@ pub struct VmShutdown {
 /// runtime alive) and is the only future that ever polls the runtime's
 /// schedular.
 pub fn spawn_vm_loop(ctx: &AsyncContext) -> (VmHandle, VmShutdown) {
-  spawn_vm_loop_with_capacity(ctx, DEFAULT_VM_CAPACITY, false, Arc::default())
+  {
+    let turns = Arc::new(TimeoutState::new(Arc::new(crate::limits::NeverParked), None));
+    spawn_vm_loop_with_capacity(ctx, DEFAULT_VM_CAPACITY, false, Arc::default(), turns)
+  }
 }
 
 pub(crate) fn vm_channel_pair(
@@ -340,7 +364,10 @@ pub(crate) fn vm_channel_pair(
   (
     VmHandle {
       tx,
-      admission: Arc::new(AtomicUsize::new(capacity)),
+      shared: Arc::new(Shared {
+        admission: AtomicUsize::new(capacity),
+        ended: Arc::default(),
+      }),
     },
     VmShutdown { _tx: shutdown_tx },
     rx,
@@ -353,51 +380,89 @@ pub(crate) async fn drive_vm_loop(
   mut rx: tokio::sync::mpsc::UnboundedReceiver<VmMessage>,
   mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
   arenas: Arc<Watch>,
+  turns: Arc<TimeoutState>,
+  ended: Arc<Ended>,
 ) {
-  let _ = loop_ctx
-    .async_with(async |ctx| {
-      let _ending = ferrijs_std::ending::Ending::new(&ctx);
-      let background = ferrijs_std::background::Background::install(&ctx);
-      loop {
-        tokio::select! {
-          // Polled in order rather than from a random start: the order
-          // is no fairness question with a shutdown branch that fires
-          // once, and the random start costs a thread-local RNG draw on
-          // every job.
-          biased;
-          msg = rx.recv() => match msg {
-            Some(first) => {
-              let mut cur = Some(first);
-              while let Some(msg) = cur {
-                match msg {
-                  VmMessage::Inline(f) => {
-                    let mut f = Some(f);
-                    let cont = std::future::poll_fn(|cx| {
-                      Poll::Ready(f.take().and_then(|job| job(ctx.clone(), cx)))
-                    })
-                    .await;
-                    if let Some(fut) = cont {
-                      ctx.spawn(fut);
-                    }
-                  },
-                  VmMessage::Spawn(job) => ctx.spawn(job(ctx.clone())),
-                }
-                cur = rx.try_recv().ok();
+  let looping = loop_ctx.async_with(async |ctx| {
+    let _ending = ferrijs_std::ending::Ending::new(&ctx);
+    let background = ferrijs_std::background::Background::install(&ctx);
+    let failed = ferrijs_std::uncaught::failed_job(&ctx);
+    let mut failure = None;
+    loop {
+      tokio::select! {
+        // Polled in order rather than from a random start: the order
+        // is no fairness question with a shutdown branch that fires
+        // once, and the random start costs a thread-local RNG draw on
+        // every job.
+        biased;
+        msg = rx.recv() => match msg {
+          Some(first) => {
+            let mut cur = Some(first);
+            while let Some(msg) = cur {
+              match msg {
+                VmMessage::Inline(f) => {
+                  let mut f = Some(f);
+                  let cont = std::future::poll_fn(|cx| {
+                    Poll::Ready(f.take().and_then(|job| job(ctx.clone(), cx)))
+                  })
+                  .await;
+                  if let Some(fut) = cont {
+                    ctx.spawn(fut);
+                  }
+                },
+                VmMessage::Spawn(job) => ctx.spawn(job(ctx.clone())),
               }
-            },
-            None => break,
+              cur = rx.try_recv().ok();
+              if cur.is_some() {
+                turns.next_turn();
+              }
+            }
           },
-          () = std::future::poll_fn(|cx| {
-            background.poll(cx);
-            arenas.settle();
-            std::pin::Pin::new(&mut shutdown_rx).poll(cx).map(|_| ())
-          }) => break,
-        }
+          None => break,
+        },
+        () = std::future::poll_fn(|cx| {
+          background.poll(cx);
+          if let Some(job) = failed.take() {
+            failure = Some(job);
+            return Poll::Ready(());
+          }
+          arenas.settle();
+          std::pin::Pin::new(&mut shutdown_rx).poll(cx).map(|_| ())
+        }) => break,
       }
-      #[cfg(feature = "napi")]
-      ferrijs_napi::teardown_env(&ctx);
-    })
-    .await;
+    }
+    #[cfg(feature = "napi")]
+    ferrijs_napi::teardown_env(&ctx);
+    failure
+  });
+  let mut looping = std::pin::pin!(looping);
+  let done = std::future::poll_fn(|cx| {
+    turns.next_turn();
+    looping.as_mut().poll(cx)
+  })
+  .await;
+  if let Some(failure) = done.unwrap_or_else(Some) {
+    // A job of the engine's own failed, which only a halt or a lack of memory can
+    // make it do. Whatever waited for it waits in vain.
+    let error = loop_ctx.with(|ctx| why(&ctx, failure)).await;
+    let _ = ended.0.set(error);
+  }
+}
+
+fn why(ctx: &Ctx<'_>, failure: rquickjs::JobError) -> ScriptError {
+  let thrown = failure.into_value(ctx).ok();
+  let mut error = match thrown.filter(|thrown| !thrown.is_null() && !thrown.is_undefined()) {
+    Some(thrown) => {
+      let error = ctx.throw(thrown);
+      ScriptError::from_caught(ctx, rquickjs::CaughtError::from_error(ctx, error), "")
+    },
+    // There was no room for the error itself.
+    None => ScriptError::internal("out of memory"),
+  };
+  if error.message.contains("out of memory") {
+    error.kind = ScriptErrorKind::MemoryLimit;
+  }
+  error
 }
 
 pub(crate) fn spawn_vm_loop_with_capacity(
@@ -405,9 +470,10 @@ pub(crate) fn spawn_vm_loop_with_capacity(
   capacity: usize,
   may_load_addons: bool,
   arenas: Arc<Watch>,
+  turns: Arc<TimeoutState>,
 ) -> (VmHandle, VmShutdown) {
   let (handle, shutdown, rx, shutdown_rx) = vm_channel_pair(capacity);
-  let vm_loop = drive_vm_loop(ctx.clone(), rx, shutdown_rx, arenas);
+  let vm_loop = drive_vm_loop(ctx.clone(), rx, shutdown_rx, arenas, turns, handle.ended());
   #[cfg(feature = "napi")]
   if may_load_addons && tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
   {

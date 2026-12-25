@@ -213,8 +213,22 @@ async fn web_platform_objects_match_the_spec() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_answer_is_nodes() {
-  let run = run(include_str!("fetch/semantics.js")).await;
-  let said: Vec<String> = serde_json::from_value(run.result.expect("runs")).expect("lines");
-  let known: Vec<&str> = include_str!("fetch/semantics.node27.txt").lines().collect();
-  assert_eq!(said, known);
+  let source = include_str!("fetch/semantics.js");
+  let frozen = Runtime::builder()
+    .realm(ferrijs::RealmOptions {
+      freeze_intrinsics: true,
+      ..ferrijs::RealmOptions::default()
+    })
+    .build()
+    .await
+    .expect("runtime");
+  let runs = [
+    run(source).await,
+    frozen.eval_script(source, &[], RunOptions::default()).await,
+  ];
+  for run in runs {
+    let said: Vec<String> = serde_json::from_value(run.result.expect("runs")).expect("lines");
+    let known: Vec<&str> = include_str!("fetch/semantics.node27.txt").lines().collect();
+    assert_eq!(said, known);
+  }
 }

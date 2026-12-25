@@ -1,7 +1,7 @@
 //! Resource ceilings, and the deadline the interrupt handler reads.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Default per-run wall-clock timeout (5 minutes).
@@ -47,6 +47,10 @@ pub struct Limits {
   /// the interpreter past it; the backstop frees a run parked on a
   /// native await.
   ///
+  /// What a run leaves behind (a timer, a listener) runs after it with nothing
+  /// armed. Each turn of the realm's loop then has as long as this, so a
+  /// callback that never ends is halted too, and poisons the realm.
+  ///
   /// `None` arms no budget: a run lasts as long as its body does, and
   /// nothing halts a script that never finishes. For a host whose runs
   /// legitimately wait for minutes or longer (an interactive console);
@@ -63,9 +67,9 @@ pub struct Limits {
   /// A host that keeps one realm per unit of work (a mock file, a spec)
   /// and treats a timeout as that unit's failure rather than the
   /// realm's can set it `false`, and gets a `Timeout` it can serve the
-  /// next request through. The caveat is real and does not go away: a
-  /// continuation that later resumes runs with no budget armed, because
-  /// nothing is left to arm it against.
+  /// next request through. The caveat is real: a
+  /// continuation that later resumes does so outside any run, with the
+  /// budget of one turn.
   pub backstop_poisons: bool,
 }
 
@@ -197,6 +201,15 @@ pub(crate) struct TimeoutState {
   /// Set by the interrupt handler when it force-halted the interpreter.
   /// Never cleared: the realm is poisoned from then on.
   pub timed_out: AtomicBool,
+  /// Runs in progress that have no budget, during which nothing is halted.
+  unbounded: AtomicU32,
+  /// Goes up each time the realm's loop is entered.
+  turn: AtomicU32,
+  /// The turn the interrupt handler saw last, and when it first saw it.
+  seen_turn: AtomicU32,
+  seen_at_ms: AtomicU64,
+  /// What one turn may take when no run is in progress.
+  turn_limit_ms: u64,
   pub cancelled: AtomicBool,
   clock: Arc<dyn PauseClock>,
   /// [`PauseClock::never_parks`], read once: it cannot change, and the
@@ -218,7 +231,7 @@ const FAST_TOKEN: u64 = u64::MAX;
 impl TimeoutState {
   pub const DISARMED: u64 = u64::MAX;
 
-  pub fn new(clock: Arc<dyn PauseClock>) -> Self {
+  pub fn new(clock: Arc<dyn PauseClock>, turn_limit: Option<Duration>) -> Self {
     Self {
       epoch: Instant::now(),
       fast_ms: AtomicU64::new(Self::DISARMED),
@@ -226,6 +239,13 @@ impl TimeoutState {
       armed: std::sync::Mutex::new(Vec::new()),
       next_token: AtomicU64::new(1),
       timed_out: AtomicBool::new(false),
+      unbounded: AtomicU32::new(0),
+      turn: AtomicU32::new(1),
+      seen_turn: AtomicU32::new(0),
+      seen_at_ms: AtomicU64::new(0),
+      turn_limit_ms: turn_limit.map_or(Self::DISARMED, |limit| {
+        u64::try_from(limit.as_millis()).unwrap_or(Self::DISARMED)
+      }),
       cancelled: AtomicBool::new(false),
       never_parks: clock.never_parks(),
       clock,
@@ -233,9 +253,11 @@ impl TimeoutState {
   }
 
   fn deadline_ms(&self, deadline: Instant) -> u64 {
-    u64::try_from(deadline.saturating_duration_since(self.epoch).as_millis())
-      .unwrap_or(Self::DISARMED - 1)
-      .min(Self::DISARMED - 1)
+    // Rounded up, so that no run is told it took less than it may.
+    let since = deadline.saturating_duration_since(self.epoch);
+    let part = u64::from(since.subsec_nanos().div_ceil(1_000_000));
+    let ms = since.as_secs().saturating_mul(1000).saturating_add(part);
+    ms.min(Self::DISARMED - 1)
   }
 
   fn armed(&self) -> std::sync::MutexGuard<'_, Vec<(u64, u64, u64)>> {
@@ -292,6 +314,51 @@ impl TimeoutState {
       return 0;
     }
     u64::try_from(self.clock.parked_now().as_millis()).unwrap_or(u64::MAX)
+  }
+
+  /// The realm's loop is entered, or starts on another job.
+  pub fn next_turn(&self) {
+    // Written by the loop alone.
+    let turn = self.turn.load(Ordering::Relaxed).wrapping_add(1);
+    self.turn.store(turn, Ordering::Relaxed);
+  }
+
+  /// A run without a budget begins.
+  pub fn begin_unbounded(&self) {
+    self.unbounded.fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn end_unbounded(&self) {
+    self.unbounded.fetch_sub(1, Ordering::Relaxed);
+  }
+
+  /// Whether the interpreter is to stop where it is.
+  ///
+  /// What a run leaves behind, such as a timer or an answer that comes late, has no
+  /// budget of a run's: each turn of the loop has as long as a run would.
+  /// Nothing more runs in a realm that was halted once.
+  pub fn halts(&self) -> bool {
+    if self.timed_out.load(Ordering::Relaxed) || self.expired() {
+      self.timed_out.store(true, Ordering::Relaxed);
+      return true;
+    }
+    let is_armed = self.fast_ms.load(Ordering::Relaxed) != Self::DISARMED
+      || self.earliest_ms.load(Ordering::Relaxed) != Self::DISARMED;
+    if is_armed || self.unbounded.load(Ordering::Relaxed) != 0 || self.turn_limit_ms == Self::DISARMED {
+      return false;
+    }
+    let turn = self.turn.load(Ordering::Relaxed);
+    let elapsed = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let now = elapsed.saturating_sub(self.parked_ms());
+    if self.seen_turn.swap(turn, Ordering::Relaxed) != turn {
+      self.seen_at_ms.store(now, Ordering::Relaxed);
+      return false;
+    }
+    let halts = now.saturating_sub(self.seen_at_ms.load(Ordering::Relaxed)) >= self.turn_limit_ms;
+    if halts {
+      self.timed_out.store(true, Ordering::Relaxed);
+    }
+    halts
   }
 
   /// Whether the earliest armed budget has run out. Cheap on the common
@@ -505,7 +572,7 @@ mod tests {
 
   #[test]
   fn disarmed_deadline_never_expires() {
-    let state = TimeoutState::new(Arc::new(NeverParked));
+    let state = TimeoutState::new(Arc::new(NeverParked), None);
     assert!(!state.expired());
     let token = state.arm(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
     assert!(state.expired());
@@ -515,7 +582,7 @@ mod tests {
 
   #[test]
   fn the_earliest_of_several_budgets_wins_and_survives_the_others_ending() {
-    let state = TimeoutState::new(Arc::new(NeverParked));
+    let state = TimeoutState::new(Arc::new(NeverParked), None);
     let far = state.arm(Instant::now() + Duration::from_mins(1));
     let near = state.arm(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
     assert!(state.expired());

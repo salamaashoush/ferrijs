@@ -10,6 +10,7 @@ use crate::utils::{
   object::not_a_object_error,
   result::ResultExt,
   string::get_coerced_defined_string,
+  weight,
 };
 use rquickjs::{
   Array, ArrayBuffer, Class, Coerced, Ctx, Exception, FromJs, IntoJs, JsIterator, Result, TypedArray, Value,
@@ -199,7 +200,7 @@ impl<'js> Blob<'js> {
 impl<'js> Blob<'js> {
   pub fn from_bytes(ctx: &Ctx<'js>, data: Vec<u8>, content_type: Option<String>) -> Result<Self> {
     let mime_type = content_type.map_or_default(normalize_type);
-    let data = ArrayBuffer::new(ctx.clone(), data)?;
+    let data = weight::buffer(ctx, data)?;
     Ok(Self { data, mime_type })
   }
 
@@ -237,7 +238,7 @@ impl<'js> Blob<'js> {
 
     // Transfer Vec ownership to JS — QuickJS calls the drop callback when
     // the ArrayBuffer is GC'd, so no extra Rust-side copy.
-    let data = ArrayBuffer::new(ctx, bytes)?;
+    let data = weight::buffer(&ctx, bytes)?;
 
     Ok(Self { data, mime_type })
   }

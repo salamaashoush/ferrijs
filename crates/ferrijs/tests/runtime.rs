@@ -976,6 +976,42 @@ async fn the_script_cache_stays_within_its_bound() {
   }
 }
 
+#[tokio::test]
+async fn nothing_shared_is_left_open_in_a_frozen_realm() {
+  let rt = Runtime::builder()
+    .realm(RealmOptions {
+      freeze_intrinsics: true,
+      ..RealmOptions::default()
+    })
+    .build()
+    .await
+    .expect("runtime");
+  let source = r"
+    const proto = Object.getPrototypeOf;
+    const queue = Object.getOwnPropertyNames(globalThis).map((name) => [name, globalThis[name]])
+      .filter(([, value]) => typeof value === 'function' || value === Math || value === JSON || value === Reflect);
+    queue.push(['async', proto(async () => {})], ['generator', proto(function* () {})], ['both', proto(async function* () {})],
+      ['array iterator', proto([].values())], ['map iterator', proto(new Map().keys())], ['set iterator', proto(new Set().keys())],
+      ['string iterator', proto(''[Symbol.iterator]())], ['matches', proto(''.matchAll(/a/g))], ['helper', proto([].values().map(String))]);
+    const seen = new Set(), open = [];
+    while (queue.length) {
+      const [path, value] = queue.shift();
+      if (Object(value) !== value || seen.has(value)) continue;
+      seen.add(value);
+      if (!Object.isFrozen(value)) { open.push(path); continue; }
+      for (const key of Reflect.ownKeys(value)) {
+        const own = Object.getOwnPropertyDescriptor(value, key);
+        for (const part of ['value', 'get', 'set']) queue.push([`${path}.${String(key)}`, own[part]]);
+      }
+      queue.push([`${path}.__proto__`, proto(value)]);
+    }
+    process.exitCode = 0; console.mine = 1; globalThis.own = 1;
+    class Mine extends EventTarget { constructor() { super(); this.name = 'mine'; } }
+    return [open, seen.size > 900, new Mine().name, new URL('http://a.example/?b=1').searchParams.get('b')]";
+  let run = rt.eval_script(source, &[], RunOptions::default()).await;
+  assert_eq!(ok(&run), &serde_json::json!([[], true, "mine", "1"]));
+}
+
 /// What is made when it is first asked for is made after the freeze, on prototypes
 /// that cannot be assigned to.
 #[tokio::test]

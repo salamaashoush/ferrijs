@@ -636,7 +636,7 @@ impl Requests<'_, '_> {
     if let Err(error) = told {
       crate::uncaught::report_error(self.ctx, &error);
     }
-    let _ = self.ctx.drain_jobs();
+    crate::uncaught::drain(self.ctx);
   }
 }
 
@@ -764,7 +764,7 @@ impl<'js> Talk<'js> {
     if let Err(error) = told {
       crate::uncaught::report_error(&self.ctx, &error);
     }
-    let _ = self.ctx.drain_jobs();
+    crate::uncaught::drain(&self.ctx);
   }
 
   fn is_done(&self) -> bool {

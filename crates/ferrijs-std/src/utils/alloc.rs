@@ -20,5 +20,6 @@ pub fn zeroed(ctx: &Ctx<'_>, name: &str, length: usize) -> Result<Vec<u8>> {
       &format!("The value of \"{name}\" is out of range. It must be >= 0 && <= {MAX_BYTES}. Received {length}"),
     ));
   }
+  super::weight::check_room(ctx, length)?;
   Ok(vec![0; length])
 }

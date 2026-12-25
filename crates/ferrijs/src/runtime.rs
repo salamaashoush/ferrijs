@@ -35,6 +35,8 @@ use crate::realm::RealmOptions;
 use crate::redact::Redactor;
 use crate::result::ConsoleEntry;
 use crate::source_map::{CompiledModule, SourceMapper};
+use ferrijs_std::utils::weight::Weight;
+
 use crate::vm::{VmHandle, VmShutdown, drive_vm_loop, spawn_vm_loop_with_capacity, vm_channel_pair};
 use crate::vm_with;
 
@@ -680,6 +682,8 @@ pub struct Runtime {
   config: Config,
   registry: Arc<ModuleRegistry>,
   applied: AppliedLimits,
+  /// What the realm holds beside the engine's own memory, under the same limit.
+  weight: Arc<Weight>,
   timeout: Arc<TimeoutState>,
   poisoned: AtomicBool,
   /// Streaming-only capture installed when the realm was built (`None` when
@@ -716,6 +720,8 @@ struct RunGuard<'a> {
   runtime: &'a Runtime,
   /// The run's budget, when it has one.
   token: Option<crate::limits::ArmToken>,
+  /// It has none, and nothing is to halt it.
+  is_unbounded: bool,
   /// Restores the realm's previous console capture when a per-run
   /// `RunOptions::console_sink` override ends.
   console_override: Option<crate::console_fmt::ConsoleOverrideGuard>,
@@ -729,6 +735,9 @@ impl RunGuard<'_> {
     self.pending = false;
     if let Some(token) = self.token.take() {
       self.runtime.timeout.disarm(token);
+    }
+    if std::mem::take(&mut self.is_unbounded) {
+      self.runtime.timeout.end_unbounded();
     }
     self.console_override.take();
   }
@@ -770,7 +779,10 @@ impl Runtime {
     // deadline cell. Installing per run and never disarming would let a
     // stale deadline force-halt a callback entering the interpreter
     // between runs.
-    let timeout = Arc::new(TimeoutState::new(Arc::clone(&config.pause_clock)));
+    let timeout = Arc::new(TimeoutState::new(
+      Arc::clone(&config.pause_clock),
+      config.limits.timeout,
+    ));
 
     // The module table: the standard library plus every extension's
     // modules, gathered BEFORE the loader is set, because `QuickJS`
@@ -821,6 +833,7 @@ impl Runtime {
       let (init_tx, init_rx) =
         tokio::sync::oneshot::channel::<Result<(VmHandle, VmShutdown, Arc<Watch>), ScriptError>>();
       let shard_timeout = Arc::clone(&timeout);
+      let loop_timeout = Arc::clone(&timeout);
       cluster.submit_realm(move |shard_guard| async move {
         let _guard = shard_guard;
         // SAFETY: `runtime`, `ctx`, and `drive_vm_loop` live and drop
@@ -843,12 +856,7 @@ impl Runtime {
         runtime
           .set_interrupt_handler(Some(Box::new(move || {
             watched.settle();
-            if shard_timeout.expired() {
-              shard_timeout.timed_out.store(true, Ordering::Relaxed);
-              true
-            } else {
-              false
-            }
+            shard_timeout.halts()
           })))
           .await;
         runtime
@@ -877,12 +885,14 @@ impl Runtime {
           },
         };
         let (handle, shutdown, rx, shutdown_rx) = vm_channel_pair(vm_capacity);
+        let ended = handle.ended();
+        let turns = Arc::clone(&loop_timeout);
         if init_tx.send(Ok((handle, shutdown, Arc::clone(&arenas)))).is_err() {
           drop(ctx);
           drop(runtime);
           return;
         }
-        drive_vm_loop(ctx, rx, shutdown_rx, arenas).await;
+        drive_vm_loop(ctx, rx, shutdown_rx, arenas, turns, ended).await;
         // Explicitly drop `runtime` here on the shard thread after `ctx` has
         // been dropped inside `drive_vm_loop`, so `JS_FreeRuntime` and
         // `mi_heap_delete` execute on the owning OS thread.
@@ -907,12 +917,7 @@ impl Runtime {
         runtime
           .set_interrupt_handler(Some(Box::new(move || {
             watched.settle();
-            if state.expired() {
-              state.timed_out.store(true, Ordering::Relaxed);
-              true
-            } else {
-              false
-            }
+            state.halts()
           })))
           .await;
       }
@@ -946,7 +951,13 @@ impl Runtime {
         config.napi && !matches!(config.permissions.permissions().ffi, ferrijs_permissions::Allow::None);
       #[cfg(not(feature = "napi"))]
       let may_load_addons = false;
-      let (vm, vm_shutdown) = spawn_vm_loop_with_capacity(&ctx, vm_capacity, may_load_addons, Arc::clone(&arenas));
+      let (vm, vm_shutdown) = spawn_vm_loop_with_capacity(
+        &ctx,
+        vm_capacity,
+        may_load_addons,
+        Arc::clone(&arenas),
+        Arc::clone(&timeout),
+      );
       (Some(runtime), vm, vm_shutdown, arenas)
     };
 
@@ -1016,8 +1027,12 @@ impl Runtime {
     let uncaught_redactor = config.redactor.clone();
     let fail_on_unhandled_rejection = config.fail_on_unhandled_rejection;
 
+    let weight = Weight::new(memory_limit);
+    let install_weight = Arc::clone(&weight);
+
     let installed: Result<Result<(), ScriptError>, ScriptError> = vm_with!(vm => |ctx| {
       let _ = ctx.store_userdata(VmHandleUd(ud_vm));
+      install_weight.install(&ctx);
       let _ = ctx.store_userdata(RegistryUd(Arc::clone(&install_registry)));
       #[allow(unsafe_code)]
       {
@@ -1153,6 +1168,7 @@ impl Runtime {
       config,
       registry,
       applied,
+      weight,
       timeout,
       poisoned: AtomicBool::new(false),
       streaming_console,
@@ -1206,7 +1222,8 @@ impl Runtime {
   /// the host discards the realm.
   #[must_use]
   pub fn poisoned(&self) -> bool {
-    self.poisoned.load(Ordering::Relaxed)
+    // A callback was halted outside any run, or the loop ended under one.
+    self.poisoned.load(Ordering::Relaxed) || self.timeout.timed_out.load(Ordering::Relaxed) || self.vm.is_closed()
   }
 
   /// A cloneable handle to the run deadline, for a host that re-arms it
@@ -1267,7 +1284,7 @@ impl Runtime {
     }
     if let Some(engine) = &self.engine {
       if mem_changed {
-        engine.set_memory_limit(memory).await;
+        engine.set_memory_limit(self.weight.set_limit(memory)).await;
       }
       if stack_changed {
         engine.set_max_stack_size(stack).await;
@@ -1276,6 +1293,11 @@ impl Runtime {
         engine.set_gc_threshold(gc).await;
       }
     } else {
+      let memory = if mem_changed {
+        self.weight.set_limit(memory)
+      } else {
+        memory
+      };
       let _ = self
         .vm
         .with_sync(move |ctx| {
@@ -1372,9 +1394,13 @@ impl Runtime {
     };
     // A budget no `Instant` can hold is no budget, rather than a panic.
     let deadline = timeout.and_then(|limit| started.checked_add(limit));
+    if deadline.is_none() {
+      self.timeout.begin_unbounded();
+    }
     let mut guard = RunGuard {
       runtime: self,
       token: deadline.map(|deadline| self.timeout.arm(deadline)),
+      is_unbounded: deadline.is_none(),
       console_override,
       pending: true,
     };
@@ -1458,7 +1484,8 @@ impl Runtime {
       return true;
     };
     let mut pause = Duration::from_micros(100);
-    while !self.uncaught.failed() && (engine.is_job_pending().await || self.addons_busy().await) {
+    while !self.uncaught.failed() && !self.vm.is_closed() && (engine.is_job_pending().await || self.addons_busy().await)
+    {
       if self.timeout.expired() {
         return false;
       }
@@ -1497,12 +1524,13 @@ impl Runtime {
         result: Ok(value),
         duration_ms,
         console: drained,
-        poisoned: false,
+        // A callback may have been halted while this run waited for its turn.
+        poisoned: self.poisoned.load(Ordering::Relaxed) || self.timeout.timed_out.load(Ordering::Relaxed),
       },
       Err(mut err) => {
         let timed_out = self.timeout.timed_out.load(Ordering::Relaxed);
         let oom = is_oom(&err);
-        let poisoned = timed_out || oom;
+        let poisoned = timed_out || oom || self.vm.is_closed();
         if timed_out {
           // A run with no budget of its own was halted by the host's
           // deadline, whose length is the host's to know: the run's own

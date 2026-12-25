@@ -30,9 +30,11 @@
 //! whatever the resting state happens to be. Hosts without such state
 //! install [`NoPolicy`].
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Poll, Waker};
@@ -43,6 +45,8 @@ use rquickjs::function::{Func, Rest, This};
 use rquickjs::{Class, Ctx, Function, JsLifetime, Value, class::Trace};
 use tokio::sync::Notify;
 use tokio::time::Instant;
+
+use crate::utils::weight::{Charge, SMALL};
 
 /// Past this nesting depth the HTML spec raises a sub-4ms delay to 4ms.
 /// It is what stops `setTimeout(f, 0)` recursion from spinning the loop
@@ -61,6 +65,7 @@ const MAX_FREE_NESTING: u32 = 5;
 struct Timers {
   nesting: Arc<AtomicU32>,
   turns: Turns,
+  waiting: Waiting,
   /// The timers a script has turned into numbers, by that number.
   numbered: Arc<Mutex<BTreeMap<u32, Weak<Handle>>>>,
 }
@@ -353,6 +358,42 @@ struct Armed<'js, P> {
   level: u32,
   deadline: Instant,
   handle: Arc<Handle>,
+  _counted: Counted,
+}
+
+/// How many timers wait, for the memory they take. They are weighed a batch at a time.
+#[derive(Clone, Default)]
+struct Waiting(Rc<(Cell<usize>, RefCell<Charge>)>);
+
+/// About what one takes beside its callback: its future, and its places in the line and
+/// in the clock's wheel.
+const WEIGHT: usize = SMALL;
+const BATCH: usize = 64;
+
+impl Waiting {
+  fn count(&self, ctx: &Ctx<'_>) -> rquickjs::Result<Counted> {
+    let (count, charge) = &*self.0;
+    let next = count.get() + 1;
+    if next.is_multiple_of(BATCH) && charge.borrow().bytes() < next * WEIGHT {
+      let more = Charge::of(ctx, next * WEIGHT)?;
+      drop(charge.replace(more));
+    }
+    count.set(next);
+    Ok(Counted(self.clone()))
+  }
+}
+
+struct Counted(Waiting);
+
+impl Drop for Counted {
+  fn drop(&mut self) {
+    let (count, charge) = &*self.0.0;
+    let left = count.get() - 1;
+    count.set(left);
+    if left.is_multiple_of(BATCH) {
+      charge.borrow_mut().shrink(left * WEIGHT);
+    }
+  }
 }
 
 fn schedule<'js, P: CallbackPolicy>(
@@ -381,6 +422,7 @@ fn schedule<'js, P: CallbackPolicy>(
     level,
     deadline: Instant::now() + clamped(requested, level),
     handle: Arc::clone(&handle),
+    _counted: timers.waiting.count(&ctx)?,
   };
   ctx.spawn(armed.run(timers));
   Class::instance(ctx, Timeout { handle })
@@ -466,7 +508,7 @@ impl<'js, P: CallbackPolicy> Armed<'js, P> {
     };
     // The microtask checkpoint after a task: what this callback queued
     // runs before the next timer. A job that throws has its own report.
-    let _ = ctx.drain_jobs();
+    crate::uncaught::drain(ctx);
     keep_running
   }
 }

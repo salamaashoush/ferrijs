@@ -386,6 +386,7 @@ fn install_group<'js>(ctx: &Ctx<'js>, index: usize) -> Result<()> {
       .collect();
     hide(ctx, &still)?;
   }
+  crate::utils::harden::installed(ctx, names.iter().map(|name| &**name))?;
 
   let mut define_property = None;
   for (name, state) in names.iter().zip(before) {

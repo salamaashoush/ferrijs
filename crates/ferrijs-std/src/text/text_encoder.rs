@@ -42,7 +42,7 @@ impl TextEncoder {
         Coerced::<rquickjs::String<'js>>::from_js(&ctx, string)?.0.into_value()
       };
       let bytes = get_lossy_string(string)?.into_bytes();
-      return TypedArray::<u8>::new(ctx, bytes).map(TypedArray::into_value);
+      return crate::utils::weight::view(&ctx, bytes).map(TypedArray::into_value);
     }
 
     TypedArray::new(ctx.clone(), []).map(|m: TypedArray<'_, u8>| m.into_value())

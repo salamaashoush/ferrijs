@@ -1090,16 +1090,16 @@ pub(crate) fn new_env(ctx: &Ctx<'_>, file: &std::path::Path, api_version: i32) -
       // completion (matching Node/libuv's microtask checkpoint discipline,
       // which `napi-rs` v3 thenable promises rely on so `then(resolve, reject)`
       // registers resolvers before a fast background completion settles).
-      let _ = pump_ctx.drain_jobs();
+      ferrijs_std::uncaught::drain(&pump_ctx);
       process_loop_event(&pump_ctx, &pump_env, first);
-      let _ = pump_ctx.drain_jobs();
+      ferrijs_std::uncaught::drain(&pump_ctx);
       // Batch-drain any queued events under the same runtime lock acquisition.
       while let Ok(next) = loop_rx.try_recv() {
         if pump_env.is_torn_down() {
           break;
         }
         process_loop_event(&pump_ctx, &pump_env, next);
-        let _ = pump_ctx.drain_jobs();
+        ferrijs_std::uncaught::drain(&pump_ctx);
       }
     }
   });

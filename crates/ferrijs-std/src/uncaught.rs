@@ -109,6 +109,51 @@ pub fn report_error(ctx: &Ctx<'_>, error: &rquickjs::Error) {
   }
 }
 
+/// A job of the engine's own that failed, for the realm's loop to look at.
+#[derive(Clone, Default)]
+pub struct FailedJob(std::rc::Rc<(std::cell::Cell<bool>, std::cell::Cell<Option<rquickjs::JobError>>)>);
+
+impl FailedJob {
+  /// Take it, if one did since.
+  #[inline]
+  #[must_use]
+  pub fn take(&self) -> Option<rquickjs::JobError> {
+    if self.0.0.get() { self.0.1.take() } else { None }
+  }
+}
+
+struct Failed(FailedJob);
+
+// SAFETY: a job's error is a number, not a value.
+#[allow(unsafe_code)]
+unsafe impl rquickjs::JsLifetime<'_> for Failed {
+  type Changed<'to> = Failed;
+}
+
+/// Where [`drain`] puts the job that failed.
+#[must_use]
+pub fn failed_job(ctx: &Ctx<'_>) -> FailedJob {
+  let failed = FailedJob::default();
+  let _ = ctx.store_userdata(Failed(failed.clone()));
+  failed
+}
+
+/// Run what is queued, as after each task.
+///
+/// What a script throws there has its own report. A job that fails all the same was
+/// halted or had no memory left, and whatever awaits it would wait for ever: the
+/// realm's loop is told, and ends.
+pub fn drain(ctx: &Ctx<'_>) {
+  if let Err(failure) = ctx.drain_jobs()
+    && !crate::node::process::is_exiting(ctx)
+    && let Some(failed) = ctx.userdata::<Failed>()
+  {
+    let (is_there, job) = &*failed.0.0;
+    job.set(Some(failure));
+    is_there.set(true);
+  }
+}
+
 /// Report the exception pending on `ctx`, unless it is the interpreter
 /// being halted, which must keep unwinding. Answers the job's result.
 ///

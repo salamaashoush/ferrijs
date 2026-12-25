@@ -77,7 +77,7 @@ impl<'js> Feed<'js> {
   ///
   /// As [`Self::chunk`].
   pub fn bytes(&self, chunk: Vec<u8>) -> Result<()> {
-    let array = rquickjs::TypedArray::<u8>::new(self.ctx.clone(), chunk)?.into_value();
+    let array = crate::utils::weight::view(&self.ctx, chunk)?.into_value();
     self.with(|w, stream| {
       if !stream.is_open() {
         return Ok(());

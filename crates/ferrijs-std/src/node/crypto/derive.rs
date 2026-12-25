@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU32;
 
-use rquickjs::{ArrayBuffer, Ctx, IntoJs as _, Result, Value};
+use rquickjs::{Ctx, IntoJs as _, Result, Value};
 
 use super::fault::{Fault, Outcome};
 use super::given::{self, bytes, member};
@@ -169,7 +169,7 @@ fn expanded<'js>(call: &Call<'_, 'js>, waits: bool) -> Result<Value<'js>> {
     hkdf(kind, &secret, &salt, &about, length).ok_or_else(failed)
   };
   job(ctx, &callback, run, |ctx, bytes| {
-    Ok(vec![ArrayBuffer::new(ctx.clone(), bytes)?.into_value()])
+    Ok(vec![crate::utils::weight::buffer(ctx, bytes)?.into_value()])
   })
 }
 

@@ -278,9 +278,9 @@ fn convert<'js>(ctx: &Ctx<'js>, kind: Kind, bytes: Bytes, content_type: Option<S
     Kind::Json => ctx.json_parse(decoded(&bytes).as_ref()),
     // Those of the message, unless another one shares them.
     Kind::ArrayBuffer => {
-      rquickjs::ArrayBuffer::new(ctx.clone(), Vec::from(bytes)).map(rquickjs::ArrayBuffer::into_value)
+      ferrijs_std::utils::weight::buffer(ctx, Vec::from(bytes)).map(rquickjs::ArrayBuffer::into_value)
     },
-    Kind::Bytes => Ok(rquickjs::TypedArray::new(ctx.clone(), Vec::from(bytes))?.into_value()),
+    Kind::Bytes => Ok(ferrijs_std::utils::weight::view(ctx, Vec::from(bytes))?.into_value()),
     Kind::Blob => {
       let blob = Blob::from_bytes(ctx, bytes.into(), content_type)?;
       Ok(Class::instance(ctx.clone(), blob)?.into_value())
