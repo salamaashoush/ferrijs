@@ -1032,7 +1032,8 @@ async fn everything_still_loads_in_a_frozen_realm() {
       for (const name of Object.getOwnPropertyNames(globalThis)) { try { globalThis[name]; } catch (error) { bad[name] = String(error); } }
       const { builtinModules } = require('module');
       for (const name of builtinModules) { try { require(name); } catch (error) { bad[`require ${name}`] = String(error); } }
-      return [bad, builtinModules.length > 20, Buffer.from('ok').toString()];
+      const listed = builtinModules.some((name) => name.startsWith('node:')) || require('sys') !== require('util');
+      return [bad, builtinModules.length > 20 && !listed, Buffer.from('ok').toString()];
       ",
       &[],
       RunOptions::default(),

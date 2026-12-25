@@ -439,7 +439,7 @@ pub fn modules() -> Vec<NodeModule> {
       namespace: os_namespace,
     },
     NodeModule {
-      specifiers: &["util", "node:util"],
+      specifiers: &["util", "node:util", "sys", "node:sys"],
       declare: declare_fn::<UtilModule>(),
       namespace: |ctx| crate::node::util::util_object(ctx),
     },

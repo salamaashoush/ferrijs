@@ -722,7 +722,11 @@ fn module_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
   ns.set("isBuiltin", Function::new(ctx.clone(), is_builtin)?)?;
   let builtins = Array::new(ctx.clone())?;
   if let Some(st) = ctx.userdata::<RequireState>() {
-    for (i, name) in st.registry.names_iter().enumerate() {
+    // The prefixed name only where there is no other, as in Node.
+    let has_other = |name: &str| name.strip_prefix("node:").is_some_and(|bare| st.registry.serves(bare));
+    let mut names: Vec<&str> = st.registry.names_iter().filter(|name| !has_other(name)).collect();
+    names.sort_unstable();
+    for (i, name) in names.into_iter().enumerate() {
       builtins.set(i, name)?;
     }
   }
