@@ -18,6 +18,7 @@ use super::der;
 use super::digest::{Kind, Mac, digest, hkdf};
 use super::kem::Kem;
 use super::own::number::Modulus;
+use super::own::rsa as by_hand;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Curve {
@@ -52,9 +53,11 @@ pub(crate) enum Refused {
   Unsupported(&'static str),
   /// The key is of a kind that has no such operation.
   NotFor,
+  /// The key is too short for what it is to sign.
+  NoRoom,
 }
 
-use Refused::{Malformed, NotFor, Unsupported};
+use Refused::{Malformed, NoRoom, NotFor, Unsupported};
 
 pub(crate) type Answer<T> = Result<T, Refused>;
 
@@ -179,29 +182,31 @@ impl Curve {
     }
   }
 
-  /// How it signs what was digested so. A curve and a digest go together here as
-  /// the library has them.
-  fn signing(self, kind: Kind) -> Answer<&'static EcdsaSigningAlgorithm> {
-    Ok(match (self, kind) {
-      (Self::P256, Kind::Sha256) => &lc::ECDSA_P256_SHA256_FIXED_SIGNING,
-      (Self::P384, Kind::Sha384) => &lc::ECDSA_P384_SHA384_FIXED_SIGNING,
-      (Self::P521, Kind::Sha256) => &lc::ECDSA_P521_SHA256_FIXED_SIGNING,
-      (Self::P521, Kind::Sha384) => &lc::ECDSA_P521_SHA384_FIXED_SIGNING,
-      (Self::P521, Kind::Sha512) => &lc::ECDSA_P521_SHA512_FIXED_SIGNING,
-      _ => return Err(OTHER_DIGEST),
-    })
+  fn signing(self) -> &'static EcdsaSigningAlgorithm {
+    match self {
+      Self::P256 => &lc::ECDSA_P256_SHA256_FIXED_SIGNING,
+      Self::P384 => &lc::ECDSA_P384_SHA384_FIXED_SIGNING,
+      Self::P521 => &lc::ECDSA_P521_SHA512_FIXED_SIGNING,
+    }
   }
 
-  fn verifying(self, kind: Kind) -> Answer<&'static EcdsaVerificationAlgorithm> {
-    Ok(match (self, kind) {
-      (Self::P256, Kind::Sha256) => &lc::ECDSA_P256_SHA256_FIXED,
-      (Self::P384, Kind::Sha384) => &lc::ECDSA_P384_SHA384_FIXED,
-      (Self::P521, Kind::Sha256) => &lc::ECDSA_P521_SHA256_FIXED,
-      (Self::P521, Kind::Sha384) => &lc::ECDSA_P521_SHA384_FIXED,
-      (Self::P521, Kind::Sha512) => &lc::ECDSA_P521_SHA512_FIXED,
-      _ => return Err(OTHER_DIGEST),
-    })
+  fn verifying(self) -> &'static EcdsaVerificationAlgorithm {
+    match self {
+      Self::P256 => &lc::ECDSA_P256_SHA256_FIXED,
+      Self::P384 => &lc::ECDSA_P384_SHA384_FIXED,
+      Self::P521 => &lc::ECDSA_P521_SHA512_FIXED,
+    }
   }
+}
+
+/// How PSS is to pad.
+#[derive(Clone, Copy)]
+pub(crate) struct Pss {
+  /// How long the salt is, or `None` for as long as the digest is, and any when it
+  /// is only looked at.
+  pub salt: Option<usize>,
+  /// What the mask is made with.
+  pub mask: Kind,
 }
 
 const OTHER_DIGEST: Refused = Unsupported("this digest is not supported with this key");
@@ -371,7 +376,6 @@ fn lc_public(algorithm: &'static agreement::Algorithm, private: &[u8]) -> Answer
 struct Readers {
   agree: OnceLock<agreement::PrivateKey>,
   oaep: OnceLock<rsa::OaepPrivateDecryptingKey>,
-  pkcs1: OnceLock<rsa::Pkcs1PrivateDecryptingKey>,
 }
 
 fn kept<T>(place: &OnceLock<T>, make: impl FnOnce() -> Answer<T>) -> Answer<&T> {
@@ -412,8 +416,13 @@ impl Pair {
         if !matches!(parts.as_deref(), Some([(der::INTEGER, _), (der::INTEGER, _)])) {
           return Err(Malformed);
         }
-        ParsedPublicKey::new(&lc::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY, bytes).map_err(|_| Malformed)?;
-        bytes.to_vec()
+        let pair = Self::made(algorithm, bytes.to_vec(), None);
+        let (n, e) = pair.rsa_numbers().ok_or(Malformed)?;
+        let is_one = by_hand::BITS.contains(&(pair.modulus_bits() as usize)) && Modulus::new(n).is_some();
+        if !is_one || e.last().is_none_or(|last| last & 1 == 0) || e == [1] {
+          return Err(Malformed);
+        }
+        return Ok(pair);
       },
       Algorithm::Ec(curve) => lc_point(curve, bytes)?,
       Algorithm::Ed25519 | Algorithm::X25519 if bytes.len() == 32 => bytes.to_vec(),
@@ -434,7 +443,9 @@ impl Pair {
     }
     let public = match algorithm {
       Algorithm::Rsa => {
-        let key = rsa::KeyPair::from_der(bytes).map_err(|_| Malformed)?;
+        let Ok(key) = rsa::KeyPair::from_der(bytes) else {
+          return Self::own_rsa(bytes);
+        };
         let public = key.public_key().as_ref().to_vec();
         let pair = Self::made(algorithm, public, Some(bytes.to_vec()));
         let _ = pair.signer.set(Signer::Rsa(key));
@@ -469,21 +480,38 @@ impl Pair {
     Self::from_private(algorithm, &made)
   }
 
-  pub fn generate_rsa(bits: u32) -> Answer<Self> {
+  pub fn generate_rsa(bits: u32, exponent: u64) -> Answer<Self> {
     let size = match bits {
-      2048 => rsa::KeySize::Rsa2048,
-      3072 => rsa::KeySize::Rsa3072,
-      4096 => rsa::KeySize::Rsa4096,
-      8192 => rsa::KeySize::Rsa8192,
-      _ => {
-        return Err(Unsupported(
-          "RSA keys can be generated at 2048, 3072, 4096 or 8192 bits with exponent 65537 only",
-        ));
-      },
+      2048 => Some(rsa::KeySize::Rsa2048),
+      3072 => Some(rsa::KeySize::Rsa3072),
+      4096 => Some(rsa::KeySize::Rsa4096),
+      8192 => Some(rsa::KeySize::Rsa8192),
+      _ => None,
     };
-    let key = rsa::KeyPair::generate(size).map_err(|_| Malformed)?;
-    let whole = key.as_der().map_err(|_| Malformed)?;
-    Self::read_pkcs8(whole.as_ref())
+    if let Some(size) = size.filter(|_| exponent == 0x10001) {
+      let key = rsa::KeyPair::generate(size).map_err(|_| Malformed)?;
+      let whole = key.as_der().map_err(|_| Malformed)?;
+      return Self::read_pkcs8(whole.as_ref());
+    }
+    let made = by_hand::generate(bits as usize, exponent);
+    let [n, e, secrets @ ..] = made.ok_or(Unsupported("RSA keys have from 512 to 16384 bits and an odd exponent"))?;
+    Self::from_rsa_numbers(&n, &e, &secrets)
+  }
+
+  /// A key the library does not take: a short one, or one with another exponent.
+  fn own_rsa(bytes: &[u8]) -> Answer<Self> {
+    let (content, _) = der::expect(bytes, der::SEQUENCE).ok_or(Malformed)?;
+    let parts = der::elements(content).ok_or(Malformed)?;
+    let [_, (der::INTEGER, n), (der::INTEGER, e), ..] = parts[..] else {
+      return Err(Malformed);
+    };
+    let public = Self::from_rsa_numbers(der::magnitude(n), der::magnitude(e), &[])?;
+    let pair = Self::made(Algorithm::Rsa, public.public, Some(bytes.to_vec()));
+    if pair.numbers()?.fit() {
+      Ok(pair)
+    } else {
+      Err(Malformed)
+    }
   }
 
   // ---- reading
@@ -682,10 +710,7 @@ impl Pair {
 
   /// And one that only the holder of the private key can.
   pub fn raw_private(&self, data: &[u8]) -> Answer<Vec<u8>> {
-    let (n, _) = self.rsa_numbers().ok_or(NotFor)?;
-    let secrets = self.rsa_secrets().ok_or(NotFor)?;
-    let d = secrets.first().ok_or(Malformed)?;
-    Ok(Modulus::new(n).ok_or(Malformed)?.power(data, d))
+    self.numbers()?.private(data).ok_or(Malformed)
   }
 
   /// From the numbers of a JWK: `n` and `e`, and then none or all of the secrets.
@@ -708,7 +733,7 @@ impl Pair {
     let private = self.private.as_ref().ok_or(NotFor)?;
     let made = match self.algorithm {
       Algorithm::Rsa => Signer::Rsa(rsa::KeyPair::from_der(private).map_err(|_| Malformed)?),
-      Algorithm::Ec(curve) => Signer::Ec(self.ecdsa(curve, curve.digest())?),
+      Algorithm::Ec(curve) => Signer::Ec(self.ecdsa(curve)?),
       Algorithm::Ed25519 => Signer::Ed25519(Ed25519KeyPair::from_seed_unchecked(private).map_err(|_| Malformed)?),
       Algorithm::MlDsa(kind) => Signer::MlDsa(PqdsaKeyPair::from_seed(kind.signing(), private).map_err(|_| Malformed)?),
       _ => return Err(NotFor),
@@ -716,10 +741,9 @@ impl Pair {
     Ok(self.signer.get_or_init(|| made))
   }
 
-  fn ecdsa(&self, curve: Curve, kind: Kind) -> Answer<EcdsaKeyPair> {
+  fn ecdsa(&self, curve: Curve) -> Answer<EcdsaKeyPair> {
     let private = self.private.as_ref().ok_or(NotFor)?;
-    let algorithm = curve.signing(kind)?;
-    EcdsaKeyPair::from_private_key_and_public_key(algorithm, private, &self.public).map_err(|_| Malformed)
+    EcdsaKeyPair::from_private_key_and_public_key(curve.signing(), private, &self.public).map_err(|_| Malformed)
   }
 
   /// Whether it signs messages as they are, not digests of them.
@@ -751,59 +775,95 @@ impl Pair {
 
   /// Sign a digest made with `kind`: RSA by PKCS#1 or PSS, or ECDSA, whose
   /// signature is its two numbers side by side.
-  pub fn sign_digest(&self, kind: Kind, digest: &[u8], pss: bool) -> Answer<Vec<u8>> {
-    let imported = imported(kind, digest)?;
-    if let Algorithm::Ec(curve) = self.algorithm {
-      let other;
-      let key = match self.signer()? {
-        Signer::Ec(key) if kind == curve.digest() => key,
-        _ => {
-          other = self.ecdsa(curve, kind)?;
-          &other
-        },
-      };
-      return Ok(key.sign_digest(&imported).map_err(|_| Malformed)?.as_ref().to_vec());
-    }
-    let Signer::Rsa(key) = self.signer()? else {
-      return Err(NotFor);
-    };
-    let padding: &'static RsaSignatureEncoding = match (kind, pss) {
-      (Kind::Sha256, false) => &lc::RSA_PKCS1_SHA256,
-      (Kind::Sha384, false) => &lc::RSA_PKCS1_SHA384,
-      (Kind::Sha512, false) => &lc::RSA_PKCS1_SHA512,
-      (Kind::Sha256, true) => &lc::RSA_PSS_SHA256,
-      (Kind::Sha384, true) => &lc::RSA_PSS_SHA384,
-      (Kind::Sha512, true) => &lc::RSA_PSS_SHA512,
-      _ => return Err(OTHER_DIGEST),
-    };
-    let mut signature = vec![0; key.public_modulus_len()];
-    key
-      .sign_digest(padding, &imported, &mut signature)
-      .map_err(|_| Malformed)?;
-    Ok(signature)
+  /// The numbers of an RSA key with its secrets.
+  fn numbers(&self) -> Answer<by_hand::Numbers<'_>> {
+    let (n, e) = self.rsa_numbers().ok_or(NotFor)?;
+    let secrets = self.rsa_secrets().ok_or(NotFor)?;
+    let secrets = secrets.try_into().map_err(|_| Malformed)?;
+    Ok(by_hand::Numbers { n, e, secrets })
   }
 
-  pub fn verify_digest(&self, kind: Kind, digest: &[u8], signature: &[u8], pss: bool) -> Answer<bool> {
-    let imported = imported(kind, digest)?;
-    let key = match self.algorithm {
-      Algorithm::Ec(curve) => ParsedPublicKey::new(curve.verifying(kind)?, &self.public),
-      Algorithm::Rsa => {
-        let how: &'static RsaParameters = match (kind, pss) {
-          (Kind::Sha1, false) => &lc::RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY,
-          (Kind::Sha256, false) => &lc::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
-          (Kind::Sha384, false) => &lc::RSA_PKCS1_2048_8192_SHA384,
-          (Kind::Sha512, false) => &lc::RSA_PKCS1_1024_8192_SHA512_FOR_LEGACY_USE_ONLY,
-          (Kind::Sha256, true) => &lc::RSA_PSS_2048_8192_SHA256,
-          (Kind::Sha384, true) => &lc::RSA_PSS_2048_8192_SHA384,
-          (Kind::Sha512, true) => &lc::RSA_PSS_2048_8192_SHA512,
-          _ => return Err(OTHER_DIGEST),
-        };
-        ParsedPublicKey::new(how, &self.public)
-      },
-      _ => return Err(NotFor),
+  /// With a curve, only as many bits of a digest count as the curve has, so that one
+  /// of any length can stand as one of that which the library has for it.
+  fn cut_to(curve: Curve, digest: &[u8]) -> Vec<u8> {
+    let length = curve.digest().length().unwrap_or(0);
+    let least = length.saturating_sub(digest.len());
+    let kept = &digest[..digest.len().min(length)];
+    [&vec![0; least][..], kept].concat()
+  }
+
+  pub fn sign_digest(&self, kind: Kind, digest: &[u8], pss: Option<Pss>) -> Answer<Vec<u8>> {
+    if let Algorithm::Ec(curve) = self.algorithm {
+      let Signer::Ec(key) = self.signer()? else {
+        return Err(NotFor);
+      };
+      let digest = imported(curve.digest(), &Self::cut_to(curve, digest))?;
+      return Ok(key.sign_digest(&digest).map_err(|_| Malformed)?.as_ref().to_vec());
+    }
+    if self.algorithm != Algorithm::Rsa {
+      return Err(NotFor);
+    }
+    let is_common = pss.is_none_or(|pss| pss.mask == kind && pss.salt == kind.length());
+    let padding: Option<&'static RsaSignatureEncoding> = match (kind, pss.is_some()) {
+      (Kind::Sha256, false) => Some(&lc::RSA_PKCS1_SHA256),
+      (Kind::Sha384, false) => Some(&lc::RSA_PKCS1_SHA384),
+      (Kind::Sha512, false) => Some(&lc::RSA_PKCS1_SHA512),
+      (Kind::Sha256, true) => Some(&lc::RSA_PSS_SHA256),
+      (Kind::Sha384, true) => Some(&lc::RSA_PSS_SHA384),
+      (Kind::Sha512, true) => Some(&lc::RSA_PSS_SHA512),
+      _ => None,
     };
-    let key = key.map_err(|_| OTHER_DIGEST)?;
-    Ok(key.verify_digest_sig(&imported, signature).is_ok())
+    if let (true, Some(padding), Ok(Signer::Rsa(key))) = (is_common, padding, self.signer()) {
+      let mut signature = vec![0; key.public_modulus_len()];
+      key
+        .sign_digest(padding, &imported(kind, digest)?, &mut signature)
+        .map_err(|_| Malformed)?;
+      return Ok(signature);
+    }
+    let numbers = self.numbers()?;
+    let bits = self.modulus_bits() as usize;
+    let padded = match pss {
+      None => by_hand::pkcs1(kind, digest, numbers.n.len()),
+      Some(pss) => by_hand::pss(kind, pss.mask, digest, pss.salt.unwrap_or(digest.len()), bits),
+    };
+    numbers.private(&padded.ok_or(NoRoom)?).ok_or(Malformed)
+  }
+
+  pub fn verify_digest(&self, kind: Kind, digest: &[u8], signature: &[u8], pss: Option<Pss>) -> Answer<bool> {
+    if let Algorithm::Ec(curve) = self.algorithm {
+      let how = curve.verifying();
+      let key = ParsedPublicKey::new(how, &self.public).map_err(|_| OTHER_DIGEST)?;
+      let digest = imported(curve.digest(), &Self::cut_to(curve, digest))?;
+      return Ok(key.verify_digest_sig(&digest, signature).is_ok());
+    }
+    let (n, e) = self.rsa_numbers().ok_or(NotFor)?;
+    let is_common = pss.is_none_or(|pss| pss.mask == kind && pss.salt.is_none_or(|salt| Some(salt) == kind.length()));
+    let how: Option<&'static RsaParameters> = match (kind, pss.is_some()) {
+      (Kind::Sha1, false) => Some(&lc::RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY),
+      (Kind::Sha256, false) => Some(&lc::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY),
+      (Kind::Sha384, false) => Some(&lc::RSA_PKCS1_2048_8192_SHA384),
+      (Kind::Sha512, false) => Some(&lc::RSA_PKCS1_1024_8192_SHA512_FOR_LEGACY_USE_ONLY),
+      (Kind::Sha256, true) => Some(&lc::RSA_PSS_2048_8192_SHA256),
+      (Kind::Sha384, true) => Some(&lc::RSA_PSS_2048_8192_SHA384),
+      (Kind::Sha512, true) => Some(&lc::RSA_PSS_2048_8192_SHA512),
+      _ => None,
+    };
+    if let Some(how) = how.filter(|_| is_common)
+      && let Ok(key) = ParsedPublicKey::new(how, &self.public)
+      && key.verify_digest_sig(&imported(kind, digest)?, signature).is_ok()
+    {
+      return Ok(true);
+    }
+    // One it does not take may be of a key or of a salt it does not know.
+    let modulus = Modulus::new(n).ok_or(Malformed)?;
+    if signature.len() != n.len() || signature >= n {
+      return Ok(false);
+    }
+    let opened = modulus.power(signature, e);
+    Ok(match pss {
+      None => by_hand::pkcs1(kind, digest, n.len()).ok_or(NoRoom)? == opened,
+      Some(pss) => by_hand::is_pss(kind, pss.mask, digest, pss.salt, self.modulus_bits() as usize, &opened),
+    })
   }
 
   // ---- secrets
@@ -827,86 +887,110 @@ impl Pair {
 
   /// RSA with the padding of PKCS #1 v1.5.
   pub fn encrypt_pkcs1(&self, data: &[u8]) -> Answer<Vec<u8>> {
-    let key = rsa::PublicEncryptingKey::from_der(&self.spki()?).map_err(|_| Malformed)?;
+    let Ok(key) = rsa::PublicEncryptingKey::from_der(&self.spki()?) else {
+      return self.raw_public(&self.filled(data)?);
+    };
     let key = rsa::Pkcs1PublicEncryptingKey::new(key).map_err(|_| Malformed)?;
     let mut out = vec![0; key.ciphertext_size()];
     Ok(key.encrypt(data, &mut out).map_err(|_| Malformed)?.to_vec())
   }
 
-  pub fn decrypt_pkcs1(&self, sent: &[u8]) -> Answer<Vec<u8>> {
-    let key = kept(&self.readers.pkcs1, || {
-      rsa::Pkcs1PrivateDecryptingKey::new(self.opener()?).map_err(|_| Malformed)
-    })?;
-    if sent.len() != key.key_size_bytes() {
-      return Err(Malformed);
+  /// A message with random bytes before it, none of them zero.
+  fn filled(&self, data: &[u8]) -> Answer<Vec<u8>> {
+    let (n, _) = self.rsa_numbers().ok_or(NotFor)?;
+    let filling = n.len().checked_sub(data.len() + 3).filter(|filling| *filling >= 8);
+    let mut filling = super::random::bytes(filling.ok_or(Malformed)?);
+    for byte in &mut filling {
+      while *byte == 0 {
+        *byte = super::random::bytes(1)[0];
+      }
     }
+    Ok([&[0, 2], &filling[..], &[0], data].concat())
+  }
+
+  /// What RSA with the padding of PKCS #1 v1.5 gives for `sent`.
+  ///
+  /// Whoever can send messages and learn which had good padding can read any other,
+  /// so one that has none is not refused: it gives bytes that are always the same for
+  /// it, and that nobody without the key can tell from a message.
+  pub fn decrypt_pkcs1(&self, sent: &[u8]) -> Answer<Vec<u8>> {
+    let opened = self.raw_private(sent)?;
     let secret = self.private.as_ref().ok_or(NotFor)?;
-    decrypt_or_make_up(key, secret, sent)
+    let mut mac = Mac::new(Kind::Sha256, &digest(Kind::Sha256, secret)).map_err(|_| Malformed)?;
+    mac.update(sent);
+    let seed = mac.finish();
+    let most = opened.len() - 11;
+    let made_up = hkdf(Kind::Sha256, &seed, &[], b"message", opened.len()).ok_or(Malformed)?;
+    let made_up_length = usize::from(u16::from_be_bytes([seed[0], seed[1]])) % (most + 1);
+    // Which of the two it is shows in nothing but how long it is and what it says.
+    let mut wrong = opened[0] | (opened[1] ^ 2);
+    let (mut looking, mut end) = (0xffu8, 0usize);
+    for (at, byte) in opened.iter().enumerate().skip(2) {
+      let is_zero = (u16::from(*byte).wrapping_sub(1) >> 8).to_be_bytes()[1];
+      let found = looking & is_zero;
+      end |= at & usize::from(found).wrapping_mul(usize::MAX / 0xff);
+      if at < 10 {
+        wrong |= is_zero;
+      }
+      looking &= !is_zero;
+    }
+    wrong |= looking;
+    let is_wrong = usize::from((u16::from(wrong).wrapping_sub(1) >> 8).to_be_bytes()[1] ^ 0xff);
+    let take = std::hint::black_box(is_wrong.wrapping_mul(usize::MAX / 0xff));
+    let length = (made_up_length & take) | (opened.len().wrapping_sub(end + 1) & !take);
+    let byte_mask = take.to_be_bytes()[0];
+    let either: Vec<u8> = opened
+      .iter()
+      .zip(&made_up)
+      .map(|(opened, made_up)| (made_up & byte_mask) | (opened & !byte_mask))
+      .collect();
+    Ok(either[either.len() - length..].to_vec())
   }
 
   fn opener(&self) -> Answer<rsa::PrivateDecryptingKey> {
     rsa::PrivateDecryptingKey::from_pkcs8(&self.pkcs8()?).map_err(|_| Malformed)
   }
 
-  /// RSA-OAEP.
-  pub fn encrypt(&self, kind: Kind, label: &[u8], data: &[u8]) -> Answer<Vec<u8>> {
+  /// RSA-OAEP, with a mask made with `by`.
+  pub fn encrypt(&self, kind: Kind, by: Kind, label: &[u8], data: &[u8]) -> Answer<Vec<u8>> {
     let spki = self.spki()?;
-    let key = rsa::PublicEncryptingKey::from_der(&spki).map_err(|_| Malformed)?;
+    let (Some(how), true, Ok(key)) = (oaep(kind), by == kind, rsa::PublicEncryptingKey::from_der(&spki)) else {
+      let (n, _) = self.rsa_numbers().ok_or(NotFor)?;
+      let padded = by_hand::oaep(kind, by, label, data, n.len()).ok_or(Malformed)?;
+      return self.raw_public(&padded);
+    };
     let key = rsa::OaepPublicEncryptingKey::new(key).map_err(|_| Malformed)?;
     let mut out = vec![0; key.ciphertext_size()];
-    let out = key
-      .encrypt(
-        oaep(kind)?,
-        data,
-        &mut out,
-        Some(label).filter(|label| !label.is_empty()),
-      )
-      .map_err(|_| Malformed)?;
+    let label = Some(label).filter(|label| !label.is_empty());
+    let out = key.encrypt(how, data, &mut out, label).map_err(|_| Malformed)?;
     Ok(out.to_vec())
   }
 
-  pub fn decrypt(&self, kind: Kind, label: &[u8], data: &[u8]) -> Answer<Vec<u8>> {
-    let key = kept(&self.readers.oaep, || {
-      rsa::OaepPrivateDecryptingKey::new(self.opener()?).map_err(|_| Malformed)
-    })?;
+  pub fn decrypt(&self, kind: Kind, by: Kind, label: &[u8], sent: &[u8]) -> Answer<Vec<u8>> {
+    let read = || rsa::OaepPrivateDecryptingKey::new(self.opener()?).map_err(|_| Malformed);
+    let how = oaep(kind).filter(|_| by == kind);
+    let Some((how, key)) = how.and_then(|how| Some((how, kept(&self.readers.oaep, read).ok()?))) else {
+      let (n, _) = self.rsa_numbers().ok_or(NotFor)?;
+      if sent.len() != n.len() || sent >= n {
+        return Err(Malformed);
+      }
+      return by_hand::from_oaep(kind, by, label, &self.raw_private(sent)?).ok_or(Malformed);
+    };
     let mut out = vec![0; key.min_output_size()];
-    let out = key
-      .decrypt(
-        oaep(kind)?,
-        data,
-        &mut out,
-        Some(label).filter(|label| !label.is_empty()),
-      )
-      .map_err(|_| Malformed)?;
+    let label = Some(label).filter(|label| !label.is_empty());
+    let out = key.decrypt(how, sent, &mut out, label).map_err(|_| Malformed)?;
     Ok(out.to_vec())
   }
 }
 
-/// What RSA with the padding of PKCS #1 v1.5 gives for `sent`.
-///
-/// Whoever can send messages and learn which had good padding can read any other,
-/// so one that has none is not refused: it gives bytes that are always the same for
-/// it, and that nobody without the key can tell from a message.
-fn decrypt_or_make_up(key: &rsa::Pkcs1PrivateDecryptingKey, secret: &[u8], sent: &[u8]) -> Answer<Vec<u8>> {
-  let mut mac = Mac::new(Kind::Sha256, &digest(Kind::Sha256, secret)).map_err(|_| Malformed)?;
-  mac.update(sent);
-  let seed = mac.finish();
-  let most = sent.len().saturating_sub(11);
-  let length = usize::from(u16::from_be_bytes([seed[0], seed[1]])) % (most + 1);
-  let made_up = hkdf(Kind::Sha256, &seed, &[], b"message", most.max(1)).ok_or(Malformed)?;
-  let mut out = vec![0; key.min_output_size()];
-  let found = key.decrypt(sent, &mut out).map(|found| found.to_vec());
-  Ok(found.unwrap_or_else(|_| made_up[..length].to_vec()))
-}
-
-fn oaep(kind: Kind) -> Answer<&'static rsa::OaepAlgorithm> {
-  Ok(match kind {
-    Kind::Sha1 => &rsa::OAEP_SHA1_MGF1SHA1,
-    Kind::Sha256 => &rsa::OAEP_SHA256_MGF1SHA256,
-    Kind::Sha384 => &rsa::OAEP_SHA384_MGF1SHA384,
-    Kind::Sha512 => &rsa::OAEP_SHA512_MGF1SHA512,
-    _ => return Err(OTHER_DIGEST),
-  })
+fn oaep(kind: Kind) -> Option<&'static rsa::OaepAlgorithm> {
+  match kind {
+    Kind::Sha1 => Some(&rsa::OAEP_SHA1_MGF1SHA1),
+    Kind::Sha256 => Some(&rsa::OAEP_SHA256_MGF1SHA256),
+    Kind::Sha384 => Some(&rsa::OAEP_SHA384_MGF1SHA384),
+    Kind::Sha512 => Some(&rsa::OAEP_SHA512_MGF1SHA512),
+    _ => None,
+  }
 }
 
 fn imported(kind: Kind, digest: &[u8]) -> Answer<lcd::Digest> {

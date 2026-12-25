@@ -7,7 +7,7 @@ use rquickjs::{ArrayBuffer, Class, Ctx, JsLifetime, Object, Result, Value};
 use super::fault::{Fault, Library, Outcome};
 use super::given::{self, bytes_as, encoded, member, output_encoding};
 use super::{crypto, job, new_target};
-use crate::crypto::own::number::{Modulus, is_prime, minus, remainder, sum};
+use crate::crypto::own::number::{Modulus, is_below, is_prime, less, minus, remainder, stripped, sum};
 use crate::crypto::random;
 use crate::encoding::Encoder;
 use crate::node::render::text_of;
@@ -120,19 +120,9 @@ pub struct Field {
   public: Option<Vec<u8>>,
 }
 
-fn stripped(number: &[u8]) -> &[u8] {
-  let start = number.iter().position(|byte| *byte != 0).unwrap_or(number.len());
-  &number[start..]
-}
-
 fn bits(number: &[u8]) -> usize {
   let number = stripped(number);
   number.len() * 8 - number.first().map_or(0, |first| first.leading_zeros() as usize)
-}
-
-/// Whether one number is below another, where neither has zeros before it.
-fn is_below(one: &[u8], other: &[u8]) -> bool {
-  (one.len(), one) < (other.len(), other)
 }
 
 /// What is wrong with a prime and its generator, in OpenSSL's bits.
@@ -431,19 +421,6 @@ impl Asked {
       "No such prime was found",
     ))
   }
-}
-
-/// `one - other`, which is not below zero.
-fn less(one: &[u8], other: &[u8]) -> Vec<u8> {
-  let mut out = one.to_vec();
-  let mut borrow = false;
-  let others = other.iter().rev().chain(std::iter::repeat(&0));
-  for (byte, other) in out.iter_mut().rev().zip(others) {
-    let (part, first) = byte.overflowing_sub(*other);
-    let (part, second) = part.overflowing_sub(u8::from(borrow));
-    (*byte, borrow) = (part, first || second);
-  }
-  out
 }
 
 const BIGINT_OR_BYTES: &str = "of type bigint or an instance of ArrayBuffer, TypedArray, Buffer, or DataView";

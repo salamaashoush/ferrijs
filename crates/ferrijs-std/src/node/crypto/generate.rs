@@ -16,7 +16,8 @@ use crate::utils::raw::Ref;
 /// A pair that was asked for.
 #[derive(Clone, Copy)]
 enum Wanted {
-  Rsa(u32),
+  /// How many bits, and the exponent.
+  Rsa(u32, u32),
   Other(Algorithm),
 }
 
@@ -43,11 +44,12 @@ impl Wanted {
         check::object(ctx, options, "options")?;
         let bits = whole(ctx, options, "modulusLength")?;
         let exponent = member(options, "publicExponent")?;
-        if !(exponent.is_undefined() || exponent.is_null()) && whole(ctx, options, "publicExponent")? != 0x10001 {
-          let message = "RSA keys can be generated with exponent 65537 only";
-          return Err(unavailable(ctx, message));
-        }
-        Ok(Self::Rsa(bits))
+        let exponent = if exponent.is_undefined() || exponent.is_null() {
+          0x10001
+        } else {
+          whole(ctx, options, "publicExponent")?
+        };
+        Ok(Self::Rsa(bits, exponent))
       },
       "ec" => {
         check::object(ctx, options, "options")?;
@@ -77,7 +79,7 @@ impl Wanted {
 
   fn make(self) -> Outcome<(Pair, Pair)> {
     let private = match self {
-      Self::Rsa(bits) => Pair::generate_rsa(bits),
+      Self::Rsa(bits, exponent) => Pair::generate_rsa(bits, u64::from(exponent)),
       Self::Other(algorithm) => Pair::generate(algorithm),
     };
     let private = private.map_err(|refused| match refused {

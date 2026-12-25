@@ -6,14 +6,14 @@ use std::sync::Arc;
 use rquickjs::class::Trace;
 use rquickjs::{Class, Ctx, JsLifetime, Object, Result, Value};
 
-use super::fault::{Fault, Outcome, Thrown as _};
+use super::fault::{Fault, Outcome, RSA, Thrown as _};
 use super::given::{self, bytes, bytes_as, encoded, member, output_encoding, with_bytes};
 use super::hash::{whole_text, with_options};
 use super::keys::Key;
 use super::objects::{For, prepare};
 use super::{crypto, invalid_digest, job, new_target};
 use crate::crypto::digest::{Digest, Kind, digest};
-use crate::crypto::pair::{Algorithm, Pair, ecdsa_from_der, ecdsa_to_der};
+use crate::crypto::pair::{Algorithm, Pair, Pss, ecdsa_from_der, ecdsa_to_der};
 use crate::node::render::text_of;
 use crate::node::{check, coded};
 use crate::utils::native::{Call, Native, class, methods};
@@ -30,44 +30,43 @@ struct Options {
   dsa_der: bool,
 }
 
-fn unavailable(message: &str) -> Fault {
-  Fault::coded("Error", "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", message)
-}
-
-/// Whether a signature of RSA's is a PSS one.
-///
-/// AWS-LC's interface makes and checks only those whose salt is as long as the
-/// digest. Node signs with the longest the key has room for where it is told
-/// nothing, so that has to be asked for; what it would check with any salt is
-/// checked here with that one.
-fn is_pss(pair: &Pair, kind: Kind, options: &Options, signing: bool) -> Outcome<bool> {
+/// How RSA is to pad: as PSS does, or `None` as PKCS #1 v1.5 has it.
+fn padding(pair: &Pair, kind: Kind, options: &Options, signing: bool) -> Outcome<Option<Pss>> {
+  if pair.algorithm != Algorithm::Rsa {
+    return Ok(None);
+  }
   match options.padding.unwrap_or(RSA_PKCS1_PADDING) {
-    RSA_PKCS1_PADDING => return Ok(false),
+    RSA_PKCS1_PADDING => return Ok(None),
     RSA_PKCS1_PSS_PADDING => {},
-    _ => return Err(unavailable("this RSA padding is not supported for signatures")),
+    _ => return Err(Fault::openssl(RSA, 144, "illegal or unsupported padding mode")),
   }
   let digest = kind.length().unwrap_or(0);
-  let fits = match options.salt_length {
-    Some(SALT_OF_DIGEST) => true,
-    None | Some(LONGEST_SALT) => {
-      let bits = pair.modulus_bits() as usize;
-      !signing || bits.saturating_sub(1).div_ceil(8).saturating_sub(digest + 2) == digest
+  let room = (pair.modulus_bits() as usize).saturating_sub(1).div_ceil(8);
+  let most = room.checked_sub(digest + 2);
+  let salt = match options.salt_length {
+    Some(SALT_OF_DIGEST) => Some(digest),
+    // As long as there is room for, and whatever it turns out to be when checked.
+    None | Some(LONGEST_SALT) if signing => Some(most.ok_or_else(too_large)?),
+    None | Some(LONGEST_SALT) => None,
+    Some(length) => {
+      let invalid = || Fault::openssl(RSA, 150, "invalid salt length");
+      Some(usize::try_from(length).map_err(|_| invalid())?)
     },
-    Some(length) => usize::try_from(length) == Ok(digest),
   };
-  if fits {
-    return Ok(true);
+  if signing && salt > most {
+    return Err(too_large());
   }
-  Err(unavailable(
-    "RSA-PSS salt lengths other than the digest length are not supported",
-  ))
+  Ok(Some(Pss { salt, mask: kind }))
+}
+
+fn too_large() -> Fault {
+  Fault::openssl(RSA, 110, "data too large for key size")
 }
 
 fn sign_digest(pair: &Pair, kind: Kind, digest: &[u8], options: &Options) -> Outcome<Vec<u8>> {
-  let is_rsa = pair.algorithm == Algorithm::Rsa;
-  let pss = is_rsa && is_pss(pair, kind, options, true)?;
+  let pss = padding(pair, kind, options, true)?;
   let signature = pair.sign_digest(kind, digest, pss).map_err(Fault::using)?;
-  Ok(if is_rsa || !options.dsa_der {
+  Ok(if pair.algorithm == Algorithm::Rsa || !options.dsa_der {
     signature
   } else {
     ecdsa_to_der(&signature)
@@ -75,7 +74,7 @@ fn sign_digest(pair: &Pair, kind: Kind, digest: &[u8], options: &Options) -> Out
 }
 
 fn verify_digest(pair: &Pair, kind: Kind, digest: &[u8], signature: &[u8], options: &Options) -> Outcome<bool> {
-  let pss = pair.algorithm == Algorithm::Rsa && is_pss(pair, kind, options, false)?;
+  let pss = padding(pair, kind, options, false)?;
   let read;
   let signature = match pair.algorithm {
     Algorithm::Ec(curve) if options.dsa_der => match ecdsa_from_der(signature, curve.width()) {
@@ -110,14 +109,9 @@ pub struct Signing {
 }
 
 fn kind_named(ctx: &Ctx<'_>, name: &str, shown: Option<&str>) -> Result<Kind> {
-  let kind = Kind::named(name)
+  Kind::named(name)
     .filter(|kind| kind.length().is_some())
-    .ok_or_else(|| invalid_digest(ctx, shown))?;
-  // Refused now, before a script has everything to sign go through it.
-  if !matches!(kind, Kind::Sha1 | Kind::Sha256 | Kind::Sha384 | Kind::Sha512) {
-    return Err(unavailable("this digest is not supported for signatures").throw(ctx));
-  }
-  Ok(kind)
+    .ok_or_else(|| invalid_digest(ctx, shown))
 }
 
 fn begin<'js>(call: &Call<'_, 'js>, prototype: Object<'js>) -> Result<Value<'js>> {

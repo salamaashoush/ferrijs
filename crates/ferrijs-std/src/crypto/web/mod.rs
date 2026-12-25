@@ -21,7 +21,7 @@ use transfer::{Data, Exported, Format, check_usages, cut, data_error, export, im
 use super::cipher::{self, Sealed};
 use super::digest::{self, Kind, Mac};
 use super::own::keccak::{Sponge, kangaroo_twelve};
-use super::pair::Pair;
+use super::pair::{Pair, Pss};
 use super::random;
 use crate::exceptions::DOMException;
 use crate::node::render::text_of;
@@ -308,14 +308,12 @@ fn mac(kind: Kind, key: &[u8], data: &[u8]) -> std::result::Result<Vec<u8>, &'st
   Ok(mac.finish())
 }
 
-/// A salt that is not as long as the digest is something AWS-LC's interface has
-/// no signatures with.
-fn check_salt(ctx: &Ctx<'_>, asked: &Asked, kind: Kind) -> Result<()> {
-  if asked.name() != Name::RsaPss || asked.length.map(|length| length as usize) == kind.length() {
-    return Ok(());
-  }
-  let message = "RSA-PSS salt lengths other than the digest length are not supported";
-  Err(DOMException::not_supported_error(ctx, message))
+/// How a signature of RSA's is padded, where that is by PSS.
+fn pss(asked: &Asked, kind: Kind) -> Option<Pss> {
+  (asked.name() == Name::RsaPss).then(|| Pss {
+    salt: Some(asked.length.unwrap_or(0) as usize),
+    mask: kind,
+  })
 }
 
 fn unsupported(refused: super::pair::Refused) -> &'static str {
@@ -333,7 +331,6 @@ fn sign<'js>(call: &Call<'_, 'js>) -> Result<Work<'js>> {
   let key = key.borrow();
   key.allow(ctx, asked.name(), names::SIGN, "Unable to use this key to sign")?;
   let kind = signing_hash(&key, &asked);
-  check_salt(ctx, &asked, kind)?;
   match key.stuff.clone() {
     Stuff::Secret(secret) => Ok(work(data.len() > MUCH, move || {
       mac(kind, &secret, &data).map(Done::Bytes)
@@ -345,7 +342,7 @@ fn sign<'js>(call: &Call<'_, 'js>) -> Result<Work<'js>> {
         let signed = if pair.signs_messages() {
           pair.sign_message(&data)
         } else {
-          pair.sign_digest(kind, &digest::digest(kind, &data), asked.name() == Name::RsaPss)
+          pair.sign_digest(kind, &digest::digest(kind, &data), pss(&asked, kind))
         };
         signed.map(Done::Bytes).map_err(unsupported)
       }))
@@ -361,7 +358,6 @@ fn verify<'js>(call: &Call<'_, 'js>) -> Result<Work<'js>> {
   let key = key.borrow();
   key.allow(ctx, asked.name(), names::VERIFY, "Unable to use this key to verify")?;
   let kind = signing_hash(&key, &asked);
-  check_salt(ctx, &asked, kind)?;
   let stuff = key.stuff.clone();
   Ok(work(data.len() > MUCH, move || {
     let fits = match stuff {
@@ -370,10 +366,9 @@ fn verify<'js>(call: &Call<'_, 'js>) -> Result<Work<'js>> {
       },
       Stuff::Pair(pair) if pair.signs_messages() => pair.verify_message(&data, &signature).map_err(unsupported)?,
       Stuff::Pair(pair) => {
-        let pss = asked.name() == Name::RsaPss;
         let digest = digest::digest(kind, &data);
         pair
-          .verify_digest(kind, &digest, &signature, pss)
+          .verify_digest(kind, &digest, &signature, pss(&asked, kind))
           .map_err(unsupported)?
       },
     };
@@ -395,9 +390,9 @@ fn run_cipher(
     Stuff::Pair(pair) => {
       let hash = hash.unwrap_or(Kind::Sha1);
       let done = if encrypt {
-        pair.encrypt(hash, &asked.iv, data)
+        pair.encrypt(hash, hash, &asked.iv, data)
       } else {
-        pair.decrypt(hash, &asked.iv, data)
+        pair.decrypt(hash, hash, &asked.iv, data)
       };
       return done.map_err(unsupported);
     },
@@ -526,9 +521,11 @@ fn generate_key<'js>(call: &Call<'_, 'js>) -> Result<Work<'js>> {
   let name = asked.name();
   check_usages(ctx, name, usages, None)?;
   let (public_uses, private_uses) = name.usages();
-  if name.is_rsa() {
-    check_exponent(ctx, &asked.exponent)?;
-  }
+  let exponent = if name.is_rsa() {
+    exponent_of(ctx, &asked.exponent)?
+  } else {
+    0
+  };
   if usages & private_uses == 0 {
     let message = "Usages cannot be empty when creating a key.";
     return Err(DOMException::syntax_error(ctx, message));
@@ -550,7 +547,7 @@ fn generate_key<'js>(call: &Call<'_, 'js>) -> Result<Work<'js>> {
   let bits = asked.length.unwrap_or(0);
   Ok(work(name.is_rsa(), move || {
     let pair = if name.is_rsa() {
-      Pair::generate_rsa(bits)
+      Pair::generate_rsa(bits, exponent)
     } else {
       Pair::generate(algorithm)
     };
@@ -563,18 +560,16 @@ fn generate_key<'js>(call: &Call<'_, 'js>) -> Result<Work<'js>> {
   }))
 }
 
-fn check_exponent(ctx: &Ctx<'_>, exponent: &[u8]) -> Result<()> {
+fn exponent_of(ctx: &Ctx<'_>, exponent: &[u8]) -> Result<u64> {
   let exponent = super::der::magnitude(exponent);
-  match exponent {
-    [1, 0, 1] => Ok(()),
-    [] | [0..3] => {
-      let message = "algorithm.publicExponent must be at least 3";
-      Err(DOMException::operation_error(ctx, message))
-    },
-    _ => {
-      let message = "RSA keys can be generated with exponent 65537 only";
-      Err(DOMException::operation_error(ctx, message))
-    },
+  let wrong = |message| DOMException::operation_error(ctx, message);
+  if exponent.len() > 8 {
+    return Err(wrong("RSA keys can be generated with exponents of up to 64 bits only"));
+  }
+  match exponent.iter().fold(0, |number, byte| number << 8 | u64::from(*byte)) {
+    0..3 => Err(wrong("algorithm.publicExponent must be at least 3")),
+    exponent if exponent.is_multiple_of(2) => Err(wrong("algorithm.publicExponent must be odd")),
+    exponent => Ok(exponent),
   }
 }
 
@@ -887,7 +882,7 @@ fn supports<'js>(call: &Call<'_, 'js>) -> Result<bool> {
     "digest" => normal(Op::Digest),
     "generateKey" => {
       let asked = normalize(ctx, &value, Op::Generate)?;
-      Ok(!asked.name().is_rsa() || super::der::magnitude(&asked.exponent) == [1, 0, 1])
+      Ok(!asked.name().is_rsa() || exponent_of(ctx, &asked.exponent).is_ok())
     },
     "importKey" => normal(Op::Import),
     "exportKey" => normal(Op::Export),

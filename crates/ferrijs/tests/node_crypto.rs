@@ -84,7 +84,11 @@ async fn a_key_is_refused_rather_than_made_otherwise_than_asked() {
     r"const crypto = require('crypto');
       const threw = (kind, options) => { try { crypto.generateKeyPairSync(kind, options); return 'made' } catch (error) { return error.code } };
       return [threw('ec', { namedCurve: 'P-256', paramEncoding: 'explicit' }), threw('ec', { namedCurve: 'P-256', paramEncoding: 'named' }),
-        threw('ec', { namedCurve: 'nope' }), threw('rsa', { modulusLength: 2048, publicExponent: 3 }), threw('x448')]",
+        threw('ec', { namedCurve: 'nope' }), threw('rsa', { modulusLength: 2048, publicExponent: 4 }), threw('x448'),
+        ...[[1024, 3], [2048, 17], [2048, undefined]].map(([modulusLength, publicExponent]) => {
+          const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength, publicExponent });
+          const made = privateKey.asymmetricKeyDetails;
+          return [made.modulusLength, String(made.publicExponent)] })]",
   )
   .await;
   let unavailable = "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
@@ -95,7 +99,10 @@ async fn a_key_is_refused_rather_than_made_otherwise_than_asked() {
       "made",
       "ERR_CRYPTO_INVALID_CURVE",
       unavailable,
-      unavailable
+      unavailable,
+      [1024, "3"],
+      [2048, "17"],
+      [2048, "65537"]
     ])
   );
 }
@@ -138,4 +145,40 @@ async fn ciphers_and_agreements_come_out_as_in_node() {
   for (ours, node) in ours.iter().zip(node) {
     assert_eq!(ours, node);
   }
+}
+
+/// Signatures and messages that Node 27 made with RSA keys of its own, in the ways
+/// that AWS-LC's interface has nothing for: short keys, small exponents, PSS with
+/// any salt, digests old and new, and a mask with another digest than the label.
+#[tokio::test]
+async fn what_node_signed_and_encrypted_is_read_here() {
+  let made = include_str!("fixtures/crypto_rsa.node.json");
+  let source = format!(
+    r"const crypto = require('crypto'); const message = Buffer.from('message'); let count = 0;
+      const given = (options) => Object.fromEntries(Object.entries(options).filter(([, value]) => value !== null));
+      for (const key of {made}) {{
+        const [own, theirs] = [
+          crypto.createPrivateKey({{ key: Buffer.from(key.private, 'hex'), format: 'der', type: 'pkcs8' }}),
+          crypto.createPublicKey({{ key: Buffer.from(key.public, 'hex'), format: 'der', type: 'spki' }}),
+        ];
+        for (const [digest, options, signature] of key.signatures) {{
+          for (const how of [given(options), {{ ...given(options), saltLength: undefined }}]) {{
+            const check = (data) => crypto.verify(digest, data, {{ key: theirs, ...how }}, Buffer.from(signature, 'hex'));
+            if (!check(message) || check('other')) throw new Error(`${{key.name}} ${{digest}} ${{JSON.stringify(how)}}`);
+          }}
+          const signed = crypto.sign(digest, message, {{ key: own, ...given(options) }});
+          if (!crypto.verify(digest, message, {{ key: theirs, ...given(options) }}, signed)) throw new Error(`own ${{key.name}} ${{digest}}`);
+          count++;
+        }}
+        for (const [options, sent] of key.messages) {{
+          const how = given(options);
+          const read = crypto.privateDecrypt({{ key: own, ...how }}, Buffer.from(sent, 'hex'));
+          const again = crypto.privateDecrypt({{ key: own, ...how }}, crypto.publicEncrypt({{ key: theirs, ...how }}, message));
+          if (!read.equals(message) || !again.equals(message)) throw new Error(`${{key.name}} ${{JSON.stringify(how)}}`);
+          count++;
+        }}
+      }}
+      return count"
+  );
+  assert_eq!(run(&source).await, json!(76));
 }

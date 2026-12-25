@@ -7,6 +7,7 @@ pub(crate) mod keccak;
 pub(crate) mod md5;
 pub(crate) mod ml_kem;
 pub(crate) mod number;
+pub(crate) mod rsa;
 pub(crate) mod scrypt;
 
 /// Gather input into whole blocks: `block` is called with each full one, but

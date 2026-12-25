@@ -51,7 +51,7 @@ fn request(call: &Call<'_, '_>, what_for: For, padding: i32) -> Result<Request> 
   let prepared = prepare(ctx, &key, what_for, name)?;
   let asked = member(&key, "padding")?;
   let padding = if check::truthy(&asked)? {
-    asked.as_int().unwrap_or(0)
+    check::int(&asked).unwrap_or(0)
   } else {
     padding
   };
@@ -108,26 +108,17 @@ impl Request {
     Ok(&self.data)
   }
 
-  fn check_oaep(&self) -> Outcome<()> {
-    if self.mask == self.hash {
-      return Ok(());
-    }
-    let message = "an MGF1 digest other than the OAEP one is not supported";
-    Err(Fault::using(Refused::Unsupported(message)))
-  }
-
   fn encrypt(&self) -> Outcome<Vec<u8>> {
     match self.padding {
       PKCS1 if self.data.len() + 11 > self.width() => Err(too_large()),
       PKCS1 => self.pair.encrypt_pkcs1(&self.data).map_err(Fault::using),
       NONE => self.pair.raw_public(self.whole()?).map_err(Fault::using),
       OAEP => {
-        self.check_oaep()?;
         let digest = self.hash.length().unwrap_or(0);
         if self.data.len() + 2 * digest + 2 > self.width() {
           return Err(too_large());
         }
-        let sent = self.pair.encrypt(self.hash, &self.label, &self.data);
+        let sent = self.pair.encrypt(self.hash, self.mask, &self.label, &self.data);
         sent.map_err(Fault::using)
       },
       _ => Err(unknown_padding()),
@@ -141,16 +132,13 @@ impl Request {
         self.pair.decrypt_pkcs1(&self.data).map_err(Fault::using)
       },
       NONE => self.pair.raw_private(self.whole()?).map_err(Fault::using),
-      OAEP => {
-        self.check_oaep()?;
-        self
-          .pair
-          .decrypt(self.hash, &self.label, &self.data)
-          .map_err(|refused| match refused {
-            Refused::Malformed => Fault::openssl(RSA, 121, "oaep decoding error"),
-            other => Fault::using(other),
-          })
-      },
+      OAEP => self
+        .pair
+        .decrypt(self.hash, self.mask, &self.label, &self.data)
+        .map_err(|refused| match refused {
+          Refused::Malformed => Fault::openssl(RSA, 121, "oaep decoding error"),
+          other => Fault::using(other),
+        }),
       _ => Err(unknown_padding()),
     }
   }

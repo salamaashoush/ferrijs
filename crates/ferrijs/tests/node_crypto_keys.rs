@@ -53,41 +53,50 @@ async fn import_and_require_share_one_instance() {
   assert_eq!(out, serde_json::json!([true, true, true, true, true, "string"]));
 }
 
-/// What AWS-LC cannot do is refused with a code a caller can test for,
-/// never answered with a different signature from the one asked for.
+/// A signature is the one that was asked for, or there is none: what checks it asks
+/// for the very same salt and digest, and takes no other.
 #[tokio::test]
-async fn what_the_provider_cannot_sign_is_refused() {
+async fn a_signature_is_the_one_asked_for() {
   let out = module(
     "import crypto from 'node:crypto';
-     const { privateKey: rsa } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
-     const { privateKey: p384 } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-384' });
-     const code = (fn) => { try { fn(); return 'done'; } catch (e) { return e.code; } };
+     const rsa = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+     const p384 = crypto.generateKeyPairSync('ec', { namedCurve: 'P-384' });
+     const code = (fn) => { try { return fn(); } catch (e) { return e.code; } };
+     const data = Buffer.from('m');
+     const longest = 256 - 32 - 2;
+     const signed = ({ privateKey, publicKey }, digest, options, exact, other) => {
+       const signature = crypto.sign(digest, data, { key: privateKey, ...options });
+       const check = (digest, options) => crypto.verify(digest, data, { key: publicKey, ...options }, signature);
+       return [check(digest, { ...options, ...exact }), check(other.digest ?? digest, { ...options, ...other })];
+     };
      const label = 'ENCRYPTED PRIVATE KEY';
      const encrypted = `-----BEGIN ${label}-----\\nMAA=\\n-----END ${label}-----\\n`;
      export default [
-       code(() => crypto.sign('sha256', Buffer.from('m'), { key: rsa, padding: 6 })),
-       code(() => crypto.sign('sha256', Buffer.from('m'), { key: rsa, padding: 6, saltLength: 20 })),
-       code(() => crypto.sign('sha256', Buffer.from('m'), { key: rsa, padding: 6, saltLength: 32 })),
-       code(() => crypto.sign('sha1', Buffer.from('m'), rsa)),
-       code(() => crypto.sign('sha256', Buffer.from('m'), p384)),
-       code(() => crypto.createSign('sha224')),
+       signed(rsa, 'sha256', { padding: 6 }, { saltLength: longest }, { saltLength: 32 }),
+       signed(rsa, 'sha256', { padding: 6, saltLength: 20 }, {}, { saltLength: 32 }),
+       signed(rsa, 'sha256', { padding: 6, saltLength: 32 }, {}, { saltLength: 20 }),
+       signed(rsa, 'sha1', {}, {}, { digest: 'sha256' }),
+       signed(p384, 'sha256', {}, {}, { digest: 'sha384' }),
+       signed(rsa, 'sha224', {}, {}, { padding: 6 }),
+       code(() => crypto.sign('sha256', data, { key: rsa.privateKey, padding: 6, saltLength: longest + 1 })),
        code(() => crypto.createPrivateKey({ key: encrypted, passphrase: 'x' })),
-       code(() => crypto.generateKeyPairSync('rsa', { modulusLength: 1024 })),
+       code(() => crypto.generateKeyPairSync('rsa', { modulusLength: 256 })),
      ];",
   )
   .await;
-  let unavailable = "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
+  let alone = [true, false];
   assert_eq!(
     out,
     serde_json::json!([
-      unavailable,
-      unavailable,
-      "done",
-      unavailable,
-      unavailable,
-      unavailable,
+      alone,
+      alone,
+      alone,
+      alone,
+      alone,
+      alone,
+      "ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE",
       "ERR_OSSL_UNSUPPORTED",
-      unavailable,
+      "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
     ])
   );
 }

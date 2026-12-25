@@ -356,7 +356,7 @@ pub(super) const GET_CIPHER_INFO: Native = |call| {
   let ctx = call.ctx();
   let (which, options) = (call.arg(0), call.arg(1));
   let cipher = if which.is_number() {
-    LIST.iter().find(|cipher| which.as_int() == Some(cipher.number))
+    LIST.iter().find(|cipher| check::int(&which) == Some(cipher.number))
   } else if which.is_string() {
     Listed::named(&text_of(&which)?)
   } else {

@@ -23,6 +23,10 @@ fn words(bytes: &[u8]) -> Vec<u64> {
   bytes.rchunks(WORD).map(word).collect()
 }
 
+fn bytes(words: &[u64]) -> Vec<u8> {
+  words.iter().rev().flat_map(|word| word.to_be_bytes()).collect()
+}
+
 /// The low word and the high one.
 #[allow(clippy::cast_possible_truncation)] // Each is taken apart here.
 fn halves(both: u128) -> (u64, u64) {
@@ -36,7 +40,7 @@ fn join(a: u64, b: u64, more: u64, carry: u64) -> (u64, u64) {
 }
 
 /// `a - b`, and 1 where that is below zero.
-fn less(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+fn take(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
   let mut borrow = 0;
   for ((out, a), b) in out.iter_mut().zip(a).zip(b) {
     let (part, first) = a.overflowing_sub(*b);
@@ -80,6 +84,41 @@ impl Modulus {
     Some(modulus)
   }
 
+  /// How many bytes it takes.
+  pub fn length(&self) -> usize {
+    self.length
+  }
+
+  /// The product of two.
+  pub fn product(&self, a: &[u8], b: &[u8]) -> Vec<u8> {
+    let (a, b) = (self.enter(&self.reduced(a)), self.enter(&self.reduced(b)));
+    self.leave(&self.multiply(&a, &b))
+  }
+
+  /// `a - b`.
+  pub fn difference(&self, a: &[u8], b: &[u8]) -> Vec<u8> {
+    let (a, b) = (self.reduced(a), self.reduced(b));
+    let (mut apart, mut other) = (vec![0; a.len()], vec![0; a.len()]);
+    let borrow = take(&a, &b, &mut apart);
+    take(&self.n, &b, &mut other);
+    let mut carry = 0;
+    for (other, a) in other.iter_mut().zip(&a) {
+      (*other, carry) = halves(u128::from(*other) + u128::from(*a) + u128::from(carry));
+    }
+    choose(&mut apart, &other, borrow.wrapping_neg());
+    self.shown(&apart)
+  }
+
+  /// What is left of a number.
+  pub fn reduced_bytes(&self, bytes: &[u8]) -> Vec<u8> {
+    self.shown(&self.reduced(bytes))
+  }
+
+  fn shown(&self, value: &[u64]) -> Vec<u8> {
+    let bytes = bytes(value);
+    bytes[bytes.len() - self.length..].to_vec()
+  }
+
   /// Twice as much and `bit`, for something that is below the modulus.
   fn double(&self, value: &mut [u64], bit: u64) {
     let mut carry = bit;
@@ -92,7 +131,7 @@ impl Modulus {
   /// Bring it below the modulus, which it is less than twice of.
   fn lower(&self, value: &mut [u64], carry: u64) {
     let mut lowered = vec![0; value.len()];
-    let borrow = less(value, &self.n, &mut lowered);
+    let borrow = take(value, &self.n, &mut lowered);
     choose(value, &lowered, (carry | (1 - borrow)).wrapping_neg());
   }
 
@@ -140,8 +179,7 @@ impl Modulus {
     let mut one = vec![0; self.n.len()];
     one[0] = 1;
     let plain = self.multiply(value, &one);
-    let bytes: Vec<u8> = plain.iter().rev().flat_map(|word| word.to_be_bytes()).collect();
-    bytes[bytes.len() - self.length..].to_vec()
+    self.shown(&plain)
   }
 
   /// `base` to the power of `exponent`, as long as the modulus is.
@@ -207,16 +245,14 @@ impl Modulus {
     if (y.last()? & 1 == 1) != odd {
       let (own, given) = (words(&own), words(&y));
       let mut other = vec![0; own.len()];
-      less(&own, &given, &mut other);
-      let bytes: Vec<u8> = other.iter().rev().flat_map(|word| word.to_be_bytes()).collect();
-      y = bytes[bytes.len() - self.length..].to_vec();
+      take(&own, &given, &mut other);
+      y = self.shown(&other);
     }
     Some(y)
   }
 
   pub fn bytes(&self) -> Vec<u8> {
-    let bytes: Vec<u8> = self.n.iter().rev().flat_map(|word| word.to_be_bytes()).collect();
-    bytes[bytes.len() - self.length..].to_vec()
+    self.shown(&self.n)
   }
 }
 
@@ -250,8 +286,34 @@ pub(crate) fn sum(one: &[u8], other: &[u8]) -> Vec<u8> {
   out
 }
 
-/// What is left of a number that is divided by another, which is not zero. Neither
-/// is a secret.
+/// `one - other`, which is not below zero.
+pub(crate) fn less(one: &[u8], other: &[u8]) -> Vec<u8> {
+  let mut out = one.to_vec();
+  let mut borrow = false;
+  let others = other.iter().rev().chain(std::iter::repeat(&0));
+  for (byte, other) in out.iter_mut().rev().zip(others) {
+    let (part, first) = byte.overflowing_sub(*other);
+    let (part, second) = part.overflowing_sub(u8::from(borrow));
+    (*byte, borrow) = (part, first || second);
+  }
+  out
+}
+
+pub(crate) fn times(one: &[u8], other: &[u8]) -> Vec<u8> {
+  let (one, other) = (words(one), words(other));
+  let mut out = vec![0; one.len() + other.len()];
+  for (at, a) in one.iter().enumerate() {
+    let mut carry = 0;
+    for (b, place) in other.iter().zip(&mut out[at..]) {
+      (*place, carry) = join(*a, *b, *place, carry);
+    }
+    out[at + other.len()] = carry;
+  }
+  bytes(&out)
+}
+
+/// What is left of a number that is divided by another, which is not zero, as long
+/// as that is or a few bytes longer.
 pub(crate) fn remainder(number: &[u8], by: &[u8]) -> Vec<u8> {
   let by = words(by);
   let mut left = vec![0; by.len()];
@@ -264,12 +326,49 @@ pub(crate) fn remainder(number: &[u8], by: &[u8]) -> Vec<u8> {
     for word in &mut left {
       (*word, carry) = (*word << 1 | carry, *word >> 63);
     }
-    if carry == 1 || less(&left, &by, &mut lowered) == 0 {
-      less(&left, &by, &mut lowered);
-      left.copy_from_slice(&lowered);
-    }
+    let borrow = take(&left, &by, &mut lowered);
+    choose(&mut left, &lowered, (carry | (1 - borrow)).wrapping_neg());
   }
-  left.iter().rev().flat_map(|word| word.to_be_bytes()).collect()
+  bytes(&left)
+}
+
+/// What a small odd number is multiplied by to be 1 modulo a large one, which they
+/// have no divisor in common with.
+///
+/// One more than a multiple of the large number is a multiple of the small one, and
+/// which multiple that is can be told with small numbers only.
+pub(crate) fn inverse(small: u64, modulus: &[u8]) -> Option<Vec<u8>> {
+  let left = words(&remainder(modulus, &small.to_be_bytes()))[0];
+  let by = u128::from(small);
+  // Euclid's algorithm, which finds what undoes `left` on its way.
+  let (mut old, mut now) = ((i128::from(small), 0i128), (i128::from(left), 1i128));
+  while now.0 != 0 {
+    let whole = old.0 / now.0;
+    (old, now) = (now, (old.0 - whole * now.0, old.1 - whole * now.1));
+  }
+  if old.0 != 1 {
+    return None;
+  }
+  let back = u64::try_from(old.1.rem_euclid(i128::from(small))).ok()?;
+  let times_so_many = small - back;
+  let mut whole = sum(&times(modulus, &times_so_many.to_be_bytes()), &[1]);
+  let mut above = 0u128;
+  for byte in &mut whole {
+    let part = above << 8 | u128::from(*byte);
+    *byte = u8::try_from(part / by).ok()?;
+    above = part % by;
+  }
+  (above == 0).then_some(whole)
+}
+
+pub(crate) fn stripped(number: &[u8]) -> &[u8] {
+  let start = number.iter().position(|byte| *byte != 0).unwrap_or(number.len());
+  &number[start..]
+}
+
+/// Whether one number is below another, where neither has zeros before it.
+pub(crate) fn is_below(one: &[u8], other: &[u8]) -> bool {
+  (one.len(), one) < (other.len(), other)
 }
 
 /// A quarter of a number and 1, which is a whole one.
@@ -321,7 +420,7 @@ pub(crate) fn is_prime(number: &[u8], rounds: usize) -> bool {
     }
     halves += 1;
   }
-  let odd: Vec<u8> = odd.iter().rev().flat_map(|word| word.to_be_bytes()).collect();
+  let odd = bytes(&odd);
   let is_one = |value: &[u8]| {
     value
       .split_last()

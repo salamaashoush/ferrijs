@@ -104,6 +104,7 @@ impl Fault {
     match refused {
       Refused::Unsupported(message) => Self::coded("Error", "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", message),
       Refused::NotFor => Self::unsupported_operation(),
+      Refused::NoRoom => Self::openssl(RSA, 112, "digest too big for rsa key"),
       Refused::Malformed => Self::coded("Error", "ERR_CRYPTO_OPERATION_FAILED", "The operation failed"),
     }
   }
