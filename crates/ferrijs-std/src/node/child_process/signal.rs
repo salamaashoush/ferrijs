@@ -66,7 +66,7 @@ pub(super) fn known(ctx: &Ctx<'_>, value: &Value<'_>) -> Result<i32> {
       .find(|(name, _)| *name == text)
       .map(|(_, number)| *number)
   } else {
-    value.as_int().filter(|number| name(*number).is_some())
+    crate::node::check::int(value).filter(|number| name(*number).is_some())
   };
   if let Some(found) = found {
     return Ok(found);

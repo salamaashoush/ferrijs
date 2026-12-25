@@ -477,7 +477,7 @@ const READ: Native = |call| {
     return call.undefined();
   }
   let position = position(&at);
-  let fd = this.get::<_, Value<'_>>("fd")?.as_int().unwrap_or(-1);
+  let fd = crate::node::check::int(&this.get::<_, Value<'_>>("fd")?).unwrap_or(-1);
   tell_when_done(ctx, read_chunk(ctx, fd, length, position), read);
   call.undefined()
 };
@@ -651,7 +651,7 @@ fn write_chunks<'js>(this: &Object<'js>, chunks: Vec<Value<'js>>, callback: Valu
     .iter()
     .flat_map(|chunk| super::args::view_bytes(chunk).unwrap_or_default().iter().copied())
     .collect();
-  let fd = this.get::<_, Value<'js>>("fd")?.as_int().unwrap_or(-1);
+  let fd = crate::node::check::int(&this.get::<_, Value<'js>>("fd")?).unwrap_or(-1);
   if data::to_standard(ctx, fd, &bytes)? {
     crate::uncaught::queue(ctx, &done, &[])?;
     return Ok(());

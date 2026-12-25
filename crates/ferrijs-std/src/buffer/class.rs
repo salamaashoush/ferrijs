@@ -180,9 +180,9 @@ fn alloc<'js>(ctx: Ctx<'js>, length: usize, fill: Given<Value<'js>>, encoding: G
 
       return alloc_byte_ref(&ctx, byte_ref, length);
     }
-    if let Some(value) = value.as_int() {
+    if let Some(value) = value.as_number() {
       let mut bytes = zeroed(&ctx, "size", length)?;
-      bytes.fill(value as u8);
+      bytes.fill(value as i64 as u8);
       return Buffer(bytes).into_js(&ctx);
     }
     if let Some(obj) = value.as_object()
@@ -504,9 +504,8 @@ fn get_write_parameters<'js>(ctx: &Ctx<'js>, args: &Rest<Value<'js>>, len: usize
     if let Some(s) = v1.as_string() {
       return Ok((0, len, s.to_string()?));
     }
-    offset = v1.as_int().unwrap_or(0) as usize;
-    if offset > len {
-      return Err(Exception::throw_range(ctx, "The value of \"offset\" is out of range"));
+    if !v1.is_undefined() {
+      offset = crate::node::check::between(ctx, v1, "offset", 0.0, len as f64)? as usize;
     }
     length = len - offset;
   }
@@ -515,7 +514,7 @@ fn get_write_parameters<'js>(ctx: &Ctx<'js>, args: &Rest<Value<'js>>, len: usize
     if let Some(s) = v2.as_string() {
       return Ok((offset, len - offset, s.to_string()?));
     }
-    length = v2.as_int().map_or(len - offset, |l| (l as usize).min(len - offset));
+    length = v2.as_number().map_or(len - offset, |l| (l as usize).min(len - offset));
   }
 
   if let Some(v3) = args.0.get(2)

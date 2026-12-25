@@ -137,3 +137,21 @@ async fn buffer_latin1_and_ascii_are_node_encodings() {
     "the same label means windows-1252 to a TextDecoder"
   );
 }
+
+/// The engine keeps a number that was parsed as a double, whole or not.
+#[tokio::test]
+async fn numbers_that_were_parsed_count_as_the_same_numbers() {
+  let realm = ferrijs::Runtime::builder().build().await.expect("runtime");
+  let run = realm
+    .eval_script(
+      "const [three, nine] = JSON.parse('[3, 9]'); const bytes = Buffer.alloc(8); bytes.write('xy', three);
+       const refused = [nine, -three, 1.5].map((at) => { try { return bytes.write('a', at) } catch (error) { return error.code } });
+       return [bytes.toString('hex'), Buffer.alloc(3, three).toString('hex'), refused]",
+      &[],
+      ferrijs::RunOptions::default(),
+    )
+    .await;
+  let refused = ["ERR_OUT_OF_RANGE"; 3];
+  let expected = serde_json::json!(["0000007879000000", "030303", refused]);
+  assert_eq!(run.result.expect("run"), expected);
+}

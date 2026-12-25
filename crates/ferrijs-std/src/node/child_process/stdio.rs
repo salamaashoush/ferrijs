@@ -166,7 +166,7 @@ pub(super) fn read<'js>(ctx: &Ctx<'js>, value: &Value<'js>, sync: bool) -> Resul
         let fd: Value<'js> = object.get("fd")?;
         if let Some(slot) = socket(ctx, object)? {
           slots.push(slot);
-        } else if let Some(fd) = fd.as_int() {
+        } else if let Some(fd) = crate::node::check::int(&fd) {
           slots.push(numbered(ctx, fd)?);
         } else {
           return Err(check::invalid_value(ctx, "TypeError", "stdio", &item, "is invalid"));

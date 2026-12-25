@@ -498,7 +498,7 @@ fn looked_up<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
       let message = format!("Invalid IP address: {}", text_of(ip)?);
       return error_of(ctx, "TypeError", "ERR_INVALID_IP_ADDRESS", &message).map(Err);
     };
-    if !matches!(family.as_int(), Some(4 | 6)) {
+    if !matches!(crate::node::check::int(family), Some(4 | 6)) {
       let (host, port): (Value<'js>, Value<'js>) = (options.get("host")?, options.get("port")?);
       let message = format!(
         "Invalid address family: {} {}:{}",
@@ -642,7 +642,7 @@ fn dial_of<'js>(ctx: &Ctx<'js>, socket: &Object<'js>, options: &Object<'js>) -> 
     check::between(ctx, &patience, name, 1.0, LONGEST)?.max(10.0)
   };
   let family: Value<'js> = options.get("family")?;
-  let family = match family.as_int() {
+  let family = match crate::node::check::int(&family) {
     Some(4) => 4,
     Some(6) => 6,
     _ if family.is_string() => match text_of(&family)?.as_str() {
@@ -681,7 +681,7 @@ fn hints<'js>(ctx: &Ctx<'js>, options: &Object<'js>) -> Result<Value<'js>> {
     return Ok(number(ctx, 0.0));
   }
   let known = super::ADDRCONFIG | super::V4MAPPED | super::ALL;
-  match hints.as_int() {
+  match crate::node::check::int(&hints) {
     Some(given) if given & !known == 0 => Ok(hints),
     _ => Err(check::invalid_value(ctx, "TypeError", "hints", &hints, "is invalid")),
   }

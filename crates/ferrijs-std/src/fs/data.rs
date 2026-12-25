@@ -425,7 +425,7 @@ fn write_whole<'js>(given: &Given<'js>, default: &str) -> Result<Work<'js>> {
   let bytes = data(ctx, &given.at(1), options.encoding.as_ref(), "data")?;
   let signal = options.signal()?;
   refuse_aborted(ctx, signal.as_ref())?;
-  if let Some(fd) = given.at(0).as_int()
+  if let Some(fd) = crate::node::check::int(&given.at(0))
     && to_standard(ctx, fd, &bytes)?
   {
     return Ok(done(Vec::new()));

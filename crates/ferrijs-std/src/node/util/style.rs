@@ -311,7 +311,7 @@ pub(super) fn style_text<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
       Codes {
         open: format!("\u{1b}[{}m", text_of(&start)?),
         close: format!("\u{1b}[{}m", text_of(&end)?),
-        keep_close: matches!(start.as_int(), Some(1 | 2)),
+        keep_close: matches!(crate::node::check::int(&start), Some(1 | 2)),
       }
     };
     if plain {

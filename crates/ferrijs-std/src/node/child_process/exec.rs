@@ -144,7 +144,7 @@ fn gather<'js>(call: &Call<'_, 'js>, at: usize) -> Result<Value<'js>> {
   let length = if chunk.is_string() {
     let buffer: Object<'js> = ctx.globals().get("Buffer")?;
     let length = invoke(&buffer, "byteLength", &[chunk.clone(), encoding])?;
-    length.as_int().and_then(|length| usize::try_from(length).ok())
+    crate::node::check::int(&length).and_then(|length| usize::try_from(length).ok())
   } else {
     Ref::of(&chunk).bytes().map(<[u8]>::len)
   };
@@ -213,7 +213,7 @@ fn finish<'js>(ctx: &Ctx<'js>, own: &Own<'js>, ended: Option<[Value<'js>; 2]>) -
   let (stdout, stderr) = (joined(ctx, own, 0)?, joined(ctx, own, 1)?);
   let failure = own.borrow().failure.clone();
   let went_well = match &ended {
-    Some([code, signal]) => code.as_int() == Some(0) && signal.is_null(),
+    Some([code, signal]) => crate::node::check::int(code) == Some(0) && signal.is_null(),
     None => false,
   };
   let undefined = Value::new_undefined(ctx.clone());
@@ -233,7 +233,7 @@ fn finish<'js>(ctx: &Ctx<'js>, own: &Own<'js>, ended: Option<[Value<'js>; 2]>) -
     let class: rquickjs::function::Constructor<'js> = ctx.globals().get("Error")?;
     let error: Object<'js> = class.construct((format!("Command failed: {command}\n{shown}"),))?;
     let [code, signal] = ended.unwrap_or([undefined.clone(), undefined.clone()]);
-    match code.as_int().filter(|code| *code < 0) {
+    match crate::node::check::int(&code).filter(|code| *code < 0) {
       Some(code) => {
         let name = crate::node::system_error::known(code).map_or("UNKNOWN", |(name, _)| name);
         error.set("code", name)?;

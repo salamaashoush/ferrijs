@@ -71,6 +71,15 @@ pub(crate) fn string(ctx: &Ctx<'_>, value: &Value<'_>, name: &str) -> Result<()>
   Err(invalid_type(ctx, name, "of type string", value))
 }
 
+/// A whole number of 32 bits, whichever way the engine stores it: one that was
+/// parsed or calculated may be there as a double.
+pub(crate) fn int(value: &Value<'_>) -> Option<i32> {
+  let number = value.as_number()?;
+  #[allow(clippy::cast_possible_truncation)] // Compared with what it was.
+  let whole = number as i32;
+  (f64::from(whole).to_bits() == number.to_bits() || (whole == 0 && number == 0.0)).then_some(whole)
+}
+
 pub(crate) fn boolean(ctx: &Ctx<'_>, value: &Value<'_>, name: &str) -> Result<bool> {
   value
     .as_bool()
