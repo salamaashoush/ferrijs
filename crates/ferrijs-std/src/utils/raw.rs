@@ -12,6 +12,11 @@ use std::marker::PhantomData;
 
 use rquickjs::{Atom, Ctx, Error, JsLifetime, Result, Value, qjs};
 
+/// The engine's number for a `Uint8Array`, of the type it answers one in. Whether C's
+/// enums are signed is up to the compiler, and Microsoft's says they are.
+#[allow(clippy::cast_possible_wrap, clippy::unnecessary_cast)] // One of a dozen, and signed already there.
+pub(crate) const UINT8: i32 = qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as i32;
+
 /// The name of a property, made once.
 #[derive(JsLifetime)]
 pub struct Name<'js> {
@@ -553,7 +558,7 @@ impl<'a, 'c> Ref<'a, 'c> {
   #[must_use]
   pub fn bytes(self) -> Option<&'a [u8]> {
     unsafe {
-      if qjs::JS_GetTypedArrayType(self.value).cast_unsigned() != qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 {
+      if qjs::JS_GetTypedArrayType(self.value) != UINT8 {
         return None;
       }
       let mut length = 0;

@@ -52,7 +52,7 @@ impl<'js> Views<'js> {
 pub(super) struct Class(i32);
 
 const DATA_VIEW: Class = Class(-1);
-pub(super) const UINT8: Class = Class(qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8.cast_signed());
+pub(super) const UINT8: Class = Class(crate::utils::raw::UINT8);
 
 pub(super) struct View<'a> {
   pub buffer: Own<'a>,
@@ -148,8 +148,10 @@ pub(super) fn make<'a>(
     return Ref::of(&w.s.views.data_view).construct(&args);
   }
   let mut raw = args.map(Ref::raw);
+  #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)] // The engine's own number, never negative.
+  let kind = class.0 as qjs::JSTypedArrayEnum;
   // SAFETY: a live context, whose values the call borrows.
-  let made = unsafe { qjs::JS_NewTypedArray(w.engine().raw(), 3, raw.as_mut_ptr(), class.0.cast_unsigned()) };
+  let made = unsafe { qjs::JS_NewTypedArray(w.engine().raw(), 3, raw.as_mut_ptr(), kind) };
   let made = w.engine().plain(made);
   if made.by_ref().is_object() {
     Ok(made)

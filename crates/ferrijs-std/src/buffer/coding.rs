@@ -325,7 +325,7 @@ pub(crate) fn place(value: Ref<'_, '_>) -> Option<(*mut u8, usize)> {
   let raw = value.engine().raw();
   // SAFETY: a live value, of which the class is looked at first.
   unsafe {
-    if qjs::JS_GetTypedArrayType(value.raw()).cast_unsigned() != qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 {
+    if qjs::JS_GetTypedArrayType(value.raw()) != crate::utils::raw::UINT8 {
       return None;
     }
     let mut length = 0;
