@@ -34,6 +34,9 @@ enum Kind {
   Nullable,
   Text,
   Number,
+  /// A number of 16 bits.
+  Short,
+  Flag,
   /// A frozen copy of a sequence.
   List,
 }
@@ -52,15 +55,21 @@ fn read<'js>(ctx: &Ctx<'js>, init: Option<&Object<'js>>, name: &str, kind: Kind)
       let text = if missing { String::new() } else { text_of(&given)? };
       rquickjs::String::from_str(ctx.clone(), &text)?.into_value()
     },
-    Kind::Number => {
+    Kind::Flag => Value::new_bool(ctx.clone(), check::truthy(&given)?),
+    Kind::Number | Kind::Short => {
       let number = if missing {
         0.0
       } else {
         given.get::<rquickjs::Coerced<f64>>()?.0
       };
-      // `ToUint32`.
+      // `ToUint32` or `ToUint16`.
+      let count = if matches!(kind, Kind::Short) {
+        65_536.0
+      } else {
+        4_294_967_296.0
+      };
       let whole = if number.is_finite() {
-        number.trunc().rem_euclid(4_294_967_296.0)
+        number.trunc().rem_euclid(count)
       } else {
         0.0
       };
@@ -91,6 +100,10 @@ macro_rules! members {
 }
 
 const EVENTS: &[Extended] = &[
+  Extended {
+    name: "CloseEvent",
+    members: members!["wasClean": Flag, "code": Short, "reason": Text],
+  },
   Extended {
     name: "CustomEvent",
     members: members!["detail": Nullable],

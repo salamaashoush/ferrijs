@@ -50,6 +50,7 @@ pub use crate::value::OrThrow;
 pub use ferrijs_std::abort::Signal;
 /// Bytes that a script has as Node's `Buffer`.
 pub use ferrijs_std::buffer::Buffer;
+pub use ferrijs_std::exceptions::DOMExceptionName;
 /// The instance of a class that a value is, if it is one. For most values, which are
 /// none, this costs the look at one number.
 pub use ferrijs_std::utils::instance::instance;
@@ -79,3 +80,20 @@ pub use rquickjs::{
   prelude::Async,
   promise::{MaybePromise, Promised},
 };
+
+/// Run `body` in an engine of its own that has nothing of a realm: no web classes, no
+/// timers, no event loop and no policy. For the unit test of a function that takes a
+/// [`Ctx`]. What a script is to run in is a [`Runtime`](crate::Runtime).
+///
+/// ```
+/// let sum = ferrijs::js::bare(|ctx| ctx.eval::<i32, _>("1 + 2"));
+/// assert_eq!(sum.expect("an engine").expect("runs"), 3);
+/// ```
+///
+/// # Errors
+///
+/// When there is no memory for one.
+pub fn bare<R>(body: impl for<'js> FnOnce(Ctx<'js>) -> R) -> Result<R> {
+  let runtime = rquickjs::Runtime::new()?;
+  Ok(rquickjs::Context::full(&runtime)?.with(body))
+}

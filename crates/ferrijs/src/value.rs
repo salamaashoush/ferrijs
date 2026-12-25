@@ -248,6 +248,10 @@ pub fn stream_to_channel<'js>(
 /// mangled "Error converting from js ..." message and a fixed name.
 pub use ferrijs_std::node::throw_named;
 
+/// The bytes in what Node takes for them: a string, in `encoding` or UTF-8, an array
+/// of numbers, a `Buffer`, an `ArrayBuffer` or a view of one.
+pub use ferrijs_std::node::bytes::value_to_bytes as bytes_of;
+
 /// Throw a real error of a built-in class (`TypeError`, `RangeError`,
 /// ...) carrying the whole message, with a Node-style `code` when there
 /// is one. See [`type_error`] for why not `new_from_js_message`.

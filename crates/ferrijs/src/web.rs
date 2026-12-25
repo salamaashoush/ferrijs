@@ -3,6 +3,7 @@
 //! A script passes a body as a string, a `Blob`, a form, a stream and more.
 //! [`Body::of`] tells them apart, so that a host need not know their classes.
 
+use rquickjs::function::Constructor;
 use rquickjs::{Class, Ctx, IntoJs, Object, Result, Value};
 
 /// Put `Headers`, `Request` and `Response` on `globalThis` where there is no `fetch`.
@@ -12,7 +13,9 @@ pub use ferrijs_std::stream_web::{Feed, Pulled, ReadableStream, Reader, Source, 
 
 use crate::fetch::body_init::{BodySource, extract_body};
 use crate::fetch::multipart::{form_data_from_fields, form_data_to_fields};
-use crate::fetch::{self, FetchRequestJs, FetchResponseJs, HeadersJs, Init, Taken, combined, json_bytes, list_of};
+use crate::fetch::{
+  self, FetchRequestJs, FetchResponseJs, HeadersJs, Init, Parts, Taken, combined, json_bytes, list_of,
+};
 use crate::host::{self, Saved};
 use ferrijs_std::utils::instance::instance;
 use ferrijs_std::utils::native;
@@ -130,19 +133,38 @@ impl<'js> Response<'js> {
     let Some(response) = instance::<FetchResponseJs<'js>>(value) else {
       return Ok(None);
     };
-    let (status, status_text, headers, body) = response.borrow_mut().take_apart(ctx)?;
+    let parts = response.borrow_mut().take_apart(ctx)?;
+    Self::of_parts(ctx, parts).map(Some)
+  }
+
+  /// The same for one that may be answered with again, as a script does that keeps it
+  /// in a constant: what is in memory of its body stays unused. A stream can only be
+  /// read once, and is taken.
+  ///
+  /// # Errors
+  ///
+  /// When the body was used already.
+  pub fn share(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Option<Self>> {
+    let Some(response) = instance::<FetchResponseJs<'js>>(value) else {
+      return Ok(None);
+    };
+    let parts = response.borrow_mut().share(ctx)?;
+    Self::of_parts(ctx, parts).map(Some)
+  }
+
+  fn of_parts(ctx: &Ctx<'js>, (status, status_text, headers, body): Parts<'js>) -> Result<Self> {
     let content = match body {
       None => None,
       Some(Taken::Bytes(bytes)) => Some(Content::Bytes(bytes)),
       Some(Taken::Stream(stream)) => Some(Content::Stream(stream)),
       Some(Taken::Net(net)) => Some(Content::Stream(crate::fetch::streams::from_net(ctx, net)?)),
     };
-    Ok(Some(Self {
+    Ok(Self {
       status,
       status_text,
       headers,
       content,
-    }))
+    })
   }
 
   fn into_class(self) -> FetchResponseJs<'js> {
@@ -259,4 +281,22 @@ pub fn form<'js>(ctx: &Ctx<'js>, fields: &[MultipartField]) -> Result<Value<'js>
   // Its methods are there once the global is.
   crate::lazy::ensure(ctx, "FormData")?;
   Ok(Class::instance(ctx.clone(), form_data_from_fields(fields))?.into_value())
+}
+
+/// An event, to call a script's listeners with: `new MessageEvent("message", { data })`
+/// where `class` is `MessageEvent`. `cancelable` in `init` lets a listener prevent what
+/// comes after, for which ask [`is_prevented`].
+///
+/// # Errors
+///
+/// When the realm has no such class, or what it throws for `init`.
+pub fn event<'js>(ctx: &Ctx<'js>, class: &str, kind: &str, init: Object<'js>) -> Result<Object<'js>> {
+  let class: Constructor<'js> = ctx.globals().get(class)?;
+  class.construct((kind, init))
+}
+
+/// Whether a listener called `preventDefault()`.
+#[must_use]
+pub fn is_prevented(event: &Object<'_>) -> bool {
+  event.get("defaultPrevented").unwrap_or(false)
 }

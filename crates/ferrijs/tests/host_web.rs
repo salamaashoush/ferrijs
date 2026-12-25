@@ -3,10 +3,10 @@
 //! What a host that serves requests does with the objects of the web: it hands a
 //! script a `Request` and sends what the script answers with.
 
-use ferrijs::js::{Ctx, Function, Opt, Result, Value};
+use ferrijs::js::{Ctx, Function, Object, Opt, Result, Value};
 use ferrijs::web::{
-  Body, Content, MultipartField, MultipartValue, Request, Response, define_classes, extend_response, form, form_fields,
-  header_pairs,
+  Body, Content, MultipartField, MultipartValue, Request, Response, define_classes, event, extend_response, form,
+  form_fields, header_pairs, is_prevented,
 };
 use ferrijs::{FnExtension, RunOptions, Runtime};
 use serde_json::json;
@@ -216,6 +216,59 @@ async fn a_host_has_a_response_of_its_own_kind() {
       "RangeError",
       ["202 ", "content-type: text/plain;charset=UTF-8", "x"],
       "http://acme.example/"
+    ])
+  );
+}
+
+#[tokio::test]
+async fn an_answer_is_shared_and_a_listener_prevents() {
+  fn install<'js>(ctx: &Ctx<'js>) -> Result<()> {
+    let globals = ctx.globals();
+    let shared = |ctx: Ctx<'js>, value: Value<'js>| {
+      Response::share(&ctx, &value).map(|one| one.and_then(|one| one.content).map(text))
+    };
+    globals.set("shared", Function::new(ctx.clone(), shared)?)?;
+    let tell = |ctx: Ctx<'js>, class: String, listener: Function<'js>| {
+      let init = Object::new(ctx.clone())?;
+      init.set("cancelable", true)?;
+      init.set("data", "hi")?;
+      init.set("code", 1001)?;
+      let event = event(&ctx, &class, "told", init)?;
+      listener.call::<_, ()>((event.clone(),))?;
+      Ok::<_, ferrijs::js::Error>(is_prevented(&event))
+    };
+    globals.set("tell", Function::new(ctx.clone(), tell)?)
+  }
+
+  let realm = Runtime::builder()
+    .extension(FnExtension::new("sharing", install))
+    .build()
+    .await
+    .expect("a realm");
+  let source = "
+    const kept = Response.json(1); const first = shared(kept); const again = shared(kept);
+    const read = new Response('a'); await read.text();
+    const refused = (() => { try { return shared(read) } catch (error) { return error.name } })();
+    let seen; const see = (event) => { seen = [event.constructor.name, event.type, event.data ?? event.code] };
+    const out = [first, again, kept.bodyUsed, refused, shared(new Response(null)), shared(1)];
+    out.push(tell('MessageEvent', see), seen, tell('CloseEvent', (event) => { see(event); event.preventDefault() }), seen);
+    const close = new CloseEvent('close', { code: 65537, wasClean: 1 });
+    return [...out, [close.code, close.wasClean, close.reason, close instanceof Event, Object.keys(CloseEvent.prototype)]]";
+  let run = realm.eval_script(source, &[], RunOptions::default()).await;
+  assert_eq!(
+    run.result.expect("runs"),
+    json!([
+      "1",
+      "1",
+      false,
+      "TypeError",
+      null,
+      null,
+      false,
+      ["MessageEvent", "told", "hi"],
+      true,
+      ["CloseEvent", "told", 1001],
+      [1, true, "", true, ["wasClean", "code", "reason"]]
     ])
   );
 }

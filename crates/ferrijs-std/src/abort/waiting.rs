@@ -1,8 +1,10 @@
 //! An `AbortSignal` as Rust waits with it.
 
-use rquickjs::{Class, Ctx, FromJs, Result, Value};
+use rquickjs::function::{Opt, This};
+use rquickjs::{Class, Ctx, FromJs, IntoJs, Result, Value};
 
 use super::AbortSignal;
+use crate::exceptions::{DOMException, DOMExceptionName};
 use crate::node::check;
 
 /// The signal a script passed to say when it no longer wants an answer, or none.
@@ -61,6 +63,40 @@ impl<'js> Signal<'js> {
       // It ends without having aborted only with the signal, which is held here.
       Ok(_) = heard.wait_for(|aborted| *aborted) => Err(aborted()),
     }
+  }
+}
+
+impl<'js> Signal<'js> {
+  /// One of the host's own, for it to pass to a script and [`abort`](Self::abort).
+  ///
+  /// # Errors
+  ///
+  /// When the engine is out of memory.
+  pub fn new(ctx: &Ctx<'js>) -> Result<Self> {
+    Ok(Self(Some(Class::instance(ctx.clone(), AbortSignal::new())?)))
+  }
+
+  /// Abort it, as `AbortController.abort` does, for a `DOMException` with this name,
+  /// such as `AbortError` or `TimeoutError`, and this message.
+  ///
+  /// # Errors
+  ///
+  /// When the engine is out of memory.
+  pub fn abort(&self, name: DOMExceptionName, message: &str) -> Result<()> {
+    let Some(signal) = &self.0 else {
+      return Ok(());
+    };
+    let ctx = signal.ctx();
+    let reason = DOMException::new_with_name(ctx, name, message.to_owned())?;
+    let reason = Class::instance(ctx.clone(), reason)?;
+    signal.borrow_mut().set_reason(Opt(Some(reason.into_value())));
+    AbortSignal::send_aborted(This(signal.clone()), ctx.clone())
+  }
+}
+
+impl<'js> IntoJs<'js> for Signal<'js> {
+  fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+    self.0.into_js(ctx)
   }
 }
 

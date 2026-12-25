@@ -77,3 +77,11 @@ pub mod define {
   pub use rquickjs::loader::{ImportAttributes, Loader, Resolver};
   pub use rquickjs::module::{Declarations, Evaluated, Exports, ModuleDef};
 }
+
+/// The names under which each module of the standard library is there, the shorter first:
+/// `["fs", "node:fs"]`. For a host that takes one name for another, or lists them.
+#[must_use]
+pub fn standard_names() -> Vec<&'static [&'static str]> {
+  let modules = ferrijs_std::modules::modules();
+  modules.into_iter().map(|module| module.specifiers).collect()
+}

@@ -114,6 +114,14 @@ impl<'js> Body<'js> {
     })
   }
 
+  /// Like [`take`](Self::take), but what is in memory stays, unused.
+  pub fn share(&mut self, ctx: &Ctx<'js>) -> Result<Taken<'js>> {
+    match &self.bytes {
+      Some(bytes) if !self.is_unusable() => Ok(Taken::Bytes(bytes.clone())),
+      _ => self.take(ctx),
+    }
+  }
+
   /// `body`: the same stream each time.
   pub fn stream(&mut self, ctx: &Ctx<'js>) -> Result<Option<ReadableStream<'js>>> {
     if self.is_null() {

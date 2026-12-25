@@ -92,7 +92,8 @@ impl<'js> FetchResponseJs<'js> {
   }
 }
 
-type Parts<'js> = (u16, String, Vec<(String, String)>, Option<Taken<'js>>);
+/// Status, its text, headers and body.
+pub(crate) type Parts<'js> = (u16, String, Vec<(String, String)>, Option<Taken<'js>>);
 
 impl<'js> FetchResponseJs<'js> {
   /// What `new Response(body, init)` makes.
@@ -167,7 +168,19 @@ impl<'js> FetchResponseJs<'js> {
     }
   }
 
-  /// Its parts, for a host to send. The body is used then.
+  /// Its parts, for a host to send. What is in memory of its body stays, for it to be
+  /// sent again.
+  pub(crate) fn share(&mut self, ctx: &Ctx<'js>) -> Result<Parts<'js>> {
+    let body = if self.body.is_null() {
+      None
+    } else {
+      Some(self.body.share(ctx)?)
+    };
+    let headers = self.headers.list().into_pairs();
+    Ok((self.status, self.status_text.clone(), headers, body))
+  }
+
+  /// The same, when nobody has a use for it after that. The body is used then.
   pub(crate) fn take_apart(&mut self, ctx: &Ctx<'js>) -> Result<Parts<'js>> {
     let body = if self.body.is_null() {
       None

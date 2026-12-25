@@ -9,6 +9,9 @@
 //! [`crate::Builder::on_uncaught`] hook hears it, and without one it is
 //! logged.
 
+/// Fail with an error that nobody waits for, as a throw in a timer does.
+pub use ferrijs_std::uncaught::report_error;
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -17,6 +17,7 @@ use crate::events::{Event, Listeners};
 use crate::utils::native::{Call, Native, apply, class, methods, native};
 
 pub(crate) const NAMES: &[&str] = &[
+  "CloseEvent",
   "ErrorEvent",
   "MessageChannel",
   "MessageEvent",
@@ -250,7 +251,10 @@ fn make_channel<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
 /// Propagates the global reads and writes.
 pub fn install(ctx: &Ctx<'_>) -> Result<()> {
   let globals = ctx.globals();
-  define(ctx, &["ErrorEvent", "MessageEvent", "PromiseRejectionEvent"])?;
+  define(
+    ctx,
+    &["CloseEvent", "ErrorEvent", "MessageEvent", "PromiseRejectionEvent"],
+  )?;
   let target: Object<'_> = globals.get("EventTarget")?;
   let prototype = Object::new_proto(ctx.clone(), Some(&target.get::<_, Object<'_>>("prototype")?))?;
   methods(&prototype, true, METHODS)?;

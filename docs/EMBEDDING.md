@@ -350,6 +350,8 @@ async fn answer<'js>(ctx: Ctx<'js>, handler: Function<'js>) -> Result<Vec<u8>> {
 takes for headers, and `form_fields` and `form` go between a `FormData` and its
 parts. A function that makes answers returns a `Response`, and `extend_response`
 makes a class of the host's own that is one, as `class Name extends Response` does.
+`event` makes a `MessageEvent` or any other for a script's listeners, and
+`is_prevented` tells whether one of them called `preventDefault()`.
 
 ## Asking the policy
 

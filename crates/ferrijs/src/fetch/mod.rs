@@ -17,7 +17,6 @@
 //! made later in the request is never looser than one made at the call.
 //! A refusal is thrown as the `PermissionDeniedError` it is.
 
-pub mod abort;
 pub mod backend;
 pub mod body_init;
 mod headers;
@@ -48,7 +47,7 @@ pub(crate) use self::headers::{HeadersJs, combined, list_of};
 use self::message::settled;
 pub(crate) use self::message::{Body, Taken};
 pub(crate) use self::request::FetchRequestJs;
-pub(crate) use self::response::{FetchResponseJs, Init, json_bytes, redirect_status};
+pub(crate) use self::response::{FetchResponseJs, Init, Parts, json_bytes, redirect_status};
 
 /// That the classes are complete in this realm.
 struct Ready;
