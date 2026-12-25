@@ -36,6 +36,7 @@
   clippy::unused_self
 )]
 
+pub mod access;
 pub mod alloc;
 mod arena;
 pub mod cluster;
@@ -64,6 +65,8 @@ mod to_json;
 pub mod uncaught;
 pub mod value;
 pub mod vm;
+#[cfg(feature = "fetch")]
+pub mod web;
 
 pub use ferrijs_macros::{class, methods, mixin};
 /// What the attributes write names the engine by.
@@ -90,7 +93,6 @@ pub use pool::{RealmPool, RealmPoolBuilder};
 pub use realm::RealmOptions;
 pub use redact::{Redactor, Secrets};
 pub use result::{ConsoleEntry, ConsoleLevel, Outcome, ScriptResult, ScriptSuccess};
-pub use rquickjs;
 pub use runtime::{
   Builder, Config, ConsoleOptions, ProcessOptions, Run, RunBody, Runtime, eval_bytecode, install_args, module_body,
   script_body, vm_handle,

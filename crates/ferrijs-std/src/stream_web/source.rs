@@ -298,6 +298,42 @@ impl<'js> ReadableStream<'js> {
     })
   }
 
+  /// Read all there is, as bytes, up to `most` of them.
+  ///
+  /// # Errors
+  ///
+  /// When it is locked, what it fails with, a chunk that is no bytes and no text,
+  /// or one too many. The stream is cancelled for the last two.
+  pub async fn read_to_end(&self, most: usize) -> Result<Vec<u8>> {
+    let (ctx, reader) = (self.0.ctx(), self.reader()?);
+    let mut all = Vec::new();
+    while let Some(chunk) = reader.next().await? {
+      let failed = match chunk_bytes(ctx, &chunk) {
+        Ok(bytes) if bytes.len() <= most - all.len() => {
+          if all.is_empty() {
+            all = bytes;
+          } else {
+            all.extend_from_slice(&bytes);
+          }
+          continue;
+        },
+        Ok(_) => {
+          let message = format!("body exceeded {most} bytes");
+          rquickjs::Exception::throw_type(ctx, &message)
+        },
+        Err(error) => error,
+      };
+      let reason = ctx.catch();
+      reader.cancel(&reason)?;
+      return Err(if failed.is_exception() {
+        ctx.throw(reason)
+      } else {
+        failed
+      });
+    }
+    Ok(all)
+  }
+
   /// Lock it, to read from Rust.
   ///
   /// # Errors
@@ -314,6 +350,26 @@ impl<'js> ReadableStream<'js> {
       })
     })
   }
+}
+
+/// The bytes of a chunk: a view, a buffer, or text.
+///
+/// # Errors
+///
+/// A `TypeError` for anything else, which would be missing from what is read.
+pub fn chunk_bytes(ctx: &Ctx<'_>, chunk: &Value<'_>) -> Result<Vec<u8>> {
+  if chunk.is_string() {
+    return crate::utils::bytes::get_lossy_string(chunk.clone()).map(String::into_bytes);
+  }
+  // What nearly every one is.
+  if let Some(bytes) = Ref::of(chunk).bytes() {
+    return Ok(bytes.to_vec());
+  }
+  crate::node::bytes::buffer_source_bytes(ctx, chunk).map_err(|_| {
+    let _ = ctx.catch();
+    let message = "a chunk of a body must be a string, an ArrayBuffer or a view of one";
+    rquickjs::Exception::throw_type(ctx, message)
+  })
 }
 
 /// A lock on a stream, which reads it without a promise for each chunk.

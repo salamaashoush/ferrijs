@@ -15,7 +15,7 @@ use ferrijs_std::stream_web::ReadableStream;
 use ferrijs_std::web::form_data::FormDataJs;
 
 use super::streams::NetBody;
-use super::{FETCH_BODY_DRAIN_TIMEOUT, MAX_FETCH_BODY_BYTES, chunk_bytes};
+use super::{FETCH_BODY_DRAIN_TIMEOUT, MAX_FETCH_BODY_BYTES};
 use crate::value::json_to_js;
 
 /// Where the bytes of a body are.
@@ -119,7 +119,7 @@ impl<'js> TakenBody<'js> {
     let reading = async {
       match self {
         Self::Bytes(bytes) => Ok(bytes),
-        Self::Stream(stream) => drain_stream(ctx, stream).await,
+        Self::Stream(stream) => stream.read_to_end(MAX_FETCH_BODY_BYTES).await,
         Self::Net(net) => drain_net(ctx, &net).await,
       }
     };
@@ -127,20 +127,6 @@ impl<'js> TakenBody<'js> {
       .await
       .unwrap_or_else(|_| Err(Exception::throw_type(ctx, "body read timed out")))
   }
-}
-
-/// Read a `ReadableStream` to completion.
-async fn drain_stream<'js>(ctx: &Ctx<'js>, stream: ReadableStream<'js>) -> rquickjs::Result<Vec<u8>> {
-  let reader = stream.reader()?;
-  let mut out = Vec::new();
-  while let Some(chunk) = reader.next().await? {
-    let chunk = chunk_bytes(&chunk);
-    if out.len() + chunk.len() > MAX_FETCH_BODY_BYTES {
-      return Err(too_large(ctx));
-    }
-    out.extend_from_slice(&chunk);
-  }
-  Ok(out)
 }
 
 async fn drain_net(ctx: &Ctx<'_>, net: &NetBody) -> rquickjs::Result<Vec<u8>> {

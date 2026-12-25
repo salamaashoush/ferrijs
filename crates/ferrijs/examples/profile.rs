@@ -185,7 +185,7 @@ async fn run(workload: String, iters: u64) {
             let buf = payload.clone();
             let len: usize = realm
               .with_sync(move |ctx| {
-                let ab = ferrijs::rquickjs::ArrayBuffer::new_copy(ctx.clone(), &buf).expect("copy");
+                let ab = ferrijs::js::ArrayBuffer::new_copy(ctx.clone(), &buf).expect("copy");
                 ab.len()
               })
               .await

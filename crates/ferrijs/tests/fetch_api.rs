@@ -1321,3 +1321,37 @@ async fn fetching_a_request_with_a_read_body_is_a_type_error() {
     "message explains the refusal: {v:?}"
   );
 }
+
+#[tokio::test]
+async fn a_message_keeps_what_is_done_to_its_headers() {
+  let realm = ferrijs::Runtime::builder().build().await.expect("runtime");
+  let source = "
+    const pairs = (message) => [...message.headers].map(([name, value]) => name + '=' + value).join('&');
+    const kind = (body) => { try { return body() } catch (error) { return error.name + ' ' + error.message } };
+    const request = new Request('http://a.example/', { method: 'POST', headers: { a: '1' } });
+    request.headers.set('x', '2');
+    const copy = new Request(request); copy.headers.set('y', '3');
+    const response = new Response('{}', { headers: { a: '1' } });
+    response.headers.set('content-type', 'application/json');
+    const clone = response.clone(); clone.headers.delete('a');
+    return [request.headers === request.headers, pairs(request), pairs(copy), pairs(request.clone()),
+      pairs(new Request(request, { headers: { only: '4' } })), pairs(response), pairs(clone),
+      kind(() => Response.redirect('http://a.example/').headers.set('x', '1')),
+      kind(() => Response.error().headers.append('x', '1'))];";
+  let run = realm.eval_script(source, &[], ferrijs::RunOptions::default()).await;
+  // As Node 27 has it.
+  assert_eq!(
+    run.result.expect("runs"),
+    serde_json::json!([
+      true,
+      "a=1&x=2",
+      "a=1&x=2&y=3",
+      "a=1&x=2",
+      "only=4",
+      "a=1&content-type=application/json",
+      "content-type=application/json",
+      "TypeError immutable",
+      "TypeError immutable"
+    ])
+  );
+}

@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use ferrijs_fetch::ByteStream;
 use ferrijs_std::context::CtxExtension;
-use ferrijs_std::stream_web::{Feed, Pulled, ReadableStream, Source};
+use ferrijs_std::stream_web::{Feed, Pulled, ReadableStream, Source, chunk_bytes};
 use futures_util::StreamExt as _;
-use rquickjs::{CatchResultExt as _, Ctx, TypedArray, Value};
+use rquickjs::{CatchResultExt as _, Ctx};
 use tokio::sync::Mutex as AsyncMutex;
 
 /// The live response behind a `fetch` body. `None` once the socket has
@@ -63,9 +63,13 @@ pub fn to_byte_stream<'js>(ctx: &Ctx<'js>, stream: &ReadableStream<'js>) -> rqui
   let pump_ctx = ctx.clone();
   ctx.spawn_exit_simple(async move {
     loop {
-      let message = match reader.next().await.catch(&pump_ctx) {
+      let read = async {
+        let chunk = reader.next().await?;
+        chunk.map(|chunk| chunk_bytes(&pump_ctx, &chunk)).transpose()
+      };
+      let message = match read.await.catch(&pump_ctx) {
         Ok(None) => return Ok(()),
-        Ok(Some(chunk)) => Ok(chunk_bytes(&chunk)),
+        Ok(Some(chunk)) => Ok(chunk),
         // A source that errors must fail the request rather than end the
         // body early, which the server would read as a complete payload.
         // The reason is taken from the caught exception: a bare
@@ -83,26 +87,6 @@ pub fn to_byte_stream<'js>(ctx: &Ctx<'js>, stream: &ReadableStream<'js>) -> rqui
   });
 
   Ok(ferrijs_fetch::channel_stream(rx))
-}
-
-/// Bytes behind a stream chunk (`Uint8Array` / `ArrayBuffer` / string).
-// 0.13 forbids running JS while a buffer borrow is alive; these copy out
-// immediately.
-#[allow(unsafe_code)]
-fn chunk_bytes(v: &Value<'_>) -> Vec<u8> {
-  if let Some(s) = v.as_string().and_then(|s| s.to_string().ok()) {
-    return s.into_bytes();
-  }
-  if let Ok(ta) = TypedArray::<u8>::from_value(v.clone()) {
-    let bytes: &[u8] = unsafe { ta.as_bytes() }.unwrap_or_default();
-    return bytes.to_vec();
-  }
-  if let Some(ab) = rquickjs::ArrayBuffer::from_value(v.clone())
-    && let Some(bytes) = unsafe { ab.as_bytes() }
-  {
-    return bytes.to_vec();
-  }
-  Vec::new()
 }
 
 /// A `ReadableStream` that pulls chunks off a live response.

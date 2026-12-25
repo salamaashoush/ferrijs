@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ferrijs::rquickjs::{Ctx, Function, Object};
+use ferrijs::js::{Ctx, Function, Object};
 use ferrijs::{Extension, ModuleRegistry, NativeModule, ObjectModule, RunOptions, Runtime};
 
 static BUILDS: AtomicUsize = AtomicUsize::new(0);
@@ -14,7 +14,7 @@ struct Acme;
 impl ObjectModule for Acme {
   const EXPORTS: &'static [&'static str] = &["greet", "version"];
 
-  fn build<'js>(ctx: &Ctx<'js>) -> ferrijs::rquickjs::Result<Object<'js>> {
+  fn build<'js>(ctx: &Ctx<'js>) -> ferrijs::js::Result<Object<'js>> {
     BUILDS.fetch_add(1, Ordering::Relaxed);
     let object = Object::new(ctx.clone())?;
     object.set(

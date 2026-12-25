@@ -69,3 +69,11 @@ impl Loader for LoaderChain {
     Err(last)
   }
 }
+
+/// What a module of the host's is written with where an [`ObjectModule`] does not
+/// do: exports that are declared one by one, and specifiers that are worked out.
+pub mod define {
+  pub use rquickjs::Module;
+  pub use rquickjs::loader::{ImportAttributes, Loader, Resolver};
+  pub use rquickjs::module::{Declarations, Evaluated, Exports, ModuleDef};
+}

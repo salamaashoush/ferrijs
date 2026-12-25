@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
-use ferrijs::rquickjs::{self, Coerced, Ctx, Function, Object, prelude::This};
+use ferrijs::js::{self, Coerced, Ctx, Function, Object, This};
 use ferrijs::{
   ConsoleEntry, ConsoleLevel, ConsoleSink, Limits, ModulePolicy, Permissions, RealmOptions, RunOptions, Runtime,
 };
@@ -290,8 +290,8 @@ type Finished = (Runtime, ferrijs::Run<serde_json::Value>);
 
 /// What a `CommonJS` file finds in its scope. The script runs in one of its own,
 /// so these are globals that it may put others in the place of.
-fn name_script(ctx: &ferrijs::rquickjs::Ctx<'_>, file: &std::path::Path) -> ferrijs::rquickjs::Result<()> {
-  use ferrijs::rquickjs::Object;
+fn name_script(ctx: &ferrijs::js::Ctx<'_>, file: &std::path::Path) -> ferrijs::js::Result<()> {
+  use ferrijs::js::Object;
 
   let (name, dir) = (
     file.to_string_lossy(),
@@ -305,7 +305,7 @@ fn name_script(ctx: &ferrijs::rquickjs::Ctx<'_>, file: &std::path::Path) -> ferr
   module.set("path", &*dir)?;
   module.set("filename", &*name)?;
   module.set("loaded", false)?;
-  module.set("children", ferrijs::rquickjs::Array::new(ctx.clone())?)?;
+  module.set("children", ferrijs::js::Array::new(ctx.clone())?)?;
   module.set("exports", exports.clone())?;
   let require: Object<'_> = globals.get("require")?;
   require.set("main", module.clone())?;
@@ -366,7 +366,7 @@ async fn leave(rt: &Runtime, run: &ferrijs::Run<serde_json::Value>) {
     }
     let left = rt.with_sync(|ctx| {
       // `process.exit` does not come back, so what does is a listener's throw.
-      exit_if_heard(ctx).map_err(|error| rquickjs::CaughtError::from_error(ctx, error).to_string())
+      exit_if_heard(ctx).map_err(|error| js::CaughtError::from_error(ctx, error).to_string())
     });
     if let Ok(Err(thrown)) = left.await {
       eprintln!("{thrown}");
@@ -384,7 +384,7 @@ async fn before_exit(rt: &Runtime) -> Option<Result<(), ferrijs::ScriptError>> {
       Box::new(|ctx| {
         Box::pin(async move {
           tell_before_exit(&ctx).map_err(|error| {
-            let caught = rquickjs::CaughtError::from_error(&ctx, error);
+            let caught = js::CaughtError::from_error(&ctx, error);
             ferrijs::ScriptError::from_caught(&ctx, caught, "")
           })
         })
@@ -408,7 +408,7 @@ async fn before_exit(rt: &Runtime) -> Option<Result<(), ferrijs::ScriptError>> {
 }
 
 /// Whether anybody was there to hear it.
-fn tell_before_exit(ctx: &Ctx<'_>) -> rquickjs::Result<bool> {
+fn tell_before_exit(ctx: &Ctx<'_>) -> js::Result<bool> {
   let process: Object<'_> = ctx.globals().get("process")?;
   let count: Function<'_> = process.get("listenerCount")?;
   if count.call::<_, u32>((This(process.clone()), "beforeExit"))? == 0 {
@@ -420,7 +420,7 @@ fn tell_before_exit(ctx: &Ctx<'_>) -> rquickjs::Result<bool> {
   Ok(true)
 }
 
-fn exit_if_heard(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+fn exit_if_heard(ctx: &Ctx<'_>) -> js::Result<()> {
   let process: Object<'_> = ctx.globals().get("process")?;
   let code = process.get::<_, Coerced<bool>>("exitCode")?.0;
   let count: Function<'_> = process.get("listenerCount")?;

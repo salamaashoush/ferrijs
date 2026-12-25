@@ -88,6 +88,74 @@ const FETCH_BODY_DRAIN_TIMEOUT: Duration = Duration::from_mins(2);
 pub struct HeadersJs {
   #[qjs(skip_trace)]
   list: CoreHeaders,
+  /// Those of an answer, which nobody may change.
+  #[qjs(skip_trace)]
+  fixed: bool,
+}
+
+/// The headers of a request or a response. They are a list until a script asks for
+/// the object, which has them from then on: it is the same one each time, and what
+/// is changed there is changed here.
+struct Held<'js> {
+  list: CoreHeaders,
+  object: Option<Class<'js, HeadersJs>>,
+  fixed: bool,
+}
+
+impl<'js> Trace<'js> for Held<'js> {
+  fn trace<'a>(&self, tracer: rquickjs::class::Tracer<'a, 'js>) {
+    self.object.trace(tracer);
+  }
+}
+
+impl<'js> Held<'js> {
+  fn new(list: CoreHeaders) -> Self {
+    Self {
+      list,
+      object: None,
+      fixed: false,
+    }
+  }
+
+  fn fixed(list: CoreHeaders) -> Self {
+    Self {
+      fixed: true,
+      ..Self::new(list)
+    }
+  }
+
+  fn read<T>(&self, body: impl FnOnce(&CoreHeaders) -> T) -> T {
+    match &self.object {
+      Some(object) => body(&object.borrow().list),
+      None => body(&self.list),
+    }
+  }
+
+  fn list(&self) -> CoreHeaders {
+    self.read(Clone::clone)
+  }
+
+  /// The same headers for another message.
+  fn copy(&self) -> Self {
+    Self {
+      list: self.list(),
+      object: None,
+      fixed: self.fixed,
+    }
+  }
+
+  fn object(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<Class<'js, HeadersJs>> {
+    if let Some(object) = &self.object {
+      return Ok(object.clone());
+    }
+    let headers = HeadersJs {
+      list: std::mem::take(&mut self.list),
+      fixed: self.fixed,
+    };
+    let object = Class::instance(ctx.clone(), headers)?;
+    self.object = Some(object.clone());
+    Ok(object)
+  }
 }
 
 /// Project the sorted-by-name entry at `index` for the JS iterators.
@@ -152,8 +220,7 @@ pub struct FetchResponseJs<'js> {
   status_text: String,
   #[qjs(skip_trace)]
   url: String,
-  #[qjs(skip_trace)]
-  headers: CoreHeaders,
+  headers: Held<'js>,
   #[qjs(skip_trace)]
   body: Vec<u8>,
   #[qjs(skip_trace)]
@@ -189,8 +256,7 @@ pub struct FetchRequestJs<'js> {
   url: String,
   #[qjs(skip_trace)]
   method: String,
-  #[qjs(skip_trace)]
-  headers: CoreHeaders,
+  headers: Held<'js>,
   #[qjs(skip_trace)]
   body: Vec<u8>,
   #[qjs(skip_trace)]
@@ -262,6 +328,13 @@ fn init_headers(init: Option<&Object<'_>>, body: Option<&ExtractedBody<'_>>) -> 
     .map_or_default(|v| header_list_from(&v));
   apply_body_content_type(&mut list, body);
   list
+}
+
+/// The pairs in a value given for headers.
+pub(crate) fn pairs_of<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> rquickjs::Result<Vec<(String, String)>> {
+  let mut list = CoreHeaders::new();
+  fill_header_list(Some(ctx), &mut list, value)?;
+  Ok(list.into_pairs())
 }
 
 /// Merge a body's implied `content-type` into an assembled header list.
@@ -364,17 +437,19 @@ fn fill_header_list(ctx: Option<&Ctx<'_>>, list: &mut CoreHeaders, v: &Value<'_>
 }
 
 impl HeadersJs {
-  /// Build from known server/response pairs (lowercase + normalize +
-  /// spec-combine). Used by `FetchResponseJs::headers`.
-  pub(crate) fn from_pairs<I: IntoIterator<Item = (String, String)>>(it: I) -> Self {
-    let mut list = CoreHeaders::new();
-    for (name, value) in it {
-      list.append_combined(
-        name.to_ascii_lowercase(),
-        ferrijs_fetch::headers::normalize_value(&value),
-      );
+  pub(crate) fn of(pairs: Vec<(String, String)>) -> Self {
+    Self {
+      list: CoreHeaders::from_pairs(pairs),
+      fixed: false,
     }
-    Self { list }
+  }
+
+  /// Refuse to change those of an answer.
+  fn may_change(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    if self.fixed {
+      return Err(rquickjs::Exception::throw_type(ctx, "immutable"));
+    }
+    Ok(())
   }
 
   fn check_name(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<String> {
@@ -421,13 +496,14 @@ impl HeadersJs {
         fill_header_list(Some(&ctx), &mut list, &v)?;
       }
     }
-    Ok(Self { list })
+    Ok(Self { list, fixed: false })
   }
 
   #[qjs(rename = "append")]
   pub fn append(&mut self, ctx: Ctx<'_>, name: String, value: Coerced<String>) -> rquickjs::Result<()> {
     let name = Self::check_name(&ctx, &name)?;
     let value = Self::check_value(&ctx, &value.0)?;
+    self.may_change(&ctx)?;
     self.list.append_combined(name, value);
     Ok(())
   }
@@ -436,6 +512,7 @@ impl HeadersJs {
   pub fn set(&mut self, ctx: Ctx<'_>, name: String, value: Coerced<String>) -> rquickjs::Result<()> {
     let name = Self::check_name(&ctx, &name)?;
     let value = Self::check_value(&ctx, &value.0)?;
+    self.may_change(&ctx)?;
     self.list.set(&name, value);
     Ok(())
   }
@@ -468,6 +545,7 @@ impl HeadersJs {
   #[qjs(rename = "delete")]
   pub fn delete(&mut self, ctx: Ctx<'_>, name: String) -> rquickjs::Result<()> {
     let name = Self::check_name(&ctx, &name)?;
+    self.may_change(&ctx)?;
     self.list.remove(&name);
     Ok(())
   }
@@ -501,6 +579,24 @@ impl HeadersJs {
   }
 }
 
+type Taken<'js> = (u16, String, Vec<(String, String)>, crate::web::Content<'js>);
+
+impl<'js> FetchResponseJs<'js> {
+  /// Its parts, for a host to send. The body is used then.
+  pub(crate) fn take_apart(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<Taken<'js>> {
+    use crate::web::Content;
+
+    let body = self.take_body().map_err(|e| rquickjs::Exception::throw_type(ctx, e))?;
+    let content = match body {
+      TakenBody::Bytes(bytes) => Content::Bytes(bytes),
+      TakenBody::Stream(stream) => Content::Stream(stream),
+      TakenBody::Net(net) => Content::Stream(self::streams::from_net(ctx, net)?),
+    };
+    let headers = self.headers.list().into_pairs();
+    Ok((self.status, self.status_text.clone(), headers, content))
+  }
+}
+
 impl<'js> FetchResponseJs<'js> {
   /// The `Response` a `fetch()` resolves to: status/headers are known,
   /// the body streams from `stream` (not buffered).
@@ -517,7 +613,7 @@ impl<'js> FetchResponseJs<'js> {
       status,
       status_text,
       url,
-      headers: CoreHeaders::from_pairs(headers),
+      headers: Held::fixed(CoreHeaders::from_pairs(headers)),
       body: Vec::new(),
       redirected,
       type_,
@@ -571,7 +667,9 @@ impl<'js> BodyMixin<'js> for FetchResponseJs<'js> {
   }
 
   fn content_type(&self) -> Option<String> {
-    self.headers.get_first("content-type").map(ToString::to_string)
+    self
+      .headers
+      .read(|list| list.get_first("content-type").map(ToString::to_string))
   }
 }
 
@@ -584,28 +682,10 @@ impl<'js> BodyMixin<'js> for FetchRequestJs<'js> {
   }
 
   fn content_type(&self) -> Option<String> {
-    self.headers.get_first("content-type").map(ToString::to_string)
+    self
+      .headers
+      .read(|list| list.get_first("content-type").map(ToString::to_string))
   }
-}
-
-/// Bytes behind a stream chunk (`Uint8Array`/`ArrayBuffer`/string).
-// 0.13 forbids running JS while a buffer borrow is alive; these copy out
-// immediately.
-#[allow(unsafe_code)]
-fn chunk_bytes(v: &Value<'_>) -> Vec<u8> {
-  if let Some(s) = v.as_string().and_then(|s| s.to_string().ok()) {
-    return s.into_bytes();
-  }
-  if let Ok(ta) = rquickjs::TypedArray::<u8>::from_value(v.clone()) {
-    let b: &[u8] = unsafe { ta.as_bytes() }.unwrap_or_default();
-    return b.to_vec();
-  }
-  if let Some(ab) = rquickjs::ArrayBuffer::from_value(v.clone())
-    && let Some(b) = unsafe { ab.as_bytes() }
-  {
-    return b.to_vec();
-  }
-  Vec::new()
 }
 
 #[rquickjs::methods]
@@ -649,7 +729,7 @@ impl<'js> FetchResponseJs<'js> {
       Some(v) => extract_body(&ctx, v)?,
       None => None,
     };
-    let headers = init_headers(init.as_ref(), extracted.as_ref());
+    let headers = Held::new(init_headers(init.as_ref(), extracted.as_ref()));
     // A `ReadableStream` body is kept as the body stream, not drained:
     // the spec only pulls it when a consumer asks.
     let (bytes, body_stream) = match extracted.map(|e| e.source) {
@@ -688,14 +768,14 @@ impl<'js> FetchResponseJs<'js> {
       status,
       status_text,
       url: String::new(),
-      headers: init_headers(
+      headers: Held::new(init_headers(
         init.as_ref(),
         Some(&ExtractedBody {
           source: BodySource::Bytes(Vec::new()),
           content_type: Some("application/json".to_string()),
           forced: false,
         }),
-      ),
+      )),
       body: json.to_string().into_bytes(),
       redirected: false,
       type_: "default",
@@ -712,7 +792,7 @@ impl<'js> FetchResponseJs<'js> {
       status: 0,
       status_text: String::new(),
       url: String::new(),
-      headers: CoreHeaders::new(),
+      headers: Held::fixed(CoreHeaders::new()),
       body: Vec::new(),
       redirected: false,
       type_: "error",
@@ -734,7 +814,7 @@ impl<'js> FetchResponseJs<'js> {
       status: status as u16,
       status_text: String::new(),
       url: String::new(),
-      headers: CoreHeaders::from_pairs(vec![("location".to_string(), url)]),
+      headers: Held::fixed(CoreHeaders::from_pairs(vec![("location".to_string(), url)])),
       body: Vec::new(),
       redirected: false,
       type_: "default",
@@ -774,8 +854,8 @@ impl<'js> FetchResponseJs<'js> {
   }
 
   #[qjs(get, rename = "headers")]
-  pub fn headers(&self, ctx: Ctx<'js>) -> rquickjs::Result<Class<'js, HeadersJs>> {
-    Class::instance(ctx, HeadersJs::from_pairs(self.headers.iter().cloned()))
+  pub fn headers(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<Class<'js, HeadersJs>> {
+    self.headers.object(&ctx)
   }
 
   /// `Response.body` — the body `ReadableStream`. For a streamed
@@ -839,7 +919,7 @@ impl<'js> FetchResponseJs<'js> {
       status: me.status,
       status_text: me.status_text.clone(),
       url: me.url.clone(),
-      headers: me.headers.clone(),
+      headers: me.headers.copy(),
       body: Vec::new(),
       redirected: me.redirected,
       type_: me.type_,
@@ -851,6 +931,43 @@ impl<'js> FetchResponseJs<'js> {
 }
 
 impl<'js> FetchRequestJs<'js> {
+  /// One that somebody sent.
+  pub(crate) fn received(method: String, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> Self {
+    Self {
+      method,
+      headers: Held::new(CoreHeaders::from_pairs(headers)),
+      body,
+      ..Self::plain(url)
+    }
+  }
+
+  /// What a request is until something is said of it.
+  fn plain(url: String) -> Self {
+    Self {
+      url,
+      method: "GET".to_string(),
+      headers: Held::new(CoreHeaders::new()),
+      body: Vec::new(),
+      redirect: "follow".to_string(),
+      credentials: "same-origin".to_string(),
+      body_used: false,
+      cache: "default".to_string(),
+      mode: "cors".to_string(),
+      referrer: "about:client".to_string(),
+      referrer_policy: String::new(),
+      integrity: String::new(),
+      keepalive: false,
+      // Spec: a Request built by script has an empty destination;
+      // only the fetch a browser initiates for a specific consumer
+      // (script/image/...) carries one.
+      destination: String::new(),
+      duplex: None,
+      signal_inner: None,
+      signal: None,
+      body_stream: None,
+    }
+  }
+
   /// The `Request.body` stream, created on first access — over the
   /// in-memory bytes, since a `Request` is never backed by a live
   /// socket.
@@ -904,7 +1021,7 @@ impl<'js> FetchRequestJs<'js> {
       Self {
         url: o.url.clone(),
         method: o.method.clone(),
-        headers: o.headers.clone(),
+        headers: Held::new(o.headers.list()),
         body: o.body.clone(),
         redirect: o.redirect.clone(),
         credentials: o.credentials.clone(),
@@ -922,29 +1039,7 @@ impl<'js> FetchRequestJs<'js> {
         body_stream: None,
       }
     } else {
-      Self {
-        url: input_url(&input)?,
-        method: "GET".to_string(),
-        headers: CoreHeaders::new(),
-        body: Vec::new(),
-        redirect: "follow".to_string(),
-        credentials: "same-origin".to_string(),
-        body_used: false,
-        cache: "default".to_string(),
-        mode: "cors".to_string(),
-        referrer: "about:client".to_string(),
-        referrer_policy: String::new(),
-        integrity: String::new(),
-        keepalive: false,
-        // Spec: a Request built by script has an empty destination;
-        // only the fetch a browser initiates for a specific consumer
-        // (script/image/...) carries one.
-        destination: String::new(),
-        duplex: None,
-        signal_inner: None,
-        signal: None,
-        body_stream: None,
-      }
+      Self::plain(input_url(&input)?)
     };
     if let Some(o) = init.as_ref() {
       if let Ok(m) = o.get::<_, String>("method") {
@@ -1006,19 +1101,15 @@ impl<'js> FetchRequestJs<'js> {
         },
         _ => {},
       }
-      req.headers = {
-        let mut h = init_headers(init.as_ref(), extracted.as_ref());
-        if h.is_empty() {
-          std::mem::take(&mut req.headers)
-        } else {
-          if let Ok(existing) = Class::<FetchRequestJs<'js>>::from_value(&input) {
-            for (name, value) in existing.borrow().headers.iter() {
-              h.set_if_absent(name, value.clone());
-            }
-          }
-          h
-        }
+      // The headers of `init` are instead of those there were, and what is said of a
+      // body is said of whichever there are.
+      let given: Option<Value<'js>> = init.as_ref().map(|init| init.get("headers")).transpose()?;
+      let mut list = match given.filter(|given| !given.is_undefined()) {
+        Some(_) => init_headers(init.as_ref(), None),
+        None => req.headers.list(),
       };
+      apply_body_content_type(&mut list, extracted.as_ref());
+      req.headers = Held::new(list);
     }
     Ok(req)
   }
@@ -1091,8 +1182,8 @@ impl<'js> FetchRequestJs<'js> {
     false
   }
   #[qjs(get, rename = "headers")]
-  pub fn headers(&self, ctx: Ctx<'js>) -> rquickjs::Result<Class<'js, HeadersJs>> {
-    Class::instance(ctx, HeadersJs::from_pairs(self.headers.iter().cloned()))
+  pub fn headers(&mut self, ctx: Ctx<'js>) -> rquickjs::Result<Class<'js, HeadersJs>> {
+    self.headers.object(&ctx)
   }
 
   /// `Request.signal` — the `AbortSignal` passed in `init`. Spec always
@@ -1169,7 +1260,7 @@ impl<'js> FetchRequestJs<'js> {
     Ok(Self {
       url: me.url.clone(),
       method: me.method.clone(),
-      headers: me.headers.clone(),
+      headers: me.headers.copy(),
       body: me.body.clone(),
       redirect: me.redirect.clone(),
       credentials: me.credentials.clone(),
@@ -1333,7 +1424,7 @@ fn do_fetch<'js>(
       .and_then(|o| o.get::<_, Value<'_>>("headers").ok())
       .filter(|v| !v.is_undefined())
       .map(|v| header_list_from(&v))
-      .or_else(|| req.as_ref().map(|r| r.borrow().headers.clone()))
+      .or_else(|| req.as_ref().map(|r| r.borrow().headers.list()))
       .unwrap_or_default();
     // The body goes through the ONE "extract a body" step
     // ([`super::body_init`]) that the `Request` / `Response`

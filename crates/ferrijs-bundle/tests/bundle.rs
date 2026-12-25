@@ -310,7 +310,7 @@ async fn a_host_body_evaluates_a_bundle_and_names_failures_in_the_source() {
           use ferrijs::JsResultExt as _;
           let namespace = module.evaluate(&ctx).await?.namespace().or_script_error(&ctx)?;
           let ready: String = namespace.get("ready").or_script_error(&ctx)?;
-          let fail: ferrijs::rquickjs::Function<'_> = namespace.get("fail").or_script_error(&ctx)?;
+          let fail: ferrijs::js::Function<'_> = namespace.get("fail").or_script_error(&ctx)?;
           fail.call::<_, ()>(()).or_script_error(&ctx)?;
           Ok(ready)
         })

@@ -3,13 +3,13 @@
 //! rquickjs as a `ScriptError`, a promise from script awaited, and an
 //! error thrown into script whole and of the right class.
 
-use ferrijs::rquickjs::{Ctx, Function, Value};
+use ferrijs::js::{Ctx, Function, Value};
 use ferrijs::value::{range_error, serde_from_js, settle, type_error};
 use ferrijs::{FnExtension, JsResultExt, RunOptions, Runtime, ScriptErrorKind, vm_try};
 
 // A native function rquickjs calls receives its context by value.
 #[allow(clippy::needless_pass_by_value)]
-fn needs_bag<'js>(ctx: Ctx<'js>, bag: Value<'js>) -> ferrijs::rquickjs::Result<u32> {
+fn needs_bag<'js>(ctx: Ctx<'js>, bag: Value<'js>) -> ferrijs::js::Result<u32> {
   #[derive(serde::Deserialize)]
   struct Bag {
     count: u32,
@@ -23,13 +23,13 @@ async fn realm() -> Runtime {
       let globals = ctx.globals();
       globals.set(
         "longTypeError",
-        Function::new(ctx.clone(), |ctx: Ctx<'_>| -> ferrijs::rquickjs::Result<()> {
+        Function::new(ctx.clone(), |ctx: Ctx<'_>| -> ferrijs::js::Result<()> {
           Err(type_error(&ctx, "x".repeat(400)))
         })?,
       )?;
       globals.set(
         "outOfRange",
-        Function::new(ctx.clone(), |ctx: Ctx<'_>| -> ferrijs::rquickjs::Result<()> {
+        Function::new(ctx.clone(), |ctx: Ctx<'_>| -> ferrijs::js::Result<()> {
           Err(range_error(&ctx, "too far"))
         })?,
       )?;

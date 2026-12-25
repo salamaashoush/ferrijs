@@ -46,6 +46,11 @@
 pub use crate::params::{Bytes, CallSite, CallStack, Options};
 pub use crate::source_map::Position;
 pub use ferrijs_std::abort::Signal;
+/// Bytes that a script has as Node's `Buffer`.
+pub use ferrijs_std::buffer::Buffer;
+/// The instance of a class that a value is, if it is one. For most values, which are
+/// none, this costs the look at one number.
+pub use ferrijs_std::utils::instance::instance;
 /// Values.
 pub use rquickjs::{
   Array, ArrayBuffer, Atom, BigInt, Ctx, Exception, Function, Null, Object, Promise, String, Symbol, Type, TypedArray,
@@ -60,7 +65,7 @@ pub use rquickjs::{
   class::{JsClass, Trace, Tracer},
 };
 /// How a value of Rust becomes one of a script, and the other way round.
-pub use rquickjs::{FromJs, IntoAtom, IntoJs, convert::Coerced};
+pub use rquickjs::{FromIteratorJs, FromJs, IntoAtom, IntoJs, IteratorJs, convert::Coerced};
 /// Properties with more to them than a value.
 pub use rquickjs::{
   atom::PredefinedAtom as WellKnown,
@@ -68,7 +73,7 @@ pub use rquickjs::{
 };
 /// What a function takes and is called with.
 pub use rquickjs::{
-  function::{Args, FromParam, Func, IntoArgs, Opt, ParamRequirement, ParamsAccessor, Rest, This},
+  function::{Args, FromParam, Func, IntoArgs, IntoJsFunc, Opt, ParamRequirement, ParamsAccessor, Rest, This},
   prelude::Async,
   promise::{MaybePromise, Promised},
 };

@@ -316,6 +316,53 @@ let total = vm_try!(vm => |ctx| {
 - `value::Null<T>` answers `null` rather than `undefined` for a missing
   value.
 
+## Requests, responses and bodies
+
+`ferrijs::web` is the Rust side of the Fetch classes, so a host that answers
+requests with a script needs no `Request` or `Headers` of its own. It works in
+a realm without `fetch` too.
+
+```rust,no_run
+use ferrijs::js::{Ctx, Function, Result, Value};
+use ferrijs::web::{Content, Request, Response};
+
+async fn answer<'js>(ctx: Ctx<'js>, handler: Function<'js>) -> Result<Vec<u8>> {
+  let request = Request {
+    method: "GET".into(),
+    url: "http://acme.example/things".into(),
+    ..Request::default()
+  };
+  let answer: Value<'js> = handler.call((request,))?;
+  match Response::take(&ctx, &answer)? {
+    None => Ok(Vec::new()),
+    Some(response) => match response.content {
+      Content::Bytes(bytes) => Ok(bytes),
+      // No more than this is read, however much the script sends.
+      Content::Stream(stream) => stream.read_to_end(1 << 20).await,
+    },
+  }
+}
+```
+
+`Body::of` reads anything `fetch` takes for a body, `header_pairs` anything it
+takes for headers, and `form_fields` and `form` go between a `FormData` and its
+parts.
+
+## Asking the policy
+
+A function that reads a file, connects or starts a program for a script asks
+`ferrijs::access` first and passes the error on:
+
+```rust,no_run
+use ferrijs::js::{Ctx, Result};
+
+fn screenshot(ctx: Ctx<'_>, path: String) -> Result<()> {
+  ferrijs::access::check_write(&ctx, std::path::Path::new(&path))?;
+  // write it
+  Ok(())
+}
+```
+
 ## Bundles
 
 `ferrijs_bundle::Bundler` compiles TypeScript or JavaScript entries to

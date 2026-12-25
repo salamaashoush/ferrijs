@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use ferrijs::host::{self, Callback, Pump, SendCallback};
-use ferrijs::rquickjs::{Ctx, Function, Promise};
+use ferrijs::js::{Ctx, Function, Promise};
 use ferrijs::{FnExtension, JsResultExt, RunOptions, Runtime, vm_try};
 
 #[derive(Default)]
@@ -27,7 +27,7 @@ fn on_event<'js>(ctx: Ctx<'js>, listener: Function<'js>) {
   host::with_or_default(&ctx, |listeners: &mut Listeners| listeners.0.push(listener));
 }
 
-fn install(ctx: &Ctx<'_>) -> ferrijs::rquickjs::Result<()> {
+fn install(ctx: &Ctx<'_>) -> ferrijs::js::Result<()> {
   ctx.globals().set(
     "bump",
     Function::new(ctx.clone(), |ctx: Ctx<'_>| {
@@ -204,7 +204,7 @@ fn sum_of_answers(oracle: &dyn Oracle, upto: i32) -> i32 {
 
 // A native function rquickjs calls receives its context by value.
 #[allow(clippy::needless_pass_by_value)]
-fn consult<'js>(ctx: Ctx<'js>, answer: Function<'js>) -> ferrijs::rquickjs::Result<Promise<'js>> {
+fn consult<'js>(ctx: Ctx<'js>, answer: Function<'js>) -> ferrijs::js::Result<Promise<'js>> {
   let oracle = ScriptOracle(SendCallback::save(&ctx, answer)?);
   let (promise, resolve, _reject) = ctx.promise()?;
   let work = host::scoped(&ctx, async move {
@@ -254,7 +254,7 @@ struct Kept(SendCallback);
 
 // A native function rquickjs calls receives its context by value.
 #[allow(clippy::needless_pass_by_value)]
-fn keep<'js>(ctx: Ctx<'js>, function: Function<'js>) -> ferrijs::rquickjs::Result<()> {
+fn keep<'js>(ctx: Ctx<'js>, function: Function<'js>) -> ferrijs::js::Result<()> {
   host::set(&ctx, Kept(SendCallback::save(&ctx, function)?));
   Ok(())
 }

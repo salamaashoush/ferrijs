@@ -10,6 +10,7 @@ use rquickjs::{Class, Value, qjs};
 /// ask on a path where the answer is mostly no: a plain object, which is most of
 /// them, is known by its class number alone.
 #[allow(unsafe_code)]
+#[must_use]
 pub fn instance<'js, C: JsClass<'js>>(value: &Value<'js>) -> Option<Class<'js, C>> {
   /// `JS_CLASS_OBJECT`, "must be first" in the engine's own list.
   const PLAIN: qjs::JSClassID = 1;

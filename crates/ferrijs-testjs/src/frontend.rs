@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dashmap::DashMap;
+use ferrijs::js::{Ctx, Object, Value};
 use ferrijs::modules::{ModuleRegistry, NativeModule, ObjectModule};
-use ferrijs::rquickjs::{Ctx, Object, Value};
 use ferrijs::{ConsoleEntry, ConsoleLevel, ConsoleOptions, ConsoleSink, Extension, ScriptError};
 use ferrijs_bundle::{Bundler, BundlerOptions, BytecodeCache, CompiledModule};
 use ferrijs_test::config::TestConfig;
@@ -54,7 +54,7 @@ struct TestModule;
 impl ObjectModule for TestModule {
   const EXPORTS: &'static [&'static str] = &["test", "describe", "expect", "mergeExpects", "mergeTests", "_baseTest"];
 
-  fn build<'js>(ctx: &Ctx<'js>) -> ferrijs::rquickjs::Result<Object<'js>> {
+  fn build<'js>(ctx: &Ctx<'js>) -> ferrijs::js::Result<Object<'js>> {
     let ns = crate::test_api::namespace(ctx)?;
     let test: Value<'js> = ns.get("test")?;
     let module = test.as_object().cloned().unwrap_or(Object::new(ctx.clone())?);
@@ -83,7 +83,7 @@ impl Extension for TestExtension {
     ))
   }
 
-  fn install(&self, ctx: &Ctx<'_>) -> ferrijs::rquickjs::Result<()> {
+  fn install(&self, ctx: &Ctx<'_>) -> ferrijs::js::Result<()> {
     crate::test_api::install_test(ctx)?;
     crate::expect_api::install_expect(ctx)
   }

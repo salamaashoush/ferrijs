@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex};
 
 use ferrijs::host::{Pump, WeakIdentityCache};
-use ferrijs::rquickjs::{Class, Object, Value};
+use ferrijs::js::{Class, Object, Value};
 use ferrijs::{
   ConsoleEntry, ConsoleOptions, ConsoleSink, ProcessOptions, RunOptions, Runtime, set_process_env_overlay,
 };

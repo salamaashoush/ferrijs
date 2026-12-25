@@ -185,9 +185,9 @@ async fn minimal_realm_omits_optional_globals_and_runs_scripts() {
 
 #[test]
 fn host_local_isolates_multiple_contexts_in_one_runtime() {
-  let rt = ferrijs::rquickjs::Runtime::new().unwrap();
-  let ctx_a = ferrijs::rquickjs::Context::full(&rt).unwrap();
-  let ctx_b = ferrijs::rquickjs::Context::full(&rt).unwrap();
+  let rt = rquickjs::Runtime::new().unwrap();
+  let ctx_a = rquickjs::Context::full(&rt).unwrap();
+  let ctx_b = rquickjs::Context::full(&rt).unwrap();
 
   ctx_a.with(|ctx| {
     ferrijs::host::local::set(&ctx, String::from("alpha"));

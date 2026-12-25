@@ -4,7 +4,7 @@ use std::ffi::c_void;
 
 #[cfg(test)]
 use rquickjs::object::Property;
-use rquickjs::{ArrayBuffer, Ctx, Function, Object, TypedArray, Value, qjs};
+use rquickjs::{ArrayBuffer, Ctx, Object, TypedArray, Value, qjs};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -198,98 +198,43 @@ pub fn bytes_to_uint8array<'js>(ctx: &Ctx<'js>, bytes: bytes::Bytes) -> rquickjs
 /// chunks incrementally on the realm's event loop instead of buffering the
 /// whole stream in memory.
 ///
-/// Calling `getReader()` happens synchronously so an invalid or already-locked
-/// stream fails immediately. Each read yields a `Result<Vec<u8>, String>` into
+/// It is locked before this returns, so one that is locked already fails at once. Each read yields a `Result<Vec<u8>, String>` into
 /// the channel; when the Rust receiver is dropped early (for example, an HTTP
-/// client disconnected), the pump cancels the JS reader and exits cleanly.
+/// client disconnected), the stream is cancelled.
 ///
 /// # Errors
 ///
-/// When `stream` is not an object with a callable `getReader()` method or
-/// `getReader()` throws (for example, the stream is already locked).
+/// When `stream` is no `ReadableStream`, or somebody reads it already.
 pub fn stream_to_channel<'js>(
   ctx: &Ctx<'js>,
   stream: Value<'js>,
   capacity: usize,
 ) -> rquickjs::Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>> {
-  let obj = stream
-    .into_object()
+  let stream = ferrijs_std::stream_web::ReadableStream::of(&stream)
     .ok_or_else(|| type_error(ctx, "expected a ReadableStream object"))?;
-  let get_reader: Function<'js> = obj
-    .get("getReader")
-    .map_err(|_| type_error(ctx, "stream has no getReader() method"))?;
-  let reader: Object<'js> = get_reader.call((rquickjs::function::This(obj),))?;
-  let reader_persistent = rquickjs::Persistent::save(ctx, reader);
-
+  let reader = stream.reader()?;
   let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(capacity.max(1));
   let pump_ctx = ctx.clone();
-
   ctx.spawn(async move {
-    let Ok(reader) = reader_persistent.restore(&pump_ctx) else {
-      return;
-    };
-    let read_fn: Function<'_> = match reader.get("read") {
-      Ok(f) => f,
-      Err(err) => {
-        let _ = tx.send(Err(format!("stream reader has no read(): {err}"))).await;
-        return;
-      },
-    };
     loop {
-      let read_call: rquickjs::Result<Value<'_>> = read_fn.call((rquickjs::function::This(reader.clone()),));
-      let settled = match read_call {
-        Ok(val) => await_value(&pump_ctx, val).await,
-        Err(err) => Err(err),
+      let read = async {
+        let chunk = reader.next().await?;
+        let bytes = |chunk| ferrijs_std::stream_web::chunk_bytes(&pump_ctx, &chunk);
+        chunk.map(bytes).transpose()
       };
-      let chunk_obj = match settled {
-        Ok(val) => {
-          if let Some(o) = val.into_object() {
-            o
-          } else {
-            let _ = tx
-              .send(Err("stream reader.read() resolved to a non-object".to_string()))
-              .await;
-            break;
-          }
-        },
-        Err(err) => {
-          let caught = rquickjs::CaughtError::from_error(&pump_ctx, err);
-          let script_err = crate::ScriptError::from_caught(&pump_ctx, caught, "");
-          let _ = tx.send(Err(script_err.message)).await;
-          break;
+      let chunk = match read.await {
+        Ok(None) => return,
+        Ok(Some(chunk)) => Ok(chunk),
+        Err(error) => {
+          let caught = rquickjs::CaughtError::from_error(&pump_ctx, error);
+          Err(crate::ScriptError::from_caught(&pump_ctx, caught, "").message)
         },
       };
-      let done = chunk_obj.get::<_, bool>("done").unwrap_or(false);
-      if done {
-        break;
-      }
-      let value: Value<'_> = match chunk_obj.get("value") {
-        Ok(v) => v,
-        Err(err) => {
-          let _ = tx.send(Err(format!("failed to read chunk value: {err}"))).await;
-          break;
-        },
-      };
-      let bytes = if value.is_undefined() || value.is_null() {
-        Vec::new()
-      } else {
-        match value_to_bytes(&pump_ctx, &value, None) {
-          Ok(b) => b,
-          Err(err) => {
-            let caught = rquickjs::CaughtError::from_error(&pump_ctx, err);
-            let script_err = crate::ScriptError::from_caught(&pump_ctx, caught, "");
-            let _ = tx.send(Err(script_err.message)).await;
-            break;
-          },
-        }
-      };
-      if tx.send(Ok(bytes)).await.is_err() {
-        // Downstream consumer dropped: cancel the underlying JS reader so any
-        // producer stops cleanly.
-        if let Ok(cancel_fn) = reader.get::<_, Function<'_>>("cancel") {
-          let _ = cancel_fn.call::<_, Value<'_>>((rquickjs::function::This(reader.clone()),));
-        }
-        break;
+      let failed = chunk.is_err();
+      // Whoever read it has gone, and its source is to know.
+      if tx.send(chunk).await.is_err() || failed {
+        let _ = reader.cancel(&Value::new_undefined(pump_ctx.clone()));
+        return;
       }
     }
   });

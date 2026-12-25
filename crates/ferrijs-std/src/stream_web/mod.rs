@@ -46,7 +46,7 @@ mod writer;
 mod tests;
 
 pub(crate) use readable::{Standing, fail_from_outside as fail, watch};
-pub use source::{Feed, Outlet, Pulled, ReadableStream, Reader, Source, Transformer, transform_stream};
+pub use source::{Feed, Outlet, Pulled, ReadableStream, Reader, Source, Transformer, chunk_bytes, transform_stream};
 
 use bytes::ByobRequest;
 use iterate::Iterating;

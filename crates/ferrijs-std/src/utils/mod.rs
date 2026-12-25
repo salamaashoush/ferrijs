@@ -14,7 +14,8 @@ pub(crate) mod string;
 pub(crate) mod sysinfo;
 
 pub(crate) mod given;
-pub(crate) mod instance;
+#[doc(hidden)]
+pub mod instance;
 pub(crate) mod iterate;
 pub(crate) mod kept;
 /// For the crates beside this one, which make functions of their own.
