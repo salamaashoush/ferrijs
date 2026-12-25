@@ -1,13 +1,17 @@
 //! What `process` tells of the process and the machine under it, and what it can do
 //! to other processes.
 
-use rquickjs::{Coerced, Ctx, Function, Object, Result, Value};
+#[cfg(unix)]
+use rquickjs::Coerced;
+use rquickjs::{Ctx, Function, Object, Result, Value};
 
 use super::process_object;
 use crate::node::render::text_of;
 use crate::node::{check, coded};
 use crate::permissions::check_sys;
-use crate::utils::native::{Call, Native, apply, getter, methods};
+#[cfg(unix)]
+use crate::utils::native::getter;
+use crate::utils::native::{Call, Native, apply, methods};
 use ferrijs_permissions::SysInfo;
 
 pub(super) fn install(process: &Object<'_>) -> Result<()> {

@@ -183,7 +183,7 @@ pub(super) fn run<'js>(
       },
       Slot::Pipe | Slot::Ignore | Slot::Channel => Stdio::null(),
       Slot::Inherit(fd) => stdio::own(fd).map_or_else(|_| Stdio::null(), Stdio::from),
-      Slot::Other(shared, _) => Stdio::from(shared),
+      Slot::Other(shared, _) => stdio::given(shared),
     };
     match at {
       0 => command.stdin(theirs),

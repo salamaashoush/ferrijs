@@ -13,6 +13,17 @@ pub(crate) type Descriptor = std::os::fd::OwnedFd;
 #[cfg(not(unix))]
 pub(crate) type Descriptor = std::process::Stdio;
 
+/// What a child is started with for it.
+#[cfg(unix)]
+pub(super) fn given(descriptor: Descriptor) -> std::process::Stdio {
+  descriptor.into()
+}
+
+#[cfg(not(unix))]
+pub(super) fn given(descriptor: Descriptor) -> std::process::Stdio {
+  descriptor
+}
+
 pub(super) enum Slot<'js> {
   Pipe,
   /// The channel messages go over.
