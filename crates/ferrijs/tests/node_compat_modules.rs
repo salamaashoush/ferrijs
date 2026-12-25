@@ -233,10 +233,10 @@ async fn performance_covers_user_timing_and_the_timeline() {
 
         entryJson: JSON.stringify(span.toJSON()),
 
-        // Refusals the spec requires.
+        // What is refused, and options that name no time, which measure from the origin.
         bothEndForms: threw(() => performance.measure('x', { start: 1 }, 'b')),
         allThreeOptions: threw(() => performance.measure('x', { start: 1, end: 2, duration: 1 })),
-        emptyOptions: threw(() => performance.measure('x', {})),
+        emptyOptions: performance.measure('x', {}).startTime,
         missingMark: threw(() => performance.measure('x', 'nope')),
         negativeStart: threw(() => performance.mark('x', { startTime: -1 })),
         notConstructible: threw(() => new Performance()),
@@ -279,7 +279,7 @@ async fn performance_covers_user_timing_and_the_timeline() {
       "entryJson": "{\"name\":\"span\",\"entryType\":\"measure\",\"startTime\":10,\"duration\":30,\"detail\":null}",
       "bothEndForms": true,
       "allThreeOptions": true,
-      "emptyOptions": true,
+      "emptyOptions": 0,
       "missingMark": true,
       "negativeStart": true,
       "notConstructible": true,

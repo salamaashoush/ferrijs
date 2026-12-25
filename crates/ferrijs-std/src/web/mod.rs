@@ -13,6 +13,7 @@ pub mod form_data;
 pub mod js_iterator;
 pub mod messaging;
 pub mod performance;
+pub mod performance_observer;
 pub mod timers;
 #[cfg(feature = "urlpattern")]
 pub mod url_pattern;

@@ -613,7 +613,7 @@ pub(crate) fn string_decoder_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<
 }
 
 fn perf_hooks_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
-  module_default_object::<crate::perf_hooks::PerfHooksModule>(ctx, "perf_hooks", &["performance"])
+  module_default_object::<crate::perf_hooks::PerfHooksModule>(ctx, "perf_hooks", crate::perf_hooks::MEMBERS)
 }
 
 fn tty_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {

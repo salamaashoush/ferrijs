@@ -22,6 +22,7 @@ mod array_buffer_view;
 mod blob;
 mod class;
 mod file;
+mod transcode;
 
 pub struct BufferModule;
 
@@ -34,10 +35,12 @@ const EXPORTS: &[&str] = &[
   "btoa",
   "constants",
   "isAscii",
+  "isLatin1",
   "isUtf8",
   "kMaxLength",
   "kStringMaxLength",
   "INSPECT_MAX_BYTES",
+  "transcode",
 ];
 
 impl ModuleDef for BufferModule {
@@ -80,6 +83,21 @@ pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   })?;
   namespace.set("isAscii", is_ascii)?;
   namespace.set("isUtf8", is_utf8)?;
+  let is_latin1 = native(ctx, "isLatin1", 1, &[], |call| {
+    let input = call.arg(0);
+    crate::node::check::string(call.ctx(), &input, "input")?;
+    // Half of a surrogate pair is no text for Rust, and not of Latin-1 either.
+    let is_one = match input.get::<String>() {
+      Ok(text) => text.chars().all(|char| u32::from(char) <= 0xFF),
+      Err(error) => {
+        crate::utils::native::caught(call.ctx(), error)?;
+        false
+      },
+    };
+    call.answer(is_one)
+  })?;
+  namespace.set("isLatin1", is_latin1)?;
+  namespace.set("transcode", native(ctx, "transcode", 3, &[], transcode::TRANSCODE)?)?;
   namespace.set("kMaxLength", u32::MAX)?;
   namespace.set("kStringMaxLength", LONGEST_STRING)?;
   namespace.set("INSPECT_MAX_BYTES", 50)?;
@@ -196,6 +214,14 @@ fn is_text<'js>(call: &Call<'_, 'js>, is: fn(&[u8]) -> bool) -> Result<Value<'js
     let expected = "an instance of ArrayBuffer, Buffer, or TypedArray";
     return Err(crate::node::check::invalid_type(call.ctx(), "input", expected, &input));
   }
-  let bytes = crate::utils::bytes::ObjectBytes::from(call.ctx(), &input)?;
-  call.answer(is(bytes.as_bytes(call.ctx())?))
+  let ctx = call.ctx();
+  let bytes = crate::utils::bytes::ObjectBytes::from(ctx, &input)?;
+  match bytes.as_bytes(ctx) {
+    Ok(bytes) => call.answer(is(bytes)),
+    // Its memory was given away, which leaves it empty.
+    Err(error) => {
+      crate::utils::native::caught(ctx, error)?;
+      call.answer(is(&[]))
+    },
+  }
 }

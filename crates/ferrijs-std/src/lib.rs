@@ -162,6 +162,8 @@ pub const LAZY_GROUPS: &[LazyGroup] = &[
       "PerformanceEntry",
       "PerformanceMark",
       "PerformanceMeasure",
+      "PerformanceObserver",
+      "PerformanceObserverEntryList",
       "Performance",
       "performance",
     ],
