@@ -109,10 +109,9 @@ unsafe extern "C" fn lazy_getter(
     Err(_) => return qjs::JS_EXCEPTION,
   };
   match ctx.globals().get::<_, Value<'_>>(&*name) {
-    Ok(val) => {
-      let val = std::mem::ManuallyDrop::new(val);
-      val.as_raw()
-    },
+    // The engine takes a reference of its own. A `Value` that is forgotten would
+    // keep the whole realm: it holds on to its context as well.
+    Ok(val) => unsafe { qjs::JS_DupValue(raw_ctx, val.as_raw()) },
     Err(_) => qjs::JS_EXCEPTION,
   }
 }

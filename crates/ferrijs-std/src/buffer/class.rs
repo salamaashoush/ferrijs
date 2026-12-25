@@ -899,10 +899,9 @@ unsafe extern "C" fn buffer_from_cfunc(
     Given(None)
   };
   match from(ctx, val0, val1, val2) {
-    Ok(val) => {
-      let val = std::mem::ManuallyDrop::new(val);
-      val.as_raw()
-    },
+    // The engine takes a reference of its own. A `Value` that is forgotten would
+    // keep the whole realm: it holds on to its context as well.
+    Ok(val) => unsafe { qjs::JS_DupValue(raw_ctx, val.as_raw()) },
     Err(_) => qjs::JS_EXCEPTION,
   }
 }
