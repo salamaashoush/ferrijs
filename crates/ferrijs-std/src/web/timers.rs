@@ -562,6 +562,8 @@ pub fn install<P: CallbackPolicy>(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   // The job queue drains outside whatever bracket the registrar ran in,
   // so a microtask it queued must carry the policy with it (same rule as
   // `setTimeout` / `setImmediate`).
-  globals.set("queueMicrotask", Func::from(queue_microtask::<P>))?;
+  // Defined rather than set: the engine has one of its own, which is hidden.
+  let queue = rquickjs::object::Property::from(Func::from(queue_microtask::<P>));
+  globals.prop("queueMicrotask", queue.writable().enumerable().configurable())?;
   Ok(())
 }

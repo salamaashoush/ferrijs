@@ -10,8 +10,7 @@ mod copy;
 mod data;
 mod entries;
 mod files;
-#[cfg(feature = "watch")]
-mod glob;
+pub(crate) mod glob;
 mod handle;
 mod ops;
 mod stats;
@@ -102,6 +101,7 @@ const FUNCTIONS: &[Offered] = &[
   offered("futimes", ON_FD, ops::futimes),
   #[cfg(target_os = "macos")]
   offered("lchmod", ALL, ops::lchmod),
+  offered("glob", CALLBACK | SYNC, glob::walk::glob),
   offered("lchown", ALL, ops::lchown),
   offered("link", ALL, ops::link),
   offered("lstat", ALL | CALLBACK_FIRST, ops::lstat),
@@ -165,6 +165,7 @@ const OTHERS: &[&str] = &[
 const OTHER_PROMISES: &[&str] = &[
   "appendFile",
   "constants",
+  "glob",
   "mkstemp",
   "open",
   "readFile",
@@ -331,6 +332,7 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<(Object<'js>, Object<'js>)> {
     (&fs, "watch", 3, watch::WATCH),
     (&fs, "watchFile", 3, watch::WATCH_FILE),
     (&fs, "unwatchFile", 2, watch::UNWATCH_FILE),
+    (&promises, "glob", 2, glob::walk::ITERATE),
     (&promises, "open", 3, |call| {
       work::promise(call.ctx(), call.args(0), handle::open)
     }),

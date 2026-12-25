@@ -73,6 +73,7 @@ pub fn init_base(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
     }))
     .writable()
+    .enumerable()
     .configurable(),
   )?;
   globals.prop(
@@ -83,6 +84,7 @@ pub fn init_base(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       Ok(bytes.into_iter().map(|b| b as char).collect())
     }))
     .writable()
+    .enumerable()
     .configurable(),
   )?;
 

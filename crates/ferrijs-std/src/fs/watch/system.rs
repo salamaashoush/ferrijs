@@ -46,7 +46,10 @@ fn ignored<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Vec<Ignored<'js>>>
         let reason = "must be a non-empty string";
         return Err(check::invalid_value(ctx, "TypeError", name, value, reason));
       }
-      Ok(Ignored::Pattern(Pattern::new(&text)))
+      match Pattern::new(&text) {
+        Ok(pattern) => Ok(Ignored::Pattern(pattern)),
+        Err(wrong) => Err(rquickjs::Exception::throw_type(ctx, wrong.message())),
+      }
     } else if value.is_function() || is_pattern {
       Ok(Ignored::Asked(value.clone()))
     } else {

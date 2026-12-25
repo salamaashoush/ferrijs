@@ -1211,7 +1211,8 @@ pub fn define_classes<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
 ///
 /// Propagates the class definition.
 pub fn install_headers(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-  Class::<HeadersJs>::define(&ctx.globals())
+  Class::<HeadersJs>::define(&ctx.globals())?;
+  ferrijs_std::lazy::hide(ctx, &["Headers"])
 }
 
 /// Install `globalThis.fetch` over `backend`, with the classes it
@@ -1224,7 +1225,7 @@ pub fn install(ctx: &Ctx<'_>, backend: Arc<dyn FetchBackend>) -> rquickjs::Resul
   define_classes(ctx)?;
   let f = function(ctx, backend)?;
   ctx.globals().set("fetch", f)?;
-  Ok(())
+  ferrijs_std::lazy::hide(ctx, &["Headers", "Request", "Response"])
 }
 
 /// Register `fetch`, `Headers`, `Request`, and `Response` behind lazy global
@@ -1235,7 +1236,7 @@ pub fn install(ctx: &Ctx<'_>, backend: Arc<dyn FetchBackend>) -> rquickjs::Resul
 ///
 /// Propagates the accessor definitions.
 pub fn install_lazy(ctx: &Ctx<'_>, backend: Arc<dyn FetchBackend>) -> rquickjs::Result<()> {
-  ferrijs_std::lazy::define(ctx, &["fetch", "Headers", "Request", "Response"], move |ctx| {
+  ferrijs_std::lazy::define_platform(ctx, &["fetch", "Headers", "Request", "Response"], move |ctx| {
     install(ctx, backend)
   })
 }

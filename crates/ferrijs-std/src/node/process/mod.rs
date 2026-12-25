@@ -271,7 +271,8 @@ pub fn process_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 /// Propagates the property writes.
 pub fn install(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
   prepare(ctx, options)?;
-  build(ctx, options)
+  build(ctx, options)?;
+  crate::lazy::hide(ctx, &["process"])
 }
 
 fn build(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
@@ -777,7 +778,7 @@ pub fn install_lazy(
   finish: impl FnOnce(&Ctx<'_>) -> Result<()> + 'static,
 ) -> Result<()> {
   prepare(ctx, &options)?;
-  crate::lazy::define(ctx, &["process"], move |ctx| {
+  crate::lazy::define_platform(ctx, &["process"], move |ctx| {
     build(ctx, &options)?;
     finish(ctx)
   })

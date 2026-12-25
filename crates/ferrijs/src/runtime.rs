@@ -1092,11 +1092,11 @@ impl Runtime {
       // own capture. When lazy globals are enabled, defer building its ~22
       // native closures until the first read of `console`.
       if realm.lazy_globals {
-        ferrijs_std::lazy::define(&ctx, &["console"], move |ctx| {
+        ferrijs_std::lazy::define_platform(&ctx, &["console"], move |ctx| {
           install_console_slot(ctx, &install_slot)
         })
       } else {
-        install_console_slot(&ctx, &install_slot)
+        install_console_slot(&ctx, &install_slot).and_then(|()| ferrijs_std::lazy::hide(&ctx, &["console"]))
       }
       .map_err(|e| fail("console", e))?;
 

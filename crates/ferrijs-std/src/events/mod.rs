@@ -30,8 +30,8 @@ pub(crate) fn define_target(prototype: &Object<'_>) -> Result<()> {
 
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   let globals = ctx.globals();
-  Class::<EventTarget<'_>>::define(&globals)?;
-  Class::<Event<'_>>::define(&globals)?;
+  crate::lazy::define_class::<EventTarget<'_>>(ctx)?;
+  crate::lazy::define_class::<Event<'_>>(ctx)?;
   if let Some(prototype) = Class::<EventTarget<'_>>::prototype(ctx)? {
     define_target(&prototype)?;
   }

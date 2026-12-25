@@ -88,5 +88,5 @@ pub fn install(ctx: &Ctx<'_>, options: &IntlOptions) -> Result<()> {
     .store_userdata(state::State::new(default_locale, default_time_zone))
     .map_err(|_| rquickjs::Exception::throw_internal(ctx, "Intl is already installed on this realm"))?;
   prototypes::install(ctx)?;
-  ferrijs_std::lazy::define(ctx, &["Intl"], intl::install)
+  ferrijs_std::lazy::define_platform(ctx, &["Intl"], intl::install)
 }

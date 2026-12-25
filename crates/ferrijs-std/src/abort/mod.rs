@@ -10,12 +10,10 @@ mod abort_controller;
 mod abort_signal;
 
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
-  let globals = ctx.globals();
-
   BasePrimordials::init(ctx)?;
 
-  Class::<AbortController<'_>>::define(&globals)?;
-  Class::<AbortSignal<'_>>::define(&globals)?;
+  crate::lazy::define_class::<AbortController<'_>>(ctx)?;
+  crate::lazy::define_class::<AbortSignal<'_>>(ctx)?;
 
   // Its own methods as well as those it inherits: its listeners are kept in it.
   if let (Some(prototype), Some(target)) = (

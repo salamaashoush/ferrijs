@@ -14,7 +14,14 @@ use crate::node::util::types::{Class as Kind, class_of};
 use crate::utils::raw::{Engine, Id, Own, Ref, Stack};
 
 /// `structuredClone(value[, { transfer }])`.
-pub(super) fn structured_clone<'js>(ctx: Ctx<'js>, value: Value<'js>, options: Opt<Value<'js>>) -> Result<Value<'js>> {
+pub(super) fn structured_clone<'js>(
+  ctx: Ctx<'js>,
+  value: Opt<Value<'js>>,
+  options: Opt<Value<'js>>,
+) -> Result<Value<'js>> {
+  let Some(value) = value.0 else {
+    return Err(crate::node::check::missing(&ctx, &["value"]));
+  };
   let given = match options.0.as_ref().and_then(Value::as_object) {
     Some(options) => messaging::transferred(&ctx, &options.get("transfer")?)?,
     None => Vec::new(),

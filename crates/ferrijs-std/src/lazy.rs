@@ -29,6 +29,9 @@ struct Group<'js> {
   /// The getter defined under each name, by index, so an install can
   /// tell its own accessor from one a script defined in its place.
   getters: Vec<Function<'js>>,
+  /// Whether these are names of the platform, of which a script that goes over the
+  /// global object sees no class.
+  platform: bool,
   /// Taken when the group installs; `None` means installed or installing.
   install: Option<Install>,
 }
@@ -50,12 +53,14 @@ unsafe impl<'js> JsLifetime<'js> for Lazy<'js> {
 struct Pair<'js> {
   get: Function<'js>,
   set: Function<'js>,
+  enumerable: bool,
 }
 
 impl<'js> AsProperty<'js, ()> for Pair<'js> {
   fn config(self, ctx: &Ctx<'js>) -> Result<(PropertyFlags, Value<'js>, Value<'js>, Value<'js>)> {
+    let seen = if self.enumerable { qjs::JS_PROP_ENUMERABLE } else { 0 };
     let flags = (qjs::JS_PROP_CONFIGURABLE
-      | qjs::JS_PROP_ENUMERABLE
+      | seen
       | qjs::JS_PROP_HAS_CONFIGURABLE
       | qjs::JS_PROP_HAS_ENUMERABLE
       | qjs::JS_PROP_HAS_GET
@@ -138,21 +143,83 @@ unsafe extern "C" fn lazy_setter(
   } else {
     Value::new_undefined(ctx.clone())
   };
-  let name = match lazy(&ctx) {
-    Ok(l) => l.groups.borrow()[index].names[slot].clone(),
-    Err(_) => return qjs::JS_EXCEPTION,
-  };
-  match ctx
-    .globals()
-    .prop(&*name, Property::from(value).writable().enumerable().configurable())
-  {
+  match assign(&ctx, index, slot, value) {
     Ok(()) => qjs::JS_UNDEFINED,
     Err(_) => qjs::JS_EXCEPTION,
   }
 }
 
-#[allow(unsafe_code)]
 pub fn define<'js, F>(ctx: &Ctx<'js>, names: &[&str], install: F) -> Result<()>
+where
+  F: for<'a> FnOnce(&Ctx<'a>) -> Result<()> + 'static,
+{
+  put(ctx, names, false, install)
+}
+
+/// The same for names that a platform has, which are enumerable only where they
+/// are in Node.
+///
+/// # Errors
+///
+/// Propagates the property definitions.
+pub fn define_platform<'js, F>(ctx: &Ctx<'js>, names: &[&str], install: F) -> Result<()>
+where
+  F: for<'a> FnOnce(&Ctx<'a>) -> Result<()> + 'static,
+{
+  put(ctx, names, true, install)
+}
+
+fn is_hidden(name: &str) -> bool {
+  name.starts_with(|c: char| c.is_ascii_uppercase()) || matches!(name, "process" | "console")
+}
+
+/// Put a class on `globalThis` where a script that goes over it does not see it.
+///
+/// # Errors
+///
+/// Propagates the property definition.
+pub fn define_class<'js, C: rquickjs::class::JsClass<'js>>(ctx: &Ctx<'js>) -> Result<()> {
+  if let Some(class) = rquickjs::Class::<C>::create_constructor(ctx)? {
+    let class = Property::from(class).writable().configurable();
+    ctx.globals().prop(C::NAME, class)?;
+  }
+  Ok(())
+}
+
+/// Define those of `names` again that a script is not to come across.
+///
+/// # Errors
+///
+/// Propagates the property definitions.
+pub fn hide(ctx: &Ctx<'_>, names: &[&str]) -> Result<()> {
+  let globals = ctx.globals();
+  for name in names.iter().filter(|name| is_hidden(name)) {
+    let value: Value<'_> = globals.get(*name)?;
+    // What is left unsaid of one that is there stays as it is.
+    globals.remove(*name)?;
+    globals.prop(*name, Property::from(value).writable().configurable())?;
+  }
+  Ok(())
+}
+
+/// What a script assigns takes the place of what was put off.
+fn assign<'js>(ctx: &Ctx<'js>, index: usize, slot: usize, value: Value<'js>) -> Result<()> {
+  let (name, hidden) = {
+    let lazy = lazy(ctx)?;
+    let groups = lazy.groups.borrow();
+    let name = groups[index].names[slot].clone();
+    let hidden = groups[index].platform && is_hidden(&name);
+    (name, hidden)
+  };
+  let mut property = Property::from(value).writable().configurable();
+  if !hidden {
+    property = property.enumerable();
+  }
+  ctx.globals().prop(&*name, property)
+}
+
+#[allow(unsafe_code)]
+fn put<'js, F>(ctx: &Ctx<'js>, names: &[&str], platform: bool, install: F) -> Result<()>
 where
   F: for<'a> FnOnce(&Ctx<'a>) -> Result<()> + 'static,
 {
@@ -191,19 +258,23 @@ where
         ctx.globals().get(&*name)
       })?;
       let set = Function::new(ctx.clone(), move |ctx: Ctx<'js>, value: Value<'js>| -> Result<()> {
-        let name = lazy(&ctx)?.groups.borrow()[index].names[slot].clone();
-        ctx
-          .globals()
-          .prop(&*name, Property::from(value).writable().enumerable().configurable())
+        assign(&ctx, index, slot, value)
       })?;
       (get, set)
     };
-    globals.prop(*name, Pair { get: get.clone(), set })?;
+    let enumerable = !(platform && is_hidden(name));
+    let pair = Pair {
+      get: get.clone(),
+      set,
+      enumerable,
+    };
+    globals.prop(*name, pair)?;
     getters.push(get);
   }
   lazy(ctx)?.groups.borrow_mut().push(Group {
     names: names.iter().map(|n| Box::from(*n)).collect(),
     getters,
+    platform,
     install: Some(Box::new(install)),
   });
   Ok(())
@@ -269,14 +340,15 @@ enum Before<'js> {
 }
 
 fn install_group<'js>(ctx: &Ctx<'js>, index: usize) -> Result<()> {
-  let (names, getters, install) = {
+  let (names, getters, platform, install) = {
     let lazy = lazy(ctx)?;
     let mut groups = lazy.groups.borrow_mut();
     let group = &mut groups[index];
     let Some(install) = group.install.take() else {
       return Ok(());
     };
-    (group.names.clone(), std::mem::take(&mut group.getters), install)
+    let getters = std::mem::take(&mut group.getters);
+    (group.names.clone(), getters, group.platform, install)
   };
 
   BasePrimordials::init(ctx)?;
@@ -305,6 +377,15 @@ fn install_group<'js>(ctx: &Ctx<'js>, index: usize) -> Result<()> {
   }
 
   install(ctx)?;
+  if platform {
+    let still: Vec<&str> = names
+      .iter()
+      .zip(&before)
+      .filter(|(_, state)| matches!(state, Before::Lazy))
+      .map(|(name, _)| &**name)
+      .collect();
+    hide(ctx, &still)?;
+  }
 
   let mut define_property = None;
   for (name, state) in names.iter().zip(before) {

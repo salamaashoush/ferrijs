@@ -43,6 +43,7 @@ const PATH_MEMBERS: &[&str] = &[
   "isAbsolute",
   "parse",
   "format",
+  "matchesGlob",
   "toNamespacedPath",
   "_makeLong",
   "posix",

@@ -100,6 +100,9 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   url::init(ctx)?;
   web::init(ctx)?;
   navigator::init(ctx)?;
+  for group in LAZY_GROUPS {
+    lazy::hide(ctx, group.names)?;
+  }
   Ok(())
 }
 
@@ -208,7 +211,7 @@ pub fn init_lazy(ctx: &Ctx<'_>) -> Result<()> {
   stream_web::reserve_primordials(ctx)?;
   buffer::reserve_primordials(ctx);
   for group in LAZY_GROUPS {
-    lazy::define(ctx, group.names, group.install)?;
+    lazy::define_platform(ctx, group.names, group.install)?;
   }
   Ok(())
 }

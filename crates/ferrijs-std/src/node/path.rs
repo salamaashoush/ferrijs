@@ -42,6 +42,16 @@ unsafe impl JsLifetime<'_> for Cwd {
   type Changed<'to> = Cwd;
 }
 
+/// `path` from `base`, which is absolute, without a `.` or `..` in it.
+pub(crate) fn resolved(base: &str, path: &str) -> String {
+  let path = [path.to_owned()];
+  if cfg!(windows) {
+    win32::resolve(base, &mut |_| None, &path)
+  } else {
+    posix::resolve(base, &path)
+  }
+}
+
 /// Record what `process.cwd()` answers for this realm.
 pub fn set_cwd(ctx: &Ctx<'_>, cwd: &str) {
   let _ = ctx.store_userdata(Cwd(Arc::from(cwd)));
@@ -444,7 +454,7 @@ impl Drop for JsStr {
 fn string_arg(ctx: &Ctx<'_>, value: Option<&Value<'_>>, name: &str) -> rquickjs::Result<String> {
   match value {
     Some(value) => match value.as_string() {
-      Some(text) => text.to_string(),
+      Some(_) => super::render::text_of(value),
       None => Err(invalid_arg_type(ctx, name, "string", value)),
     },
     None => Err(invalid_arg_type(
@@ -781,6 +791,27 @@ fn flavour_object<'js>(ctx: &Ctx<'js>, flavour: Flavour) -> rquickjs::Result<Obj
       },
     )?
     .with_name("relative")?,
+  )?;
+  o.set(
+    "matchesGlob",
+    Function::new(
+      ctx.clone(),
+      move |ctx: Ctx<'js>, path: Opt<Value<'js>>, pattern: Opt<Value<'js>>| -> rquickjs::Result<bool> {
+        use crate::fs::glob::{Pattern, Separators};
+
+        let path = string_arg(&ctx, path.0.as_ref(), "path")?;
+        let pattern = string_arg(&ctx, pattern.0.as_ref(), "pattern")?;
+        let separators = match flavour {
+          Flavour::Posix => Separators::Slash,
+          Flavour::Win32 => Separators::Both,
+        };
+        match Pattern::new(&pattern) {
+          Ok(pattern) => Ok(pattern.matches(&path, separators)),
+          Err(wrong) => Err(rquickjs::Exception::throw_type(&ctx, wrong.message())),
+        }
+      },
+    )?
+    .with_name("matchesGlob")?,
   )?;
   o.set(
     "dirname",

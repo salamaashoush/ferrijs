@@ -220,6 +220,11 @@ impl Grants {
           .ok()
           .map(|path| path.to_string_lossy().into_owned()),
         exec_argv: before_script(&argv),
+        // A batch is of files that have nothing to do with where it is started.
+        cwd: std::env::current_dir()
+          .ok()
+          .filter(|_| stream)
+          .map(|cwd| cwd.to_string_lossy().into_owned()),
         stdin: stream,
         signals: stream,
         output: (stream && !self.json).then(own_output),

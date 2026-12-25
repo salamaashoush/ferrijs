@@ -28,7 +28,7 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-  fn of(kind: std::fs::FileType) -> Self {
+  pub fn of(kind: std::fs::FileType) -> Self {
     #[cfg(unix)]
     {
       use std::os::unix::fs::FileTypeExt as _;
@@ -109,6 +109,12 @@ impl Dirent {
 
   pub fn is_block_device(&self) -> bool {
     self.kind == Kind::Block as i32
+  }
+}
+
+impl Dirent {
+  pub(super) fn of(kind: Kind) -> Self {
+    Self { kind: kind as i32 }
   }
 }
 
