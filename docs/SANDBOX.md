@@ -61,9 +61,19 @@ host's layer.
 | `read`  | directories or files, with everything under them | every `fs` read, `stat`, `readdir`, `open`  |
 | `write` | likewise                                        | every `fs` write, `mkdir`, `rm`, `rename`, `chmod`, `symlink` |
 | `net`   | hosts, optionally with a port; `*.` wildcards    | `fetch` on the first URL and every redirect hop; every `node:net` connection, on the name before it is looked up, and listener. A socket that is a file takes `read` and `write` on it instead |
-| `env`   | variable names                                  | what `process.env` is populated with        |
+| `env`   | variable names                                  | what `process.env` starts out with          |
 | `sys`   | facts about the host: hostname, release, uptime, load, interfaces, memory, uid, gid, username, cpus, homedir, priority | each `os` member |
 | `run`   | programs, by name (found on `PATH`) or path      | every `child_process` start, on the program it executes (the shell, for `shell` and `exec`) |
+
+`process.env` is the realm's own copy of what it was granted. A script may set
+and delete variables, as in Node, and the children it starts get them; the
+host's environment is never written, and no grant is looked up there. A name
+that was not granted is absent, whatever a script does.
+
+A name under `run` is the program the host would start by it. In a realm that
+may not run everything, the file that was checked is the file that is started:
+a `PATH` the script made up, or a `cwd` it chose, does not put another in its
+place.
 
 A child process runs outside the realm with the host process's own
 authority: nothing here follows it. Granting `run` for a program grants

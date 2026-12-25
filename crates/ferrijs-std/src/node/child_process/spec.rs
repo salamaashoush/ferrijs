@@ -228,8 +228,10 @@ impl<'js> Spec<'js> {
     most(ctx, &self.options)
   }
 
-  pub fn command(&self) -> Command {
-    let mut command = Command::new(&self.file);
+  /// The program to start, if the realm may start it.
+  pub fn command(&self, ctx: &Ctx<'js>) -> Result<Command> {
+    let program = crate::permissions::program(ctx, &self.file, self.cwd.as_deref().map(std::path::Path::new))?;
+    let mut command = Command::new(program);
     #[cfg(windows)]
     if self.verbatim {
       for arg in &self.args[1..] {
@@ -274,7 +276,7 @@ impl<'js> Spec<'js> {
         };
       }
     }
-    command
+    Ok(command)
   }
 
   /// What `spawnargs` shows.

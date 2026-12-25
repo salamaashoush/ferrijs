@@ -134,6 +134,36 @@ pub fn check_run(ctx: &Ctx<'_>, program: &str) -> rquickjs::Result<()> {
   }
 }
 
+/// [`check_run`] for a program that is about to be started in `cwd`, and the file
+/// to start.
+///
+/// A realm that may not run everything is given the very file that was checked.
+/// Were it looked for again, it would be on the `PATH` the script passes on, and
+/// in the directory it names, where another may have that name.
+///
+/// # Errors
+///
+/// A `PermissionDeniedError` when the realm's `run` grant does not
+/// cover the program.
+pub fn program(ctx: &Ctx<'_>, program: &str, cwd: Option<&std::path::Path>) -> rquickjs::Result<std::path::PathBuf> {
+  let asked = std::path::Path::new(program);
+  let Some(container) = container(ctx).filter(|container| !container.permissions().runs_everything()) else {
+    return Ok(asked.to_owned());
+  };
+  let is_path = asked.components().count() > 1;
+  let asked = match cwd {
+    Some(cwd) if is_path && asked.is_relative() => cwd.join(asked),
+    _ => asked.to_owned(),
+  };
+  let asked = asked.to_string_lossy();
+  checked(ctx, container.check_run(&asked))?;
+  let found = ferrijs_permissions::find_program(&asked);
+  // Nothing goes by the empty name, so that is how one that is not there fails.
+  Ok(found.map_or_else(std::path::PathBuf::new, |file| {
+    std::path::absolute(&file).unwrap_or(file)
+  }))
+}
+
 /// # Errors
 ///
 /// A `PermissionDeniedError` when the realm's `ffi` grant does not

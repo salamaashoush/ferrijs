@@ -171,9 +171,8 @@ pub(super) fn run<'js>(
   if let Some(input) = input_of(ctx, &spec.options)? {
     slots[0] = Slot::Input(input);
   }
-  crate::permissions::check_run(ctx, &spec.file)?;
 
-  let mut command = spec.command();
+  let mut command = spec.command(ctx)?;
   let mut inputs = Vec::new();
   for (at, slot) in slots.into_iter().enumerate().take(3) {
     let theirs = match slot {

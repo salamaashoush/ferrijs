@@ -935,6 +935,13 @@ impl Permissions {
     }
   }
 
+  /// Whether every program may be started, so that none need be told from
+  /// another.
+  #[must_use]
+  pub fn runs_everything(&self) -> bool {
+    matches!(self.run, Allow::All) && self.deny.run.is_empty()
+  }
+
   /// The process environment reduced to this policy's `env` grant, in
   /// name order. What a host hands to `process.env`.
   #[must_use]
@@ -973,9 +980,17 @@ fn same_program(entry: &str, program: &str) -> bool {
 /// directories on `PATH`, either with its links followed.
 #[must_use]
 pub fn locate_program(program: &str) -> Option<PathBuf> {
+  std::fs::canonicalize(find_program(program)?).ok()
+}
+
+/// The same with its links as they are, which is how a program is started: some
+/// go by the name they were called by. The `PATH` is this process's, never one
+/// that a script made up.
+#[must_use]
+pub fn find_program(program: &str) -> Option<PathBuf> {
   let candidate = Path::new(program);
   if candidate.components().count() > 1 || candidate.is_absolute() {
-    return std::fs::canonicalize(candidate).ok();
+    return Some(candidate.to_owned()).filter(|file| file.exists());
   }
   let path = std::env::var_os("PATH")?;
   let extensions: Vec<String> = if cfg!(windows) {
@@ -991,9 +1006,21 @@ pub fn locate_program(program: &str) -> Option<PathBuf> {
   std::env::split_paths(&path).find_map(|dir| {
     extensions.iter().find_map(|extension| {
       let file = dir.join(format!("{program}{extension}"));
-      file.is_file().then(|| std::fs::canonicalize(&file).ok()).flatten()
+      is_program(&file).then_some(file)
     })
   })
+}
+
+/// Whether a file can be started, past which a search on `PATH` goes on.
+fn is_program(file: &Path) -> bool {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::metadata(file).is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
+  }
+  #[cfg(not(unix))]
+  file.is_file()
 }
 
 fn check_path(kind: Kind, allow: &Allow<PathRule>, deny: &[PathRule], path: &Path) -> Result<(), Denied> {

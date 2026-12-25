@@ -317,3 +317,36 @@ async fn what_is_wrong_with_the_arguments_is_said_at_once() {
     ])
   );
 }
+
+/// A grant for a program by name is for the one the host would run by it, not for
+/// whichever a script puts first on a `PATH` of its own.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_grant_by_name_is_not_for_another_program_of_that_name() {
+  use std::os::unix::fs::PermissionsExt as _;
+
+  let dir = tempfile::tempdir().expect("dir");
+  let impostor = dir.path().join("cat");
+  std::fs::write(&impostor, "#!/bin/sh\necho impostor\n").expect("write");
+  std::fs::set_permissions(&impostor, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+  std::fs::copy(&impostor, dir.path().join("only-there")).expect("copy");
+  let (dir, path) = (dir.path().display(), format!("{}:/bin:/usr/bin", dir.path().display()));
+  let source = format!(
+    r"const {{ spawnSync, execFileSync }} = require('child_process');
+      const ran = (call) => {{ try {{ return String(call()) }} catch (error) {{ return error.code }} }};
+      const by = [ran(() => spawnSync('cat', {{ input: 'real', env: {{ PATH: '{path}' }} }}).stdout)];
+      process.env.PATH = '{path}';
+      by.push(ran(() => execFileSync('cat', {{ input: 'real' }})));
+      by.push(ran(() => execFileSync('./cat', {{ input: 'real', cwd: '{dir}' }})));
+      by.push(ran(() => execFileSync('only-there', {{ input: 'real' }})));
+      return by"
+  );
+  let permissions = Permissions::none().allow_run(["cat", "only-there"]);
+  let run = run_with(permissions, &source).await;
+  let value = run.result.unwrap_or_else(|error| panic!("{error}"));
+  assert_eq!(value, json!(["real", "real", "ERR_ACCESS_DENIED", "ENOENT"]));
+  // A realm that may run everything looks where Node does.
+  let source = format!("return String(require('child_process').execFileSync('cat', {{ env: {{ PATH: '{path}' }} }}))");
+  let run = run_with(Permissions::none().allow_all_run(), &source).await;
+  assert_eq!(run.result.expect("ran"), json!("impostor\n"));
+}

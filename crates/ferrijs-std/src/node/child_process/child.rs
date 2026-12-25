@@ -575,8 +575,7 @@ const SPAWN_METHOD: Native = |call| {
   check::string(ctx, &file, "options.file")?;
   array(&args, "options.args")?;
   let program = whole(ctx, &file, "options.file")?;
-  crate::permissions::check_run(ctx, &program)?;
-  let mut command = Command::new(&program);
+  let mut command = Command::new(crate::permissions::program(ctx, &program, None)?);
   child.set("spawnfile", program.as_str())?;
   let shown = Array::new(ctx.clone())?;
   if let Some(args) = args.as_array() {
@@ -632,11 +631,11 @@ pub(super) fn spawn<'js>(
     let message = "The feature advanced serialization is unavailable on the current platform";
     return Err(coded(ctx, "Error", "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", message));
   }
-  crate::permissions::check_run(ctx, &spec.file)?;
+  let command = spec.command(ctx)?;
   let child = new_child(ctx)?;
   child.set("spawnfile", spec.file.as_str())?;
   child.set("spawnargs", spec.shown(ctx)?)?;
-  launch(&child, spec.command(), slots, mode == "advanced")?;
+  launch(&child, command, slots, mode == "advanced")?;
 
   let kill = spec.kill_signal.map_or_else(
     || Value::new_undefined(ctx.clone()),
