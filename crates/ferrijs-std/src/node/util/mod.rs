@@ -14,6 +14,8 @@ mod system;
 pub(crate) mod types;
 mod wrap;
 
+pub(crate) use wrap::warn_once;
+
 use rquickjs::function::{Func, Opt, Rest};
 use rquickjs::{Ctx, Function, JsLifetime, Object, Result, Value};
 

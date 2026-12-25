@@ -35,6 +35,15 @@ fn checked(code: libc::c_int) -> io::Result<()> {
   }
 }
 
+/// What `access` is asked about, which every system numbers alike.
+mod asked {
+  use crate::fs::{CONSTANT_R_OK, CONSTANT_W_OK, CONSTANT_X_OK};
+
+  pub const READ: i32 = CONSTANT_R_OK.cast_signed();
+  pub const WRITE: i32 = CONSTANT_W_OK.cast_signed();
+  pub const RUN: i32 = CONSTANT_X_OK.cast_signed();
+}
+
 pub(super) fn access<'js>(given: &Given<'js>) -> Result<Work<'js>> {
   let ctx = &given.ctx;
   let path = given.path(0)?;
@@ -45,10 +54,10 @@ pub(super) fn access<'js>(given: &Given<'js>) -> Result<Work<'js>> {
   } else {
     check::between(ctx, &mode, "mode", 0.0, 7.0)? as i32
   };
-  if mode & libc::W_OK != 0 {
+  if mode & asked::WRITE != 0 {
     check_write(ctx, &path)?;
   }
-  if mode & (libc::R_OK | libc::X_OK) != 0 || mode & libc::W_OK == 0 {
+  if mode & (asked::READ | asked::RUN) != 0 || mode & asked::WRITE == 0 {
     check_read(ctx, &path)?;
   }
   Ok(plain(move || on(may(&path, mode), "access", &path)))
@@ -64,7 +73,7 @@ fn may(path: &Path, mode: i32) -> io::Result<()> {
 #[cfg(not(unix))]
 fn may(path: &Path, mode: i32) -> io::Result<()> {
   let readonly = std::fs::metadata(path)?.permissions().readonly();
-  if mode & libc::W_OK != 0 && readonly {
+  if mode & asked::WRITE != 0 && readonly {
     return Err(io::Error::from_raw_os_error(libc::EACCES));
   }
   Ok(())

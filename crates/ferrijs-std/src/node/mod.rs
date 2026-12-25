@@ -23,7 +23,6 @@ mod http_server;
 #[cfg(feature = "net")]
 mod http_wire;
 pub mod inspect;
-#[cfg(feature = "net")]
 pub mod net;
 pub mod path;
 pub mod process;

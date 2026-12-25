@@ -215,6 +215,13 @@ impl Grants {
       })
       .modules(modules)
       .process(ferrijs::ProcessOptions {
+        exec_path: std::env::current_exe()
+          .ok()
+          .map(|path| path.to_string_lossy().into_owned()),
+        exec_argv: before_script(&argv),
+        stdin: stream,
+        output: (stream && !self.json).then(own_output),
+        channel: stream.then(ferrijs::Channel::from_env).flatten(),
         argv,
         ..ferrijs::ProcessOptions::default()
       })
@@ -274,6 +281,34 @@ fn parse_args(raw: &[String]) -> Vec<serde_json::Value> {
 /// A run that is over, with the realm it ran in.
 type Finished = (Runtime, ferrijs::Run<serde_json::Value>);
 
+/// What a `CommonJS` file finds in its scope. The script runs in one of its own,
+/// so these are globals that it may put others in the place of.
+fn name_script(ctx: &ferrijs::rquickjs::Ctx<'_>, file: &std::path::Path) -> ferrijs::rquickjs::Result<()> {
+  use ferrijs::rquickjs::Object;
+
+  let (name, dir) = (
+    file.to_string_lossy(),
+    file
+      .parent()
+      .map_or_else(Default::default, std::path::Path::to_string_lossy),
+  );
+  let globals = ctx.globals();
+  let (module, exports) = (Object::new(ctx.clone())?, Object::new(ctx.clone())?);
+  module.set("id", ".")?;
+  module.set("path", &*dir)?;
+  module.set("filename", &*name)?;
+  module.set("loaded", false)?;
+  module.set("children", ferrijs::rquickjs::Array::new(ctx.clone())?)?;
+  module.set("exports", exports.clone())?;
+  let require: Object<'_> = globals.get("require")?;
+  require.set("main", module.clone())?;
+  module.set("require", require)?;
+  globals.set("module", module)?;
+  globals.set("exports", exports)?;
+  globals.set("__filename", &*name)?;
+  globals.set("__dirname", &*dir)
+}
+
 async fn run_file(file: PathBuf, args: Vec<String>, grants: Grants) -> Result<Finished, String> {
   run_file_with(file, args, &grants, true).await
 }
@@ -303,6 +338,10 @@ async fn run_file_with(file: PathBuf, args: Vec<String>, grants: &Grants, stream
       .map_err(|e| e.to_string())?;
     rt.eval_module(&module, &args, RunOptions::default().until_idle()).await
   } else {
+    rt.with_sync(move |ctx| name_script(ctx, &file))
+      .await
+      .map_err(|e| e.to_string())?
+      .map_err(|e| e.to_string())?;
     rt.eval_script(&source, &args, RunOptions::default().until_idle()).await
   };
   Ok((rt, run))
@@ -398,6 +437,39 @@ fn report(run: &ferrijs::Run<serde_json::Value>) -> ExitCode {
 /// spawn, dyld and, where an endpoint-security agent is installed, its
 /// inspection of the exec. These stamps measure only what happens after
 /// that, which is the part this binary can do anything about.
+/// What a script writes to its output is written to this program's, as it is.
+fn own_output() -> ferrijs::Output {
+  use std::io::{IsTerminal as _, Write as _};
+
+  ferrijs::Output {
+    write: Arc::new(|to, bytes| {
+      // Whoever read it may have gone, which is no reason to end.
+      let _ = if to == 2 {
+        std::io::stderr().write_all(bytes)
+      } else {
+        let mut out = std::io::stdout().lock();
+        out.write_all(bytes).and_then(|()| out.flush())
+      };
+    }),
+    terminals: [std::io::stdout().is_terminal(), std::io::stderr().is_terminal()],
+  }
+}
+
+/// How this program was asked to run its script, for another to be run the same
+/// way: every argument before that script.
+fn before_script(argv: &[String]) -> Vec<String> {
+  let Some(script) = argv.first() else {
+    return Vec::new();
+  };
+  let is_script =
+    |arg: &String| arg == script || std::fs::canonicalize(arg).is_ok_and(|path| path == std::path::Path::new(script));
+  let all: Vec<String> = std::env::args().skip(1).collect();
+  match all.iter().position(is_script) {
+    Some(at) => all[..at].to_vec(),
+    None => Vec::new(),
+  }
+}
+
 fn main() -> ExitCode {
   let t = std::time::Instant::now();
   let trace = std::env::var_os("FERRIJS_STARTUP_TRACE").is_some();
@@ -415,6 +487,8 @@ fn main() -> ExitCode {
   stamp("tokio runtime built");
   let code = rt.block_on(async_main(&stamp));
   stamp("work done");
+  // Whatever still reads the input would be waited for until it has some.
+  rt.shutdown_background();
   code
 }
 

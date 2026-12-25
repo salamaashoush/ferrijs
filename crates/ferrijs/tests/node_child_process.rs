@@ -206,3 +206,114 @@ async fn es_module_import_names_the_same_functions() {
     ])
   );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_child_has_the_streams_files_and_sockets_it_is_given() {
+  let dir = tempfile::tempdir().expect("dir");
+  let own = dir.path().canonicalize().expect("path");
+  let permissions = Permissions::none()
+    .allow_all_run()
+    .allow_read([&own])
+    .allow_write([&own]);
+  let log = own.join("log");
+  let source = format!(
+    r"const {{ spawn }} = require('child_process'); const fs = require('fs'); const {{ once }} = require('events');
+      const text = async (stream) => {{ let all = ''; for await (const part of stream) all += part; return all }};
+      const log = fs.openSync({log:?}, 'w');
+      const written = spawn('sh', ['-c', 'echo out; echo err >&2'], {{ stdio: ['ignore', log, log] }});
+      const [code] = await once(written, 'close'); fs.closeSync(log);
+      const first = spawn('printf', ['a\nb\nab\n']); const second = spawn('grep', ['a'], {{ stdio: [first.stdout, 'pipe', 'pipe'] }});
+      const more = spawn('sh', ['-c', 'cat <&3 >&4'], {{ stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] }});
+      more.stdio[3].end('through three');
+      return [code, fs.readFileSync({log:?}, 'utf8'), await text(second.stdout), await text(more.stdio[4]),
+        written.stdio, first.stdout instanceof require('net').Socket]"
+  );
+  let run = run_with(permissions, &source).await;
+  let value = run.result.unwrap_or_else(|error| panic!("{error}"));
+  assert_eq!(
+    value,
+    serde_json::json!([0, "out\nerr\n", "a\nab\n", "through three", [null, null, null], true])
+  );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_descriptor_of_the_hosts_is_not_given_away() {
+  let host = std::fs::File::open("/dev/null").expect("open");
+  let fd = std::os::fd::AsRawFd::as_raw_fd(&host);
+  let value = run(&format!(
+    r"const {{ spawn, spawnSync }} = require('child_process');
+      const threw = (call) => {{ try {{ call(); return 'started' }} catch (error) {{ return error.code }} }};
+      return [threw(() => spawn('cat', {{ stdio: [{fd}, 'pipe', 'pipe'] }})), threw(() => spawnSync('cat', {{ stdio: [{fd}] }})),
+        threw(() => spawn('cat', {{ stdio: [{{ fd: {fd} }}] }}))]"
+  ))
+  .await;
+  assert_eq!(value, serde_json::json!(["EBADF", "EBADF", "EBADF"]));
+}
+
+/// The other end speaks as Node's does, so a shell is enough of a program.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_forked_program_is_spoken_to_in_lines() {
+  let value = run(
+    r#"const { fork } = require('child_process'); const { once } = require('events');
+      const code = 'echo "{\\"ready\\":\\"$NODE_CHANNEL_SERIALIZATION_MODE\\"}" >&$NODE_CHANNEL_FD; read -r line <&$NODE_CHANNEL_FD; printf %s\\\\n "$line" >&$NODE_CHANNEL_FD';
+      const child = fork(code, [], { execPath: '/bin/sh', execArgv: ['-c'], cwd: '/' });
+      const heard = []; child.on('message', (message) => { heard.push(message); if (message.ready) child.send({ said: ['one\ntwo', 3] }) });
+      const connected = child.connected; const [exit] = await once(child, 'close');
+      const refused = await new Promise((resolve) => child.send('late', (error) => resolve(error.code)));
+      return [heard, connected, child.connected, exit, refused]"#,
+  )
+  .await;
+  assert_eq!(
+    value,
+    serde_json::json!([
+      [{ "ready": "json" }, { "said": ["one\ntwo", 3] }],
+      true,
+      false,
+      0,
+      "ERR_IPC_CHANNEL_CLOSED"
+    ])
+  );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn who_keeps_a_pipe_open_does_not_hold_up_a_timeout() {
+  let started = std::time::Instant::now();
+  let value = run(
+    r"const { spawnSync } = require('child_process');
+      const { error, signal, stdout } = spawnSync('sh', ['-c', 'echo begun; sleep 5 & sleep 5'], { timeout: 200, encoding: 'utf8' });
+      return [error.code, signal, stdout]",
+  )
+  .await;
+  assert_eq!(value, serde_json::json!(["ETIMEDOUT", "SIGTERM", "begun\n"]));
+  assert!(started.elapsed() < std::time::Duration::from_secs(4));
+}
+
+#[tokio::test]
+async fn what_is_wrong_with_the_arguments_is_said_at_once() {
+  let value = run(
+    r"const { spawn, exec, fork } = require('child_process');
+      const threw = (call) => { try { call(); return 'started' } catch (error) { return error.code } };
+      return [threw(() => spawn('a\0b')), threw(() => spawn('echo', ['a\0'])), threw(() => spawn('echo', { env: { A: 'b\0' } })),
+        threw(() => spawn('echo', { shell: 1 })), threw(() => spawn('echo', { killSignal: 'SIGNOPE' })), threw(() => exec('echo', { timeout: -1 })),
+        threw(() => fork('x', [], { stdio: ['pipe'] })), threw(() => spawn('echo', { stdio: 'nope' }))]",
+  )
+  .await;
+  let (kind, wrong) = ("ERR_INVALID_ARG_TYPE", "ERR_INVALID_ARG_VALUE");
+  assert_eq!(
+    value,
+    serde_json::json!([
+      wrong,
+      wrong,
+      wrong,
+      kind,
+      "ERR_UNKNOWN_SIGNAL",
+      "ERR_OUT_OF_RANGE",
+      "ERR_CHILD_PROCESS_IPC_REQUIRED",
+      wrong
+    ])
+  );
+}

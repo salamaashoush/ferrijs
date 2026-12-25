@@ -660,7 +660,7 @@ fn hints<'js>(ctx: &Ctx<'js>, options: &Object<'js>) -> Result<Value<'js>> {
   if !check::truthy(&hints)? {
     return Ok(number(ctx, 0.0));
   }
-  let known = libc::AI_ADDRCONFIG | libc::AI_V4MAPPED | libc::AI_ALL;
+  let known = super::ADDRCONFIG | super::V4MAPPED | super::ALL;
   match hints.as_int() {
     Some(given) if given & !known == 0 => Ok(hints),
     _ => Err(check::invalid_value(ctx, "TypeError", "hints", &hints, "is invalid")),
@@ -671,6 +671,12 @@ const CONNECT: Native = |call| {
   let ctx = call.ctx();
   let net = net(ctx)?;
   let socket = this(&call)?;
+  if cfg!(not(feature = "net")) {
+    return Err(rquickjs::Exception::throw_type(
+      ctx,
+      "Connections are not part of this build",
+    ));
+  }
   let Asked { options, callback } = Asked::read(ctx, &call.args(0))?;
   if let Some(callback) = callback {
     once(&socket, "connect", callback)?;
@@ -723,7 +729,7 @@ const CONNECT: Native = |call| {
   let mut lookup: Value<'_> = options.get("lookup")?;
   if lookup.is_undefined() || lookup.is_null() {
     // What a library put in the place of `dns.lookup` is asked as well.
-    lookup = crate::node::dns::other_lookup(ctx)?;
+    lookup = super::other_lookup(ctx)?;
   }
   if parse_ip(host).is_none() && !lookup.is_undefined() && !lookup.is_null() {
     check::function(ctx, &lookup, "options.lookup")?;

@@ -5,6 +5,7 @@ use rquickjs::{Ctx, Function, IntoJs, Object, Result, Value};
 
 use crate::node::check;
 use crate::node::render::text_of;
+pub(in crate::node) use crate::utils::native::spread;
 use crate::utils::native::{Call, apply};
 use crate::utils::raw::Ref;
 
@@ -64,18 +65,6 @@ impl<'js> Asked<'js> {
     };
     Ok(Self { options, callback })
   }
-}
-
-/// `{ ...value }`
-pub(in crate::node) fn spread<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Object<'js>> {
-  let copy = Object::new(ctx.clone())?;
-  if let Some(from) = value.as_object() {
-    for name in from.keys::<rquickjs::Atom<'js>>() {
-      let name = name?;
-      copy.set(name.clone(), from.get::<_, Value<'js>>(name)?)?;
-    }
-  }
-  Ok(copy)
 }
 
 /// A property as a script would test it.

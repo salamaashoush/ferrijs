@@ -291,11 +291,16 @@ pub(super) fn space(path: &std::path::Path) -> std::io::Result<Space> {
     found.assume_init()
   };
   // Of other widths and signs on other systems.
-  #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast, trivial_numeric_casts)]
+  #[allow(
+    clippy::cast_lossless,
+    clippy::cast_sign_loss,
+    clippy::unnecessary_cast,
+    trivial_numeric_casts
+  )]
   Ok(Space([
-    ("type", u64::from(found.f_type)),
-    ("bsize", u64::from(found.f_bsize)),
-    ("frsize", u64::from(found.f_bsize)),
+    ("type", found.f_type as u64),
+    ("bsize", found.f_bsize as u64),
+    ("frsize", found.f_bsize as u64),
     ("blocks", found.f_blocks as u64),
     ("bfree", found.f_bfree as u64),
     ("bavail", found.f_bavail as u64),

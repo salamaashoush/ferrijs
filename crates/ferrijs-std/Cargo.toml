@@ -38,7 +38,7 @@ crypto = [
 brotli = ["dep:brotli"]
 zstd = ["dep:zstd"]
 # `node:net`, `node:http` and `node:dns`, under the `net` grant.
-net = ["tokio/net"]
+net = []
 # `node:tls` and `node:https`, on the TLS stack `fetch` uses.
 tls = ["net", "dep:aws-lc-rs", "dep:rustls", "dep:rustls-platform-verifier", "dep:tokio-rustls"]
 # The `URLPattern` global.
@@ -100,7 +100,7 @@ zstd = { version = "0.14", default-features = false, optional = true }
 # `urlToHttpOptions` decodes the credentials the way `decodeURIComponent`
 # does; `url` keeps this crate private rather than re-exporting it.
 percent-encoding = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tracing = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"], optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }

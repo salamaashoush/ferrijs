@@ -19,7 +19,7 @@ use std::time::Instant;
 use rquickjs::function::{Func, Opt, Rest};
 use rquickjs::{Ctx, Function, Object, Result, Value};
 
-use super::render::text_of;
+use super::render::{text_of, with_text};
 use super::{coded, path::received};
 use crate::utils::bytes::ObjectBytes;
 use crate::utils::native::{Call, Native, getter, methods, native};
@@ -93,7 +93,113 @@ pub struct ProcessOptions {
   /// Node-API version reported as `process.versions.napi`, when the host
   /// installs N-API addon support.
   pub napi_version: Option<&'static str>,
+  /// `process.execPath`: the program that `child_process.fork` starts another
+  /// of. `None` answers what `argv0` does.
+  pub exec_path: Option<String>,
+  /// `process.execArgv`: what goes before the script in a fork's arguments.
+  pub exec_argv: Vec<String>,
+  /// Whether `process.stdin` is this process's own. It is a stream that has
+  /// ended otherwise: nothing is typed at an embedded script.
+  pub stdin: bool,
+  /// Where `process.stdout` and `process.stderr` write, byte for byte. `None`
+  /// has them write a line to the console, which is the host's to route.
+  pub output: Option<Output>,
+  /// The end of a channel to the program that forked this one, which gives the
+  /// script `process.send` and its `message` events.
+  pub channel: Option<Channel>,
 }
+
+/// See [`Output::write`].
+pub type OutputHook = Arc<dyn Fn(i32, &[u8]) + Send + Sync>;
+
+/// What takes the bytes a script writes to its output, for a host whose own that
+/// is. They pass by the console, and by what the host would keep out of it.
+#[derive(Clone)]
+pub struct Output {
+  /// Called with 1 or 2, as a descriptor has it, and the bytes.
+  pub write: OutputHook,
+  /// Whether each of the two is a terminal.
+  pub terminals: [bool; 2],
+}
+
+impl std::fmt::Debug for Output {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Output")
+      .field("terminals", &self.terminals)
+      .finish_non_exhaustive()
+  }
+}
+
+// SAFETY: holds no value of the engine's.
+#[allow(unsafe_code)]
+unsafe impl rquickjs::JsLifetime<'_> for Output {
+  type Changed<'to> = Output;
+}
+
+/// One end of the channel between a program and one it forked. The first realm
+/// that is built with it has it.
+#[derive(Clone)]
+pub struct Channel(#[cfg(unix)] Arc<std::sync::Mutex<Option<std::os::fd::OwnedFd>>>);
+
+impl Channel {
+  /// The one that whoever started this process left for it, by the name Node
+  /// has for that. It is there to be had once; a host that starts programs of
+  /// its own should ask before it does.
+  #[must_use]
+  pub fn from_env() -> Option<Self> {
+    #[cfg(unix)]
+    {
+      use std::os::fd::{AsFd as _, FromRawFd as _};
+      use std::sync::atomic::{AtomicBool, Ordering};
+
+      static TAKEN: AtomicBool = AtomicBool::new(false);
+      let fd: i32 = std::env::var(CHANNEL).ok()?.parse().ok()?;
+      let mut about = std::mem::MaybeUninit::<libc::stat>::uninit();
+      // SAFETY: fills in what it is given room for, or fails.
+      #[allow(unsafe_code)]
+      let is_socket = unsafe {
+        libc::fstat(fd, about.as_mut_ptr()) == 0 && about.assume_init().st_mode & libc::S_IFMT == libc::S_IFSOCK
+      };
+      if fd < 3 || !is_socket || TAKEN.swap(true, Ordering::Relaxed) {
+        return None;
+      }
+      // SAFETY: an open socket that was left for this process to have, which
+      // is taken this once.
+      #[allow(unsafe_code)]
+      let own = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+      // No program this one starts is to have it as well.
+      let own = own.as_fd().try_clone_to_owned().ok()?;
+      Some(Self(Arc::new(std::sync::Mutex::new(Some(own)))))
+    }
+    #[cfg(not(unix))]
+    None
+  }
+
+  #[cfg(unix)]
+  fn open(&self, process: &Object<'_>) -> Result<()> {
+    let taken = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let Some(own) = taken else { return Ok(()) };
+    let stream = std::os::unix::net::UnixStream::from(own);
+    stream.set_nonblocking(true)?;
+    let stream = super::net::Stream::Unix(tokio::net::UnixStream::from_std(stream)?);
+    super::child_process::ipc::open(process, stream, false)
+  }
+
+  #[cfg(not(unix))]
+  #[allow(clippy::unnecessary_wraps, clippy::unused_self)] // As elsewhere, where there is one.
+  fn open(&self, _process: &Object<'_>) -> Result<()> {
+    Ok(())
+  }
+}
+
+impl std::fmt::Debug for Channel {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("Channel")
+  }
+}
+
+#[cfg(unix)]
+const CHANNEL: &str = "NODE_CHANNEL_FD";
 
 impl std::fmt::Debug for ProcessOptions {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -104,6 +210,11 @@ impl std::fmt::Debug for ProcessOptions {
       .field("argv0", &self.argv0)
       .field("exit", &self.exit.is_some())
       .field("napi_version", &self.napi_version)
+      .field("exec_path", &self.exec_path)
+      .field("exec_argv", &self.exec_argv)
+      .field("stdin", &self.stdin)
+      .field("output", &self.output)
+      .field("channel", &self.channel.is_some())
       .finish()
   }
 }
@@ -142,7 +253,10 @@ fn build(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
 
   // -- env: the only sensitive surface, default-deny ----------------
   let env = Object::new(ctx.clone())?;
-  for (k, v) in &options.env {
+  // What is ours to know of the channel is no business of a program the script
+  // starts, which would take it for its own.
+  let is_ours = |name: &str| options.channel.is_some() && name.starts_with("NODE_CHANNEL_");
+  for (k, v) in options.env.iter().filter(|(name, _)| !is_ours(name)) {
     env.set(k.as_str(), v.as_str())?;
   }
   // Frozen so a script cannot stuff values in and mislead later code
@@ -298,8 +412,8 @@ fn build(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
     native(ctx, "rss", 0, &[], |call| memory_usage(call.ctx().clone())?.get("rss"))?,
   )?;
   p.set("title", argv0)?;
-  p.set("execPath", argv0)?;
-  p.set("execArgv", rquickjs::Array::new(ctx.clone())?)?;
+  p.set("execPath", options.exec_path.as_deref().unwrap_or(argv0))?;
+  p.set("execArgv", options.exec_argv.clone())?;
   p.set("exitCode", rquickjs::Undefined)?;
   let config = Object::new(ctx.clone())?;
   config.set("target_defaults", Object::new(ctx.clone())?)?;
@@ -325,7 +439,11 @@ fn build(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
   )?;
   // Made when it is first read, since that takes `node:stream`.
   getter(&p, true, "stdin", |call| {
-    let stdin = ended_input(call.ctx())?;
+    let stdin = if call.ctx().userdata::<OwnInput>().is_some() {
+      own_input(call.ctx())?
+    } else {
+      ended_input(call.ctx())?
+    };
     if let Some(process) = call.this().as_object() {
       process.prop(
         "stdin",
@@ -337,7 +455,43 @@ fn build(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
     call.answer(stdin)
   })?;
 
-  g.set("process", p)
+  if options.stdin {
+    let _ = ctx.store_userdata(OwnInput);
+  }
+  if let Some(output) = &options.output {
+    for (name, is_terminal) in ["stdout", "stderr"].into_iter().zip(output.terminals) {
+      p.get::<_, Object<'_>>(name)?.set("isTTY", is_terminal)?;
+    }
+    let _ = ctx.store_userdata(output.clone());
+  }
+  g.set("process", p.clone())?;
+  match &options.channel {
+    Some(channel) => channel.open(&p),
+    None => Ok(()),
+  }
+}
+
+/// Whether a script may read what this process does.
+#[derive(rquickjs::JsLifetime)]
+struct OwnInput;
+
+/// This process's own input, which is read once somebody wants it.
+fn own_input<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+  use std::io::IsTerminal as _;
+
+  super::net::namespace(ctx)?;
+  let net = super::net::net(ctx)?;
+  let options = Object::new(ctx.clone())?;
+  options.set("manualStart", true)?;
+  options.set("writable", false)?;
+  let class: rquickjs::function::Constructor<'js> = net.socket.get("constructor")?;
+  let stdin: Object<'js> = class.construct((options,))?;
+  let own = super::net::Stream::Reads(Box::new(tokio::io::stdin()));
+  let handle = super::net::over(ctx, own, super::net::hears(ctx, &stdin)?)?;
+  super::net::adopt(&net, &stdin, &handle.into_value())?;
+  stdin.set("fd", 0)?;
+  stdin.set("isTTY", std::io::stdin().is_terminal())?;
+  Ok(stdin)
 }
 
 fn features<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
@@ -410,8 +564,8 @@ const OUTPUT: &[(&str, i32, Native)] = &[
 
 fn write<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
   let (ctx, chunk) = (call.ctx(), call.arg(0));
-  let mut text = if chunk.is_string() {
-    text_of(&chunk)?
+  let bytes = if chunk.is_string() {
+    with_text(&chunk, <[u8]>::to_vec)?
   } else {
     let bytes = match chunk.as_object() {
       Some(object) if object.contains_key("byteOffset")? => ObjectBytes::from_array_buffer(object)?,
@@ -424,15 +578,20 @@ fn write<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
       );
       return Err(coded(ctx, "TypeError", "ERR_INVALID_ARG_TYPE", &message));
     };
-    String::from_utf8_lossy(bytes.as_bytes_opt().unwrap_or_default()).into_owned()
+    bytes.as_bytes_opt().unwrap_or_default().to_vec()
   };
-  // The last newline is the console's own to add.
-  if text.ends_with('\n') {
-    text.pop();
+  let level = text_of(&call.held(0))?;
+  let output = ctx.userdata::<Output>().map(|output| output.clone());
+  if let Some(output) = output {
+    (output.write)(if level == "error" { 2 } else { 1 }, &bytes);
+  } else {
+    let text = String::from_utf8_lossy(&bytes);
+    // The last newline is the console's own to add.
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    let console: Object<'js> = ctx.globals().get("console")?;
+    let print: Function<'js> = console.get(level)?;
+    print.call::<_, Value<'js>>((rquickjs::function::This(console), text))?;
   }
-  let console: Object<'js> = ctx.globals().get("console")?;
-  let print: Function<'js> = console.get(text_of(&call.held(0))?)?;
-  print.call::<_, Value<'js>>((rquickjs::function::This(console), text))?;
   let callback = if call.arg(1).is_function() {
     call.arg(1)
   } else {

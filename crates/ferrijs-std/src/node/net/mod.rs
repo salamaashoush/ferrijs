@@ -13,7 +13,7 @@ mod wire;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use rquickjs::{Array, Ctx, JsLifetime, Object, Result, Value};
+use rquickjs::{Ctx, JsLifetime, Object, Result, Value};
 
 use crate::node::check;
 use crate::node::render::text_of;
@@ -22,11 +22,18 @@ use crate::utils::raw::Name;
 #[cfg(feature = "tls")]
 pub(super) use address::parse_ip;
 use args::{Asked, invoke};
-#[cfg(feature = "tls")]
 pub(super) use socket::{adopt, hears};
+pub(super) use wire::{Handle, Shared, Stream, over};
+#[cfg(feature = "net")]
+pub(super) use wire::{Order, Orders, relay, resolve};
 #[cfg(feature = "tls")]
-pub(super) use wire::{Handle, Under, pair};
-pub(super) use wire::{Order, Orders, Shared, Stream, relay, resolve};
+pub(super) use wire::{Under, pair};
+
+/// `dns.ADDRCONFIG` and its like, which `hints` is made of. Nothing here passes
+/// them on to the system, so they are the same on every one.
+pub(super) const ALL: i32 = 256;
+pub(super) const ADDRCONFIG: i32 = 1024;
+pub(super) const V4MAPPED: i32 = 2048;
 
 /// What a realm that loaded the module keeps.
 pub(super) struct Net<'js> {
@@ -63,6 +70,14 @@ pub(super) fn net<'js>(ctx: &Ctx<'js>) -> Result<Rc<Net<'js>>> {
     return Ok(Rc::clone(&loaded.net));
   }
   Err(rquickjs::Exception::throw_internal(ctx, "node:net is not loaded"))
+}
+
+/// What a script put in the place of `dns.lookup`, or `undefined`.
+fn other_lookup<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
+  #[cfg(feature = "net")]
+  return super::dns::other_lookup(ctx);
+  #[cfg(not(feature = "net"))]
+  Ok(Value::new_undefined(ctx.clone()))
 }
 
 /// Which family of address a text is, or 0.
@@ -154,6 +169,7 @@ pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   build(ctx)
 }
 
+#[cfg(feature = "net")]
 /// What `tls.js` and `http.js` build on and no script sees.
 pub(super) fn inner<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   namespace(ctx)?;
@@ -180,7 +196,7 @@ pub(super) fn inner<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
       ("normalize", 1, |call| {
         let args: Vec<Value<'_>> = call.arg(0).get()?;
         let Asked { options, callback } = Asked::read(call.ctx(), &args)?;
-        let answer = Array::new(call.ctx().clone())?;
+        let answer = rquickjs::Array::new(call.ctx().clone())?;
         answer.set(0, args::spread(call.ctx(), options.as_value())?)?;
         answer.set(1, callback.unwrap_or_else(|| Value::new_null(call.ctx().clone())))?;
         call.answer(answer)

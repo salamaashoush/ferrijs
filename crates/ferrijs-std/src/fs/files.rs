@@ -81,6 +81,7 @@ pub(super) struct Flags {
   exclusive: bool,
   truncate: bool,
   /// What no field is for.
+  #[cfg(unix)]
   more: i32,
 }
 
@@ -102,6 +103,7 @@ impl Flags {
 
   fn of_mask(mask: i32) -> Self {
     let access = mask & (libc::O_RDONLY | libc::O_WRONLY | libc::O_RDWR);
+    #[cfg(unix)]
     let known = libc::O_WRONLY | libc::O_RDWR | libc::O_APPEND | libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC;
     Self {
       read: access != libc::O_WRONLY,
@@ -110,6 +112,7 @@ impl Flags {
       create: mask & libc::O_CREAT != 0,
       exclusive: mask & libc::O_EXCL != 0,
       truncate: mask & libc::O_TRUNC != 0,
+      #[cfg(unix)]
       more: mask & !known,
     }
   }

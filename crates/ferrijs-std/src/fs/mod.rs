@@ -19,6 +19,20 @@ mod streams;
 mod watch;
 mod work;
 
+/// A path as every function here takes one, for what is no function of these.
+pub(crate) fn path_of(
+  ctx: &rquickjs::Ctx<'_>,
+  value: &rquickjs::Value<'_>,
+  name: &str,
+) -> rquickjs::Result<std::path::PathBuf> {
+  args::path(ctx, value, name)
+}
+
+/// The file behind one of the realm's descriptors.
+pub(crate) fn file_of(ctx: &rquickjs::Ctx<'_>, fd: i32) -> Option<std::sync::Arc<std::fs::File>> {
+  files::get(ctx, fd)
+}
+
 use rquickjs::module::{Declarations, Exports, ModuleDef};
 use rquickjs::object::Property;
 use rquickjs::{Ctx, Function, IntoJs as _, Object, Result, Value};

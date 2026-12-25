@@ -115,6 +115,21 @@ pub struct ProcessOptions {
   /// `process.argv[0]` and `process.argv0`, in place of the identity's
   /// name: the path of the binary, say, as Node reports its own.
   pub argv0: Option<String>,
+  /// `process.execPath`: the program that `child_process.fork` starts another
+  /// of.
+  pub exec_path: Option<String>,
+  /// `process.execArgv`: what goes before the script in a fork's arguments.
+  pub exec_argv: Vec<String>,
+  /// Whether `process.stdin` reads what this process does. Off, it is a stream
+  /// that has ended.
+  pub stdin: bool,
+  /// Where `process.stdout` and `process.stderr` write, byte for byte, rather
+  /// than a line to the console. What the redactor keeps out of that is not
+  /// kept out of this.
+  pub output: Option<ferrijs_std::node::process::Output>,
+  /// The channel to the program that forked this process; see
+  /// [`Channel::from_env`](ferrijs_std::node::process::Channel::from_env).
+  pub channel: Option<ferrijs_std::node::process::Channel>,
   /// Extra `process.env` entries merged on top of the realm's granted
   /// environment snapshot (useful for host-injected variables like a base URL
   /// without mutating the process environment).
@@ -945,6 +960,11 @@ impl Runtime {
         .unwrap_or_else(|| config.modules.root.to_string_lossy().into_owned()),
       argv: config.process.argv.clone(),
       argv0: config.process.argv0.clone(),
+      exec_path: config.process.exec_path.clone(),
+      exec_argv: config.process.exec_argv.clone(),
+      stdin: config.process.stdin,
+      output: config.process.output.clone(),
+      channel: config.process.channel.clone(),
       exit: config.on_exit.clone(),
       napi_version: {
         #[cfg(feature = "napi")]

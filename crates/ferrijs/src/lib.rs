@@ -76,6 +76,7 @@ pub use ferrijs_std as std;
 pub use ferrijs_std::identity::Identity;
 pub use ferrijs_std::lazy;
 pub use ferrijs_std::node::process::set_env_overlay as set_process_env_overlay;
+pub use ferrijs_std::node::process::{Channel, Output};
 pub use limits::{Deadline, Limits, PauseClock, RunOptions};
 pub use modules::{ModulePolicy, ModuleRegistry, NativeModule, ObjectModule, RequireHook};
 pub use pool::{RealmPool, RealmPoolBuilder};

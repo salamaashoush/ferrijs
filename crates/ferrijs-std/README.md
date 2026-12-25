@@ -70,6 +70,10 @@ make aborts the process, which no script may do to its host.
 - `process.on('uncaughtException')` hears what a timer, a tick or a listener
   throws. What the script's own body throws goes to the host as the run's
   result, and `unhandledRejection` is not emitted.
+- `child_process.fork` speaks Node's JSON channel with either runtime at the
+  other end, and passes no sockets over it. `serialization: 'advanced'` is
+  refused. A host says what `process.execPath` is, whether `process.stdin` is
+  its own, and whether the realm has a channel to whoever forked the process.
 - `tls` speaks TLS 1.2 and 1.3 with PEM keys, not PFX. A certificate from
   before X.509 version 3 is never `authorized`, though a socket with
   `rejectUnauthorized: false` still talks to whoever has its key.

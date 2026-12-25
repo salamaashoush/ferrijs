@@ -519,6 +519,18 @@ unsafe fn call_raw<'js>(function: &Value<'js>, this: &Value<'js>, args: &[qjs::J
   }
 }
 
+/// `{ ...value }`
+pub(crate) fn spread<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Object<'js>> {
+  let copy = Object::new(ctx.clone())?;
+  if let Some(from) = value.as_object() {
+    for name in from.keys::<rquickjs::Atom<'js>>() {
+      let name = name?;
+      copy.set(name.clone(), from.get::<_, Value<'js>>(name)?)?;
+    }
+  }
+  Ok(copy)
+}
+
 /// What a `catch` would have in hand. An error that ends the script passes a
 /// `catch` by, and so comes back as one.
 #[allow(unsafe_code)]

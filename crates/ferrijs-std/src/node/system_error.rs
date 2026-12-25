@@ -2,7 +2,6 @@ use std::fmt::Write as _;
 use std::io;
 
 use rquickjs::{Array, Ctx, Exception, Result};
-#[cfg(feature = "net")]
 use rquickjs::{IntoJs as _, Value};
 
 /// Node's name for an operating system error, and what libuv says of it.
@@ -192,7 +191,6 @@ fn build(ctx: &Ctx<'_>, error: &io::Error, syscall: &str, path: Option<&str>, de
   }
 }
 
-#[cfg(feature = "net")]
 fn failed<'js>(
   ctx: &Ctx<'js>,
   message: &str,
@@ -212,7 +210,6 @@ fn failed<'js>(
 }
 
 /// The error of a call on a connected socket, as a value.
-#[cfg(feature = "net")]
 pub(crate) fn call<'js>(ctx: &Ctx<'js>, error: &io::Error, syscall: &str) -> Result<Value<'js>> {
   let (code, _) = describe(error);
   let errno = -error.raw_os_error().unwrap_or_default();
@@ -220,7 +217,6 @@ pub(crate) fn call<'js>(ctx: &Ctx<'js>, error: &io::Error, syscall: &str) -> Res
 }
 
 /// The error of connecting to an address or listening on one.
-#[cfg(feature = "net")]
 pub(crate) fn connection<'js>(
   ctx: &Ctx<'js>,
   error: &io::Error,
@@ -241,7 +237,6 @@ pub(crate) fn connection<'js>(
 }
 
 /// The error of connecting to a socket that is a file or listening on one.
-#[cfg(feature = "net")]
 pub(crate) fn on_file<'js>(ctx: &Ctx<'js>, error: &io::Error, syscall: &str, path: &str) -> Result<Value<'js>> {
   let (code, reason) = describe(error);
   let errno = -error.raw_os_error().unwrap_or_default();
@@ -254,7 +249,6 @@ pub(crate) fn on_file<'js>(ctx: &Ctx<'js>, error: &io::Error, syscall: &str, pat
 }
 
 /// The error of a name that has no address.
-#[cfg(feature = "net")]
 pub(crate) fn not_found<'js>(ctx: &Ctx<'js>, host: &str) -> Result<Value<'js>> {
   // libuv's own number: the system has none for this.
   const ENOTFOUND: i32 = -3008;

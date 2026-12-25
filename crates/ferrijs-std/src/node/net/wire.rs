@@ -140,6 +140,30 @@ fn keep_busy(ctx: &Ctx<'_>, shared: &Rc<Shared>) {
   });
 }
 
+/// What a handle of something else than a connection does with one: it is waited
+/// for until it is closed, unless a script says otherwise.
+impl Shared {
+  pub(in crate::node) fn held(ctx: &Ctx<'_>) -> Rc<Self> {
+    let shared = Self::open();
+    shared.exclusive.set(true);
+    keep_busy(ctx, &shared);
+    shared
+  }
+
+  pub(in crate::node) fn refer(self: &Rc<Self>, ctx: &Ctx<'_>) {
+    self.set(&self.referenced, true);
+    keep_busy(ctx, self);
+  }
+
+  pub(in crate::node) fn unrefer(&self) {
+    self.set(&self.referenced, false);
+  }
+
+  pub(in crate::node) fn is_referenced(&self) -> bool {
+    self.referenced.get()
+  }
+}
+
 /// Tell the script, and report what its listener throws.
 pub(in crate::node) fn tell<'js>(on_event: &Function<'js>, name: &str, detail: impl IntoJs<'js>) {
   let ctx = on_event.ctx();
@@ -617,6 +641,32 @@ impl<'js> Handle<'js> {
     }
   }
 
+  /// Have the realm wait for it, or not.
+  pub fn hold(&self, ctx: &Ctx<'_>) {
+    self.shared.refer(ctx);
+  }
+
+  pub fn let_go(&self) {
+    self.shared.unrefer();
+  }
+
+  /// A descriptor of its own for the same connection, to give to a program.
+  #[cfg(unix)]
+  pub(in crate::node) fn share(&self) -> io::Result<crate::node::child_process::Descriptor> {
+    use std::os::fd::AsFd as _;
+
+    match &*self.shared.stream.borrow() {
+      Some(Stream::Unix(stream)) => stream.as_fd().try_clone_to_owned(),
+      Some(Stream::Plain(stream)) => stream.as_fd().try_clone_to_owned(),
+      _ => Err(io::Error::from_raw_os_error(libc::EBADF)),
+    }
+  }
+
+  #[cfg(not(unix))]
+  pub(in crate::node) fn share(&self) -> io::Result<crate::node::child_process::Descriptor> {
+    Err(io::Error::from_raw_os_error(libc::EBADF))
+  }
+
   /// Read no more than that at once.
   pub fn read_at_most(&self, count: usize) {
     self.shared.most.set(Some(count));
@@ -727,6 +777,12 @@ pub(in crate::node) enum Stream {
   Unix(UnixStream),
   #[cfg(feature = "tls")]
   Tls(Box<tokio_rustls::TlsStream<Under>>),
+  /// What only reads: this process's input, and a child's output where that is
+  /// no socket.
+  Reads(Box<dyn tokio::io::AsyncRead + Unpin>),
+  /// What only writes, likewise.
+  #[cfg(not(unix))]
+  Writes(Box<dyn tokio::io::AsyncWrite + Unpin>),
   /// One end of a pair within the process, for TLS over what is no socket.
   #[cfg(feature = "tls")]
   Within(tokio::io::DuplexStream),
@@ -739,6 +795,9 @@ impl Stream {
       Self::Plain(stream) => Some(stream),
       #[cfg(unix)]
       Self::Unix(_) => None,
+      Self::Reads(_) => None,
+      #[cfg(not(unix))]
+      Self::Writes(_) => None,
       #[cfg(feature = "tls")]
       Self::Tls(stream) => stream.get_ref().0.stream.tcp(),
       #[cfg(feature = "tls")]
@@ -756,6 +815,9 @@ impl Stream {
       Self::Plain(stream) => Pin::new(stream).poll_read(cx, into),
       #[cfg(unix)]
       Self::Unix(stream) => Pin::new(stream).poll_read(cx, into),
+      Self::Reads(stream) => Pin::new(stream).poll_read(cx, into),
+      #[cfg(not(unix))]
+      Self::Writes(_) => Poll::Ready(Ok(())),
       #[cfg(feature = "tls")]
       Self::Within(stream) => Pin::new(stream).poll_read(cx, into),
       #[cfg(feature = "tls")]
@@ -772,6 +834,9 @@ impl Stream {
       Self::Plain(stream) => Pin::new(stream).poll_write(cx, bytes),
       #[cfg(unix)]
       Self::Unix(stream) => Pin::new(stream).poll_write(cx, bytes),
+      #[cfg(not(unix))]
+      Self::Writes(stream) => Pin::new(stream).poll_write(cx, bytes),
+      Self::Reads(_) => Poll::Ready(Err(io::ErrorKind::Unsupported.into())),
       #[cfg(feature = "tls")]
       Self::Within(stream) => Pin::new(stream).poll_write(cx, bytes),
       #[cfg(feature = "tls")]
@@ -784,6 +849,9 @@ impl Stream {
       Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
       #[cfg(unix)]
       Self::Unix(stream) => Pin::new(stream).poll_flush(cx),
+      #[cfg(not(unix))]
+      Self::Writes(stream) => Pin::new(stream).poll_flush(cx),
+      Self::Reads(_) => Poll::Ready(Ok(())),
       #[cfg(feature = "tls")]
       Self::Within(stream) => Pin::new(stream).poll_flush(cx),
       #[cfg(feature = "tls")]
@@ -796,6 +864,9 @@ impl Stream {
       Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
       #[cfg(unix)]
       Self::Unix(stream) => Pin::new(stream).poll_shutdown(cx),
+      #[cfg(not(unix))]
+      Self::Writes(stream) => Pin::new(stream).poll_shutdown(cx),
+      Self::Reads(_) => Poll::Ready(Ok(())),
       #[cfg(feature = "tls")]
       Self::Within(stream) => Pin::new(stream).poll_shutdown(cx),
       #[cfg(feature = "tls")]
@@ -839,20 +910,28 @@ impl tokio::io::AsyncWrite for Under {
   }
 }
 
+/// A handle for a stream that is connected already.
+pub(in crate::node) fn over<'js>(
+  ctx: &Ctx<'js>,
+  stream: Stream,
+  on_event: Function<'js>,
+) -> Result<Class<'js, Handle<'js>>> {
+  let shared = Shared::open();
+  let (handle, orders) = handle(ctx, &shared, false)?;
+  shared.stream.replace(Some(stream));
+  crate::background::spawn(ctx, relay(shared, orders, on_event, Vec::new()));
+  Ok(handle)
+}
+
 /// Two handles whose sockets, that `hear` them, are connected to each other.
 #[cfg(feature = "tls")]
 pub(in crate::node) fn pair<'js>(ctx: &Ctx<'js>, hear: [Function<'js>; 2]) -> Result<[Class<'js, Handle<'js>>; 2]> {
   let (one, other) = tokio::io::duplex(CHUNK);
   let [first, second] = hear;
-  let open = |stream, on_event| {
-    let shared = Shared::open();
-    let (handle, orders) = handle(ctx, &shared, false)?;
-    shared.stream.replace(Some(Stream::Within(stream)));
-    keep_busy(ctx, &shared);
-    crate::background::spawn(ctx, relay(shared, orders, on_event, Vec::new()));
-    Ok::<_, rquickjs::Error>(handle)
-  };
-  Ok([open(one, first)?, open(other, second)?])
+  Ok([
+    over(ctx, Stream::Within(one), first)?,
+    over(ctx, Stream::Within(other), second)?,
+  ])
 }
 
 impl Shared {
@@ -1117,7 +1196,21 @@ fn keep_alive(stream: &TcpStream, how: KeepAlive) {
   }
 }
 #[cfg(not(unix))]
-fn keep_alive(_stream: &TcpStream, _how: KeepAlive) {}
+fn keep_alive(_stream: &TcpStream, how: KeepAlive) {
+  let KeepAlive {
+    on,
+    delay,
+    interval,
+    count,
+  } = how;
+  tracing::debug!(
+    on,
+    delay,
+    interval,
+    count,
+    "whether a connection is kept alive is left to the system"
+  );
+}
 
 /// `IP_TOS`, or what IPv6 has for it.
 #[cfg(unix)]
@@ -1317,7 +1410,10 @@ fn bind(place: &Place, backlog: u32) -> io::Result<Listener> {
       Ok(listener)
     },
     #[cfg(not(unix))]
-    Place::File { .. } => Err(io::ErrorKind::Unsupported.into()),
+    Place::File { path, everybody } => {
+      tracing::debug!(?path, everybody, "a socket cannot be a file here");
+      Err(io::ErrorKind::Unsupported.into())
+    },
   }
 }
 
@@ -1399,8 +1495,13 @@ fn accept<'js>(ctx: &Ctx<'js>, stream: Stream, on_event: &Function<'js>, awaited
     shared.exclusive.set(true);
     keep_busy(ctx, &shared);
     let handle: Object<'js> = handle.into_value().get()?;
-    let talk = crate::node::http_server::Talk::open(ctx, plan, handle, &shared)?;
-    crate::background::spawn(ctx, talk.go_on(shared, orders));
+    #[cfg(feature = "net")]
+    {
+      let talk = crate::node::http_server::Talk::open(ctx, plan, handle, &shared)?;
+      crate::background::spawn(ctx, talk.go_on(shared, orders));
+    }
+    #[cfg(not(feature = "net"))]
+    let _ = (plan, handle, orders);
   }
   Ok(())
 }

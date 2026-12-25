@@ -20,6 +20,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpSocket, UdpSocket};
 
 use super::bundled::bundled_module;
+use super::net::{ADDRCONFIG, ALL, V4MAPPED};
 use super::render::text_of;
 use super::{check, coded, system_error};
 use crate::events::extended::hidden;
@@ -921,10 +922,6 @@ impl Order {
     }
   }
 }
-
-const ALL: i32 = 256;
-const ADDRCONFIG: i32 = 1024;
-const V4MAPPED: i32 = 2048;
 
 /// What a lookup was asked for.
 struct Lookup {

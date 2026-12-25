@@ -192,6 +192,12 @@ fn open<'js>(ctx: &Ctx<'js>, server: &Object<'js>, places: &[Place], backlog: f6
 const LISTEN: Native = |call| {
   let ctx = call.ctx();
   let server = this(&call)?;
+  if cfg!(not(feature = "net")) {
+    return Err(rquickjs::Exception::throw_type(
+      ctx,
+      "Connections are not part of this build",
+    ));
+  }
   let args = call.args(0);
   let Asked { options, callback } = Asked::read(ctx, &args)?;
   if is(&server, "_handle")? || is(&server, "_listening")? {
@@ -319,7 +325,7 @@ fn listen_on_name<'js>(
     }
     Ok(())
   };
-  let lookup = crate::node::dns::other_lookup(ctx)?;
+  let lookup = super::other_lookup(ctx)?;
   let asked = if lookup.is_function() {
     let options = Object::new(ctx.clone())?;
     options.set("all", true)?;

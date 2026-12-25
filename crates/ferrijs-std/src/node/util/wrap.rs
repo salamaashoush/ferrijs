@@ -110,6 +110,26 @@ fn deprecated<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
   Ok(call.give(answer))
 }
 
+fn is_first(ctx: &Ctx<'_>, code: String) -> bool {
+  if ctx.userdata::<Warned>().is_none() {
+    let _ = ctx.store_userdata(Warned::default());
+  }
+  ctx
+    .userdata::<Warned>()
+    .is_none_or(|warned| warned.0.borrow_mut().insert(code))
+}
+
+/// Say that something of ours is deprecated, the first time.
+pub(crate) fn warn_once(ctx: &Ctx<'_>, code: &str, message: &str) -> Result<()> {
+  if is_first(ctx, code.to_owned()) {
+    warn(
+      ctx,
+      &[text(ctx, message)?, text(ctx, "DeprecationWarning")?, text(ctx, code)?],
+    )?;
+  }
+  Ok(())
+}
+
 fn say_deprecated(call: &Call<'_, '_>) -> Result<()> {
   let ctx = call.ctx();
   let process = crate::node::process::process_object(ctx)?;
@@ -122,13 +142,7 @@ fn say_deprecated(call: &Call<'_, '_>) -> Result<()> {
   if code.is_undefined() {
     return warn(ctx, &[call.held(MESSAGE), kind, call.held(ITSELF)]);
   }
-  if ctx.userdata::<Warned>().is_none() {
-    let _ = ctx.store_userdata(Warned::default());
-  }
-  let named = crate::node::render::text_of(&code)?;
-  let first = ctx
-    .userdata::<Warned>()
-    .is_none_or(|warned| warned.0.borrow_mut().insert(named));
+  let first = is_first(ctx, crate::node::render::text_of(&code)?);
   if first {
     warn(ctx, &[call.held(MESSAGE), kind, code, call.held(ITSELF)])?;
   }
