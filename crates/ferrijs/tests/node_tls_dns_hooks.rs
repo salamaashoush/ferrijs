@@ -298,3 +298,65 @@ async fn a_resolver_refuses_what_nodes_does() {
     ])
   );
 }
+
+/// A certificate for `localhost` by way of an issuer in the middle.
+fn chain() -> Value {
+  let named = |name: &str, is_ca: bool| {
+    let mut params = CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
+    params.distinguished_name.push(rcgen::DnType::CommonName, name);
+    if is_ca {
+      params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    }
+    (params, KeyPair::generate().expect("key"))
+  };
+  let (root, key) = named("Root", true);
+  let root = CertifiedIssuer::self_signed(root, key).expect("root");
+  let (middle, key) = named("Middle", true);
+  let middle = CertifiedIssuer::signed_by(middle, key, &root).expect("middle");
+  let (leaf, key) = named("Leaf", false);
+  let leaf = leaf.signed_by(&key, &middle).expect("leaf");
+  let mut mail = named("Mail", false);
+  mail.0.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::EmailProtection];
+  let mail = (mail.0.signed_by(&mail.1, &middle).expect("mail"), mail.1);
+  json!({
+    "root": root.pem(), "middle": middle.pem(),
+    "leaf": leaf.pem(), "key": key.serialize_pem(),
+    "mail": mail.0.pem(), "mailKey": mail.1.serialize_pem(),
+  })
+}
+
+#[tokio::test]
+async fn what_is_wrong_with_a_chain_has_the_code_that_node_gives_it() {
+  let out = eval(
+    loopback(),
+    "const tls = require('tls'); const { root, middle, leaf, key, mail, mailKey } = args[0];
+     const other = args[1].ca;
+     const shown = (key, ...cert) => new Promise((resolve) => {
+       const server = tls.createServer({ key, cert: cert.join('') }, (socket) => socket.end());
+       server.listen(0, '127.0.0.1', () => {
+         const socket = tls.connect({ port: server.address().port, host: '127.0.0.1', servername: 'localhost', ca: [other, ...shown.ca], rejectUnauthorized: false }, () => {
+           const wrong = socket.authorizationError;
+           socket.destroy(); server.close(() => resolve(wrong ? wrong.code ?? wrong : 'fine'));
+         });
+       });
+     });
+     shown.ca = [];
+     const out = [await shown(key, leaf), await shown(key, leaf, middle), await shown(key, leaf, middle, root), await shown(key, leaf, root)];
+     shown.ca = [root];
+     return [...out, await shown(key, leaf, middle), await shown(key, leaf), await shown(mailKey, mail, middle)];",
+    &[chain(), certificates()],
+  )
+  .await;
+  assert_eq!(
+    out,
+    json!([
+      "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+      "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+      "SELF_SIGNED_CERT_IN_CHAIN",
+      "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+      "fine",
+      "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+      "INVALID_PURPOSE",
+    ])
+  );
+}

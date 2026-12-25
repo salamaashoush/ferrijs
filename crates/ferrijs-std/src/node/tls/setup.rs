@@ -27,7 +27,7 @@ use rustls::{
 };
 use tokio_rustls::{LazyConfigAcceptor, TlsConnector, TlsStream};
 
-use super::certificate::{is_own_issuer, key_of, key_parts};
+use super::certificate::{Top, key_of, key_parts, top};
 use crate::buffer::Buffer;
 use crate::node::net::Under;
 use crate::node::{check, coded};
@@ -63,7 +63,7 @@ impl Problem {
 }
 
 /// OpenSSL's names for what is wrong with a certificate, which scripts match.
-fn explain(error: &rustls::Error, own_issuer: bool) -> Problem {
+fn explain(error: &rustls::Error, shown: Option<(&[u8], &[CertificateDer<'_>])>) -> Problem {
   let rustls::Error::InvalidCertificate(reason) = error else {
     return Problem::new("ERR_SSL_HANDSHAKE_FAILURE", error.to_string());
   };
@@ -80,11 +80,24 @@ fn explain(error: &rustls::Error, own_issuer: bool) -> Problem {
       "Hostname/IP does not match certificate's altnames",
     ),
     CertificateError::BadSignature => Problem::new("CERT_SIGNATURE_FAILURE", "certificate signature failure"),
-    _ if own_issuer => Problem::new("DEPTH_ZERO_SELF_SIGNED_CERT", "self-signed certificate"),
-    _ => Problem::new(
-      "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
-      "unable to verify the first certificate",
-    ),
+    CertificateError::InvalidPurpose | CertificateError::InvalidPurposeContext { .. } => {
+      Problem::new("INVALID_PURPOSE", "unsuitable certificate purpose")
+    },
+    _ => match shown.map_or(Top::Leaf, |(leaf, chain)| top(leaf, chain)) {
+      Top::OwnLeaf => Problem::new("DEPTH_ZERO_SELF_SIGNED_CERT", "self-signed certificate"),
+      Top::Leaf => Problem::new(
+        "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+        "unable to verify the first certificate",
+      ),
+      Top::OwnIssuer => Problem::new(
+        "SELF_SIGNED_CERT_IN_CHAIN",
+        "self-signed certificate in certificate chain",
+      ),
+      Top::Issuer => Problem::new(
+        "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+        "unable to get local issuer certificate",
+      ),
+    },
   }
 }
 
@@ -197,7 +210,7 @@ impl ServerCertVerifier for Verifier {
     now: UnixTime,
   ) -> std::result::Result<ServerCertVerified, rustls::Error> {
     if let Err(error) = self.verify(leaf, chain, name, ocsp, now) {
-      object_to(explain(&error, is_own_issuer(leaf)));
+      object_to(explain(&error, Some((leaf, chain))));
       if self.reject {
         return Err(error);
       }
@@ -266,7 +279,7 @@ impl ClientCertVerifier for Clients {
       None => Err(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)),
     };
     if let Err(error) = checked {
-      object_to(explain(&error, is_own_issuer(leaf)));
+      object_to(explain(&error, Some((leaf, chain))));
       if self.reject {
         return Err(error);
       }
@@ -846,7 +859,7 @@ impl<'js> Setup<'js> {
   ) -> std::result::Result<(TlsStream<Under>, Settled), Failure<'js>> {
     let failed = |error: &std::io::Error| match error.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>())
     {
-      Some(error) => explain(error, false),
+      Some(error) => explain(error, None),
       None => Problem::new(
         "ECONNRESET",
         "Client network socket disconnected before secure TLS connection was established",

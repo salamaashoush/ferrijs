@@ -53,6 +53,7 @@ fn first(bytes: &[u8]) -> Option<Item<'_>> {
 }
 
 /// The parts of the signed part of a certificate.
+#[derive(Clone, Copy)]
 struct Parts<'a> {
   serial: &'a [u8],
   issuer: &'a [u8],
@@ -80,9 +81,32 @@ fn parts(certificate: &[u8]) -> Option<Parts<'_>> {
   })
 }
 
-/// Whether a certificate names itself as its issuer.
-pub(super) fn is_own_issuer(certificate: &[u8]) -> bool {
-  parts(certificate).is_some_and(|parts| parts.issuer == parts.subject)
+/// Where the certificates that were shown end, going from issuer to issuer.
+pub(super) enum Top {
+  /// At the first, which names itself, or somebody who is not there.
+  OwnLeaf,
+  Leaf,
+  /// Further up, likewise.
+  OwnIssuer,
+  Issuer,
+}
+
+pub(super) fn top<C: AsRef<[u8]>>(leaf: &[u8], chain: &[C]) -> Top {
+  let Some(mut at) = parts(leaf) else {
+    return Top::Leaf;
+  };
+  let others: Vec<_> = chain.iter().filter_map(|one| parts(one.as_ref())).collect();
+  // No more steps than there are, since they may go in a circle.
+  for step in 0..=others.len() {
+    let is_own = at.issuer == at.subject;
+    let next = others.iter().find(|one| one.subject == at.issuer);
+    match next {
+      Some(next) if !is_own => at = *next,
+      _ if step == 0 => return if is_own { Top::OwnLeaf } else { Top::Leaf },
+      _ => return if is_own { Top::OwnIssuer } else { Top::Issuer },
+    }
+  }
+  Top::Issuer
 }
 
 /// The key of a certificate, as it stands in there.
