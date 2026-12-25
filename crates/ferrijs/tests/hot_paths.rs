@@ -299,7 +299,7 @@ async fn per_run_console_sink_and_disabled_console() {
 }
 
 #[tokio::test]
-async fn process_extra_env_and_overlay_stay_frozen() {
+async fn process_extra_env_and_overlay_are_seen() {
   let rt = Runtime::builder()
     .without_fetch()
     .process(ProcessOptions {
@@ -312,12 +312,15 @@ async fn process_extra_env_and_overlay_stay_frozen() {
 
   let run = rt
     .eval_script(
-      "return [process.env.BASE_URL, Object.isFrozen(process.env)];",
+      "return [process.env.BASE_URL, Object.keys(process.env)];",
       &[],
       RunOptions::default(),
     )
     .await;
-  assert_eq!(run.result.unwrap(), serde_json::json!(["http://127.0.0.1:8080", true]));
+  assert_eq!(
+    run.result.unwrap(),
+    serde_json::json!(["http://127.0.0.1:8080", ["BASE_URL"]])
+  );
 
   rt.with_sync(|ctx| {
     set_process_env_overlay(ctx, &[("BASE_URL", "http://127.0.0.1:9090"), ("RUN_ID", "42")]).unwrap();
@@ -327,13 +330,13 @@ async fn process_extra_env_and_overlay_stay_frozen() {
 
   let run = rt
     .eval_script(
-      "return [process.env.BASE_URL, process.env.RUN_ID, Object.isFrozen(process.env)];",
+      "return [process.env.BASE_URL, process.env.RUN_ID, Object.keys(process.env)];",
       &[],
       RunOptions::default(),
     )
     .await;
   assert_eq!(
     run.result.unwrap(),
-    serde_json::json!(["http://127.0.0.1:9090", "42", true])
+    serde_json::json!(["http://127.0.0.1:9090", "42", ["BASE_URL", "RUN_ID"]])
   );
 }

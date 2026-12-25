@@ -252,16 +252,11 @@ fn build(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
   let identity = crate::identity::get(ctx);
 
   // -- env: the only sensitive surface, default-deny ----------------
-  let env = Object::new(ctx.clone())?;
   // What is ours to know of the channel is no business of a program the script
   // starts, which would take it for its own.
   let is_ours = |name: &str| options.channel.is_some() && name.starts_with("NODE_CHANNEL_");
-  for (k, v) in options.env.iter().filter(|(name, _)| !is_ours(name)) {
-    env.set(k.as_str(), v.as_str())?;
-  }
-  // Frozen so a script cannot stuff values in and mislead later code
-  // into thinking an env var is set.
-  freeze(ctx, &env)?;
+  let granted = options.env.iter().filter(|(name, _)| !is_ours(name)).cloned();
+  let env = super::environment::new(ctx, granted.collect())?;
   p.set("env", env)?;
 
   // -- inert platform identity --------------------------------------
@@ -870,27 +865,18 @@ fn freeze<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> rquickjs::Result<()> {
   Ok(())
 }
 
-/// Replace `process.env` with a fresh frozen object carrying all existing keys
-/// overlaid with `extra`, without touching the host OS environment or making
-/// JS `Object.freeze` round-trips.
+/// Set variables of a realm's `process.env`, over any that the script set itself.
+/// The host's own environment is not touched.
 ///
 /// # Errors
 ///
 /// Propagates property reads/writes if `globalThis.process` is missing or invalid.
 pub fn set_env_overlay(ctx: &Ctx<'_>, extra: &[(&str, &str)]) -> rquickjs::Result<()> {
-  let process = process_object(ctx)?;
-  let next = Object::new(ctx.clone())?;
-  if let Ok(existing) = process.get::<_, Object<'_>>("env") {
-    for prop in existing.props::<String, String>() {
-      let (k, v) = prop?;
-      next.set(k.as_str(), v.as_str())?;
-    }
+  let env: Object<'_> = process_object(ctx)?.get("env")?;
+  for &(name, value) in extra {
+    env.set(name, value)?;
   }
-  for &(k, v) in extra {
-    next.set(k, v)?;
-  }
-  freeze(ctx, &next)?;
-  process.set("env", next)
+  Ok(())
 }
 
 /// `process.nextTick(cb, ...args)`: `cb` called with `args` and an

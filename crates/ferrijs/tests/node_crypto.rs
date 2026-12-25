@@ -16,7 +16,8 @@ async fn a_hash_is_a_stream_whether_or_not_there_were_any() {
   let value = run(
     r"const crypto = require('crypto');
       const hash = crypto.createHash('md5');
-      const early = [typeof hash.pipe, 'on' in hash, hash instanceof crypto.Hash];
+      const names = []; for (const name in crypto.createHash('md5')) names.push(name);
+      const early = [names.includes('update'), typeof hash.pipe, 'on' in hash, hash instanceof crypto.Hash];
       hash.write('a'); hash.end('bc');
       const read = hash.read().toString('hex');
       const { Transform, Writable, Readable } = require('stream');
@@ -31,7 +32,7 @@ async fn a_hash_is_a_stream_whether_or_not_there_were_any() {
   let abc = "900150983cd24fb0d6963f7d28e17f72";
   assert_eq!(
     value,
-    json!([["function", true, true], abc, [true, true, true, false], abc])
+    json!([[true, "function", true, true], abc, [true, true, true, false], abc])
   );
 }
 

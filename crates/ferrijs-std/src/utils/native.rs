@@ -519,6 +519,20 @@ unsafe fn call_raw<'js>(function: &Value<'js>, this: &Value<'js>, args: &[qjs::J
   }
 }
 
+/// The own names of an exotic object that has none.
+///
+/// rquickjs asks the engine for no memory to put none in, which the engine takes
+/// for a failure: an error is left pending, and thrown by whatever comes next. So
+/// there is one name, which nobody can see: it is not enumerable, and the object
+/// says that it has no such property.
+pub(crate) fn no_names<'js>(ctx: &Ctx<'js>) -> Result<Vec<rquickjs::class::PropertyName<'js>>> {
+  let atom = rquickjs::Atom::from_predefined(ctx.clone(), PredefinedAtom::SymbolToStringTag);
+  Ok(vec![rquickjs::class::PropertyName {
+    atom,
+    is_enumerable: false,
+  }])
+}
+
 /// `{ ...value }`
 pub(crate) fn spread<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Object<'js>> {
   let copy = Object::new(ctx.clone())?;

@@ -5,14 +5,14 @@
 //! one: the prototype above ours is a stand-in, which puts the real one in its
 //! place the first time a name is looked for that is not ours.
 
-use rquickjs::class::{ClassKind, JsCell, JsClass, Readable, Trace, Tracer};
+use rquickjs::class::{ClassKind, JsCell, JsClass, PropertyName, Readable, Trace, Tracer};
 use rquickjs::function::Constructor;
 use rquickjs::object::Property;
 use rquickjs::{Atom, Class, Ctx, JsLifetime, Object, Result, Value};
 
 use super::crypto;
 use crate::node::render::text_of;
-use crate::utils::native::{Native, accessor, apply};
+use crate::utils::native::{Native, accessor, apply, no_names};
 
 /// What the instances of a class are, beside what the class says.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,6 +87,10 @@ impl<'js> JsClass<'js> for StandIn<'js> {
       receiver.set(atom, value)?;
     }
     Ok(true)
+  }
+
+  fn exotic_get_own_property_names(_: &JsCell<'js, Self>, ctx: &Ctx<'js>) -> Result<Vec<PropertyName<'js>>> {
+    no_names(ctx)
   }
 
   fn exotic_has_property(this: &JsCell<'js, Self>, ctx: &Ctx<'js>, atom: Atom<'js>) -> Result<bool> {

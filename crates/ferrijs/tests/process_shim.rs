@@ -86,14 +86,40 @@ async fn exit_is_neutered() {
   );
 }
 
+/// As Node's: what is set is text, and is seen by whatever reads it next.
 #[tokio::test(flavor = "multi_thread")]
-async fn env_object_is_frozen() {
+async fn env_is_the_scripts_own_to_change() {
   let o = run(
-    "try { process.env.X = 'y'; } catch {} return process.env.X ?? 'still-unset';",
+    "const env = process.env; const threw = (call) => { try { return call() } catch (error) { return error.name } };
+     env.A = 1; env.B = undefined; env.C = 'c'; Object.assign(env, { D: true });
+     return [env.A, 'B' in env, env.B, delete env.A, env.A ?? null, 'A' in env, Object.entries(env), { ...env },
+       threw(() => { env.S = Symbol('s') }), typeof env.hasOwnProperty, env.hasOwnProperty('C'), env instanceof Object, JSON.stringify(env)]",
     Permissions::none(),
   )
   .await;
-  assert_eq!(val(&o), &serde_json::json!("still-unset"), "env is frozen");
+  assert_eq!(
+    val(&o),
+    &serde_json::json!([
+      "1", true, "undefined", true, null, false,
+      [["B", "undefined"], ["C", "c"], ["D", "true"]], { "B": "undefined", "C": "c", "D": "true" },
+      "TypeError", "function", true, true, "{\"B\":\"undefined\",\"C\":\"c\",\"D\":\"true\"}"
+    ])
+  );
+}
+
+/// What a script sets goes no further than its realm, and lets it see no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_script_sets_is_not_the_hosts() {
+  let granted = Permissions::none().allow_env(["PATH"]);
+  let o = run(
+    "const had = process.env.PATH.length > 0; process.env.PATH = '/nowhere'; process.env.FERRI_SET_BY_A_SCRIPT = 'x';
+     delete process.env.HOME; return [had, process.env.PATH, process.env.HOME ?? null]",
+    granted,
+  )
+  .await;
+  assert_eq!(val(&o), &serde_json::json!([true, "/nowhere", null]));
+  assert!(std::env::var("FERRI_SET_BY_A_SCRIPT").is_err());
+  assert_ne!(std::env::var("PATH").expect("PATH"), "/nowhere");
 }
 
 #[tokio::test(flavor = "multi_thread")]

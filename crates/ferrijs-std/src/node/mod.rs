@@ -15,6 +15,7 @@ pub mod deep_equal;
 pub mod diagnostics_channel;
 #[cfg(feature = "net")]
 pub mod dns;
+mod environment;
 pub mod events;
 #[cfg(feature = "net")]
 pub mod http;
