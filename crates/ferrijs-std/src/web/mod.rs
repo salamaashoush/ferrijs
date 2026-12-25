@@ -26,6 +26,8 @@ use rquickjs::Ctx;
 use rquickjs::function::Func;
 use rquickjs::object::Property;
 
+use crate::exceptions::DOMException;
+
 /// Install `atob`, `btoa`, `structuredClone`, `reportError`, `performance`,
 /// `FormData`, `CompressionStream` / `DecompressionStream`, `MessageChannel`
 /// with the message and error events, and `URLPattern`.
@@ -59,16 +61,13 @@ pub fn init_base(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   // that the realm is built without the engine's.
   globals.prop(
     "btoa",
-    Property::from(Func::from(|s: String| -> rquickjs::Result<String> {
+    Property::from(Func::from(|ctx: Ctx<'_>, s: String| -> rquickjs::Result<String> {
       let mut bytes = Vec::with_capacity(s.len());
       for ch in s.chars() {
         let c = ch as u32;
         if c > 0xFF {
-          return Err(rquickjs::Error::new_from_js_message(
-            "btoa",
-            "InvalidCharacterError",
-            "string contains characters outside the Latin1 range".to_string(),
-          ));
+          let message = "string contains characters outside the Latin1 range";
+          return Err(DOMException::invalid_character_error(&ctx, message));
         }
         bytes.push(c as u8);
       }
@@ -80,9 +79,8 @@ pub fn init_base(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   )?;
   globals.prop(
     "atob",
-    Property::from(Func::from(|s: String| -> rquickjs::Result<String> {
-      let bytes = forgiving_base64_decode(&s)
-        .map_err(|m| rquickjs::Error::new_from_js_message("atob", "InvalidCharacterError", m.to_string()))?;
+    Property::from(Func::from(|ctx: Ctx<'_>, s: String| -> rquickjs::Result<String> {
+      let bytes = forgiving_base64_decode(&s).map_err(|m| DOMException::invalid_character_error(&ctx, m))?;
       Ok(bytes.into_iter().map(|b| b as char).collect())
     }))
     .writable()

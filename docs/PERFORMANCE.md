@@ -290,29 +290,28 @@ losing them (`crates/ferrijs/src/arena.rs`): at most 256 KiB, and
 nothing where it does not happen. `RealmOptions::pin_arenas` turns it
 off.
 
-`DOMException` and the fetch classes still install at build. Deferring
-them was measured before that, when it saved realm build time and cost
-object-heavy scripts up to 17%. The figures below are from an engine
-patch tried for the same problem.
-`patches/rquickjs-sys-0.15.0-keep-empty-arenas.patch` keeps an emptied
-arena on a list of its own, while empties are fewer than the arenas in
-use, and releases them on a GC or a failed allocation; the allocation
-fast path is untouched. quickjs-ng's own tests and test262 fail the
-same 52 cases with and without it. Against the published engine, on
-the workloads in the table above:
+With that in place `DOMException` and the fetch classes install on first
+read too. Deferring `DOMException` takes 4.2% off a realm's build and
+leaves the rest as it was; before, it made object-heavy scripts up to
+17% slower. `patches/rquickjs-sys-0.15.0-keep-empty-arenas.patch` is the
+change to the engine that would make the realm's own arenas unnecessary.
 
-| Workload | Published | Patched | Patched, `DOMException` and fetch lazy |
-| --- | ---: | ---: | ---: |
-| Build a default realm | 1,918,926 | 1,895,869 | 1,652,808 |
-| Script returning its object argument | 25,770 | 25,730 | 25,877 |
-| Script with one `await` | 27,439 | 27,429 | 27,472 |
-| 1,000 `{ id, name, ok, score }` pushed to an array | 4,207,330 | 4,157,098 | 4,158,539 |
-| `json_to_js`, 1,000 rows | 3,858,871 | 3,810,062 | 3,829,771 |
-| `json_to_js` then `value_to_json`, 1,000 rows | 10,321,785 | 10,275,881 | 10,300,439 |
+A second engine behaviour decides what a list of rows costs. The engine
+finds a layout again only while some object has exactly that one. A row
+built member by member goes through a layout for each member, and once
+the row before has moved on those are gone, so every row cloned and
+rebuilt its own. `JSON.parse` and `json_to_js` keep one small object at
+each step for as long as they run
+(`crates/ferrijs-std/src/utils/layout.rs`), where enough rows are to
+come to pay for it:
 
-Deferring both is then a 14% cheaper realm for 0.4% more on a script
-that converts its argument. That has not been measured again since the
-realm began to hold its own arenas.
+| Workload | Before | After |
+| --- | ---: | ---: |
+| `json_to_js`, 1,000 rows of 4 | 3,804,244 | 3,143,464 |
+| `json_to_js` then `value_to_json`, 1,000 rows of 4 | 9,018,721 | 8,260,696 |
+| `JSON.parse`, 1,000 rows of 8 | | -17.8% |
+| `JSON.parse`, 200 rows of 4 | | -11.8% |
+| `JSON.parse`, up to 32 rows | | within 1.5% |
 
 For many scripts from the command line, `ferrijs batch` runs each file
 in a realm of its own inside one process. On 196 small files it took

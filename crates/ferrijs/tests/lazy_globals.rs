@@ -156,6 +156,15 @@ async fn rust_built_objects_are_wired_before_any_global_is_read() {
        const f = fd.get('f');
        return [f.name, typeof f.text, await f.text()]",
     ),
+    (
+      "an abort's DOMException",
+      "const e = AbortSignal.abort().reason;
+       return [e.name, e.code, e instanceof Error, Error.isError(e), typeof e.stack, e.constructor === DOMException]",
+    ),
+    (
+      "a DOMException thrown by Rust",
+      "try { atob('*'); } catch (e) { return [e.name, e instanceof Error, e.constructor.name, `${e}`.startsWith('InvalidCharacterError: ')] }",
+    ),
   ];
   let expected = [
     serde_json::json!(["function", "hello"]),
@@ -164,11 +173,33 @@ async fn rust_built_objects_are_wired_before_any_global_is_read() {
     serde_json::json!(4),
     serde_json::json!(3),
     serde_json::json!(["a.txt", "function", "hi"]),
+    serde_json::json!(["AbortError", 20, true, true, "string", true]),
+    serde_json::json!(["InvalidCharacterError", true, "DOMException", true]),
   ];
   for ((what, source), want) in cases.iter().zip(expected) {
     let rt = realm(true).await;
     assert_eq!(eval(&rt, source, std::slice::from_ref(&path)).await, want, "{what}");
   }
+}
+
+#[tokio::test]
+async fn an_error_is_whole_where_a_script_took_the_name() {
+  let rt = realm(true).await;
+  let out = eval(
+    &rt,
+    r"
+      DOMException = 'mine';
+      delete globalThis.QuotaExceededError;
+      const e = AbortSignal.abort().reason;
+      return [e.name, e instanceof Error, e.constructor.name, DOMException, 'QuotaExceededError' in globalThis];
+    ",
+    &[],
+  )
+  .await;
+  assert_eq!(
+    out,
+    serde_json::json!(["AbortError", true, "DOMException", "mine", false])
+  );
 }
 
 #[tokio::test]

@@ -773,13 +773,17 @@ async fn atob_is_whatwg_forgiving() {
   // tolerated (forgiving-base64) — `base64::STANDARD` does neither.
   let o = run(
     "return { ws: atob(' a G V s b G 8 = '), nopad: atob('aGVsbG8'), \
-       rt: atob(btoa('xy')) };",
+       rt: atob(btoa('xy')), \
+       wrong: [() => atob('a'), () => atob('*'), () => btoa('\u{0100}')].map((f) => { \
+         try { f() } catch (e) { return `${e.name} ${e.code} ${e instanceof DOMException}` } }) };",
   )
   .await;
   let v = val(&o);
   assert_eq!(v["ws"], serde_json::json!("hello"), "whitespace stripped");
   assert_eq!(v["nopad"], serde_json::json!("hello"), "missing padding tolerated");
   assert_eq!(v["rt"], serde_json::json!("xy"), "round-trips");
+  let wrong = "InvalidCharacterError 5 true";
+  assert_eq!(v["wrong"], serde_json::json!([wrong, wrong, wrong]));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -29,6 +29,8 @@ struct ExceptionPrimordials<'js> {
 }
 
 impl<'js> Primordial<'js> for ExceptionPrimordials<'js> {
+  const LAZY_GLOBAL: Option<&'static str> = Some("DOMException");
+
   fn new(ctx: &Ctx<'js>) -> Result<Self> {
     let globals = ctx.globals();
     Ok(Self {
@@ -101,6 +103,9 @@ impl<'js> JsClass<'js> for DOMException {
     let implementor = MethodImpl::<Self>::new();
     implementor.implement(&proto)?;
     add_constants(&proto)?;
+    // Rust may make one before a script has read the global.
+    proto.set_prototype(Some(&BasePrimordials::get(ctx)?.prototype_error))?;
+    define_error_stack_accessor(&proto)?;
 
     Ok(Some(proto))
   }
@@ -167,6 +172,10 @@ impl DOMException {
 
   #[qjs(skip)]
   pub fn new_with_name(ctx: &Ctx<'_>, name: DOMExceptionName, message: String) -> Result<Self> {
+    // Its prototype has no constructor until the global is there.
+    if ExceptionPrimordials::find(ctx).is_none() {
+      crate::lazy::ensure(ctx, <Self as JsClass<'_>>::NAME)?;
+    }
     let primordials = BasePrimordials::get(ctx)?;
 
     let new: Object<'_> = primordials.constructor_error.construct((message.clone(),))?;
@@ -242,6 +251,10 @@ impl<'js> DOMException {
 
   pub fn quota_exceeded_error(ctx: &Ctx<'js>, message: impl Into<String>) -> Error {
     Self::create_error(ctx, DOMExceptionName::QuotaExceededError, message)
+  }
+
+  pub fn invalid_character_error(ctx: &Ctx<'js>, message: impl Into<String>) -> Error {
+    Self::create_error(ctx, DOMExceptionName::InvalidCharacterError, message)
   }
 
   pub fn data_error(ctx: &Ctx<'js>, message: impl Into<String>) -> Error {
@@ -384,9 +397,17 @@ impl DOMExceptionName {
 }
 
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
-  let globals = ctx.globals();
+  init_base(ctx)?;
+  init_dom_exception(ctx)
+}
 
-  BasePrimordials::init(ctx)?;
+pub(crate) fn reserve_primordials(ctx: &Ctx<'_>) {
+  ExceptionPrimordials::reserve(ctx);
+}
+
+/// The globals `DOMException` and `QuotaExceededError`.
+pub(crate) fn init_dom_exception(ctx: &Ctx<'_>) -> Result<()> {
+  let globals = ctx.globals();
 
   if let Some(constructor) = Class::<DOMException>::create_constructor(ctx)? {
     // the wpt tests expect this particular property descriptor
@@ -396,11 +417,13 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
     )?;
   }
 
-  let dom_ex_proto = Class::<DOMException>::prototype(ctx)?.or_throw_msg(ctx, "DOMException has no prototype")?;
-  dom_ex_proto.set_prototype(Some(&BasePrimordials::get(ctx)?.prototype_error))?;
-
   DOMException::define_quota_exceeded_error(ctx)?;
-  ExceptionPrimordials::init(ctx)?;
+  ExceptionPrimordials::init(ctx)
+}
+
+/// What every error has.
+pub(crate) fn init_base(ctx: &Ctx<'_>) -> Result<()> {
+  BasePrimordials::init(ctx)?;
 
   // `Error.isError(v)` only returns `true` for objects with QuickJS's
   // `[[ErrorData]]` internal slot (class id `JS_CLASS_ERROR`). There is
@@ -410,11 +433,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   // `instanceof`.
   BasePrimordials::get(ctx)?
     .constructor_error
-    .set("isError", Func::from(is_error))?;
-
-  define_error_stack_accessor(ctx)?;
-
-  Ok(())
+    .set("isError", Func::from(is_error))
 }
 
 // https://tc39.es/proposal-error-stack-accessor/ moves `stack` to an accessor
@@ -429,8 +448,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
 // Capturing the engine's getter to delegate to is not an option either: a
 // native closure holding a JS value is a cycle the collector cannot see,
 // and the runtime aborts at teardown with the function still alive.
-fn define_error_stack_accessor<'js>(ctx: &Ctx<'js>) -> Result<()> {
-  let dom_ex_proto = Class::<DOMException>::prototype(ctx)?.or_throw_msg(ctx, "DOMException has no prototype")?;
+fn define_error_stack_accessor<'js>(dom_ex_proto: &Object<'js>) -> Result<()> {
   dom_ex_proto.prop(
     PredefinedAtom::Stack,
     Accessor::new(

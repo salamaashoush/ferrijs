@@ -123,6 +123,10 @@ pub struct LazyGroup {
 /// it; a test pins each list against what the install actually defines.
 pub const LAZY_GROUPS: &[LazyGroup] = &[
   LazyGroup {
+    names: &["DOMException", "QuotaExceededError"],
+    install: exceptions::init_dom_exception,
+  },
+  LazyGroup {
     names: &[
       "ByteLengthQueuingStrategy",
       "CountQueuingStrategy",
@@ -192,10 +196,10 @@ pub const LAZY_GROUPS: &[LazyGroup] = &[
   },
 ];
 
-/// [`init`], with the heavier globals behind [`lazy`] accessors: the
-/// streams, `Buffer` / `Blob` / `File`, `crypto`, the text codecs, `URL`,
+/// [`init`], with the heavier globals behind [`lazy`] accessors:
+/// `DOMException`, the streams, `Buffer` / `Blob` / `File`, `crypto`, the text codecs, `URL`,
 /// `performance`, `FormData` and the compression streams install on
-/// first read. `DOMException`, the events, abort, `atob` / `btoa`,
+/// first read. `Error.isError`, the events, abort, `atob` / `btoa`,
 /// `structuredClone` and `navigator` install now, since every other group
 /// leans on them or they cost next to nothing.
 ///
@@ -206,7 +210,7 @@ pub const LAZY_GROUPS: &[LazyGroup] = &[
 ///
 /// Propagates the installs and the accessor definitions.
 pub fn init_lazy(ctx: &Ctx<'_>) -> Result<()> {
-  exceptions::init(ctx)?;
+  exceptions::init_base(ctx)?;
   call_site::install(ctx)?;
   json::init(ctx)?;
   text::case::init(ctx)?;
@@ -216,6 +220,7 @@ pub fn init_lazy(ctx: &Ctx<'_>) -> Result<()> {
   navigator::init(ctx)?;
   // Every primordial a lazy group makes, reserved while nothing can be
   // holding a userdata borrow: see `utils::primordials::Reserved`.
+  exceptions::reserve_primordials(ctx);
   stream_web::reserve_primordials(ctx)?;
   buffer::reserve_primordials(ctx);
   for group in LAZY_GROUPS {
