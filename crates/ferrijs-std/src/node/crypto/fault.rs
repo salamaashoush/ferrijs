@@ -3,6 +3,8 @@
 
 use rquickjs::{Array, Ctx, Object, Value};
 
+use crate::crypto::pair::Refused;
+
 /// Why an operation failed, thrown as Node throws it.
 #[derive(Debug)]
 pub(super) struct Fault {
@@ -86,6 +88,23 @@ impl Fault {
 
   pub fn digest_with_key() -> Self {
     Self::openssl(PROVIDER, 122, "invalid digest")
+  }
+
+  /// Of something that was to be a key.
+  pub fn reading(refused: Refused) -> Self {
+    match refused {
+      Refused::Unsupported(message) => Self::coded("Error", "ERR_OSSL_UNSUPPORTED", message),
+      _ => Self::undecodable(),
+    }
+  }
+
+  /// Of something that was to be done with one.
+  pub fn using(refused: Refused) -> Self {
+    match refused {
+      Refused::Unsupported(message) => Self::coded("Error", "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", message),
+      Refused::NotFor => Self::unsupported_operation(),
+      Refused::Malformed => Self::coded("Error", "ERR_CRYPTO_OPERATION_FAILED", "The operation failed"),
+    }
   }
 
   /// Node's for a key that has no such operation.

@@ -7,18 +7,17 @@
 //! One instance per realm answers both `require` and `import`, so a key made
 //! through one is an instance of the other's `KeyObject`.
 
-mod der;
 mod fault;
 mod generate;
-mod given;
+pub(crate) mod given;
 mod hash;
 mod keys;
 mod lazy;
 mod objects;
 pub(crate) mod random;
-mod sig;
 mod signing;
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -192,11 +191,25 @@ fn job<'js, T: Send + 'static>(
   run: impl FnOnce() -> Outcome<T> + Send + 'static,
   finish: impl FnOnce(&Ctx<'js>, T) -> Result<Vec<Value<'js>>> + 'js,
 ) -> Result<Value<'js>> {
-  let undefined = Value::new_undefined(ctx.clone());
   if callback.is_undefined() {
     let values = finish(ctx, run().or_throw(ctx)?)?;
-    return Ok(values.into_iter().next().unwrap_or(undefined));
+    let first = values.into_iter().next();
+    return Ok(first.unwrap_or_else(|| Value::new_undefined(ctx.clone())));
   }
+  let run = move || run().map(|done| Box::new(done) as Box<dyn Any + Send>);
+  let finish = move |ctx: &Ctx<'js>, done: Box<dyn Any + Send>| match done.downcast::<T>() {
+    Ok(done) => finish(ctx, *done),
+    Err(_) => Ok(Vec::new()),
+  };
+  aside(ctx, callback, Box::new(run), Box::new(finish));
+  Ok(Value::new_undefined(ctx.clone()))
+}
+
+type Run = Box<dyn FnOnce() -> Outcome<Box<dyn Any + Send>> + Send>;
+type Finish<'js> = Box<dyn FnOnce(&Ctx<'js>, Box<dyn Any + Send>) -> Result<Vec<Value<'js>>> + 'js>;
+
+/// The one body of [`job`] that a task is made of, whatever is done in it.
+fn aside<'js>(ctx: &Ctx<'js>, callback: &Value<'js>, run: Run, finish: Finish<'js>) {
   let running = tokio::task::spawn_blocking(run);
   let (frame, callback) = (async_context::frame(ctx), callback.clone());
   let ctx = ctx.clone();
@@ -220,7 +233,6 @@ fn job<'js, T: Send + 'static>(
       crate::uncaught::report_error(&ctx, &error);
     }
   });
-  Ok(undefined)
 }
 
 fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {

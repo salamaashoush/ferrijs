@@ -74,6 +74,22 @@ pub(super) fn with_bytes<'js, T>(
   expected: &str,
   use_them: impl FnOnce(&[u8]) -> T,
 ) -> Result<T> {
+  let (mut use_them, mut answer) = (Some(use_them), None);
+  look_at(ctx, value, encoding, name, expected, &mut |bytes| {
+    answer = use_them.take().map(|use_them| use_them(bytes));
+  })?;
+  answer.ok_or_else(|| check::invalid_type(ctx, name, expected, value))
+}
+
+/// The one body of [`with_bytes`], whatever is done with them.
+fn look_at<'js>(
+  ctx: &Ctx<'js>,
+  value: &Value<'js>,
+  encoding: &Value<'js>,
+  name: &str,
+  expected: &str,
+  use_them: &mut dyn FnMut(&[u8]),
+) -> Result<()> {
   if let Some(text) = value.as_string() {
     let encoder = input_encoding(ctx, encoding)?;
     if matches!(encoder, Encoder::Utf8) {
@@ -81,19 +97,23 @@ pub(super) fn with_bytes<'js, T>(
       // The engine spells a lone surrogate with bytes that are no UTF-8, and all
       // of those begin with this one.
       if memchr::memchr(0xed, text.as_bytes()).is_none() {
-        return Ok(use_them(text.as_bytes()));
+        use_them(text.as_bytes());
+        return Ok(());
       }
     }
-    return Ok(use_them(&text_bytes(value, &encoder)?));
+    use_them(&text_bytes(value, &encoder)?);
+    return Ok(());
   }
   if let Some(bytes) = Ref::of(value).bytes() {
-    return Ok(use_them(bytes));
+    use_them(bytes);
+    return Ok(());
   }
   // Where only a view will do, `expected` does not have the word.
   if (expected.contains("ArrayBuffer") || !is_buffer(value))
     && let Some(bytes) = object_bytes(value)?
   {
-    return Ok(use_them(bytes.as_bytes(ctx)?));
+    use_them(bytes.as_bytes(ctx)?);
+    return Ok(());
   }
   Err(check::invalid_type(ctx, name, expected, value))
 }
@@ -134,7 +154,7 @@ pub(super) fn bytes_as<'js>(
 }
 
 /// Whether it is bytes, or a string.
-pub(super) fn is_bytes(value: &Value<'_>) -> Result<bool> {
+pub(crate) fn is_bytes(value: &Value<'_>) -> Result<bool> {
   Ok(value.is_string() || Ref::of(value).bytes().is_some() || object_bytes(value)?.is_some())
 }
 

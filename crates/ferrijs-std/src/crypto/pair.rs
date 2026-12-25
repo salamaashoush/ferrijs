@@ -1,0 +1,855 @@
+//! Keys that come in pairs: what they are, their encodings, and what is done
+//! with them.
+//!
+//! Each kind keeps its two halves in the one form that everything else is made
+//! from, so that a key read from any encoding is written to any other as OpenSSL
+//! writes it.
+
+use std::sync::OnceLock;
+
+use aws_lc_rs::encoding::{AsBigEndian as _, AsDer as _, AsRawBytes as _};
+use aws_lc_rs::signature::{
+  self as lc, EcdsaKeyPair, EcdsaSigningAlgorithm, EcdsaVerificationAlgorithm, Ed25519KeyPair, KeyPair as _,
+  ParsedPublicKey, PqdsaKeyPair, RsaParameters, RsaSignatureEncoding,
+};
+use aws_lc_rs::{agreement, digest as lcd, rsa};
+
+use super::der;
+use super::digest::Kind;
+use super::kem::Kem;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Curve {
+  P256,
+  P384,
+  P521,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MlDsa {
+  Of44,
+  Of65,
+  Of87,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Algorithm {
+  Rsa,
+  Ec(Curve),
+  Ed25519,
+  X25519,
+  MlDsa(MlDsa),
+  Kem(Kem),
+}
+
+/// Why something was not done.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Refused {
+  /// It is no such key, or a broken one.
+  Malformed,
+  /// It may be fine, and is something there is nothing for here.
+  Unsupported(&'static str),
+  /// The key is of a kind that has no such operation.
+  NotFor,
+}
+
+use Refused::{Malformed, NotFor, Unsupported};
+
+pub(crate) type Answer<T> = Result<T, Refused>;
+
+const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const RSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+const EC: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const X448: &[u8] = &[0x2b, 0x65, 0x6f];
+const ED448: &[u8] = &[0x2b, 0x65, 0x71];
+const SECP256K1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x0a];
+
+impl Curve {
+  pub const ALL: [Self; 3] = [Self::P256, Self::P384, Self::P521];
+
+  /// How many bytes a coordinate has, and a private key.
+  pub fn width(self) -> usize {
+    match self {
+      Self::P256 => 32,
+      Self::P384 => 48,
+      Self::P521 => 66,
+    }
+  }
+
+  fn oid(self) -> &'static [u8] {
+    match self {
+      Self::P256 => &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07],
+      Self::P384 => &[0x2b, 0x81, 0x04, 0x00, 0x22],
+      Self::P521 => &[0x2b, 0x81, 0x04, 0x00, 0x23],
+    }
+  }
+
+  fn of(oid: &[u8]) -> Answer<Self> {
+    match Self::ALL.into_iter().find(|curve| curve.oid() == oid) {
+      Some(curve) => Ok(curve),
+      None if oid == SECP256K1 => Err(Unsupported("the secp256k1 curve is not supported")),
+      None => Err(Unsupported("unsupported elliptic curve")),
+    }
+  }
+
+  /// The name the web has for it.
+  pub fn name(self) -> &'static str {
+    match self {
+      Self::P256 => "P-256",
+      Self::P384 => "P-384",
+      Self::P521 => "P-521",
+    }
+  }
+
+  /// OpenSSL's, and so Node's.
+  pub fn openssl_name(self) -> &'static str {
+    match self {
+      Self::P256 => "prime256v1",
+      Self::P384 => "secp384r1",
+      Self::P521 => "secp521r1",
+    }
+  }
+
+  /// By any name it goes by.
+  pub fn named(name: &str) -> Option<Self> {
+    let same = |curve: &Self| name == curve.name() || name == curve.openssl_name();
+    if name == "secp256r1" {
+      return Some(Self::P256);
+    }
+    Self::ALL.into_iter().find(same)
+  }
+
+  pub fn agreement(self) -> &'static agreement::Algorithm {
+    match self {
+      Self::P256 => &agreement::ECDH_P256,
+      Self::P384 => &agreement::ECDH_P384,
+      Self::P521 => &agreement::ECDH_P521,
+    }
+  }
+
+  /// The digest that is as strong as it is.
+  fn digest(self) -> Kind {
+    match self {
+      Self::P256 => Kind::Sha256,
+      Self::P384 => Kind::Sha384,
+      Self::P521 => Kind::Sha512,
+    }
+  }
+
+  /// How it signs what was digested so. A curve and a digest go together here as
+  /// the library has them.
+  fn signing(self, kind: Kind) -> Answer<&'static EcdsaSigningAlgorithm> {
+    Ok(match (self, kind) {
+      (Self::P256, Kind::Sha256) => &lc::ECDSA_P256_SHA256_FIXED_SIGNING,
+      (Self::P384, Kind::Sha384) => &lc::ECDSA_P384_SHA384_FIXED_SIGNING,
+      (Self::P521, Kind::Sha256) => &lc::ECDSA_P521_SHA256_FIXED_SIGNING,
+      (Self::P521, Kind::Sha384) => &lc::ECDSA_P521_SHA384_FIXED_SIGNING,
+      (Self::P521, Kind::Sha512) => &lc::ECDSA_P521_SHA512_FIXED_SIGNING,
+      _ => return Err(OTHER_DIGEST),
+    })
+  }
+
+  fn verifying(self, kind: Kind) -> Answer<&'static EcdsaVerificationAlgorithm> {
+    Ok(match (self, kind) {
+      (Self::P256, Kind::Sha256) => &lc::ECDSA_P256_SHA256_FIXED,
+      (Self::P384, Kind::Sha384) => &lc::ECDSA_P384_SHA384_FIXED,
+      (Self::P521, Kind::Sha256) => &lc::ECDSA_P521_SHA256_FIXED,
+      (Self::P521, Kind::Sha384) => &lc::ECDSA_P521_SHA384_FIXED,
+      (Self::P521, Kind::Sha512) => &lc::ECDSA_P521_SHA512_FIXED,
+      _ => return Err(OTHER_DIGEST),
+    })
+  }
+}
+
+const OTHER_DIGEST: Refused = Unsupported("this digest is not supported with this key");
+
+impl MlDsa {
+  pub const ALL: [Self; 3] = [Self::Of44, Self::Of65, Self::Of87];
+
+  pub fn name(self) -> &'static str {
+    match self {
+      Self::Of44 => "ML-DSA-44",
+      Self::Of65 => "ML-DSA-65",
+      Self::Of87 => "ML-DSA-87",
+    }
+  }
+
+  fn public_length(self) -> usize {
+    match self {
+      Self::Of44 => 1312,
+      Self::Of65 => 1952,
+      Self::Of87 => 2592,
+    }
+  }
+
+  fn signing(self) -> &'static lc::PqdsaSigningAlgorithm {
+    match self {
+      Self::Of44 => &lc::ML_DSA_44_SIGNING,
+      Self::Of65 => &lc::ML_DSA_65_SIGNING,
+      Self::Of87 => &lc::ML_DSA_87_SIGNING,
+    }
+  }
+
+  fn verifying(self) -> &'static lc::PqdsaVerificationAlgorithm {
+    match self {
+      Self::Of44 => &lc::ML_DSA_44,
+      Self::Of65 => &lc::ML_DSA_65,
+      Self::Of87 => &lc::ML_DSA_87,
+    }
+  }
+}
+
+impl Algorithm {
+  fn oid(self) -> Option<&'static [u8]> {
+    Some(match self {
+      Self::Rsa => RSA,
+      Self::Ec(_) => EC,
+      Self::Ed25519 => &[0x2b, 0x65, 0x70],
+      Self::X25519 => &[0x2b, 0x65, 0x6e],
+      Self::MlDsa(MlDsa::Of44) => &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11],
+      Self::MlDsa(MlDsa::Of65) => &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12],
+      Self::MlDsa(MlDsa::Of87) => &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13],
+      Self::Kem(kem) => return kem.oid(),
+    })
+  }
+
+  /// Of the content of an `AlgorithmIdentifier`.
+  fn read(content: &[u8]) -> Answer<Self> {
+    let parts = der::elements(content).ok_or(Malformed)?;
+    let Some((der::OID, oid)) = parts.first() else {
+      return Err(Malformed);
+    };
+    if *oid == EC {
+      return match parts.get(1) {
+        Some((der::OID, curve)) => Curve::of(curve).map(Self::Ec),
+        _ => Err(Unsupported("unsupported elliptic curve")),
+      };
+    }
+    let fixed = [Self::Rsa, Self::Ed25519, Self::X25519].into_iter();
+    let lattice = MlDsa::ALL.into_iter().map(Self::MlDsa);
+    let kems = Kem::ALL.into_iter().map(Self::Kem);
+    match fixed.chain(lattice).chain(kems).find(|one| one.oid() == Some(oid)) {
+      Some(algorithm) => Ok(algorithm),
+      None => Err(Unsupported(match *oid {
+        RSA_PSS => "RSA-PSS keys are not supported",
+        ED448 => "Ed448 keys are not supported",
+        X448 => "X448 keys are not supported",
+        _ => "this key algorithm is not supported",
+      })),
+    }
+  }
+
+  /// The `AlgorithmIdentifier`.
+  fn identifier(self) -> Option<Vec<u8>> {
+    let oid = der::tlv(der::OID, self.oid()?);
+    Some(match self {
+      Self::Rsa => der::sequence(&[&oid, &der::tlv(der::NULL, &[])]),
+      Self::Ec(curve) => der::sequence(&[&oid, &der::tlv(der::OID, curve.oid())]),
+      _ => der::sequence(&[&oid]),
+    })
+  }
+
+  /// How long the private half is that all others are made from, where that is
+  /// the same for each key.
+  pub fn private_length(self) -> Option<usize> {
+    Some(match self {
+      Self::Rsa => return None,
+      Self::Ec(curve) => curve.width(),
+      Self::Ed25519 | Self::X25519 | Self::MlDsa(_) => 32,
+      Self::Kem(kem) => kem.seed_length(),
+    })
+  }
+}
+
+/// What a private key signs with, once it has been taken apart.
+enum Signer {
+  Rsa(rsa::KeyPair),
+  /// For the digest that goes with its curve.
+  Ec(EcdsaKeyPair),
+  Ed25519(Ed25519KeyPair),
+  MlDsa(PqdsaKeyPair),
+}
+
+pub(crate) struct Pair {
+  pub algorithm: Algorithm,
+  /// `RSAPublicKey`, an uncompressed point, or the key's own bytes.
+  pub public: Vec<u8>,
+  /// `RSAPrivateKey`, a number as wide as the curve's, or the seed.
+  pub private: Option<Vec<u8>>,
+  signer: OnceLock<Signer>,
+}
+
+impl Clone for Pair {
+  fn clone(&self) -> Self {
+    Self::made(self.algorithm, self.public.clone(), self.private.clone())
+  }
+}
+
+impl PartialEq for Pair {
+  fn eq(&self, other: &Self) -> bool {
+    self.algorithm == other.algorithm && self.public == other.public && self.private == other.private
+  }
+}
+
+/// A point that is on the curve, uncompressed: there is no telling the other half
+/// of a compressed one here.
+fn lc_point(curve: Curve, point: &[u8]) -> Answer<Vec<u8>> {
+  if point.len() != 1 + 2 * curve.width() || point[0] != 4 {
+    return Err(Malformed);
+  }
+  let key = agreement::UnparsedPublicKey::new(curve.agreement(), point);
+  agreement::ParsedPublicKey::try_from(key).map_err(|_| Malformed)?;
+  Ok(point.to_vec())
+}
+
+/// The public half that belongs to a private key of these.
+fn lc_public(algorithm: &'static agreement::Algorithm, private: &[u8]) -> Answer<Vec<u8>> {
+  let key = agreement::PrivateKey::from_private_key(algorithm, private).map_err(|_| Malformed)?;
+  let public = key.compute_public_key().map_err(|_| Malformed)?;
+  Ok(public.as_ref().to_vec())
+}
+
+impl Pair {
+  fn made(algorithm: Algorithm, public: Vec<u8>, private: Option<Vec<u8>>) -> Self {
+    Self {
+      algorithm,
+      public,
+      private,
+      signer: OnceLock::new(),
+    }
+  }
+
+  /// The public half alone.
+  pub fn public_half(&self) -> Self {
+    Self::made(self.algorithm, self.public.clone(), None)
+  }
+
+  pub fn is_private(&self) -> bool {
+    self.private.is_some()
+  }
+
+  /// From the bytes of a public key, in the form that is kept or, for a point, in
+  /// any.
+  pub fn from_public(algorithm: Algorithm, bytes: &[u8]) -> Answer<Self> {
+    let public = match algorithm {
+      Algorithm::Rsa => {
+        // The library also takes one that is wrapped, which is not what is kept.
+        let parts = der::expect(bytes, der::SEQUENCE).and_then(|(content, _)| der::elements(content));
+        if !matches!(parts.as_deref(), Some([(der::INTEGER, _), (der::INTEGER, _)])) {
+          return Err(Malformed);
+        }
+        ParsedPublicKey::new(&lc::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY, bytes).map_err(|_| Malformed)?;
+        bytes.to_vec()
+      },
+      Algorithm::Ec(curve) => lc_point(curve, bytes)?,
+      Algorithm::Ed25519 | Algorithm::X25519 if bytes.len() == 32 => bytes.to_vec(),
+      Algorithm::MlDsa(kind) if bytes.len() == kind.public_length() => {
+        ParsedPublicKey::new(kind.verifying(), bytes).map_err(|_| Malformed)?;
+        bytes.to_vec()
+      },
+      Algorithm::Kem(kem) => kem.check_public(bytes)?,
+      _ => return Err(Malformed),
+    };
+    Ok(Self::made(algorithm, public, None))
+  }
+
+  /// From the bytes of a private key, which its public one is made from.
+  pub fn from_private(algorithm: Algorithm, bytes: &[u8]) -> Answer<Self> {
+    if algorithm.private_length().is_some_and(|length| bytes.len() != length) {
+      return Err(Malformed);
+    }
+    let public = match algorithm {
+      Algorithm::Rsa => {
+        let key = rsa::KeyPair::from_der(bytes).map_err(|_| Malformed)?;
+        let public = key.public_key().as_ref().to_vec();
+        let pair = Self::made(algorithm, public, Some(bytes.to_vec()));
+        let _ = pair.signer.set(Signer::Rsa(key));
+        return Ok(pair);
+      },
+      Algorithm::Ec(curve) => lc_public(curve.agreement(), bytes)?,
+      Algorithm::X25519 => lc_public(&agreement::X25519, bytes)?,
+      Algorithm::Ed25519 => {
+        let key = Ed25519KeyPair::from_seed_unchecked(bytes).map_err(|_| Malformed)?;
+        key.public_key().as_ref().to_vec()
+      },
+      Algorithm::MlDsa(kind) => {
+        let key = PqdsaKeyPair::from_seed(kind.signing(), bytes).map_err(|_| Malformed)?;
+        key.public_key().as_ref().to_vec()
+      },
+      Algorithm::Kem(kem) => kem.public_of(bytes)?,
+    };
+    Ok(Self::made(algorithm, public, Some(bytes.to_vec())))
+  }
+
+  /// One nobody has had before.
+  pub fn generate(algorithm: Algorithm) -> Answer<Self> {
+    let made = match algorithm {
+      Algorithm::Rsa => return Err(NotFor),
+      Algorithm::Ec(curve) => {
+        let key = agreement::PrivateKey::generate(curve.agreement()).map_err(|_| Malformed)?;
+        let private: aws_lc_rs::encoding::EcPrivateKeyBin<'_> = key.as_be_bytes().map_err(|_| Malformed)?;
+        private.as_ref().to_vec()
+      },
+      _ => super::random::bytes(algorithm.private_length().unwrap_or(32)),
+    };
+    Self::from_private(algorithm, &made)
+  }
+
+  pub fn generate_rsa(bits: u32) -> Answer<Self> {
+    let size = match bits {
+      2048 => rsa::KeySize::Rsa2048,
+      3072 => rsa::KeySize::Rsa3072,
+      4096 => rsa::KeySize::Rsa4096,
+      8192 => rsa::KeySize::Rsa8192,
+      _ => {
+        return Err(Unsupported(
+          "RSA keys can be generated at 2048, 3072, 4096 or 8192 bits with exponent 65537 only",
+        ));
+      },
+    };
+    let key = rsa::KeyPair::generate(size).map_err(|_| Malformed)?;
+    let whole = key.as_der().map_err(|_| Malformed)?;
+    Self::read_pkcs8(whole.as_ref())
+  }
+
+  // ---- reading
+
+  /// `SubjectPublicKeyInfo`
+  pub fn read_spki(input: &[u8]) -> Answer<Self> {
+    let (content, rest) = der::expect(input, der::SEQUENCE).ok_or(Malformed)?;
+    let parts = der::elements(content).filter(|_| rest.is_empty()).ok_or(Malformed)?;
+    let [(der::SEQUENCE, identifier), (der::BIT_STRING, key)] = parts.as_slice() else {
+      return Err(Malformed);
+    };
+    Self::from_public(Algorithm::read(identifier)?, der::unbits(key).ok_or(Malformed)?)
+  }
+
+  /// `PrivateKeyInfo`
+  pub fn read_pkcs8(input: &[u8]) -> Answer<Self> {
+    let (content, rest) = der::expect(input, der::SEQUENCE).ok_or(Malformed)?;
+    let parts = der::elements(content).filter(|_| rest.is_empty()).ok_or(Malformed)?;
+    let [
+      (der::INTEGER, _),
+      (der::SEQUENCE, identifier),
+      (der::OCTET_STRING, key),
+      ..,
+    ] = parts.as_slice()
+    else {
+      return Err(Malformed);
+    };
+    let algorithm = Algorithm::read(identifier)?;
+    match algorithm {
+      Algorithm::Rsa => Self::from_private(algorithm, key),
+      Algorithm::Ec(curve) => Self::read_sec1(key, Some(curve)),
+      Algorithm::Ed25519 | Algorithm::X25519 => {
+        let (seed, _) = der::expect(key, der::OCTET_STRING).ok_or(Malformed)?;
+        Self::from_private(algorithm, seed)
+      },
+      Algorithm::MlDsa(_) | Algorithm::Kem(_) => {
+        // The seed alone, or the seed and what it expands to. What it expands to
+        // alone is no way back to it.
+        let (tag, inside, _) = der::read(key).ok_or(Malformed)?;
+        match tag {
+          0x80 => Self::from_private(algorithm, inside),
+          der::SEQUENCE => match der::elements(inside).ok_or(Malformed)?.as_slice() {
+            [(der::OCTET_STRING, seed), (der::OCTET_STRING, expanded)] => {
+              Self::from_seed_and_expanded(algorithm, seed, expanded)
+            },
+            _ => Err(Malformed),
+          },
+          _ => Err(Unsupported("a private key without its seed is not supported")),
+        }
+      },
+    }
+  }
+
+  fn from_seed_and_expanded(algorithm: Algorithm, seed: &[u8], expanded: &[u8]) -> Answer<Self> {
+    let pair = Self::from_private(algorithm, seed)?;
+    let fits = match algorithm {
+      Algorithm::MlDsa(kind) => {
+        let key = PqdsaKeyPair::from_seed(kind.signing(), seed).map_err(|_| Malformed)?;
+        let whole: aws_lc_rs::encoding::PqdsaPrivateKeyRaw<'_> =
+          key.private_key().as_raw_bytes().map_err(|_| Malformed)?;
+        whole.as_ref() == expanded
+      },
+      Algorithm::Kem(kem) => kem.expanded(seed)? == expanded,
+      _ => false,
+    };
+    if fits { Ok(pair) } else { Err(Malformed) }
+  }
+
+  /// SEC1's `ECPrivateKey`, on the curve that what is around it names, or on its
+  /// own.
+  pub fn read_sec1(input: &[u8], curve: Option<Curve>) -> Answer<Self> {
+    let (content, _) = der::expect(input, der::SEQUENCE).ok_or(Malformed)?;
+    let parts = der::elements(content).ok_or(Malformed)?;
+    let [(der::INTEGER, [1]), (der::OCTET_STRING, private), more @ ..] = parts.as_slice() else {
+      return Err(Malformed);
+    };
+    let mut curve = curve;
+    for (tag, inside) in more {
+      if *tag == der::CONTEXT_0 {
+        let (oid, _) = der::expect(inside, der::OID).ok_or(Malformed)?;
+        let own = Curve::of(oid)?;
+        if curve.is_some_and(|curve| curve != own) {
+          return Err(Malformed);
+        }
+        curve = Some(own);
+      }
+    }
+    let curve = curve.ok_or(Malformed)?;
+    let private = der::padded(private, curve.width()).ok_or(Malformed)?;
+    let pair = Self::from_private(Algorithm::Ec(curve), &private)?;
+    for (tag, inside) in more {
+      if *tag == der::CONTEXT_1 {
+        let (bits, _) = der::expect(inside, der::BIT_STRING).ok_or(Malformed)?;
+        if lc_point(curve, der::unbits(bits).ok_or(Malformed)?)? != pair.public {
+          return Err(Malformed);
+        }
+      }
+    }
+    Ok(pair)
+  }
+
+  /// PKCS#1, either half: a private key begins with its version.
+  pub fn read_pkcs1(input: &[u8]) -> Answer<Self> {
+    let (content, _) = der::expect(input, der::SEQUENCE).ok_or(Malformed)?;
+    let parts = der::elements(content).ok_or(Malformed)?;
+    if parts.len() >= 9 {
+      Self::from_private(Algorithm::Rsa, input)
+    } else {
+      Self::from_public(Algorithm::Rsa, input)
+    }
+  }
+
+  /// The key an X.509 certificate is for.
+  pub fn read_certificate(input: &[u8]) -> Answer<Self> {
+    let (content, _) = der::expect(input, der::SEQUENCE).ok_or(Malformed)?;
+    let (inner, _) = der::expect(content, der::SEQUENCE).ok_or(Malformed)?;
+    let parts = der::elements(inner).ok_or(Malformed)?;
+    let skip = usize::from(matches!(parts.first(), Some((der::CONTEXT_0, _))));
+    match parts.get(skip + 5) {
+      Some((der::SEQUENCE, key)) => Self::read_spki(&der::tlv(der::SEQUENCE, key)),
+      _ => Err(Malformed),
+    }
+  }
+
+  // ---- writing
+
+  pub fn spki(&self) -> Answer<Vec<u8>> {
+    let identifier = self.algorithm.identifier().ok_or(NotFor)?;
+    Ok(der::sequence(&[&identifier, &der::bits(&self.public)]))
+  }
+
+  pub fn pkcs8(&self) -> Answer<Vec<u8>> {
+    let private = self.private.as_ref().ok_or(NotFor)?;
+    let identifier = self.algorithm.identifier().ok_or(NotFor)?;
+    let key = match self.algorithm {
+      Algorithm::Rsa => private.clone(),
+      Algorithm::Ec(_) => self.ec_private(private, None),
+      Algorithm::Ed25519 | Algorithm::X25519 => der::tlv(der::OCTET_STRING, private),
+      Algorithm::MlDsa(_) | Algorithm::Kem(_) => der::tlv(0x80, private),
+    };
+    Ok(der::sequence(&[
+      &der::tlv(der::INTEGER, &[0]),
+      &identifier,
+      &der::tlv(der::OCTET_STRING, &key),
+    ]))
+  }
+
+  fn ec_private(&self, private: &[u8], curve: Option<Curve>) -> Vec<u8> {
+    let curve = curve.map_or_else(Vec::new, |curve| {
+      der::tlv(der::CONTEXT_0, &der::tlv(der::OID, curve.oid()))
+    });
+    der::sequence(&[
+      &der::tlv(der::INTEGER, &[1]),
+      &der::tlv(der::OCTET_STRING, private),
+      &curve,
+      &der::tlv(der::CONTEXT_1, &der::bits(&self.public)),
+    ])
+  }
+
+  pub fn sec1(&self) -> Answer<Vec<u8>> {
+    match (self.algorithm, &self.private) {
+      (Algorithm::Ec(curve), Some(private)) => Ok(self.ec_private(private, Some(curve))),
+      _ => Err(NotFor),
+    }
+  }
+
+  // ---- RSA's numbers
+
+  /// The modulus and the exponent, with no zeros before them.
+  pub fn rsa_numbers(&self) -> Option<(&[u8], &[u8])> {
+    let (content, _) = der::expect(&self.public, der::SEQUENCE)?;
+    match (self.algorithm, der::elements(content)?.as_slice()) {
+      (Algorithm::Rsa, [(_, n), (_, e)]) => Some((der::magnitude(n), der::magnitude(e))),
+      _ => None,
+    }
+  }
+
+  /// `d`, `p`, `q`, `dp`, `dq` and `qi`.
+  pub fn rsa_secrets(&self) -> Option<Vec<&[u8]>> {
+    let (content, _) = der::expect(self.private.as_ref()?, der::SEQUENCE)?;
+    let parts = der::elements(content)?;
+    Some(parts.iter().skip(3).map(|(_, number)| der::magnitude(number)).collect())
+  }
+
+  pub fn modulus_bits(&self) -> u32 {
+    let n = self.rsa_numbers().map_or(&[][..], |(n, _)| n);
+    let bits = u32::try_from(n.len() * 8).unwrap_or(u32::MAX);
+    bits - n.first().map_or(0, |first| first.leading_zeros())
+  }
+
+  /// From the numbers of a JWK: `n` and `e`, and then none or all of the secrets.
+  pub fn from_rsa_numbers(n: &[u8], e: &[u8], secrets: &[Vec<u8>]) -> Answer<Self> {
+    let (n, e) = (der::unsigned(n), der::unsigned(e));
+    if secrets.is_empty() {
+      return Self::from_public(Algorithm::Rsa, &der::sequence(&[&n, &e]));
+    }
+    let mut parts = vec![der::tlv(der::INTEGER, &[0]), n, e];
+    parts.extend(secrets.iter().map(|secret| der::unsigned(secret)));
+    Self::from_private(Algorithm::Rsa, &der::tlv(der::SEQUENCE, &parts.concat()))
+  }
+
+  // ---- signatures
+
+  fn signer(&self) -> Answer<&Signer> {
+    if let Some(signer) = self.signer.get() {
+      return Ok(signer);
+    }
+    let private = self.private.as_ref().ok_or(NotFor)?;
+    let made = match self.algorithm {
+      Algorithm::Rsa => Signer::Rsa(rsa::KeyPair::from_der(private).map_err(|_| Malformed)?),
+      Algorithm::Ec(curve) => Signer::Ec(self.ecdsa(curve, curve.digest())?),
+      Algorithm::Ed25519 => Signer::Ed25519(Ed25519KeyPair::from_seed_unchecked(private).map_err(|_| Malformed)?),
+      Algorithm::MlDsa(kind) => Signer::MlDsa(PqdsaKeyPair::from_seed(kind.signing(), private).map_err(|_| Malformed)?),
+      _ => return Err(NotFor),
+    };
+    Ok(self.signer.get_or_init(|| made))
+  }
+
+  fn ecdsa(&self, curve: Curve, kind: Kind) -> Answer<EcdsaKeyPair> {
+    let private = self.private.as_ref().ok_or(NotFor)?;
+    let algorithm = curve.signing(kind)?;
+    EcdsaKeyPair::from_private_key_and_public_key(algorithm, private, &self.public).map_err(|_| Malformed)
+  }
+
+  /// Whether it signs messages as they are, not digests of them.
+  pub fn signs_messages(&self) -> bool {
+    matches!(self.algorithm, Algorithm::Ed25519 | Algorithm::MlDsa(_))
+  }
+
+  pub fn sign_message(&self, message: &[u8]) -> Answer<Vec<u8>> {
+    match self.signer()? {
+      Signer::Ed25519(key) => Ok(key.sign(message).as_ref().to_vec()),
+      Signer::MlDsa(key) => {
+        let mut signature = vec![0; key.algorithm().signature_len()];
+        key.sign(message, &mut signature).map_err(|_| Malformed)?;
+        Ok(signature)
+      },
+      Signer::Rsa(_) | Signer::Ec(_) => Err(NotFor),
+    }
+  }
+
+  pub fn verify_message(&self, message: &[u8], signature: &[u8]) -> Answer<bool> {
+    let algorithm: &'static dyn lc::VerificationAlgorithm = match self.algorithm {
+      Algorithm::Ed25519 => &lc::ED25519,
+      Algorithm::MlDsa(kind) => kind.verifying(),
+      _ => return Err(NotFor),
+    };
+    let key = lc::UnparsedPublicKey::new(algorithm, &self.public);
+    Ok(key.verify(message, signature).is_ok())
+  }
+
+  /// Sign a digest made with `kind`: RSA by PKCS#1 or PSS, or ECDSA, whose
+  /// signature is its two numbers side by side.
+  pub fn sign_digest(&self, kind: Kind, digest: &[u8], pss: bool) -> Answer<Vec<u8>> {
+    let imported = imported(kind, digest)?;
+    if let Algorithm::Ec(curve) = self.algorithm {
+      let other;
+      let key = match self.signer()? {
+        Signer::Ec(key) if kind == curve.digest() => key,
+        _ => {
+          other = self.ecdsa(curve, kind)?;
+          &other
+        },
+      };
+      return Ok(key.sign_digest(&imported).map_err(|_| Malformed)?.as_ref().to_vec());
+    }
+    let Signer::Rsa(key) = self.signer()? else {
+      return Err(NotFor);
+    };
+    let padding: &'static RsaSignatureEncoding = match (kind, pss) {
+      (Kind::Sha256, false) => &lc::RSA_PKCS1_SHA256,
+      (Kind::Sha384, false) => &lc::RSA_PKCS1_SHA384,
+      (Kind::Sha512, false) => &lc::RSA_PKCS1_SHA512,
+      (Kind::Sha256, true) => &lc::RSA_PSS_SHA256,
+      (Kind::Sha384, true) => &lc::RSA_PSS_SHA384,
+      (Kind::Sha512, true) => &lc::RSA_PSS_SHA512,
+      _ => return Err(OTHER_DIGEST),
+    };
+    let mut signature = vec![0; key.public_modulus_len()];
+    key
+      .sign_digest(padding, &imported, &mut signature)
+      .map_err(|_| Malformed)?;
+    Ok(signature)
+  }
+
+  pub fn verify_digest(&self, kind: Kind, digest: &[u8], signature: &[u8], pss: bool) -> Answer<bool> {
+    let imported = imported(kind, digest)?;
+    let key = match self.algorithm {
+      Algorithm::Ec(curve) => ParsedPublicKey::new(curve.verifying(kind)?, &self.public),
+      Algorithm::Rsa => {
+        let how: &'static RsaParameters = match (kind, pss) {
+          (Kind::Sha1, false) => &lc::RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY,
+          (Kind::Sha256, false) => &lc::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
+          (Kind::Sha384, false) => &lc::RSA_PKCS1_2048_8192_SHA384,
+          (Kind::Sha512, false) => &lc::RSA_PKCS1_1024_8192_SHA512_FOR_LEGACY_USE_ONLY,
+          (Kind::Sha256, true) => &lc::RSA_PSS_2048_8192_SHA256,
+          (Kind::Sha384, true) => &lc::RSA_PSS_2048_8192_SHA384,
+          (Kind::Sha512, true) => &lc::RSA_PSS_2048_8192_SHA512,
+          _ => return Err(OTHER_DIGEST),
+        };
+        ParsedPublicKey::new(how, &self.public)
+      },
+      _ => return Err(NotFor),
+    };
+    let key = key.map_err(|_| OTHER_DIGEST)?;
+    Ok(key.verify_digest_sig(&imported, signature).is_ok())
+  }
+
+  // ---- secrets
+
+  /// What this private key and that public one have in common.
+  pub fn agree(&self, other: &Self) -> Answer<Vec<u8>> {
+    if self.algorithm != other.algorithm {
+      return Err(Malformed);
+    }
+    let algorithm = match self.algorithm {
+      Algorithm::Ec(curve) => curve.agreement(),
+      Algorithm::X25519 => &agreement::X25519,
+      _ => return Err(NotFor),
+    };
+    agree(algorithm, self.private.as_ref().ok_or(NotFor)?, &other.public)
+  }
+
+  /// RSA-OAEP.
+  pub fn encrypt(&self, kind: Kind, label: &[u8], data: &[u8]) -> Answer<Vec<u8>> {
+    let spki = self.spki()?;
+    let key = rsa::PublicEncryptingKey::from_der(&spki).map_err(|_| Malformed)?;
+    let key = rsa::OaepPublicEncryptingKey::new(key).map_err(|_| Malformed)?;
+    let mut out = vec![0; key.ciphertext_size()];
+    let out = key
+      .encrypt(
+        oaep(kind)?,
+        data,
+        &mut out,
+        Some(label).filter(|label| !label.is_empty()),
+      )
+      .map_err(|_| Malformed)?;
+    Ok(out.to_vec())
+  }
+
+  pub fn decrypt(&self, kind: Kind, label: &[u8], data: &[u8]) -> Answer<Vec<u8>> {
+    let key = rsa::PrivateDecryptingKey::from_pkcs8(&self.pkcs8()?).map_err(|_| Malformed)?;
+    let key = rsa::OaepPrivateDecryptingKey::new(key).map_err(|_| Malformed)?;
+    let mut out = vec![0; key.min_output_size()];
+    let out = key
+      .decrypt(
+        oaep(kind)?,
+        data,
+        &mut out,
+        Some(label).filter(|label| !label.is_empty()),
+      )
+      .map_err(|_| Malformed)?;
+    Ok(out.to_vec())
+  }
+}
+
+fn oaep(kind: Kind) -> Answer<&'static rsa::OaepAlgorithm> {
+  Ok(match kind {
+    Kind::Sha1 => &rsa::OAEP_SHA1_MGF1SHA1,
+    Kind::Sha256 => &rsa::OAEP_SHA256_MGF1SHA256,
+    Kind::Sha384 => &rsa::OAEP_SHA384_MGF1SHA384,
+    Kind::Sha512 => &rsa::OAEP_SHA512_MGF1SHA512,
+    _ => return Err(OTHER_DIGEST),
+  })
+}
+
+fn imported(kind: Kind, digest: &[u8]) -> Answer<lcd::Digest> {
+  let algorithm = kind.lc().ok_or(OTHER_DIGEST)?;
+  lcd::Digest::import_less_safe(digest, algorithm).map_err(|_| Malformed)
+}
+
+/// The secret of a private key and another's public one. One that is all zeros
+/// is none: whoever sent such a key knows it, whatever the other half is.
+pub(super) fn agree(algorithm: &'static agreement::Algorithm, private: &[u8], public: &[u8]) -> Answer<Vec<u8>> {
+  let private = agreement::PrivateKey::from_private_key(algorithm, private).map_err(|_| Malformed)?;
+  let public = agreement::UnparsedPublicKey::new(algorithm, public);
+  let secret = agreement::agree(&private, public, Malformed, |secret| Ok(secret.to_vec()))?;
+  if secret.iter().all(|byte| *byte == 0) {
+    return Err(Malformed);
+  }
+  Ok(secret)
+}
+
+/// An ECDSA signature as DER, from its two numbers side by side.
+pub(crate) fn ecdsa_to_der(fixed: &[u8]) -> Vec<u8> {
+  let (r, s) = fixed.split_at(fixed.len() / 2);
+  der::sequence(&[&der::unsigned(r), &der::unsigned(s)])
+}
+
+/// And back; `None` for what is no signature on a curve this wide.
+pub(crate) fn ecdsa_from_der(signature: &[u8], width: usize) -> Option<Vec<u8>> {
+  let (content, rest) = der::expect(signature, der::SEQUENCE)?;
+  match der::elements(content)?.as_slice() {
+    [(der::INTEGER, r), (der::INTEGER, s)] if rest.is_empty() => {
+      Some([der::padded(r, width)?, der::padded(s, width)?].concat())
+    },
+    _ => None,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn ecdsa_signatures_convert_both_ways() {
+    let fixed: Vec<u8> = (0u8..64).map(|i| if i == 0 || i == 32 { 0x80 } else { i }).collect();
+    assert_eq!(ecdsa_from_der(&ecdsa_to_der(&fixed), 32), Some(fixed));
+    let short = [vec![0u8; 31], vec![1u8], vec![0u8; 31], vec![2u8]].concat();
+    assert_eq!(ecdsa_from_der(&ecdsa_to_der(&short), 32), Some(short));
+  }
+
+  #[test]
+  fn a_malformed_der_signature_is_no_signature() {
+    assert_eq!(ecdsa_from_der(b"garbage", 32), None);
+    assert_eq!(ecdsa_from_der(&[der::SEQUENCE, 0], 32), None);
+    let oversized = der::sequence(&[&der::unsigned(&[1u8; 33]), &der::unsigned(&[1])]);
+    assert_eq!(ecdsa_from_der(&oversized, 32), None);
+  }
+
+  #[test]
+  fn every_kind_of_key_reads_what_it_writes() {
+    let curves = Curve::ALL.into_iter().map(Algorithm::Ec);
+    let lattice = MlDsa::ALL.into_iter().map(Algorithm::MlDsa);
+    let kems = Kem::ALL.into_iter().map(Algorithm::Kem);
+    let all = [Algorithm::Ed25519, Algorithm::X25519].into_iter();
+    for algorithm in all.chain(curves).chain(lattice).chain(kems) {
+      let pair = Pair::generate(algorithm).expect("generated");
+      assert!(Pair::from_public(algorithm, &pair.public).expect("public") == pair.public_half());
+      if algorithm.oid().is_none() {
+        continue;
+      }
+      let spki = pair.spki().expect("spki");
+      assert!(
+        Pair::read_spki(&spki).expect("read") == pair.public_half(),
+        "{algorithm:?}"
+      );
+      let pkcs8 = pair.pkcs8().expect("pkcs8");
+      assert!(Pair::read_pkcs8(&pkcs8).expect("read") == pair, "{algorithm:?}");
+      assert!(Pair::read_pkcs8(&pkcs8[..pkcs8.len() - 1]).is_err());
+    }
+  }
+}

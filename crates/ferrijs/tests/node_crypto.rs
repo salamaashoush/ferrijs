@@ -83,7 +83,7 @@ async fn a_key_is_refused_rather_than_made_otherwise_than_asked() {
     r"const crypto = require('crypto');
       const threw = (kind, options) => { try { crypto.generateKeyPairSync(kind, options); return 'made' } catch (error) { return error.code } };
       return [threw('ec', { namedCurve: 'P-256', paramEncoding: 'explicit' }), threw('ec', { namedCurve: 'P-256', paramEncoding: 'named' }),
-        threw('ec', { namedCurve: 'nope' }), threw('rsa', { modulusLength: 2048, publicExponent: 3 }), threw('x25519')]",
+        threw('ec', { namedCurve: 'nope' }), threw('rsa', { modulusLength: 2048, publicExponent: 3 }), threw('x448')]",
   )
   .await;
   let unavailable = "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";

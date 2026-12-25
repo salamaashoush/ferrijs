@@ -4,6 +4,7 @@
 pub(crate) mod blake2;
 pub(crate) mod keccak;
 pub(crate) mod md5;
+pub(crate) mod ml_kem;
 
 /// Gather input into whole blocks: `block` is called with each full one, but
 /// for the last where `keep_last`, which the end of the input may need to be.

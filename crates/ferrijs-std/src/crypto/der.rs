@@ -6,20 +6,20 @@
 //! PKCS#8 key carries its public point and no inner curve, a SEC1 key
 //! carries both, exactly as OpenSSL emits them.
 
-pub(super) const SEQUENCE: u8 = 0x30;
-pub(super) const INTEGER: u8 = 0x02;
-pub(super) const BIT_STRING: u8 = 0x03;
-pub(super) const OCTET_STRING: u8 = 0x04;
-pub(super) const NULL: u8 = 0x05;
-pub(super) const OID: u8 = 0x06;
-pub(super) const CONTEXT_0: u8 = 0xa0;
-pub(super) const CONTEXT_1: u8 = 0xa1;
+pub(crate) const SEQUENCE: u8 = 0x30;
+pub(crate) const INTEGER: u8 = 0x02;
+pub(crate) const BIT_STRING: u8 = 0x03;
+pub(crate) const OCTET_STRING: u8 = 0x04;
+pub(crate) const NULL: u8 = 0x05;
+pub(crate) const OID: u8 = 0x06;
+pub(crate) const CONTEXT_0: u8 = 0xa0;
+pub(crate) const CONTEXT_1: u8 = 0xa1;
 
 /// A tag and its content.
-pub(super) type Element<'a> = (u8, &'a [u8]);
+pub(crate) type Element<'a> = (u8, &'a [u8]);
 
 /// One element: its tag, its content, and the bytes after it.
-pub(super) fn read(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+pub(crate) fn read(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
   let (&tag, rest) = input.split_first()?;
   let (&first, rest) = rest.split_first()?;
   let (length, rest) = if first < 0x80 {
@@ -41,7 +41,7 @@ pub(super) fn read(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 }
 
 /// The content of an element that must carry `tag`, and what follows it.
-pub(super) fn expect(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+pub(crate) fn expect(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
   match read(input)? {
     (found, content, rest) if found == tag => Some((content, rest)),
     _ => None,
@@ -49,7 +49,7 @@ pub(super) fn expect(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
 }
 
 /// The elements of a SEQUENCE's content, in order.
-pub(super) fn elements(mut content: &[u8]) -> Option<Vec<Element<'_>>> {
+pub(crate) fn elements(mut content: &[u8]) -> Option<Vec<Element<'_>>> {
   let mut out = Vec::new();
   while !content.is_empty() {
     let (tag, inner, rest) = read(content)?;
@@ -59,7 +59,7 @@ pub(super) fn elements(mut content: &[u8]) -> Option<Vec<Element<'_>>> {
   Some(out)
 }
 
-pub(super) fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+pub(crate) fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
   let mut out = Vec::with_capacity(content.len() + 6);
   out.push(tag);
   match u8::try_from(content.len()) {
@@ -76,17 +76,17 @@ pub(super) fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
   out
 }
 
-pub(super) fn sequence(parts: &[&[u8]]) -> Vec<u8> {
+pub(crate) fn sequence(parts: &[&[u8]]) -> Vec<u8> {
   tlv(SEQUENCE, &parts.concat())
 }
 
 /// A BIT STRING with no unused bits.
-pub(super) fn bits(content: &[u8]) -> Vec<u8> {
+pub(crate) fn bits(content: &[u8]) -> Vec<u8> {
   tlv(BIT_STRING, &[&[0u8][..], content].concat())
 }
 
 /// The content of a BIT STRING with no unused bits.
-pub(super) fn unbits(content: &[u8]) -> Option<&[u8]> {
+pub(crate) fn unbits(content: &[u8]) -> Option<&[u8]> {
   match content.split_first() {
     Some((0, rest)) => Some(rest),
     _ => None,
@@ -95,7 +95,7 @@ pub(super) fn unbits(content: &[u8]) -> Option<&[u8]> {
 
 /// An unsigned big-endian integer as a DER INTEGER: leading zeros
 /// dropped, one put back when the top bit would read as a sign.
-pub(super) fn unsigned(value: &[u8]) -> Vec<u8> {
+pub(crate) fn unsigned(value: &[u8]) -> Vec<u8> {
   let skip = value.iter().take_while(|b| **b == 0).count();
   let trimmed = &value[skip..];
   if trimmed.is_empty() {
@@ -108,14 +108,14 @@ pub(super) fn unsigned(value: &[u8]) -> Vec<u8> {
 }
 
 /// A DER INTEGER's content as an unsigned value, without its sign byte.
-pub(super) fn magnitude(content: &[u8]) -> &[u8] {
+pub(crate) fn magnitude(content: &[u8]) -> &[u8] {
   let skip = content.iter().take_while(|b| **b == 0).count();
   &content[skip..]
 }
 
 /// `value` left-padded with zeros to `width` bytes, or `None` if it is
 /// wider.
-pub(super) fn padded(value: &[u8], width: usize) -> Option<Vec<u8>> {
+pub(crate) fn padded(value: &[u8], width: usize) -> Option<Vec<u8>> {
   let value = magnitude(value);
   if value.len() > width {
     return None;

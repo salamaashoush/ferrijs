@@ -39,16 +39,20 @@ different runtime.
 
 ## Decisions worth knowing
 
-**AWS-LC does the cryptography.** A host that speaks TLS through rustls already
-links it, so the binary holds one C library. RustCrypto's `rsa` is not an
-alternative: it carries RUSTSEC-2023-0071, a timing side channel with no patched
-release. Pure-Rust crates cover what AWS-LC's safe API does not reach: MD5,
-BLAKE2, cSHAKE and TurboSHAKE, SHAKE-256 for the hybrid KEMs, ML-KEM and ML-DSA
-keys kept as seeds, and AES-GCM's shorter tags.
+**One crypto library.** WebCrypto and `node:crypto` are AWS-LC's, through
+`aws-lc-rs` alone, which a host whose TLS is rustls links already. `aws-lc-sys`
+is no dependency here: its version moves on its own, and cargo would then link a
+second copy beside the host's. RustCrypto's `rsa` is no alternative: it carries
+RUSTSEC-2023-0071, a timing side channel with no patched release. MD5, BLAKE2,
+SHAKE and the like, GCM with an IV of an unusual length, and ML-KEM's keys from
+seeds are what that crate has no interface for; they are in `crypto/own` and
+`crypto/cipher.rs`, held to Node's own output. The `crypto` feature adds one
+direct dependency and about half a megabyte.
 
-Three things are refused rather than answered wrongly: an RSA-PSS salt whose
+What it cannot do is refused rather than answered wrongly: an RSA-PSS salt whose
 length is not the digest's, an RSA key of a size AWS-LC does not generate or an
-exponent other than 65537, and ECDSA under a hash its curve is not paired with.
+exponent other than 65537, ECDSA under a hash its curve is not paired with, a
+context for ML-DSA, and private keys that are encrypted.
 
 **Primordials can be reserved.** rquickjs refuses to store userdata while any is
 borrowed, and the stream code holds some across calls that need more. A lazy

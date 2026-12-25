@@ -1,7 +1,9 @@
 //! Digests by the names Node and the web know them under, and what is built on
 //! them: HMAC, HKDF and PBKDF2.
 
-use aws_lc_rs::{digest as lc, hmac};
+use std::num::NonZeroU32;
+
+use aws_lc_rs::{digest as lc, hkdf, hmac, pbkdf2};
 
 use super::own::blake2::{Blake2b512, Blake2s256};
 use super::own::keccak::{Sponge, Strength};
@@ -305,6 +307,43 @@ impl Mac {
       },
     }
   }
+}
+
+/// How much HKDF is to give, which its interface has a type for.
+struct Length(usize);
+
+impl hkdf::KeyType for Length {
+  fn len(&self) -> usize {
+    self.0
+  }
+}
+
+/// `None` for a digest it is not made over here, or for more than it can give.
+pub(crate) fn hkdf(kind: Kind, secret: &[u8], salt: &[u8], info: &[u8], length: usize) -> Option<Vec<u8>> {
+  let algorithm = match kind {
+    Kind::Sha1 => hkdf::HKDF_SHA1_FOR_LEGACY_USE_ONLY,
+    Kind::Sha256 => hkdf::HKDF_SHA256,
+    Kind::Sha384 => hkdf::HKDF_SHA384,
+    Kind::Sha512 => hkdf::HKDF_SHA512,
+    _ => return None,
+  };
+  let mut out = vec![0; length];
+  let key = hkdf::Salt::new(algorithm, salt).extract(secret);
+  key.expand(&[info], Length(length)).ok()?.fill(&mut out).ok()?;
+  Some(out)
+}
+
+pub(crate) fn pbkdf2(kind: Kind, secret: &[u8], salt: &[u8], rounds: NonZeroU32, length: usize) -> Option<Vec<u8>> {
+  let algorithm = match kind {
+    Kind::Sha1 => pbkdf2::PBKDF2_HMAC_SHA1,
+    Kind::Sha256 => pbkdf2::PBKDF2_HMAC_SHA256,
+    Kind::Sha384 => pbkdf2::PBKDF2_HMAC_SHA384,
+    Kind::Sha512 => pbkdf2::PBKDF2_HMAC_SHA512,
+    _ => return None,
+  };
+  let mut out = vec![0; length];
+  pbkdf2::derive(algorithm, rounds, salt, secret, &mut out);
+  Some(out)
 }
 
 #[cfg(test)]

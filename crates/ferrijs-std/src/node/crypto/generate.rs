@@ -5,21 +5,19 @@ use rquickjs::{Ctx, Object, Result, Value};
 use super::fault::{Fault, Outcome, Thrown as _};
 use super::given::{member, object_of};
 use super::job;
-use super::keys::{self, Material};
-use super::objects::{check_forms, given_as, wrap};
-use crate::crypto::CRYPTO_PROVIDER;
-use crate::crypto::provider::CryptoProvider as _;
-use crate::crypto::subtle::EllipticCurve;
+use super::keys::Key;
+use super::objects::{check_forms, given_as, named_curve, raw_algorithm, wrap};
+use crate::crypto::pair::{Algorithm, Pair, Refused};
 use crate::node::render::text_of;
 use crate::node::{check, coded};
 use crate::utils::native::{Call, Native, caught, native, native_raw};
 use crate::utils::raw::Ref;
 
+/// A pair that was asked for.
 #[derive(Clone, Copy)]
-enum Pair {
+enum Wanted {
   Rsa(u32),
-  Ec(EllipticCurve),
-  Ed25519,
+  Other(Algorithm),
 }
 
 fn unavailable(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
@@ -32,7 +30,7 @@ fn whole<'js>(ctx: &Ctx<'js>, options: &Value<'js>, name: &str) -> Result<u32> {
   check::between(ctx, &value, &format!("options.{name}"), 0.0, f64::from(u32::MAX)).map(|value| value as u32)
 }
 
-impl Pair {
+impl Wanted {
   fn asked<'js>(ctx: &Ctx<'js>, kind: &Value<'js>, options: &Value<'js>) -> Result<Self> {
     check::string(ctx, kind, "type")?;
     if !options.is_undefined() {
@@ -65,52 +63,32 @@ impl Pair {
           let name = "options.paramEncoding";
           return Err(check::invalid_value(ctx, "TypeError", name, &encoding, "is invalid"));
         }
-        keys::curve_from_name(&text_of(&curve)?).map(Self::Ec).ok_or_else(|| {
-          let message = "Invalid EC curve name";
-          coded(ctx, "TypeError", "ERR_CRYPTO_INVALID_CURVE", message)
-        })
+        Ok(Self::Other(Algorithm::Ec(named_curve(ctx, &curve)?)))
       },
-      "ed25519" => Ok(Self::Ed25519),
-      "rsa-pss" | "dsa" | "ed448" | "x25519" | "x448" | "dh" => {
+      "rsa-pss" | "dsa" | "ed448" | "x448" | "dh" => {
         Err(unavailable(ctx, &format!("Generating {name} keys is not supported")))
       },
-      _ => {
+      _ => raw_algorithm(&name).map(Self::Other).ok_or_else(|| {
         let reason = "must be a supported key type";
-        Err(check::invalid_value(ctx, "TypeError", "type", kind, reason))
-      },
+        check::invalid_value(ctx, "TypeError", "type", kind, reason)
+      }),
     }
   }
 
-  fn make(self) -> Outcome<(Material, Material)> {
-    let failed = |error: crate::crypto::provider::CryptoError| {
-      Fault::coded("Error", "ERR_CRYPTO_OPERATION_FAILED", error.to_string())
-    };
+  fn make(self) -> Outcome<(Pair, Pair)> {
     let private = match self {
-      Self::Rsa(bits) => {
-        let made = CRYPTO_PROVIDER.generate_rsa_key(bits, &[1, 0, 1]).map_err(|_| {
-          let message = "RSA keys can be generated at 2048, 3072, 4096 or 8192 bits with exponent 65537 only";
-          Fault::coded("Error", "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", message)
-        })?;
-        keys::from_der(&made.0, "pkcs1", true)?
-      },
-      Self::Ec(curve) => {
-        let made = CRYPTO_PROVIDER.generate_ec_key(curve).map_err(failed)?;
-        keys::from_der(&made.0, "pkcs8", true)?
-      },
-      Self::Ed25519 => {
-        let made = CRYPTO_PROVIDER.generate_ed25519_key().map_err(failed)?;
-        keys::from_der(&made.0, "pkcs8", true)?
-      },
+      Self::Rsa(bits) => Pair::generate_rsa(bits),
+      Self::Other(algorithm) => Pair::generate(algorithm),
     };
-    Ok((private.public(), private))
+    let private = private.map_err(|refused| match refused {
+      Refused::NotFor => Fault::unsupported_operation(),
+      refused => Fault::using(refused),
+    })?;
+    Ok((private.public_half(), private))
   }
 }
 
-fn written<'js>(
-  ctx: &Ctx<'js>,
-  options: &Value<'js>,
-  (public, private): (Material, Material),
-) -> Result<Vec<Value<'js>>> {
+fn written<'js>(ctx: &Ctx<'js>, options: &Value<'js>, (public, private): (Pair, Pair)) -> Result<Vec<Value<'js>>> {
   Ok(vec![
     given_as(ctx, public, options, "publicKeyEncoding")?,
     given_as(ctx, private, options, "privateKeyEncoding")?,
@@ -120,7 +98,7 @@ fn written<'js>(
 pub(super) const PAIR_SYNC: Native = |call| {
   let ctx = call.ctx();
   let options = call.arg(1);
-  let pair = Pair::asked(ctx, &call.arg(0), &options)?;
+  let pair = Wanted::asked(ctx, &call.arg(0), &options)?;
   let made = pair.make().or_throw(ctx)?;
   let made = written(ctx, &options, made)?;
   let answer = Object::new(ctx.clone())?;
@@ -143,7 +121,7 @@ fn with_callback<'js>(call: &Call<'_, 'js>) -> Result<(Value<'js>, Value<'js>)> 
 pub(super) const PAIR: Native = |call| {
   let ctx = call.ctx();
   let (options, callback) = with_callback(&call)?;
-  let pair = Pair::asked(ctx, &call.arg(0), &options)?;
+  let pair = Wanted::asked(ctx, &call.arg(0), &options)?;
   job(
     ctx,
     &callback,
@@ -181,10 +159,10 @@ fn secret_length<'js>(ctx: &Ctx<'js>, kind: &Value<'js>, options: &Value<'js>) -
   Ok(bits as usize / 8)
 }
 
-fn new_secret(ctx: &Ctx<'_>, length: usize) -> Result<Material> {
+fn new_secret(ctx: &Ctx<'_>, length: usize) -> Result<Key> {
   let mut bytes = crate::utils::alloc::zeroed(ctx, "options.length", length)?;
   crate::crypto::random::fill(&mut bytes);
-  Ok(Material::Secret(bytes))
+  Ok(Key::Secret(bytes.into()))
 }
 
 pub(super) const SECRET_SYNC: Native = |call| {

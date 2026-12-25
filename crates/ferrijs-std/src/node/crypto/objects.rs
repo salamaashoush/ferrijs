@@ -1,15 +1,18 @@
 //! `KeyObject` and its classes, and keys in every form a function takes one,
 //! after Node 27's `lib/internal/crypto/keys.js`.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use rquickjs::class::Trace;
 use rquickjs::{BigInt, Class, Ctx, Function, IntoJs as _, JsLifetime, Object, Result, Value};
 
 use super::fault::{Fault, Thrown as _};
 use super::given::{self, bytes_as, encoded, is_bytes, member};
-use super::keys::{self, Material};
+use super::keys::{self, Key};
 use super::{Kept, crypto};
+use crate::crypto::kem::Kem;
+use crate::crypto::pair::{Algorithm, Curve, MlDsa, Pair};
+use crate::crypto::web::CryptoKey;
 use crate::node::render::text_of;
 use crate::node::{check, coded};
 use crate::utils::native::{Call, Native, class, getter, methods};
@@ -26,26 +29,23 @@ const DATA_OR_URL: &str = "of type string or an instance of ArrayBuffer, Buffer,
 #[rquickjs::class]
 pub struct KeyHandle {
   #[qjs(skip_trace)]
-  material: Rc<Material>,
+  key: Key,
 }
 
 /// The key of a value that is a `KeyObject`.
-pub(super) fn key_of(value: &Value<'_>) -> Option<Rc<Material>> {
+pub(super) fn key_of(value: &Value<'_>) -> Option<Key> {
   let object = value.as_object()?;
-  Class::<KeyHandle>::from_object(object).map(|key| Rc::clone(&key.borrow().material))
+  Class::<KeyHandle>::from_object(object).map(|key| key.borrow().key.clone())
 }
 
-pub(super) fn wrap<'js>(ctx: &Ctx<'js>, material: Material) -> Result<Value<'js>> {
+pub(super) fn wrap<'js>(ctx: &Ctx<'js>, key: Key) -> Result<Value<'js>> {
   let kept = crypto(ctx)?;
-  let prototype = match material.kind() {
+  let prototype = match key.kind() {
     "secret" => &kept.secret,
     "public" => &kept.public,
     _ => &kept.private,
   };
-  let handle = KeyHandle {
-    material: Rc::new(material),
-  };
-  Ok(Class::instance_proto(handle, prototype.clone())?.into_value())
+  Ok(Class::instance_proto(KeyHandle { key }, prototype.clone())?.into_value())
 }
 
 fn wrong_kind(ctx: &Ctx<'_>, kind: &str, expected: &str) -> rquickjs::Error {
@@ -65,8 +65,8 @@ pub(super) fn with_secret<'js, T>(
   encoding: &Value<'js>,
   use_them: impl FnOnce(&[u8]) -> T,
 ) -> Result<T> {
-  match key_of(key).as_deref() {
-    Some(Material::Secret(bytes)) => Ok(use_them(bytes)),
+  match key_of(key) {
+    Some(Key::Secret(bytes)) => Ok(use_them(&bytes)),
     Some(other) => Err(wrong_kind(ctx, other.kind(), "secret")),
     None => given::with_bytes(ctx, key, encoding, "key", KEY, use_them),
   }
@@ -96,7 +96,7 @@ impl For {
   }
 }
 
-fn allow<'js>(ctx: &Ctx<'js>, key: &Rc<Material>, given: &Value<'js>, what_for: For) -> Result<Rc<Material>> {
+fn allow<'js>(ctx: &Ctx<'js>, key: &Key, given: &Value<'js>, what_for: For) -> Result<Key> {
   let kind = key.kind();
   if what_for == For::MakePrivate {
     return Err(check::invalid_type(ctx, "key", DATA_OR_URL, given));
@@ -109,11 +109,11 @@ fn allow<'js>(ctx: &Ctx<'js>, key: &Rc<Material>, given: &Value<'js>, what_for: 
       return Err(wrong_kind(ctx, kind, "private or public"));
     }
   }
-  Ok(Rc::clone(key))
+  Ok(key.clone())
 }
 
 /// The key pair, or half of one, that `key` is or describes.
-pub(super) fn prepare<'js>(ctx: &Ctx<'js>, key: &Value<'js>, what_for: For, name: &str) -> Result<Rc<Material>> {
+pub(super) fn prepare<'js>(ctx: &Ctx<'js>, key: &Value<'js>, what_for: For, name: &str) -> Result<Key> {
   if let Some(own) = key_of(key) {
     return allow(ctx, &own, key, what_for);
   }
@@ -138,11 +138,10 @@ pub(super) fn prepare<'js>(ctx: &Ctx<'js>, key: &Value<'js>, what_for: For, name
   if shown == "jwk" {
     let jwk = check::object(ctx, &data, &inside)?;
     let key = keys::from_jwk(&jwk, what_for.is_private()).or_throw(ctx)?;
-    return Ok(Rc::new(key));
+    return Ok(key);
   }
   if matches!(shown.as_str(), "raw-public" | "raw-private" | "raw-seed") {
-    let message = format!("The {shown} key format is not supported");
-    return Err(coded(ctx, "Error", "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", &message));
+    return read_raw(ctx, key, &data, &shown, what_for, name);
   }
   if !is_bytes(&data)? {
     return Err(check::invalid_type(ctx, &inside, what_for.expected(), &data));
@@ -176,20 +175,92 @@ pub(super) fn prepare<'js>(ctx: &Ctx<'js>, key: &Value<'js>, what_for: For, name
   read(ctx, &bytes, der.as_deref(), what_for)
 }
 
+/// A key from its own bytes, which say nothing of what they are.
+fn read_raw<'js>(
+  ctx: &Ctx<'js>,
+  given: &Value<'js>,
+  data: &Value<'js>,
+  format: &str,
+  what_for: For,
+  name: &str,
+) -> Result<Key> {
+  let is_public = format == "raw-public";
+  if is_public && what_for.is_private() {
+    let format = member(given, "format")?;
+    return Err(check::invalid_value(
+      ctx,
+      "TypeError",
+      &format!("{name}.format"),
+      &format,
+      "is invalid",
+    ));
+  }
+  let inside = format!("{name}.key");
+  if data.is_string() {
+    return Err(check::invalid_type(ctx, &inside, BUFFER, data));
+  }
+  let bytes = bytes_as(ctx, data, &Value::new_undefined(ctx.clone()), &inside, BUFFER)?;
+  let kind = member(given, "asymmetricKeyType")?;
+  check::string(ctx, &kind, &format!("{name}.asymmetricKeyType"))?;
+  let kind = text_of(&kind)?;
+  let algorithm = if kind == "ec" {
+    let curve = member(given, "namedCurve")?;
+    check::string(ctx, &curve, &format!("{name}.namedCurve"))?;
+    Some(Algorithm::Ec(named_curve(ctx, &curve)?))
+  } else {
+    raw_algorithm(&kind)
+  };
+  let seeded = matches!(algorithm, Some(Algorithm::MlDsa(_) | Algorithm::Kem(_)));
+  let algorithm = algorithm
+    .filter(|_| is_public || seeded == (format == "raw-seed"))
+    .ok_or_else(|| not_raw(ctx))?;
+  keys::from_raw(&bytes, algorithm, is_public).or_throw(ctx)
+}
+
+pub(super) fn named_curve<'js>(ctx: &Ctx<'js>, name: &Value<'js>) -> Result<Curve> {
+  Curve::named(&text_of(name)?).ok_or_else(|| {
+    let message = "Invalid EC curve name";
+    coded(ctx, "TypeError", "ERR_CRYPTO_INVALID_CURVE", message)
+  })
+}
+
+/// A kind of key that is nothing but its bytes, by Node's name for it.
+pub(super) fn raw_algorithm(name: &str) -> Option<Algorithm> {
+  let lattice = MlDsa::ALL.into_iter().map(Algorithm::MlDsa);
+  let kems = Kem::ALL
+    .into_iter()
+    .filter(|kem| kem.oid().is_some())
+    .map(Algorithm::Kem);
+  let own = |algorithm: &Algorithm| match algorithm {
+    Algorithm::MlDsa(kind) => kind.name(),
+    Algorithm::Kem(kem) => kem.name(),
+    _ => "",
+  };
+  match name {
+    "ed25519" => Some(Algorithm::Ed25519),
+    "x25519" => Some(Algorithm::X25519),
+    _ => lattice
+      .chain(kems)
+      .find(|algorithm| own(algorithm).to_lowercase() == name),
+  }
+}
+
+fn not_raw(ctx: &Ctx<'_>) -> rquickjs::Error {
+  let message = "The selected key encoding is incompatible with the key type";
+  coded(ctx, "Error", "ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS", message)
+}
+
 /// A key from PEM, or from DER of the type that is named.
-fn read(ctx: &Ctx<'_>, bytes: &[u8], der: Option<&str>, what_for: For) -> Result<Rc<Material>> {
+fn read(ctx: &Ctx<'_>, bytes: &[u8], der: Option<&str>, what_for: For) -> Result<Key> {
   let key = match der {
-    Some(form) => {
-      let private = matches!(form, "pkcs8" | "sec1") || (form == "pkcs1" && what_for.is_private());
-      keys::from_der(bytes, form, private)
-    },
+    Some(form) => keys::from_der(bytes, form),
     None => keys::from_pem(&String::from_utf8_lossy(bytes)),
   };
   let key = key.or_throw(ctx)?;
   if what_for.is_private() && !key.is_private() {
     return Err(Fault::undecodable().throw(ctx));
   }
-  Ok(Rc::new(key))
+  Ok(key)
 }
 
 /// How a key is to be written.
@@ -270,8 +341,8 @@ fn text_if(value: &Value<'_>) -> Result<String> {
   }
 }
 
-fn written<'js>(ctx: &Ctx<'js>, key: &Material, how: &Written) -> Result<Value<'js>> {
-  match key.encoded(&how.form, key.is_private()) {
+fn written<'js>(ctx: &Ctx<'js>, key: &Pair, how: &Written) -> Result<Value<'js>> {
+  match keys::encoded(key, &how.form) {
     Some((der, label)) if how.pem => keys::pem(&der, label).into_js(ctx),
     Some((der, _)) => encoded(ctx, der, None),
     None => Err(incompatible(
@@ -284,8 +355,9 @@ fn written<'js>(ctx: &Ctx<'js>, key: &Material, how: &Written) -> Result<Value<'
 
 /// A key of a new pair, as `options[name]` asks for it: written, or as an object
 /// where that says nothing.
-pub(super) fn given_as<'js>(ctx: &Ctx<'js>, key: Material, options: &Value<'js>, name: &str) -> Result<Value<'js>> {
+pub(super) fn given_as<'js>(ctx: &Ctx<'js>, key: Pair, options: &Value<'js>, name: &str) -> Result<Value<'js>> {
   let how = member(options, name)?;
+  let key = Key::Pair(Arc::new(key));
   if how.is_undefined() || how.is_null() {
     return wrap(ctx, key);
   }
@@ -296,8 +368,12 @@ pub(super) fn given_as<'js>(ctx: &Ctx<'js>, key: Material, options: &Value<'js>,
   if text_if(&member(&how, "format")?)? == "jwk" {
     return Ok(keys::to_jwk(ctx, &key)?.into_value());
   }
-  let of = key.asymmetric_type().unwrap_or_default();
-  written(ctx, &key, &output_form(ctx, &how, &shown, of, key.is_private())?)
+  let of = keys::type_of(&key).unwrap_or_default();
+  let form = output_form(ctx, &how, &shown, &of, key.is_private())?;
+  match &key {
+    Key::Pair(pair) => written(ctx, pair, &form),
+    Key::Secret(_) => Ok(how),
+  }
 }
 
 /// Whether what a pair is to be written as could be, before there is one.
@@ -311,7 +387,7 @@ pub(super) fn check_forms<'js>(ctx: &Ctx<'js>, options: &Value<'js>, of: &str) -
   Ok(())
 }
 
-fn of_this(call: &Call<'_, '_>) -> Result<Rc<Material>> {
+fn of_this(call: &Call<'_, '_>) -> Result<Key> {
   key_of(&call.this()).ok_or_else(|| {
     let message = "Value of \"this\" must be of type KeyObject";
     coded(call.ctx(), "TypeError", "ERR_INVALID_THIS", message)
@@ -343,7 +419,12 @@ const EQUALS: Native = |call| {
       &other,
     ));
   };
-  call.answer(of_this(&call)?.same_as(&theirs))
+  let same = match (of_this(&call)?, theirs) {
+    (Key::Secret(one), Key::Secret(other)) => aws_lc_rs::constant_time::verify_slices_are_equal(&one, &other).is_ok(),
+    (Key::Pair(one), Key::Pair(other)) => one == other,
+    _ => false,
+  };
+  call.answer(same)
 };
 
 const EXPORT_SECRET: Native = |call| {
@@ -368,9 +449,9 @@ const EXPORT_SECRET: Native = |call| {
       },
     }
   }
-  match key.as_ref() {
-    Material::Secret(bytes) => encoded(ctx, bytes.clone(), None),
-    _ => call.undefined(),
+  match key {
+    Key::Secret(bytes) => encoded(ctx, bytes.to_vec(), None),
+    Key::Pair(_) => call.undefined(),
   }
 };
 
@@ -385,21 +466,87 @@ const EXPORT_PAIR: Native = |call| {
   if format == "jwk" {
     return call.answer(keys::to_jwk(ctx, &key)?);
   }
-  let of = key.asymmetric_type().unwrap_or_default();
-  written(ctx, &key, &output_form(ctx, &options, "options", of, key.is_private())?)
+  let Key::Pair(pair) = &key else {
+    return call.undefined();
+  };
+  if let Some(bytes) = raw(ctx, pair, &format, &options)? {
+    return encoded(ctx, bytes, None);
+  }
+  let of = keys::type_of(&key).unwrap_or_default();
+  written(
+    ctx,
+    pair,
+    &output_form(ctx, &options, "options", &of, key.is_private())?,
+  )
 };
 
-fn details<'js>(ctx: &Ctx<'js>, key: &Material) -> Result<Object<'js>> {
+/// A key's own bytes, where `format` asks for those.
+fn raw<'js>(ctx: &Ctx<'js>, pair: &Pair, format: &str, options: &Value<'js>) -> Result<Option<Vec<u8>>> {
+  let lattice = matches!(pair.algorithm, Algorithm::MlDsa(_) | Algorithm::Kem(_));
+  let has = match (format, &pair.private) {
+    ("raw-public", None) => pair.algorithm != Algorithm::Rsa,
+    ("raw-private", Some(_)) => pair.algorithm != Algorithm::Rsa && !lattice,
+    ("raw-seed", Some(_)) => lattice,
+    _ => return Ok(None),
+  };
+  if !has {
+    return Err(not_raw(ctx));
+  }
+  if let Some(private) = &pair.private {
+    return Ok(Some(private.clone()));
+  }
+  let Algorithm::Ec(curve) = pair.algorithm else {
+    return Ok(Some(pair.public.clone()));
+  };
+  let form = member(options, "type")?;
+  match text_if(&form)?.as_str() {
+    "uncompressed" => Ok(Some(pair.public.clone())),
+    _ if form.is_undefined() => Ok(Some(pair.public.clone())),
+    "compressed" => {
+      let sign = pair.public.last().map_or(0, |last| last & 1);
+      Ok(Some([&[2 + sign][..], &pair.public[1..=curve.width()]].concat()))
+    },
+    _ => {
+      let reason = "must be one of: 'compressed', 'uncompressed'";
+      Err(check::invalid_value(ctx, "TypeError", "options.type", &form, reason))
+    },
+  }
+}
+
+/// `KeyObject.from(cryptoKey)`
+const FROM: Native = |call| {
+  let ctx = call.ctx();
+  let given = call.arg(0);
+  let Ok(key) = Class::<CryptoKey<'_>>::from_value(&given) else {
+    return Err(check::invalid_type(ctx, "key", "an instance of CryptoKey", &given));
+  };
+  let key = key.borrow();
+  if !key.extractable() {
+    let reason = "must be an extractable CryptoKey";
+    return Err(check::invalid_value(ctx, "TypeError", "key", &given, reason));
+  }
+  wrap(ctx, key.stuff.clone())
+};
+
+const TO_CRYPTO_KEY: Native = |call| {
+  let key = of_this(&call)?;
+  crate::crypto::web::from_stuff(call.ctx(), key, &call.arg(0), &call.arg(1), &call.arg(2))
+};
+
+fn details<'js>(ctx: &Ctx<'js>, key: &Key) -> Result<Object<'js>> {
   let details = Object::new(ctx.clone())?;
-  match key {
-    Material::Rsa { .. } => {
-      details.set("modulusLength", key.modulus_bits())?;
-      let exponent = key
+  let Key::Pair(pair) = key else {
+    return Ok(details);
+  };
+  match pair.algorithm {
+    Algorithm::Rsa => {
+      details.set("modulusLength", pair.modulus_bits())?;
+      let exponent = pair
         .rsa_numbers()
         .map_or_default(|(_, e)| e.iter().fold(0u64, |all, byte| (all << 8) | u64::from(*byte)));
       details.set("publicExponent", BigInt::from_u64(ctx.clone(), exponent)?)?;
     },
-    Material::Ec { curve, .. } => details.set("namedCurve", keys::curve_node_name(*curve))?,
+    Algorithm::Ec(curve) => details.set("namedCurve", curve.openssl_name())?,
     _ => {},
   }
   Ok(details)
@@ -413,18 +560,23 @@ pub(super) const CREATE_SECRET: Native = |call| {
   }
   wrap(
     ctx,
-    Material::Secret(bytes_as(ctx, &key, &encoding, "key", given::BYTES)?),
+    Key::Secret(bytes_as(ctx, &key, &encoding, "key", given::BYTES)?.into()),
   )
 };
 
 pub(super) const CREATE_PUBLIC: Native = |call| {
   let key = prepare(call.ctx(), &call.arg(0), For::MakePublic, "key")?;
-  wrap(call.ctx(), key.public())
+  wrap(
+    call.ctx(),
+    match key {
+      Key::Pair(pair) if pair.is_private() => Key::Pair(Arc::new(pair.public_half())),
+      key => key,
+    },
+  )
 };
 
 pub(super) const CREATE_PRIVATE: Native = |call| {
   let key = prepare(call.ctx(), &call.arg(0), For::MakePrivate, "key")?;
-  let key = Rc::try_unwrap(key).unwrap_or_else(|_| Material::Secret(Vec::new()));
   wrap(call.ctx(), key)
 };
 
@@ -432,7 +584,12 @@ pub(super) fn define<'js>(ctx: &Ctx<'js>, module: &Object<'js>, kept: &Kept<'js>
   let nothing = Value::new_undefined(ctx.clone());
   let base = class(ctx, "KeyObject", 2, &kept.key, &[nothing], KEY_OBJECT)?;
   getter(&kept.key, false, "type", |call| call.answer(of_this(&call)?.kind()))?;
-  methods(&kept.key, false, &[("equals", 1, EQUALS)])?;
+  methods(
+    &kept.key,
+    false,
+    &[("equals", 1, EQUALS), ("toCryptoKey", 3, TO_CRYPTO_KEY)],
+  )?;
+  methods(&base, false, &[("from", 1, FROM)])?;
   let tag = rquickjs::object::Property::from("KeyObject").configurable();
   kept.key.prop(rquickjs::atom::PredefinedAtom::SymbolToStringTag, tag)?;
 
@@ -443,18 +600,16 @@ pub(super) fn define<'js>(ctx: &Ctx<'js>, module: &Object<'js>, kept: &Kept<'js>
     Ok(class)
   };
   made("SecretKeyObject", "secret", &kept.secret)?;
-  getter(&kept.secret, false, "symmetricKeySize", |call| {
-    match of_this(&call)?.as_ref() {
-      Material::Secret(bytes) => call.answer(bytes.len()),
-      _ => call.undefined(),
-    }
+  getter(&kept.secret, false, "symmetricKeySize", |call| match of_this(&call)? {
+    Key::Secret(bytes) => call.answer(bytes.len()),
+    Key::Pair(_) => call.undefined(),
   })?;
   methods(&kept.secret, false, &[("export", 1, EXPORT_SECRET)])?;
   getter(&kept.asymmetric, false, "asymmetricKeyType", |call| {
-    call.answer(of_this(&call)?.asymmetric_type())
+    call.answer(keys::type_of(&of_this(&call)?))
   })?;
   getter(&kept.asymmetric, false, "asymmetricKeyDetails", |call| {
-    call.answer(details(call.ctx(), &*of_this(&call)?)?)
+    call.answer(details(call.ctx(), &of_this(&call)?)?)
   })?;
   methods(&kept.asymmetric, false, &[("export", 1, EXPORT_PAIR)])?;
   made("PublicKeyObject", "public", &kept.public)?;
