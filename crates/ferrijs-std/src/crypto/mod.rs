@@ -7,6 +7,7 @@
 pub(crate) mod cipher;
 pub(crate) mod der;
 pub(crate) mod digest;
+pub(crate) mod envelope;
 pub(crate) mod jwk;
 pub(crate) mod kem;
 pub(crate) mod own;

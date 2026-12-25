@@ -24,6 +24,7 @@ pub(super) type Library = (u32, &'static str, &'static str);
 pub(super) const PROVIDER: Library = (0x39, "Provider routines", "");
 const DECODER: Library = (0x3c, "DECODER routines", "");
 pub(super) const EVP: Library = (6, "digital envelope routines", "EVP_");
+pub(super) const PEM: Library = (9, "PEM routines", "PEM_");
 pub(super) const RSA: Library = (4, "rsa routines", "RSA_");
 
 impl Fault {

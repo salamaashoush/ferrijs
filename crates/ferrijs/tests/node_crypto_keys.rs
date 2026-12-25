@@ -100,3 +100,33 @@ async fn a_signature_is_the_one_asked_for() {
     ])
   );
 }
+
+/// Private keys that Node 27 wrote under a passphrase, and what is written here and
+/// read back. The fixture has the lines between the PEM labels, and what they hold.
+#[tokio::test]
+async fn a_key_under_a_passphrase_opens_with_that_and_nothing_else() {
+  let source = format!(
+    r"import crypto from 'node:crypto';
+      const code = (fn) => {{ try {{ return fn() }} catch (error) {{ return error.code }} }};
+      const seen = [];
+      for (const {{ type, label, cipher, passphrase, locked, key }} of {}) {{
+        const name = `${{label}} PRIVATE KEY`;
+        const headers = locked.filter((line) => line.includes(':')).concat('').slice(0, locked[0].includes(':') ? undefined : 0);
+        const body = locked.filter((line) => !line.includes(':'));
+        const pem = [`-----BEGIN ${{name}}-----`, ...headers, ...body, `-----END ${{name}}-----`, ''].join('\n');
+        const read = (pem, passphrase) => code(() => crypto.createPrivateKey({{ key: pem, passphrase }})
+          .export({{ type: 'pkcs8', format: 'der' }}).toString('hex') === key);
+        const own = crypto.createPrivateKey({{ key: pem, passphrase }}).export({{ type, format: 'pem', cipher, passphrase }});
+        seen.push([read(pem, passphrase), read(own, passphrase), own.split('\n')[0] === pem.split('\n')[0],
+          read(pem), read(pem, 'another')]);
+      }}
+      export default seen;",
+    include_str!("fixtures/crypto_locked.node.json"),
+  );
+  let expected = serde_json::json!([true, true, true, "ERR_MISSING_PASSPHRASE", "ERR_OSSL_BAD_DECRYPT"]);
+  let out = module(&source).await;
+  for seen in out.as_array().unwrap() {
+    assert_eq!(*seen, expected);
+  }
+  assert_eq!(out.as_array().unwrap().len(), 5);
+}

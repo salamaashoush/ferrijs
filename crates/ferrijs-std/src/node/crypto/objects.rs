@@ -6,12 +6,14 @@ use std::sync::Arc;
 use rquickjs::class::Trace;
 use rquickjs::{BigInt, Class, Ctx, Function, IntoJs as _, JsLifetime, Object, Result, Value};
 
-use super::fault::{Fault, Thrown as _};
+use super::fault::{EVP, Fault, PEM, Thrown as _};
 use super::given::{self, bytes_as, encoded, is_bytes, member};
 use super::keys::{self, Key};
 use super::{Kept, crypto};
+use crate::crypto::envelope;
 use crate::crypto::kem::Kem;
 use crate::crypto::pair::{Algorithm, Curve, MlDsa, Pair};
+use crate::crypto::running::Listed;
 use crate::crypto::web::CryptoKey;
 use crate::node::render::text_of;
 use crate::node::{check, coded};
@@ -120,7 +122,7 @@ pub(super) fn prepare<'js>(ctx: &Ctx<'js>, key: &Value<'js>, what_for: For, name
   let undefined = Value::new_undefined(ctx.clone());
   if is_bytes(key)? {
     let pem = bytes_as(ctx, key, &undefined, name, given::BYTES)?;
-    return read(ctx, &pem, None, what_for);
+    return read(ctx, &pem, None, None, what_for);
   }
   if key.as_object().is_none() {
     return Err(check::invalid_type(ctx, name, what_for.expected(), key));
@@ -167,12 +169,16 @@ pub(super) fn prepare<'js>(ctx: &Ctx<'js>, key: &Value<'js>, what_for: For, name
     None
   };
   let passphrase = member(key, "passphrase")?;
-  if !passphrase.is_undefined() && !is_bytes(&passphrase)? {
+  let opens = if passphrase.is_undefined() || passphrase.is_null() {
+    None
+  } else if is_bytes(&passphrase)? {
+    Some(bytes_as(ctx, &passphrase, &encoding, name, given::BYTES)?)
+  } else {
     let name = format!("{name}.passphrase");
     return Err(check::invalid_value(ctx, "TypeError", &name, &passphrase, "is invalid"));
-  }
+  };
   let bytes = bytes_as(ctx, &data, &encoding, &inside, given::BYTES)?;
-  read(ctx, &bytes, der.as_deref(), what_for)
+  read(ctx, &bytes, der.as_deref(), opens.as_deref(), what_for)
 }
 
 /// A key from its own bytes, which say nothing of what they are.
@@ -251,10 +257,16 @@ fn not_raw(ctx: &Ctx<'_>) -> rquickjs::Error {
 }
 
 /// A key from PEM, or from DER of the type that is named.
-fn read(ctx: &Ctx<'_>, bytes: &[u8], der: Option<&str>, what_for: For) -> Result<Key> {
+fn read(
+  ctx: &Ctx<'_>,
+  bytes: &[u8],
+  der: Option<&str>,
+  passphrase: keys::Passphrase<'_>,
+  what_for: For,
+) -> Result<Key> {
   let key = match der {
-    Some(form) => keys::from_der(bytes, form),
-    None => keys::from_pem(&String::from_utf8_lossy(bytes)),
+    Some(form) => keys::from_der(bytes, form, passphrase),
+    None => keys::from_pem(&String::from_utf8_lossy(bytes), passphrase),
   };
   let key = key.or_throw(ctx)?;
   if what_for.is_private() && !key.is_private() {
@@ -267,6 +279,8 @@ fn read(ctx: &Ctx<'_>, bytes: &[u8], der: Option<&str>, what_for: For) -> Result
 struct Written {
   form: String,
   pem: bool,
+  /// What it is to be locked with.
+  lock: Option<(&'static Listed, Vec<u8>)>,
 }
 
 /// `options` for a key of the type `of`, checked as Node checks them.
@@ -304,6 +318,7 @@ fn output_form<'js>(ctx: &Ctx<'js>, options: &Value<'js>, name: &str, of: &str, 
       ));
     },
   }
+  let mut lock = None;
   if private {
     let (cipher, passphrase) = (member(options, "cipher")?, member(options, "passphrase")?);
     if !cipher.is_undefined() && !cipher.is_null() {
@@ -316,10 +331,22 @@ fn output_form<'js>(ctx: &Ctx<'js>, options: &Value<'js>, name: &str, of: &str, 
           "is invalid",
         ));
       }
-      let message = "Encrypting a private key on export is not supported";
-      return Err(coded(ctx, "Error", "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", message));
-    }
-    if !passphrase.is_undefined() {
+      if !pem && text != "pkcs8" {
+        return Err(incompatible(ctx, &text, "does not support encryption"));
+      }
+      if !is_bytes(&passphrase)? {
+        let name = named("passphrase");
+        return Err(check::invalid_value(ctx, "TypeError", &name, &passphrase, "is invalid"));
+      }
+      let encoding = member(options, "encoding")?;
+      let passphrase = bytes_as(ctx, &passphrase, &encoding, "passphrase", given::BYTES)?;
+      let listed = Listed::named(&text_of(&cipher)?)
+        .ok_or_else(|| coded(ctx, "Error", "ERR_CRYPTO_UNKNOWN_CIPHER", "Unknown cipher"))?;
+      if !envelope::can_seal(listed) {
+        return Err(Fault::openssl(EVP, 122, "cipher parameter error").throw(ctx));
+      }
+      lock = Some((listed, passphrase));
+    } else if !passphrase.is_undefined() {
       let reason = "is required when a passphrase is specified";
       return Err(check::invalid_value(
         ctx,
@@ -330,7 +357,7 @@ fn output_form<'js>(ctx: &Ctx<'js>, options: &Value<'js>, name: &str, of: &str, 
       ));
     }
   }
-  Ok(Written { form: text, pem })
+  Ok(Written { form: text, pem, lock })
 }
 
 fn text_if(value: &Value<'_>) -> Result<String> {
@@ -342,6 +369,9 @@ fn text_if(value: &Value<'_>) -> Result<String> {
 }
 
 fn written<'js>(ctx: &Ctx<'js>, key: &Pair, how: &Written) -> Result<Value<'js>> {
+  if let Some((cipher, passphrase)) = &how.lock {
+    return locked(ctx, key, how, cipher, passphrase);
+  }
   match keys::encoded(key, &how.form) {
     Some((der, label)) if how.pem => keys::pem(&der, label).into_js(ctx),
     Some((der, _)) => encoded(ctx, der, None),
@@ -351,6 +381,30 @@ fn written<'js>(ctx: &Ctx<'js>, key: &Pair, how: &Written) -> Result<Value<'js>>
       "can only be used for a different key type",
     )),
   }
+}
+
+/// The same under a passphrase. PKCS #8 has a form for that, and of any other only
+/// the PEM does.
+fn locked<'js>(ctx: &Ctx<'js>, key: &Pair, how: &Written, cipher: &Listed, passphrase: &[u8]) -> Result<Value<'js>> {
+  let failed = |_| Fault::using(crate::crypto::pair::Refused::Malformed).throw(ctx);
+  let Some((der, label)) = keys::encoded(key, &how.form) else {
+    let why = "can only be used for a different key type";
+    return Err(incompatible(ctx, &how.form, why));
+  };
+  if how.form == "pkcs8" {
+    let sealed = envelope::seal(&der, cipher, passphrase).map_err(failed)?;
+    return if how.pem {
+      keys::pem(&sealed, "ENCRYPTED PRIVATE KEY").into_js(ctx)
+    } else {
+      encoded(ctx, sealed, None)
+    };
+  }
+  if cipher.iv() == 0 {
+    return Err(Fault::openssl(PEM, 113, "unsupported cipher").throw(ctx));
+  }
+  let (by, body) = envelope::seal_pem(&der, cipher, passphrase).map_err(failed)?;
+  let header = format!("Proc-Type: 4,ENCRYPTED\nDEK-Info: {by}\n\n");
+  keys::pem_with(&body, label, &header).into_js(ctx)
 }
 
 /// A key of a new pair, as `options[name]` asks for it: written, or as an object

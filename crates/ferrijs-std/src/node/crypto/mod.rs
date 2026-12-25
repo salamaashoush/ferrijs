@@ -15,7 +15,7 @@ mod generate;
 pub(crate) mod given;
 mod groups;
 mod hash;
-mod keys;
+pub(in crate::node) mod keys;
 mod lazy;
 mod objects;
 pub(crate) mod random;

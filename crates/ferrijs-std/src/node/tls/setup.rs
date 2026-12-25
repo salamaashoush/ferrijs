@@ -351,32 +351,74 @@ impl Settled {
   }
 }
 
-/// PEM text, bytes of it, or a list of either; a key may be in an object that
-/// has its passphrase as well.
+/// PEM text, bytes of it, or a list of either.
 fn pem<'js>(ctx: &Ctx<'js>, options: &Object<'js>, name: &str) -> Result<Vec<Vec<u8>>> {
   let value: Value<'js> = options.get(name)?;
   if !check::truthy(&value)? {
     return Ok(Vec::new());
   }
+  if let Some(list) = value.as_array() {
+    return list
+      .iter::<Value<'js>>()
+      .map(|value| pem_bytes(ctx, &value?, name))
+      .collect();
+  }
+  Ok(vec![pem_bytes(ctx, &value, name)?])
+}
+
+fn pem_bytes<'js>(ctx: &Ctx<'js>, value: &Value<'js>, name: &str) -> Result<Vec<u8>> {
+  match value.as_string() {
+    Some(text) => Ok(text.to_string()?.into_bytes()),
+    None => crate::node::bytes::buffer_source_bytes(ctx, value).map_err(|_| {
+      ctx.catch();
+      let expected = "of type string or an instance of Buffer, TypedArray, or DataView";
+      check::invalid_type(ctx, &format!("options.{name}"), expected, value)
+    }),
+  }
+}
+
+/// The private keys, unlocked. Each may be in an object that has its passphrase as
+/// well.
+fn keys<'js>(ctx: &Ctx<'js>, options: &Object<'js>) -> Result<Vec<Vec<u8>>> {
+  let (value, shared): (Value<'js>, Value<'js>) = (options.get("key")?, options.get("passphrase")?);
+  if !check::truthy(&value)? {
+    return Ok(Vec::new());
+  }
   let one = |mut value: Value<'js>| -> Result<Vec<u8>> {
+    let mut opens = shared.clone();
     if let Some(object) = value.as_object()
       && object.contains_key("pem")?
     {
-      value = object.get("pem")?;
+      let (pem, own): (Value<'js>, Value<'js>) = (object.get("pem")?, object.get("passphrase")?);
+      if !own.is_undefined() {
+        opens = own;
+      }
+      value = pem;
     }
-    match value.as_string() {
-      Some(text) => Ok(text.to_string()?.into_bytes()),
-      None => crate::node::bytes::buffer_source_bytes(ctx, &value).map_err(|_| {
-        ctx.catch();
-        let expected = "of type string or an instance of Buffer, TypedArray, or DataView";
-        check::invalid_type(ctx, &format!("options.{name}"), expected, &value)
-      }),
-    }
+    let bytes = pem_bytes(ctx, &value, "key")?;
+    let opens = if opens.is_undefined() || opens.is_null() {
+      None
+    } else {
+      Some(pem_bytes(ctx, &opens, "passphrase")?)
+    };
+    unlocked(ctx, bytes, opens.as_deref())
   };
   if let Some(list) = value.as_array() {
     return list.iter::<Value<'js>>().map(|value| one(value?)).collect();
   }
   Ok(vec![one(value)?])
+}
+
+#[cfg(feature = "crypto")]
+fn unlocked(ctx: &Ctx<'_>, key: Vec<u8>, passphrase: Option<&[u8]>) -> Result<Vec<u8>> {
+  Ok(crate::node::crypto::keys::unlock(&key, passphrase, ctx)?.unwrap_or(key))
+}
+
+/// What opens one is part of `node:crypto`, so without that it stays as it is.
+#[cfg(not(feature = "crypto"))]
+#[allow(clippy::unnecessary_wraps)] // As the one that can fail.
+fn unlocked(_: &Ctx<'_>, key: Vec<u8>, _: Option<&[u8]>) -> Result<Vec<u8>> {
+  Ok(key)
 }
 
 fn bad_pem(ctx: &Ctx<'_>, what: &str) -> rquickjs::Error {
@@ -520,7 +562,7 @@ impl Wanted {
     Ok(Self {
       ca: pem(ctx, options, "ca")?,
       cert: pem(ctx, options, "cert")?,
-      key: pem(ctx, options, "key")?,
+      key: keys(ctx, options)?,
       versions: versions(ctx, options)?,
       alpn: alpn(ctx, options)?,
       reject: flag("rejectUnauthorized")? != Some(false),
