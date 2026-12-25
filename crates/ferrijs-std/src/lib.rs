@@ -92,6 +92,7 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   exceptions::init(ctx)?;
   call_site::install(ctx)?;
   json::init(ctx)?;
+  text::case::init(ctx)?;
   events::init(ctx)?;
   events::init_custom(ctx)?;
   abort::init(ctx)?;
@@ -208,6 +209,7 @@ pub fn init_lazy(ctx: &Ctx<'_>) -> Result<()> {
   exceptions::init(ctx)?;
   call_site::install(ctx)?;
   json::init(ctx)?;
+  text::case::init(ctx)?;
   events::init(ctx)?;
   abort::init(ctx)?;
   web::init_base(ctx)?;

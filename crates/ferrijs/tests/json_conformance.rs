@@ -231,3 +231,53 @@ async fn hostile_values_end_in_an_error() {
   let error = run.result.expect_err("there is no room for it");
   assert!(error.message.contains("memory"), "{}", error.message);
 }
+
+#[tokio::test]
+async fn case_is_changed_as_by_the_engine() {
+  let realm = Runtime::builder().build().await.expect("a realm");
+  let source = r"
+    const texts = ['', 'a', 'Hello World 123 [z]`{@', 'stra\u00dfe', '\u0130i', 'O\u03a3', '\u03a3', '\ud801\udc28', '\ud800a', '\ufb01x', 'a\0b'];
+    const thrown = (run) => { try { return run() } catch (error) { return error.name } };
+    const { toUpperCase: up, toLowerCase: low } = String.prototype;
+    return [texts.map((text) => escape(text.toUpperCase())), texts.map((text) => escape(text.toLowerCase())),
+      up.call(12), low.call(new String('AB')), up.call({ toString: () => 'x' }), low.call(true), thrown(() => up.call(null)), thrown(() => low.call(Symbol())),
+      [up.name, up.length, low.name, Object.keys(String.prototype).length], up.toString().includes('[native code]')];";
+  let run = realm.eval_script(source, &[], RunOptions::default()).await;
+  let node = serde_json::json!([
+    [
+      "",
+      "A",
+      "HELLO%20WORLD%20123%20%5BZ%5D%60%7B@",
+      "STRASSE",
+      "%u0130I",
+      "O%u03A3",
+      "%u03A3",
+      "%uD801%uDC00",
+      "%uD800A",
+      "FIX",
+      "A%00B"
+    ],
+    [
+      "",
+      "a",
+      "hello%20world%20123%20%5Bz%5D%60%7B@",
+      "stra%DFe",
+      "i%u0307i",
+      "o%u03C2",
+      "%u03C3",
+      "%uD801%uDC28",
+      "%uD800a",
+      "%uFB01x",
+      "a%00b"
+    ],
+    "12",
+    "ab",
+    "X",
+    "true",
+    "TypeError",
+    "TypeError",
+    ["toUpperCase", 0, "toLowerCase", 0],
+    true
+  ]);
+  assert_eq!(run.result.expect("the script runs"), node);
+}
