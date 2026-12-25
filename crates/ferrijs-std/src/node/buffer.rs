@@ -12,6 +12,7 @@ use rquickjs::function::{Constructor, Opt, This};
 use rquickjs::{Coerced, Ctx, FromJs, Function, Object, Result, TypedArray, Value};
 
 use super::coded;
+use crate::buffer::define;
 use crate::encoding::Encoder;
 
 /// `kMaxLength`, the bound `validateOffset` checks an offset against.
@@ -23,18 +24,47 @@ const MAX_LENGTH: f64 = 9_007_199_254_740_991.0;
 ///
 /// Propagates the property writes.
 pub fn install<'js>(ctx: &Ctx<'js>, buffer: &Constructor<'js>, prototype: &Object<'js>) -> Result<()> {
-  prototype.set("indexOf", Function::new(ctx.clone(), index_of)?.with_length(1)?)?;
-  prototype.set(
+  define(
+    prototype,
+    "indexOf",
+    Function::new(ctx.clone(), index_of)?.with_length(1)?,
+  )?;
+  define(
+    prototype,
     "lastIndexOf",
     Function::new(ctx.clone(), last_index_of)?.with_length(1)?,
   )?;
-  prototype.set("includes", Function::new(ctx.clone(), includes)?.with_length(1)?)?;
-  prototype.set("fill", Function::new(ctx.clone(), fill)?.with_length(1)?)?;
-  prototype.set("compare", Function::new(ctx.clone(), compare)?.with_length(1)?)?;
-  prototype.set("swap16", Function::new(ctx.clone(), |ctx, this| swap(ctx, this, 2))?)?;
-  prototype.set("swap32", Function::new(ctx.clone(), |ctx, this| swap(ctx, this, 4))?)?;
-  prototype.set("swap64", Function::new(ctx.clone(), |ctx, this| swap(ctx, this, 8))?)?;
-  buffer.set("compare", Function::new(ctx.clone(), compare_static)?.with_length(2)?)?;
+  define(
+    prototype,
+    "includes",
+    Function::new(ctx.clone(), includes)?.with_length(1)?,
+  )?;
+  define(prototype, "fill", Function::new(ctx.clone(), fill)?.with_length(1)?)?;
+  define(
+    prototype,
+    "compare",
+    Function::new(ctx.clone(), compare)?.with_length(1)?,
+  )?;
+  define(
+    prototype,
+    "swap16",
+    Function::new(ctx.clone(), |ctx, this| swap(ctx, this, 2))?,
+  )?;
+  define(
+    prototype,
+    "swap32",
+    Function::new(ctx.clone(), |ctx, this| swap(ctx, this, 4))?,
+  )?;
+  define(
+    prototype,
+    "swap64",
+    Function::new(ctx.clone(), |ctx, this| swap(ctx, this, 8))?,
+  )?;
+  define(
+    buffer,
+    "compare",
+    Function::new(ctx.clone(), compare_static)?.with_length(2)?,
+  )?;
   Ok(())
 }
 

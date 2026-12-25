@@ -975,3 +975,64 @@ async fn the_script_cache_stays_within_its_bound() {
     }
   }
 }
+
+/// What is made when it is first asked for is made after the freeze, on prototypes
+/// that cannot be assigned to.
+#[tokio::test]
+async fn everything_still_loads_in_a_frozen_realm() {
+  let rt = Runtime::builder()
+    .realm(RealmOptions {
+      freeze_intrinsics: true,
+      ..RealmOptions::default()
+    })
+    .permissions(Permissions::all())
+    .build()
+    .await
+    .expect("runtime");
+  let run = rt
+    .eval_script(
+      r"
+      const bad = {};
+      for (const name of Object.getOwnPropertyNames(globalThis)) { try { globalThis[name]; } catch (error) { bad[name] = String(error); } }
+      const { builtinModules } = require('module');
+      for (const name of builtinModules) { try { require(name); } catch (error) { bad[`require ${name}`] = String(error); } }
+      return [bad, builtinModules.length > 20, Buffer.from('ok').toString()];
+      ",
+      &[],
+      RunOptions::default(),
+    )
+    .await;
+  assert_eq!(ok(&run), &serde_json::json!([{}, true, "ok"]));
+}
+
+#[tokio::test]
+async fn no_way_to_a_compiler_is_left_without_eval() {
+  let rt = Runtime::builder()
+    .realm(RealmOptions {
+      eval: false,
+      ..RealmOptions::default()
+    })
+    .build()
+    .await
+    .expect("runtime");
+  let run = rt
+    .eval_script(
+      r"
+      const kinds = [() => {}, async () => {}, function* () {}, async function* () {}, class {}, Math.max];
+      const routes = { call: (C) => C('return 1'), new: (C) => new C('return 1'), apply: (C) => C.apply(null, ['1']),
+        reflect: (C) => Reflect.construct(C, ['1']), extends: (C) => new (class extends C {})('1'), bound: (C) => C.bind(null, '1')() };
+      const open = [];
+      for (const [at, kind] of kinds.entries()) {
+        for (const [name, route] of Object.entries(routes)) {
+          try { route(kind.constructor); open.push([at, name]); } catch (error) { if (error.name !== 'EvalError') open.push([at, name, String(error)]); }
+        }
+      }
+      for (const run of [() => eval('1'), () => (0, eval)('1'), () => Function('1')]) { try { run(); open.push(String(run)); } catch {} }
+      return [open, kinds[0] instanceof Function, kinds[0].constructor === Function];
+      ",
+      &[],
+      RunOptions::default(),
+    )
+    .await;
+  assert_eq!(ok(&run), &serde_json::json!([[], true, true]));
+}

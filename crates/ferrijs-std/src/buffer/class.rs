@@ -15,9 +15,10 @@ use crate::utils::{
   string::{get_coerced_string, get_string},
 };
 use rquickjs::{
-  Array, ArrayBuffer, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Result, TypedArray, Value,
+  Array, ArrayBuffer, Ctx, Exception, Function, IntoAtom, IntoJs, JsLifetime, Object, Result, TypedArray, Value,
   atom::PredefinedAtom,
   function::Constructor,
+  object::Property,
   prelude::{Func, Rest, This},
   qjs,
 };
@@ -906,12 +907,19 @@ unsafe extern "C" fn buffer_from_cfunc(
   }
 }
 
+/// Give an object a property of its own, as assigning to it does unless what it
+/// inherits is frozen: `Uint8Array` has a `from` and a `subarray` as well.
+pub(crate) fn define<'js>(object: &Object<'js>, name: impl IntoAtom<'js>, value: impl IntoJs<'js>) -> Result<()> {
+  let own = Property::from(value.into_js(object.ctx())?);
+  object.prop(name, own.writable().configurable().enumerable())
+}
+
 pub(crate) fn set_prototype<'js>(ctx: &Ctx<'js>, constructor: Object<'js>) -> Result<()> {
-  let () = &constructor.set("alloc", Func::from(alloc))?;
-  let () = &constructor.set("allocUnsafe", Func::from(alloc_unsafe))?;
-  let () = &constructor.set("allocUnsafeSlow", Func::from(alloc_unsafe))?;
-  let () = &constructor.set("byteLength", Func::from(byte_length))?;
-  let () = &constructor.set("concat", Func::from(concat))?;
+  define(&constructor, "alloc", Func::from(alloc))?;
+  define(&constructor, "allocUnsafe", Func::from(alloc_unsafe))?;
+  define(&constructor, "allocUnsafeSlow", Func::from(alloc_unsafe))?;
+  define(&constructor, "byteLength", Func::from(byte_length))?;
+  define(&constructor, "concat", Func::from(concat))?;
   let from_raw = unsafe {
     qjs::JS_NewCFunction2(
       ctx.as_raw().as_ptr(),
@@ -922,15 +930,17 @@ pub(crate) fn set_prototype<'js>(ctx: &Ctx<'js>, constructor: Object<'js>) -> Re
       0,
     )
   };
-  let () = &constructor.set(PredefinedAtom::From, unsafe { Value::from_raw(ctx.clone(), from_raw) })?;
-  let () = &constructor.set("isBuffer", Func::from(is_buffer))?;
-  let () = &constructor.set("isEncoding", Func::from(is_encoding))?;
+  define(&constructor, PredefinedAtom::From, unsafe {
+    Value::from_raw(ctx.clone(), from_raw)
+  })?;
+  define(&constructor, "isBuffer", Func::from(is_buffer))?;
+  define(&constructor, "isEncoding", Func::from(is_encoding))?;
 
   let prototype: &Object<'_> = &constructor.get(PredefinedAtom::Prototype)?;
-  prototype.set("copy", Func::from(copy))?;
-  prototype.set("subarray", Func::from(subarray))?;
-  prototype.set(PredefinedAtom::ToString, Func::from(to_string))?;
-  prototype.set("write", Func::from(write))?;
+  define(prototype, "copy", Func::from(copy))?;
+  define(prototype, "subarray", Func::from(subarray))?;
+  define(prototype, PredefinedAtom::ToString, Func::from(to_string))?;
+  define(prototype, "write", Func::from(write))?;
 
   // Set all write and read methods
   for kind in NumberKind::iter() {
@@ -938,11 +948,11 @@ pub(crate) fn set_prototype<'js>(ctx: &Ctx<'js>, constructor: Object<'js>) -> Re
       let write_func = Function::new(ctx.clone(), |t, c, v, o| write_buf(&t, &c, &v, &o, *endian, *kind))?;
       let read_func = Function::new(ctx.clone(), |t, c, o| read_buf(&t, &c, &o, *endian, *kind))?;
       if let Some(alias) = alias {
-        prototype.set(["write", alias].concat(), write_func.clone())?;
-        prototype.set(["read", alias].concat(), read_func.clone())?;
+        define(prototype, ["write", alias].concat(), write_func.clone())?;
+        define(prototype, ["read", alias].concat(), read_func.clone())?;
       }
-      prototype.set(["write", name].concat(), write_func)?;
-      prototype.set(["read", name].concat(), read_func)?;
+      define(prototype, ["write", name].concat(), write_func)?;
+      define(prototype, ["read", name].concat(), read_func)?;
     }
   }
 

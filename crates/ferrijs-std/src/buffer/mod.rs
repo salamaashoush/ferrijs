@@ -138,7 +138,8 @@ fn add_missing_prototype_methods<'js>(ctx: &Ctx<'js>) -> Result<()> {
   let buffer: Constructor<'js> = ctx.globals().get(stringify!(Buffer))?;
   let prototype: Object<'js> = buffer.get(rquickjs::atom::PredefinedAtom::Prototype)?;
 
-  prototype.set(
+  class::define(
+    &prototype,
     "equals",
     Function::new(
       ctx.clone(),
@@ -149,7 +150,8 @@ fn add_missing_prototype_methods<'js>(ctx: &Ctx<'js>) -> Result<()> {
     )?,
   )?;
 
-  prototype.set(
+  class::define(
+    &prototype,
     "toJSON",
     Function::new(
       ctx.clone(),
