@@ -103,7 +103,7 @@ fn compare<'js>(
 }
 
 fn equal<'js>(ctx: Ctx<'js>, actual: Value<'js>, expected: Value<'js>, message: Opt<Value<'js>>) -> Result<()> {
-  let passed = loose_equal(&actual, &expected);
+  let passed = loose_equal(&actual, &expected)?;
   compare(
     &ctx,
     actual,
@@ -116,7 +116,7 @@ fn equal<'js>(ctx: Ctx<'js>, actual: Value<'js>, expected: Value<'js>, message: 
 }
 
 fn not_equal<'js>(ctx: Ctx<'js>, actual: Value<'js>, expected: Value<'js>, message: Opt<Value<'js>>) -> Result<()> {
-  let passed = !loose_equal(&actual, &expected);
+  let passed = !loose_equal(&actual, &expected)?;
   compare(
     &ctx,
     actual,
@@ -364,20 +364,42 @@ fn throws<'js>(ctx: Ctx<'js>, body: Function<'js>, rest: Rest<Value<'js>>) -> Re
 }
 
 fn does_not_throw<'js>(ctx: Ctx<'js>, body: Function<'js>, rest: Rest<Value<'js>>) -> Result<()> {
-  let (_, message) = split_expectation(&rest.0);
-  if body.call::<_, Value<'js>>(()).is_ok() {
-    Ok(())
-  } else {
-    let caught = ctx.catch();
-    Err(fail_with(
-      &ctx,
-      message,
-      format!("Got unwanted exception: {}", render(&caught)),
-      caught,
-      Value::new_undefined(ctx.clone()),
-      "doesNotThrow",
-    ))
+  match body.call::<_, Value<'js>>(()) {
+    Ok(_) => Ok(()),
+    Err(error) => {
+      let caught = crate::utils::native::caught(&ctx, error)?;
+      Err(unwanted(&ctx, caught, &rest.0, "exception", "doesNotThrow"))
+    },
   }
+}
+
+/// An error that was not to be. One that is not of the kind asked about is
+/// passed on as it is.
+fn unwanted<'js>(
+  ctx: &Ctx<'js>,
+  caught: Value<'js>,
+  rest: &[Value<'js>],
+  what: &str,
+  operator: &str,
+) -> rquickjs::Error {
+  let (expected, message) = split_expectation(rest);
+  if let Some(expected) = &expected {
+    match thrown_matches(ctx, &caught, expected) {
+      Ok(true) => {},
+      Ok(false) => return ctx.throw(caught),
+      Err(error) => return error,
+    }
+  }
+  let shown = render(&caught);
+  let expected = expected.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+  fail_with(
+    ctx,
+    message,
+    format!("Got unwanted {what}: {shown}"),
+    caught,
+    expected,
+    operator,
+  )
 }
 
 /// `(expected?, message?)`: a string in the first slot is the message,
@@ -393,9 +415,8 @@ fn split_expectation<'js>(rest: &[Value<'js>]) -> (Option<Value<'js>>, Opt<Value
 
 async fn rejects<'js>(ctx: Ctx<'js>, subject: Value<'js>, rest: Rest<Value<'js>>) -> Result<()> {
   let (expected, message) = split_expectation(&rest.0);
-  match await_subject(&ctx, subject).await {
-    Err(_) => {
-      let caught = ctx.catch();
+  match await_subject(&ctx, subject).await? {
+    Some(caught) => {
       if let Some(expected) = expected
         && !thrown_matches(&ctx, &caught, &expected)?
       {
@@ -410,7 +431,7 @@ async fn rejects<'js>(ctx: Ctx<'js>, subject: Value<'js>, rest: Rest<Value<'js>>
       }
       Ok(())
     },
-    Ok(()) => Err(fail_with(
+    None => Err(fail_with(
       &ctx,
       message,
       "Missing expected rejection.".to_string(),
@@ -422,36 +443,55 @@ async fn rejects<'js>(ctx: Ctx<'js>, subject: Value<'js>, rest: Rest<Value<'js>>
 }
 
 async fn does_not_reject<'js>(ctx: Ctx<'js>, subject: Value<'js>, rest: Rest<Value<'js>>) -> Result<()> {
-  let (_, message) = split_expectation(&rest.0);
-  if let Ok(()) = await_subject(&ctx, subject).await {
-    Ok(())
-  } else {
-    let caught = ctx.catch();
-    Err(fail_with(
-      &ctx,
-      message,
-      format!("Got unwanted rejection: {}", render(&caught)),
-      caught,
-      Value::new_undefined(ctx.clone()),
-      "doesNotReject",
-    ))
+  match await_subject(&ctx, subject).await? {
+    None => Ok(()),
+    Some(caught) => Err(unwanted(&ctx, caught, &rest.0, "rejection", "doesNotReject")),
   }
 }
 
-/// Both async assertions accept a promise or a function returning one.
-async fn await_subject<'js>(ctx: &Ctx<'js>, subject: Value<'js>) -> Result<()> {
-  let promise: Value<'js> = if let Some(f) = subject.as_function() {
-    f.call(())?
-  } else {
+/// What the promise given, or answered by the function given, is rejected with;
+/// `None` when it is kept. Anything else is the caller's mistake and no
+/// rejection, and so is what the function throws.
+async fn await_subject<'js>(ctx: &Ctx<'js>, subject: Value<'js>) -> Result<Option<Value<'js>>> {
+  let promise = if let Some(f) = subject.as_function() {
+    let answer: Value<'js> = f.call(())?;
+    if !is_promise(&answer)? {
+      let message = format!(
+        "Expected instance of Promise to be returned from the \"promiseFn\" function but got {}.",
+        super::path::received(ctx, &answer)
+      );
+      return Err(super::coded(ctx, "TypeError", "ERR_INVALID_RETURN_VALUE", &message));
+    }
+    answer
+  } else if is_promise(&subject)? {
     subject
+  } else {
+    let expected = "of type function or an instance of Promise";
+    return Err(super::check::invalid_type(ctx, "promiseFn", expected, &subject));
   };
-  match promise.into_promise() {
-    Some(p) => p.into_future::<Value<'js>>().await.map(|_| ()),
-    None => Err(rquickjs::Exception::throw_type(
-      ctx,
-      "The \"promiseFn\" argument must be a function or a Promise",
-    )),
+  let promise = if let Some(promise) = promise.as_promise() {
+    promise.clone()
+  } else {
+    let (own, resolve, _) = rquickjs::Promise::new(ctx)?;
+    resolve.call::<_, ()>((promise,))?;
+    own
+  };
+  match promise.into_future::<Value<'js>>().await {
+    Ok(_) => Ok(None),
+    Err(error) => crate::utils::native::caught(ctx, error).map(Some),
   }
+}
+
+/// A promise, or what has its `then` and `catch`.
+fn is_promise(value: &Value<'_>) -> Result<bool> {
+  if value.is_promise() {
+    return Ok(true);
+  }
+  let Some(object) = value.as_object().filter(|_| !value.is_function()) else {
+    return Ok(false);
+  };
+  let is_method = |name: &str| object.get::<_, Value<'_>>(name).map(|method| method.is_function());
+  Ok(is_method("then")? && is_method("catch")?)
 }
 
 fn fail<'js>(ctx: Ctx<'js>, message: Opt<Value<'js>>) -> Result<()> {

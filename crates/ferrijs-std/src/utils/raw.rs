@@ -30,6 +30,58 @@ unsafe impl JsLifetime<'_> for Id {
   type Changed<'to> = Id;
 }
 
+impl Id {
+  /// One the engine always has.
+  pub fn known(name: rquickjs::atom::PredefinedAtom) -> Self {
+    Self(name as qjs::JSAtom)
+  }
+}
+
+/// The names of an object's own enumerable properties: indices, texts, then
+/// symbols.
+pub struct Keys<'c> {
+  engine: Engine<'c>,
+  table: *mut qjs::JSPropertyEnum,
+  count: u32,
+}
+
+impl Keys<'_> {
+  pub fn len(&self) -> usize {
+    self.count as usize
+  }
+
+  pub fn at(&self, index: usize) -> Id {
+    assert!(index < self.len(), "a name that is not there");
+    // SAFETY: within the table, which lives as long as this.
+    Id(unsafe { (*self.table.add(index)).atom })
+  }
+
+  pub fn iter(&self) -> impl Iterator<Item = Id> {
+    (0..self.len()).map(|index| self.at(index))
+  }
+}
+
+impl Drop for Keys<'_> {
+  fn drop(&mut self) {
+    if !self.table.is_null() {
+      // SAFETY: the table and count the engine gave, freed once.
+      unsafe { qjs::JS_FreePropertyEnum(self.engine.ctx, self.table, self.count) };
+    }
+  }
+}
+
+impl Id {
+  pub(crate) fn raw(self) -> qjs::JSAtom {
+    self.0
+  }
+
+  /// Whether it is an array's index, which the engine keeps in the atom itself
+  /// with its top bit for a mark.
+  pub fn is_index(self) -> bool {
+    self.0 >> 31 != 0
+  }
+}
+
 impl<'js> Name<'js> {
   pub fn new(ctx: &Ctx<'js>, text: &str) -> Result<Self> {
     Self::of(&rquickjs::String::from_str(ctx.clone(), text)?.into_value())
@@ -175,6 +227,62 @@ impl<'c> Engine<'c> {
   }
 }
 
+/// How deep native code of ours has gone into a script's value, which may be
+/// nested deeper than any thread's stack goes.
+pub struct Stack<'c> {
+  engine: Engine<'c>,
+  level: usize,
+  probe: Option<Own<'c>>,
+}
+
+impl<'c> Stack<'c> {
+  /// How many levels go by between two looks at what is left.
+  const UNSEEN: usize = 8;
+
+  pub fn new(engine: Engine<'c>) -> Self {
+    Self {
+      engine,
+      level: 0,
+      probe: None,
+    }
+  }
+
+  /// Go a level deeper, or fail as the engine does where the realm's stack is
+  /// used up.
+  pub fn enter(&mut self) -> Result<()> {
+    /// It does nothing. The engine looks at the stack before it calls one, as
+    /// it does not for one of [`super::native`]'s.
+    unsafe extern "C" fn nothing(
+      _: *mut qjs::JSContext,
+      _: qjs::JSValue,
+      _: std::ffi::c_int,
+      _: *mut qjs::JSValue,
+    ) -> qjs::JSValue {
+      qjs::JS_UNDEFINED
+    }
+    self.level += 1;
+    if !self.level.is_multiple_of(Self::UNSEEN) {
+      return Ok(());
+    }
+    let engine = self.engine;
+    let probe = if let Some(probe) = self.probe.take() {
+      probe
+    } else {
+      let kind = qjs::JSCFunctionEnum_JS_CFUNC_generic;
+      // SAFETY: a live context and a function of the kind it is said to be.
+      engine.own(unsafe { qjs::JS_NewCFunction2(engine.ctx, Some(nothing), c"".as_ptr(), 0, kind, 0) })?
+    };
+    let undefined = engine.undefined();
+    probe.by_ref().call(undefined.by_ref(), &[])?;
+    self.probe = Some(probe);
+    Ok(())
+  }
+
+  pub fn leave(&mut self) {
+    self.level -= 1;
+  }
+}
+
 /// A value something else keeps alive.
 #[derive(Clone, Copy)]
 pub struct Ref<'a, 'c> {
@@ -274,6 +382,21 @@ impl<'a, 'c> Ref<'a, 'c> {
     self.value
   }
 
+  /// Where an object is, which tells it from every other for as long as it
+  /// lives.
+  pub fn address(self) -> *mut std::ffi::c_void {
+    // SAFETY: only an object has a place, and only the place is read.
+    if self.is_object() {
+      unsafe { qjs::JS_VALUE_GET_PTR(self.value) }
+    } else {
+      std::ptr::null_mut()
+    }
+  }
+
+  pub fn is_empty_text(self) -> bool {
+    self.is_string() && self.len().is_ok_and(|length| length == 0)
+  }
+
   /// Whether both are the very same object.
   pub fn is_same(self, other: Ref<'_, '_>) -> bool {
     self.is_object()
@@ -304,6 +427,10 @@ impl<'a, 'c> Ref<'a, 'c> {
 
   pub fn is_string(self) -> bool {
     unsafe { qjs::JS_IsString(self.value) }
+  }
+
+  pub fn is_symbol(self) -> bool {
+    unsafe { qjs::JS_VALUE_GET_TAG(self.value) == qjs::JS_TAG_SYMBOL }
   }
 
   pub fn is_null(self) -> bool {
@@ -467,6 +594,61 @@ impl<'a, 'c> Ref<'a, 'c> {
 
   pub fn put(self, index: u32, value: Own<'_>) -> Result<()> {
     done(unsafe { qjs::JS_SetPropertyUint32(self.engine.ctx, self.value, index, value.into_raw()) })
+  }
+
+  pub fn keys(self, symbols: bool) -> Result<Keys<'c>> {
+    let mut flags = qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY;
+    if symbols {
+      flags |= qjs::JS_GPN_SYMBOL_MASK;
+    }
+    let mut table = std::ptr::null_mut();
+    let mut count = 0;
+    done(unsafe {
+      qjs::JS_GetOwnPropertyNames(
+        self.engine.ctx,
+        &raw mut table,
+        &raw mut count,
+        self.value,
+        flags.cast_signed(),
+      )
+    })?;
+    Ok(Keys {
+      engine: self.engine,
+      table,
+      count,
+    })
+  }
+
+  /// Whether it has that property of its own, and then whether it is
+  /// enumerable. A getter is not called.
+  pub fn own(self, name: Id) -> Result<Option<bool>> {
+    let mut found = std::mem::MaybeUninit::<qjs::JSPropertyDescriptor>::uninit();
+    unsafe {
+      let raw = self.engine.ctx;
+      match qjs::JS_GetOwnProperty(raw, found.as_mut_ptr(), self.value, name.0) {
+        0 => Ok(None),
+        got if got < 0 => Err(Error::Exception),
+        _ => {
+          let found = found.assume_init();
+          for value in [found.value, found.getter, found.setter] {
+            qjs::JS_FreeValue(raw, value);
+          }
+          Ok(Some(found.flags & qjs::JS_PROP_ENUMERABLE.cast_signed() != 0))
+        },
+      }
+    }
+  }
+
+  /// `Object.is`.
+  pub fn is_same_value(self, other: Ref<'_, '_>) -> bool {
+    unsafe { qjs::JS_IsSameValue(self.engine.ctx, self.value, other.value) }
+  }
+
+  /// `==`, which may run a script's `valueOf`.
+  pub fn is_loosely(self, other: Ref<'_, '_>) -> Result<bool> {
+    let equal = unsafe { qjs::JS_IsEqual(self.engine.ctx, self.value, other.value) };
+    done(equal.min(0))?;
+    Ok(equal > 0)
   }
 
   /// The length of an array.

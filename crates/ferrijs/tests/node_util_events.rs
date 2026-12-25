@@ -195,3 +195,139 @@ async fn an_emitter_does_what_nodes_does() {
   }
   assert_eq!(ours.len(), node.len());
 }
+
+#[tokio::test]
+async fn deep_equality_looks_into_collections_and_buffers() {
+  let rt = runtime().await;
+  let value = run(
+    r"
+    import util from 'node:util';
+    import assert from 'node:assert';
+    const strictly = (a, b) => util.isDeepStrictEqual(a, b);
+    const loosely = (a, b) => { try { assert.deepEqual(a, b); return true; } catch { return false; } };
+    const cycle = () => { const one = { a: 1 }; one.self = one; return one; };
+    export default {
+      maps: [strictly(new Map([[1, 2]]), new Map([[1, 3]])), strictly(new Map([[{ a: 1 }, 2]]), new Map([[{ a: 1 }, 2]]))],
+      sets: [strictly(new Set([1]), new Set([2])), strictly(new Set([{ a: 1 }, 1]), new Set([1, { a: 1 }]))],
+      loose: [loosely(new Set([1, '2']), new Set(['1', 2])), loosely([1], ['1'])],
+      bytes: [strictly(new Uint8Array([1]), new Uint8Array([2])), strictly(new Uint8Array([1]).buffer, new Uint8Array([1]).buffer)],
+      errors: [strictly(new Error('a'), new Error('b')), strictly(new Error('a'), new Error('a'))],
+      dates: strictly(new Date(1), new Date(2)),
+      holes: strictly([, 1], [undefined, 1]),
+      cycles: strictly(cycle(), cycle()),
+      partial: util.isPartialDeepStrictEqual({ a: 1, b: { c: [1, 2, 3] } }, { b: { c: [1, 3] } }),
+    };
+    ",
+    &rt,
+  )
+  .await;
+  assert_eq!(
+    value,
+    serde_json::json!({
+      "maps": [false, true],
+      "sets": [false, true],
+      "loose": [true, true],
+      "bytes": [false, true],
+      "errors": [false, true],
+      "dates": false,
+      "holes": false,
+      "cycles": true,
+      "partial": true,
+    })
+  );
+}
+
+#[tokio::test]
+async fn types_are_told_by_class_and_not_by_tag() {
+  let rt = runtime().await;
+  let value = run(
+    r"
+    import { types } from 'node:util';
+    const tagged = Object.defineProperty(new Uint8Array(), Symbol.toStringTag, { value: 'Date' });
+    async function* both() {}
+    export default [
+      types.isDate({ [Symbol.toStringTag]: 'Date' }), types.isUint8Array(tagged), types.isDate(tagged),
+      types.isGeneratorFunction(both), types.isAsyncFunction(both), types.isGeneratorObject(both()),
+      types.isMapIterator(new Map().keys()), types.isArgumentsObject((function () { return arguments; })()),
+      types.isBoxedPrimitive(Object(1n)), types.isMap(new Proxy(new Map(), {})),
+    ];
+    ",
+    &rt,
+  )
+  .await;
+  assert_eq!(
+    value,
+    serde_json::json!([false, true, false, true, true, true, true, true, true, false])
+  );
+}
+
+#[tokio::test]
+async fn wrappers_keep_what_they_wrap() {
+  let rt = runtime().await;
+  let value = run(
+    r"
+    import util from 'node:util';
+    class Base { constructor(x) { this.x = x; } static of() { return 'of'; } }
+    const Old = util.deprecate(Base, 'Base is old', 'DEP_T');
+    class Next extends Old {}
+    const read = Object.assign((a, done) => done(null, a), { extra: 1 });
+    const promised = util.promisify(read);
+    const called = util.callbackify(async function read(a) { if (a) return a; throw null; });
+    const answered = (...args) => new Promise((resolve) => called(...args, (error, value) => resolve([error?.code ?? null, value ?? null])));
+    export default [
+      new Old(1).x, new Next(2).x, new Next(2) instanceof Old, Old.of(), Old.length,
+      promised.extra, await promised(3), util.promisify(promised) === promised,
+      called.name, called.length, await answered(4), await answered(0),
+    ];
+    ",
+    &rt,
+  )
+  .await;
+  assert_eq!(
+    value,
+    serde_json::json!([
+      1,
+      2,
+      true,
+      "of",
+      1,
+      1,
+      3,
+      true,
+      "readCallbackified",
+      2,
+      [null, 4],
+      ["ERR_FALSY_VALUE_REJECTION", null],
+    ])
+  );
+}
+
+#[tokio::test]
+async fn an_expected_rejection_is_the_promises_and_not_the_callers_mistake() {
+  let rt = runtime().await;
+  let value = run(
+    r"
+    import assert from 'node:assert';
+    const told = (promise) => promise.then(() => 'passed', (error) => error.code ?? error.message);
+    export default [
+      await told(assert.rejects(() => { throw new Error('mine'); })),
+      await told(assert.rejects(() => 1)),
+      await told(assert.rejects(1)),
+      await told(assert.rejects(async () => { throw new Error('theirs'); })),
+      await told(assert.rejects(async () => 1)),
+    ];
+    ",
+    &rt,
+  )
+  .await;
+  assert_eq!(
+    value,
+    serde_json::json!([
+      "mine",
+      "ERR_INVALID_RETURN_VALUE",
+      "ERR_INVALID_ARG_TYPE",
+      "passed",
+      "ERR_ASSERTION"
+    ])
+  );
+}

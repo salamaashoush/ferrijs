@@ -38,11 +38,80 @@ const ERRORS: &[(i32, &str, &str)] = &[
   (libc::ETIMEDOUT, "ETIMEDOUT", "connection timed out"),
 ];
 
+/// What libuv has beside: errors a script asks about by number, and that no call
+/// of ours is likely to fail with.
+#[cfg(unix)]
+const RARE: &[(i32, &str, &str)] = &[
+  (libc::E2BIG, "E2BIG", "argument list too long"),
+  (libc::EAGAIN, "EAGAIN", "resource temporarily unavailable"),
+  (libc::EALREADY, "EALREADY", "connection already in progress"),
+  (libc::ECANCELED, "ECANCELED", "operation canceled"),
+  (libc::EDESTADDRREQ, "EDESTADDRREQ", "destination address required"),
+  (libc::EFAULT, "EFAULT", "bad address in system call argument"),
+  (libc::EFBIG, "EFBIG", "file too large"),
+  (libc::EHOSTDOWN, "EHOSTDOWN", "host is down"),
+  (libc::EILSEQ, "EILSEQ", "illegal byte sequence"),
+  (libc::EINTR, "EINTR", "interrupted system call"),
+  (libc::EISCONN, "EISCONN", "socket is already connected"),
+  (libc::EMLINK, "EMLINK", "too many links"),
+  (libc::EMSGSIZE, "EMSGSIZE", "message too long"),
+  (libc::ENETDOWN, "ENETDOWN", "network is down"),
+  (libc::ENFILE, "ENFILE", "file table overflow"),
+  (libc::ENOBUFS, "ENOBUFS", "no buffer space available"),
+  (libc::ENODATA, "ENODATA", "no data available"),
+  (libc::ENODEV, "ENODEV", "no such device"),
+  (libc::ENOPROTOOPT, "ENOPROTOOPT", "protocol not available"),
+  (libc::ENOSYS, "ENOSYS", "function not implemented"),
+  (libc::ENOTSOCK, "ENOTSOCK", "socket operation on non-socket"),
+  (libc::ENOTSUP, "ENOTSUP", "operation not supported on socket"),
+  (libc::ENOTTY, "ENOTTY", "inappropriate ioctl for device"),
+  (libc::ENXIO, "ENXIO", "no such device or address"),
+  (libc::EOVERFLOW, "EOVERFLOW", "value too large for defined data type"),
+  (libc::EPROTO, "EPROTO", "protocol error"),
+  (libc::EPROTONOSUPPORT, "EPROTONOSUPPORT", "protocol not supported"),
+  (libc::EPROTOTYPE, "EPROTOTYPE", "protocol wrong type for socket"),
+  (libc::ERANGE, "ERANGE", "result too large"),
+  (
+    libc::ESHUTDOWN,
+    "ESHUTDOWN",
+    "cannot send after transport endpoint shutdown",
+  ),
+  (libc::ESOCKTNOSUPPORT, "ESOCKTNOSUPPORT", "socket type not supported"),
+  (libc::ESPIPE, "ESPIPE", "invalid seek"),
+  (libc::ESRCH, "ESRCH", "no such process"),
+  (libc::ETXTBSY, "ETXTBSY", "text file is busy"),
+  (3000, "EAI_ADDRFAMILY", "address family not supported"),
+  (3001, "EAI_AGAIN", "temporary failure"),
+  (3002, "EAI_BADFLAGS", "bad ai_flags value"),
+  (3003, "EAI_CANCELED", "request canceled"),
+  (3004, "EAI_FAIL", "permanent failure"),
+  (3005, "EAI_FAMILY", "ai_family not supported"),
+  (3006, "EAI_MEMORY", "out of memory"),
+  (3007, "EAI_NODATA", "no address"),
+  (3008, "EAI_NONAME", "unknown node or service"),
+  (3009, "EAI_OVERFLOW", "argument buffer overflow"),
+  (3010, "EAI_SERVICE", "service not available for socket type"),
+  (3011, "EAI_SOCKTYPE", "socket type not supported"),
+  (3013, "EAI_BADHINTS", "invalid value for hints"),
+  (3014, "EAI_PROTOCOL", "resolved protocol is unknown"),
+  (4080, "ECHARSET", "invalid Unicode character"),
+  (4094, "UNKNOWN", "unknown error"),
+  (4095, "EOF", "end of file"),
+];
+#[cfg(not(unix))]
+const RARE: &[(i32, &str, &str)] = &[];
+
+/// The name and the message of the error Node numbers `number`.
+pub(crate) fn known(number: i32) -> Option<(&'static str, &'static str)> {
+  let found = ERRORS.iter().chain(RARE).find(|(errno, ..)| *errno == -number);
+  found.map(|(_, name, message)| (*name, *message))
+}
+
 /// `[-errno, [name, message]]` for each error known by name, as
 /// `util.getSystemErrorMap` lists them.
 pub(crate) fn names<'js>(ctx: &Ctx<'js>) -> Result<Array<'js>> {
   let entries = Array::new(ctx.clone())?;
-  for (index, (errno, name, message)) in ERRORS.iter().enumerate() {
+  for (index, (errno, name, message)) in ERRORS.iter().chain(RARE).enumerate() {
     let named = Array::new(ctx.clone())?;
     named.set(0, *name)?;
     named.set(1, *message)?;

@@ -130,8 +130,7 @@ fn post<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
     return Err(rquickjs::Exception::throw_type(ctx, "postMessage requires a message"));
   }
   let buffers = transferred(ctx, &call.arg(1))?;
-  let clone: Function<'js> = ctx.globals().get("structuredClone")?;
-  let message: Value<'js> = clone.call((call.arg(0),))?;
+  let message = super::clone::clone(ctx, &call.arg(0))?;
   give_up(&buffers)?;
   let peer = own.borrow().peer.clone();
   if let Some(peer) = peer {

@@ -391,6 +391,9 @@ impl Walker {
   }
 
   unsafe fn seq(&mut self, array: qjs::JSValue) -> Walked<serde_json::Value> {
+    if !unsafe { ferrijs_serde::may_enter(self.ctx, self.stack.len()) } {
+      return Err(Failed);
+    }
     self.stack.push(array);
     let out = unsafe { self.seq_items(array) };
     self.stack.pop();
@@ -455,6 +458,9 @@ impl Walker {
   }
 
   unsafe fn map(&mut self, object: qjs::JSValue) -> Walked<serde_json::Value> {
+    if !unsafe { ferrijs_serde::may_enter(self.ctx, self.stack.len()) } {
+      return Err(Failed);
+    }
     self.stack.push(object);
     let out = unsafe { self.map_entries(object) };
     self.stack.pop();

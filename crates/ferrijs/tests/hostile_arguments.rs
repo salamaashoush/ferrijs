@@ -189,3 +189,40 @@ async fn keys_need_not_name_their_algorithm() {
     .await;
   assert_eq!(run.result.unwrap(), "taken,taken,DataError,taken,taken,DataError");
 }
+
+#[tokio::test]
+async fn a_value_nested_past_the_stack_is_refused() {
+  let nested = "import util from 'node:util';
+    const nested = () => { let value = 1; for (let i = 0; i < 50000; i++) value = { value }; return value; };
+    const [a, b] = [nested(), nested()];";
+  let realm = Runtime::builder().build().await.expect("runtime");
+  let source = format!(
+    "{nested}
+     const threw = (call) => {{ try {{ call(); return 'nothing'; }} catch (error) {{ return error.name; }} }};
+     export default [
+       threw(() => structuredClone(a)),
+       threw(() => new MessageChannel().port1.postMessage(a)),
+       threw(() => util.isDeepStrictEqual(a, b)),
+       threw(() => new Response(a)),
+     ];"
+  );
+  let run = realm
+    .eval_module_source("nested.mjs", &source, &[], RunOptions::default())
+    .await;
+  let value = run.result.unwrap_or_else(|e| panic!("{e}"));
+  assert_eq!(
+    value,
+    serde_json::json!(["RangeError", "RangeError", "RangeError", "nothing"])
+  );
+
+  // What it answers with is as deep, and the host walks it.
+  let run: ferrijs::Run<serde_json::Value> = realm
+    .eval_module_source(
+      "answer.mjs",
+      &format!("{nested} export default a;"),
+      &[],
+      RunOptions::default(),
+    )
+    .await;
+  drop(run);
+}

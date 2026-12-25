@@ -180,7 +180,7 @@ impl DOMException {
   }
 
   #[qjs(get, enumerable, configurable)]
-  fn message(&self) -> &str {
+  pub(crate) fn message(&self) -> &str {
     self.message.as_str()
   }
 

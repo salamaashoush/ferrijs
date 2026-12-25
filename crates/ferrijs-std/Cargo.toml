@@ -47,6 +47,7 @@ urlpattern = ["dep:urlpattern"]
 watch = ["dep:notify"]
 
 [dependencies]
+rustc-hash = { workspace = true }
 futures-util = { workspace = true }
 ferrijs-permissions = { workspace = true }
 either = { workspace = true }

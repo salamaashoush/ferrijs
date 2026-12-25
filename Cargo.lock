@@ -1152,6 +1152,7 @@ dependencies = [
  "pkcs8",
  "rand",
  "rquickjs",
+ "rustc-hash",
  "rustls",
  "rustls-platform-verifier",
  "serde_json",

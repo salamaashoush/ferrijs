@@ -6,7 +6,7 @@ use rquickjs::{
   atom::PredefinedAtom,
   function::This,
   object::ObjectIter,
-  qjs::{JS_GetClassID, JS_GetProperty, JS_GetPropertyUint32, JS_TAG_EXCEPTION, JS_VALUE_GET_NORM_TAG},
+  qjs::{self, JS_GetClassID, JS_GetProperty, JS_GetPropertyUint32, JS_TAG_EXCEPTION, JS_VALUE_GET_NORM_TAG},
 };
 use serde::{
   de::{self, IntoDeserializer},
@@ -59,6 +59,47 @@ pub struct Deserializer<'js> {
   current_kv: Option<Value<'js>>,
   /// Stack to track circular dependencies.
   stack: Vec<Value<'js>>,
+}
+
+/// How deep a value may be nested. A script decides how deep it is, and what
+/// the host then does with the answer recurses as well: past the end of the
+/// thread's stack the process is gone.
+const DEEPEST: usize = 512;
+
+/// Whether a walk may go into a value `level` deep, with a `RangeError` pending
+/// where not. It asks the engine now and then how much of the stack is left.
+///
+/// # Safety
+///
+/// `raw` is a live context, on the thread that may use it.
+#[must_use]
+pub unsafe fn may_enter(raw: *mut qjs::JSContext, level: usize) -> bool {
+  /// It does nothing. The engine looks at the stack before it calls one.
+  unsafe extern "C" fn nothing(
+    _: *mut qjs::JSContext,
+    _: qjs::JSValue,
+    _: core::ffi::c_int,
+    _: *mut qjs::JSValue,
+  ) -> qjs::JSValue {
+    qjs::JS_UNDEFINED
+  }
+  if level >= DEEPEST {
+    // SAFETY: the caller's context, and a message that needs no arguments.
+    unsafe { qjs::JS_ThrowRangeError(raw, c"value is nested too deep".as_ptr()) };
+    return false;
+  }
+  if level % 8 != 7 {
+    return true;
+  }
+  // SAFETY: a live context, and a function of the kind it is said to be, which
+  // is let go of again. What it answers needs no freeing.
+  unsafe {
+    let kind = qjs::JSCFunctionEnum_JS_CFUNC_generic;
+    let probe = qjs::JS_NewCFunction2(raw, Some(nothing), c"".as_ptr(), 0, kind, 0);
+    let answer = qjs::JS_Call(raw, probe, qjs::JS_UNDEFINED, 0, core::ptr::null_mut());
+    qjs::JS_FreeValue(raw, probe);
+    !qjs::JS_IsException(answer)
+  }
 }
 
 impl<'js> Deserializer<'js> {
@@ -177,6 +218,10 @@ impl<'js> Deserializer<'js> {
   /// checks the current value stack to ensure that if the same value (tag and
   /// bits) is found again a proper error is raised.
   fn check_cycles(&self) -> Result<()> {
+    // SAFETY: the context of a live value.
+    if !unsafe { may_enter(self.value.ctx().as_raw().as_ptr(), self.stack.len()) } {
+      return Err(Error::new(rquickjs::Error::Exception));
+    }
     for val in self.stack.iter().rev() {
       if self.value.eq(val) {
         return Err(Error::new(Exception::throw_type(val.ctx(), "circular dependency")));

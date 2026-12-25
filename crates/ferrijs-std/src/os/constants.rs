@@ -165,7 +165,7 @@ fn errno<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   Ok(errno)
 }
 
-fn signals<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+pub(crate) fn signals<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let signals = Object::new(ctx.clone())?;
   #[cfg(unix)]
   numbers!(

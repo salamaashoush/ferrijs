@@ -23,7 +23,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 #[doc(inline)]
-pub use crate::de::Deserializer;
+pub use crate::de::{Deserializer, may_enter};
 #[doc(inline)]
 pub use crate::err::{Error, Result};
 #[doc(inline)]

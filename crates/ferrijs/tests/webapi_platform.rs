@@ -325,3 +325,23 @@ async fn text_decoder_honours_fatal_stream_bom_and_labels() {
     "ignoreBOM: true keeps the U+FEFF code point"
   );
 }
+
+#[tokio::test]
+async fn structured_clone_copies_errors_views_and_instances() {
+  let o = run(
+    "class Point { constructor() { this.x = 1; } get y() { return 2; } }
+     const buffer = new ArrayBuffer(8);
+     const from = { error: new RangeError('far', { cause: { a: 1 } }), floats: new Float32Array(buffer, 4, 1),
+       bytes: new Uint8Array(buffer), view: new DataView(buffer, 2, 3), point: new Point(), boxed: Object('b'),
+       holes: [1, , 3] };
+     const to = structuredClone(from);
+     return [to.error instanceof RangeError, to.error.message, to.error.cause.a, to.floats.byteOffset,
+       to.floats.buffer === to.bytes.buffer, to.floats.buffer !== buffer, to.view.byteLength,
+       to.point instanceof Point, to.point.x, 'y' in to.point, to.boxed instanceof String, 1 in to.holes, to.holes.length];",
+  )
+  .await;
+  assert_eq!(
+    val(&o),
+    &serde_json::json!([true, "far", 1, 4, true, true, 3, false, 1, false, true, false, 3])
+  );
+}

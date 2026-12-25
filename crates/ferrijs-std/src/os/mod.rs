@@ -13,6 +13,7 @@ use sysinfo::System;
 use self::unix::{DEV_NULL, EOL, get_priority, get_release, get_type, get_user_info, get_version, set_priority};
 
 mod constants;
+pub(crate) use constants::signals;
 
 #[cfg(unix)]
 mod unix;

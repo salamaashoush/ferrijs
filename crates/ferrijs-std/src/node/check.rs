@@ -8,11 +8,12 @@ use super::{coded, path::received};
 
 /// `ERR_INVALID_ARG_TYPE`. `expected` reads on from "must be".
 pub(crate) fn invalid_type(ctx: &Ctx<'_>, name: &str, expected: &str, value: &Value<'_>) -> rquickjs::Error {
-  let kind = if name.contains('.') { "property" } else { "argument" };
-  let message = format!(
-    "The \"{name}\" {kind} must be {expected}. Received {}",
-    received(ctx, value)
-  );
+  let subject = match name {
+    name if name.ends_with(" argument") => name.to_owned(),
+    name if name.contains('.') => format!("\"{name}\" property"),
+    name => format!("\"{name}\" argument"),
+  };
+  let message = format!("The {subject} must be {expected}. Received {}", received(ctx, value));
   coded(ctx, "TypeError", "ERR_INVALID_ARG_TYPE", &message)
 }
 
