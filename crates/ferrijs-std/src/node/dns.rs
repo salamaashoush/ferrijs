@@ -1213,6 +1213,24 @@ const LOOK_UP_LATER: Native = |call| {
   })
 };
 
+#[derive(JsLifetime)]
+struct Exported<'js> {
+  module: Object<'js>,
+  ours: Value<'js>,
+}
+
+/// `dns.lookup`, where a script has put another in the place of ours: whoever
+/// needs an address asks that one. `undefined` otherwise.
+pub(super) fn other_lookup<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
+  if let Some(lookup) = ctx.userdata::<Exported<'js>>() {
+    let now: Value<'js> = lookup.module.get("lookup")?;
+    if now.is_function() && !crate::utils::raw::Ref::of(&now).is(crate::utils::raw::Ref::of(&lookup.ours)) {
+      return Ok(now);
+    }
+  }
+  Ok(Value::new_undefined(ctx.clone()))
+}
+
 fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let _ = ctx.store_userdata(Default(Cell::new(Order::Verbatim)));
   let class: Constructor<'js> = resolver_class(ctx, false)?.into_value().get()?;
@@ -1237,7 +1255,11 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     symbol.call::<_, Value<'js>>(("nodejs.util.promisify.custom",))?,
     Property::from(native(ctx, "lookup", 2, &[], LOOK_UP_LATER)?),
   )?;
-  exports.set("lookup", lookup)?;
+  exports.set("lookup", lookup.clone())?;
+  let _ = ctx.store_userdata(Exported {
+    module: exports.clone(),
+    ours: lookup.into_value(),
+  });
   let promises = common(ctx, &usual, true)?;
   promises.set("lookup", native(ctx, "lookup", 2, &[], LOOK_UP_LATER)?)?;
   exports.set("promises", promises)?;

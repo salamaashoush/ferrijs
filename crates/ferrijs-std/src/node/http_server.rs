@@ -21,7 +21,7 @@ use tokio::time::Instant;
 use super::http_wire::{
   self, Fault, Flow, Head, HttpHeaders, Place, Reading, Sink, Wanted, latin1, trailers_of, with_content,
 };
-use super::net::{Order, Orders, Shared, keep_alive, relay};
+use super::net::{Order, Orders, Shared, relay};
 use super::system_error;
 use crate::buffer::Buffer;
 
@@ -531,20 +531,10 @@ impl<'js> Talk<'js> {
         let _ = done.call::<_, ()>((Value::new_null(self.ctx.clone()),));
         return false;
       },
-      Order::NoDelay(on) => {
-        if let Some(stream) = &*shared.stream.borrow() {
-          let _ = stream.tcp().set_nodelay(on);
-        }
+      order => {
+        shared.set_option(&order);
         (Ok(()), None)
       },
-      Order::KeepAlive(on, delay) => {
-        if let Some(stream) = &*shared.stream.borrow() {
-          keep_alive(stream.tcp(), on, delay);
-        }
-        (Ok(()), None)
-      },
-      #[allow(unreachable_patterns)] // Those of TLS, where there is any.
-      _ => (Ok(()), None),
     };
     shared.carried_out();
     let error = outcome

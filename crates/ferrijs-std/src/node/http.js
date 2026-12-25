@@ -85,7 +85,6 @@ export default function load({ net, stream, events, Buffer, native }) {
     const server = link._server;
     const socket = (link._real = server._socket({ handle: link._handle, allowHalfOpen: true }));
     link._hears = hears(socket);
-    socket._names = link._handle.names();
     if (link._over) socket.destroy();
     else socket.server = socket._server = server;
     socket.on("error", () => {});
@@ -454,7 +453,6 @@ export default function load({ net, stream, events, Buffer, native }) {
       const handle = socket._handle;
       if (handle && !socket.connecting && socket.writableLength === 0 && !socket.writableEnded && socket.writableCorked === 0) {
         const sent = handle.tryWrite(bytes);
-        socket._bytesDispatched += sent;
         if (sent === bytes.length) {
           socket._active();
           callback?.(null);
@@ -744,7 +742,7 @@ export default function load({ net, stream, events, Buffer, native }) {
       server._sockets.delete(link);
       if (link._real) return void link._real.destroy();
       server._connections--;
-      server._closeIfDone();
+      server._emitCloseIfDrained();
     },
   });
 
@@ -955,7 +953,7 @@ export default function load({ net, stream, events, Buffer, native }) {
     _accept(handle) {
       if (!isUsual(this)) return net.Server.prototype._accept.call(this, handle);
       this._connections++;
-      const { noDelay, keepAlive, keepAliveInitialDelay } = this._options;
+      const { noDelay, keepAlive, keepAliveInitialDelay } = this;
       if (noDelay) handle.setNoDelay(true);
       if (keepAlive) handle.setKeepAlive(true, Number(keepAliveInitialDelay) || 0);
       return makePlan(this);

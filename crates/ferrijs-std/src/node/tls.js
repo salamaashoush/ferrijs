@@ -213,7 +213,6 @@ export default function load({ net, inner, Buffer }) {
       const { _handle: handle, _owner: owner } = socket;
       if (!handle || self.destroyed) return self.destroy(socket.destroyed ? coded(Error, "ECONNRESET", "socket hang up") : undefined);
       handle.read(false);
-      self._names = handle.names();
       owner.socket = self;
       self._owner = owner;
       socket._handle = null;

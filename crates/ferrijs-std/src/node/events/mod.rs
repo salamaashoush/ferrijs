@@ -7,7 +7,7 @@
 
 pub(crate) mod emitter;
 mod resource;
-mod waiting;
+pub(crate) mod waiting;
 
 use rquickjs::object::{Accessor, Property};
 use rquickjs::{Ctx, Object, Result, Value};

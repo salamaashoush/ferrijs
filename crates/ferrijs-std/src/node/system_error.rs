@@ -131,6 +131,7 @@ fn describe(error: &io::Error) -> (&'static str, &'static str) {
     io::ErrorKind::NotADirectory => libc::ENOTDIR,
     io::ErrorKind::IsADirectory => libc::EISDIR,
     io::ErrorKind::DirectoryNotEmpty => libc::ENOTEMPTY,
+    io::ErrorKind::InvalidInput => libc::EINVAL,
     _ => match error.raw_os_error() {
       Some(errno) if cfg!(unix) => errno,
       _ if error.kind() == io::ErrorKind::PermissionDenied => libc::EPERM,
@@ -237,6 +238,19 @@ pub(crate) fn connection<'js>(
   };
   let more = [("address", ip.into_js(ctx)?), ("port", i32::from(port).into_js(ctx)?)];
   failed(ctx, &message, errno, code, syscall, &more)
+}
+
+/// The error of connecting to a socket that is a file or listening on one.
+#[cfg(feature = "net")]
+pub(crate) fn on_file<'js>(ctx: &Ctx<'js>, error: &io::Error, syscall: &str, path: &str) -> Result<Value<'js>> {
+  let (code, reason) = describe(error);
+  let errno = -error.raw_os_error().unwrap_or_default();
+  let message = if syscall == "listen" {
+    format!("listen {code}: {reason} {path}")
+  } else {
+    format!("{syscall} {code} {path}")
+  };
+  failed(ctx, &message, errno, code, syscall, &[("address", path.into_js(ctx)?)])
 }
 
 /// The error of a name that has no address.

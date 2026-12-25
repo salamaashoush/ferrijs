@@ -30,6 +30,8 @@ const IN_FLIGHT: u32 = 1 << 2;
 const WAITING: u32 = 1 << 3;
 const KEEP: u32 = 1 << 4;
 const DRAINING: u32 = 1 << 5;
+/// Whether it has let the ticks of the end go first.
+const ENDED: u32 = 1 << 6;
 
 pub(super) fn iterator<'a, 'js>(k: K<'a, 'js>, stream: Ref<'_, '_>, options: Option<&Object<'js>>) -> Result<Own<'a>> {
   let mut stream = k.here(stream).to_own();
@@ -105,10 +107,16 @@ fn wake(k: K<'_, '_>, record: &Rec<'_>) -> Result<()> {
     k.tick(
       |ctx, args| {
         within!(ctx, k, {
-          if let Some(record) = k.s.records.of(args[0].to_own()) {
-            pump(k, &record)?;
+          let Some(record) = k.s.records.of(args[0].to_own()) else {
+            return Ok(());
+          };
+          // The stream ends its other half in a tick of its own, which in Node
+          // is before any promise is heard of, and is queued after this one.
+          if record.slot(ERROR).get(k.engine()).by_ref().is_null() && !record.mark_once(ENDED) {
+            record.mark(WAITING, true);
+            return wake(k, &record);
           }
-          Ok(())
+          pump(k, &record)
         })
       },
       &[record.object()],

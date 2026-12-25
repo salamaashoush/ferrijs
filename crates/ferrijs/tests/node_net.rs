@@ -146,3 +146,102 @@ async fn a_write_just_before_a_destroy_still_arrives() {
   .await;
   assert_eq!(out, json!(true));
 }
+
+#[tokio::test]
+async fn several_addresses_are_tried_until_one_answers() {
+  let out = eval(
+    Permissions::none().allow_net(["named.test", "127.0.0.1", "::1"]).expect("rule"),
+    "const server = await serve({}, (socket) => socket.end('hello'));
+     const lookup = (host, options, done) => done(null, options.all ? [{ address: '::1', family: 6 }, { address: '127.0.0.1', family: 4 }] : '::1', 6);
+     const { port } = server.address(); const events = [];
+     const socket = net.connect({ host: 'named.test', port, lookup });
+     socket.on('connectionAttempt', (address) => events.push(address)).on('connectionAttemptFailed', (...of) => events.push(of[3].code));
+     const answer = await text(socket); const tried = socket.autoSelectFamilyAttemptedAddresses.length; server.close();
+     const gone = net.connect({ host: 'named.test', port, lookup }); const [error] = await once(gone, 'error');
+     return [answer, events, tried, error.constructor.name, error.code, error.errors.length]",
+  )
+  .await;
+  assert_eq!(
+    out,
+    json!([
+      "hello",
+      ["::1", "ECONNREFUSED", "127.0.0.1"],
+      2,
+      "AggregateError",
+      "ECONNREFUSED",
+      2
+    ])
+  );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_socket_that_is_a_file_takes_the_grants_of_one() {
+  let dir = tempfile::tempdir().expect("dir");
+  let path = dir.path().canonicalize().expect("path").join("s");
+  let source = format!(
+    "const path = {path:?};
+     const server = net.createServer((socket) => socket.pipe(socket)).listen(path); await once(server, 'listening');
+     const socket = net.connect(path); socket.end('hello'); const answer = await text(socket);
+     const name = server.address(); server.close(); await once(server, 'close');
+     return [answer, name === path, socket.remoteAddress ?? null, require('fs').existsSync(path)]"
+  );
+  let files = Permissions::none()
+    .allow_read([dir.path().canonicalize().expect("path")])
+    .allow_write([dir.path().canonicalize().expect("path")]);
+  assert_eq!(eval(files, &source).await, json!(["hello", true, null, false]));
+
+  let denied = format!(
+    "const path = {path:?}; let listening; try {{ net.createServer().listen(path) }} catch (e) {{ listening = e.code }}
+     return [listening, await refused({{ path }})]"
+  );
+  let read_only = Permissions::none().allow_read([dir.path().canonicalize().expect("path")]);
+  for permissions in [read_only, Permissions::none().allow_net(["*"]).expect("rule")] {
+    assert_eq!(
+      eval(permissions, &denied).await,
+      json!(["ERR_ACCESS_DENIED", "ERR_ACCESS_DENIED"])
+    );
+  }
+}
+
+#[tokio::test]
+async fn a_socket_reads_into_memory_the_script_brought() {
+  let out = eval(
+    loopback(),
+    "const server = await serve({}, (socket) => socket.end('hello world')); const buffer = Buffer.alloc(4); const parts = [];
+     const socket = net.connect({ port: server.address().port, host: '127.0.0.1',
+       onread: { buffer, callback(count, own) { parts.push(own.toString('utf8', 0, count), own === buffer) } } });
+     await once(socket, 'end'); server.close(); return parts",
+  )
+  .await;
+  assert_eq!(out, json!(["hell", true, "o wo", true, "rld", true]));
+}
+
+#[tokio::test]
+async fn a_server_is_iterated_limited_and_blocks() {
+  let out = eval(
+    loopback(),
+    "const server = await serve({}); const { port } = server.address(); const seen = [];
+     const connect = () => net.connect(port, '127.0.0.1').on('error', () => {});
+     connect(); for await (const socket of server) { seen.push(socket instanceof net.Socket); socket.destroy(); break }
+     server.maxConnections = 0; const dropped = once(server, 'drop'); connect(); seen.push((await dropped)[0].remoteAddress);
+     server.close(); const blockList = new net.BlockList(); blockList.addSubnet('127.0.0.0', 8);
+     const shut = await serve({ blockList }, () => seen.push('let in')); const one = net.connect(shut.address().port, '127.0.0.1').on('error', () => {});
+     await once(one, 'close'); shut.close();
+     seen.push(blockList.check('::ffff:127.0.0.1', 'ipv6'), blockList.check('128.0.0.1'), blockList.rules[0],
+       await refused({ host: '127.0.0.1', port, blockList }));
+     return seen",
+  )
+  .await;
+  assert_eq!(
+    out,
+    json!([
+      true,
+      "127.0.0.1",
+      true,
+      false,
+      "Subnet: IPv4 127.0.0.0/8",
+      "ERR_IP_BLOCKED"
+    ])
+  );
+}

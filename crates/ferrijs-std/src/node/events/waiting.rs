@@ -217,6 +217,8 @@ struct Walk<'js> {
   signal: Option<(Object<'js>, Value<'js>)>,
   finished: bool,
   paused: bool,
+  /// Whether only the first of what an event came with is given.
+  firsts: bool,
   low: f64,
   high: f64,
 }
@@ -281,7 +283,11 @@ fn fail<'js>(ctx: &Ctx<'js>, walk: &Class<'js, Walk<'js>>, error: Value<'js>) ->
 
 fn take<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
   let (ctx, walk) = (call.ctx(), walk(&call)?);
-  let value = call.answer(call.args(0))?;
+  let value = if walk.borrow().firsts {
+    call.arg(0)
+  } else {
+    call.answer(call.args(0))?
+  };
   let next = walk.borrow_mut().waiting.pop_front();
   if let Some((resolve, _)) = next {
     resolve.call::<_, ()>((result(ctx, value, false)?,))?;
@@ -360,9 +366,19 @@ fn mark<'js>(ctx: &Ctx<'js>, options: Option<&Object<'js>>, names: [&str; 2], de
 
 /// `events.on`.
 pub(super) fn on<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
-  let ctx = call.ctx();
-  let (target, name) = (call.arg(0), call.arg(1));
-  let options = check::options(ctx, &call.arg(2), "options")?;
+  let options = check::options(call.ctx(), &call.arg(2), "options")?;
+  iterate(call.ctx(), call.arg(0), call.arg(1), options, false)
+}
+
+/// An iterator over an event: of all it came with each time, or of the first
+/// thing alone.
+pub(crate) fn iterate<'js>(
+  ctx: &Ctx<'js>,
+  target: Value<'js>,
+  name: Value<'js>,
+  options: Option<Object<'js>>,
+  firsts: bool,
+) -> Result<Value<'js>> {
   let signal = match &options {
     Some(options) => check::abort_signal(ctx, &options.get("signal")?, "options.signal")?,
     None => None,
@@ -383,6 +399,7 @@ pub(super) fn on<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
       signal: None,
       finished: false,
       paused: false,
+      firsts,
       low,
       high,
     },
@@ -432,5 +449,5 @@ pub(super) fn on<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
   if dispose.is_symbol() {
     iterator.prop(dispose, Property::from(closed).configurable().writable())?;
   }
-  call.answer(iterator)
+  Ok(iterator.into_value())
 }
