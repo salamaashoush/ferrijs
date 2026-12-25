@@ -209,6 +209,11 @@ async fn a_rejection_that_is_listened_to_in_time_is_nobodys_business() {
        try { await (async () => { throw 2 })() } catch {}
        await Promise.allSettled([Promise.reject(3), assert.rejects(Promise.reject(new Error('4')))]);
        await assert.rejects(async () => { throw new Error('5') });
+       for (let after = 0; after < 6; after++) {
+         await assert.rejects(Promise.reject(new Error('7')), { message: '7' });
+         for (let ticks = 0; ticks < after; ticks++) await null;
+         await assert.rejects(Promise.reject(new Error('8')), { message: '8' });
+       }
        const { readable, writable } = new TransformStream();
        const writer = writable.getWriter(); writer.closed; await readable.cancel(6);
        await new Promise((r) => setTimeout(r, 10));

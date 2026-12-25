@@ -14,12 +14,21 @@ use rquickjs::{Ctx, Function, JsLifetime, Object, Value, qjs};
 
 use crate::node::events::emitter;
 
+struct Rejection<'js> {
+  /// Which it is, counting from the first.
+  number: u64,
+  promise: Value<'js>,
+  reason: Value<'js>,
+}
+
 #[derive(Default)]
 struct Rejections<'js> {
   /// Whether one that nobody listens to is an exception nothing caught.
   fail: bool,
-  /// Since the microtasks were done last: the promise, and why.
-  new: RefCell<Vec<(Value<'js>, Value<'js>)>>,
+  /// Those nobody was told of yet.
+  new: RefCell<Vec<Rejection<'js>>>,
+  /// How many there have been.
+  count: Cell<u64>,
   /// Those that `process` was told of, while somebody waits for `rejectionHandled`.
   told: RefCell<Vec<Value<'js>>>,
   /// Those among them that got a listener.
@@ -95,7 +104,7 @@ fn note<'js>(ctx: &Ctx<'js>, promise: Value<'js>, reason: Value<'js>, is_handled
   if is_handled {
     let mut new = kept.new.borrow_mut();
     // The last is by far the likeliest: that of an `await` just now.
-    if let Some(at) = new.iter().rposition(|(one, _)| *one == promise) {
+    if let Some(at) = new.iter().rposition(|one| one.promise == promise) {
       let gone = new.remove(at);
       // What it was the last to hold on to may be rejected as it goes.
       drop(new);
@@ -112,7 +121,12 @@ fn note<'js>(ctx: &Ctx<'js>, promise: Value<'js>, reason: Value<'js>, is_handled
     drop(gone);
     kept.handled.borrow_mut().push(promise);
   } else if kept.fail || emitter::loaded(ctx).is_some() {
-    kept.new.borrow_mut().push((promise, reason));
+    let number = kept.count.replace(kept.count.get() + 1);
+    kept.new.borrow_mut().push(Rejection {
+      number,
+      promise,
+      reason,
+    });
   } else {
     // Without the emitter nobody can be listening.
     return;
@@ -121,12 +135,14 @@ fn note<'js>(ctx: &Ctx<'js>, promise: Value<'js>, reason: Value<'js>, is_handled
     let task = ctx.clone();
     ctx.spawn(async move {
       crate::background::turn(&task).await;
+      // One that comes from here on is not among these, and has a round of its own.
+      kept.is_due.set(false);
+      let end = kept.count.get();
       // A binding that is an `async` function takes the promise it was given when
       // it is first polled, which for one called just now is in this round.
       once_more().await;
       crate::background::turn(&task).await;
-      kept.is_due.set(false);
-      tell(&task, &kept);
+      tell(&task, &kept, end);
     });
   }
 }
@@ -144,13 +160,18 @@ async fn once_more() {
   .await;
 }
 
-fn tell<'js>(ctx: &Ctx<'js>, kept: &Rejections<'js>) {
+fn tell<'js>(ctx: &Ctx<'js>, kept: &Rejections<'js>, end: u64) {
   for promise in kept.handled.take() {
     if let Err(error) = emit(ctx, "rejectionHandled", &[promise]) {
       super::report_error(ctx, &error);
     }
   }
-  for (promise, reason) in kept.new.take() {
+  let due: Vec<_> = {
+    let mut new = kept.new.borrow_mut();
+    let later = new.iter().position(|one| one.number >= end).unwrap_or(new.len());
+    new.drain(..later).collect()
+  };
+  for Rejection { promise, reason, .. } in due {
     match emit(ctx, "unhandledRejection", &[reason.clone(), promise.clone()]) {
       Ok(true) => {},
       Ok(false) if kept.fail => {
