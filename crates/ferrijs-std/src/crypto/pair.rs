@@ -15,8 +15,9 @@ use aws_lc_rs::signature::{
 use aws_lc_rs::{agreement, digest as lcd, rsa};
 
 use super::der;
-use super::digest::Kind;
+use super::digest::{Kind, Mac, digest, hkdf};
 use super::kem::Kem;
+use super::own::number::Modulus;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Curve {
@@ -89,6 +90,48 @@ impl Curve {
       Some(curve) => Ok(curve),
       None if oid == SECP256K1 => Err(Unsupported("the secp256k1 curve is not supported")),
       None => Err(Unsupported("unsupported elliptic curve")),
+    }
+  }
+
+  /// The prime it is over, and the `b` of its equation.
+  fn equation(self) -> (&'static [u8], &'static [u8]) {
+    match self {
+      Self::P256 => (
+        &[
+          0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+          0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ],
+        &[
+          0x5a, 0xc6, 0x35, 0xd8, 0xaa, 0x3a, 0x93, 0xe7, 0xb3, 0xeb, 0xbd, 0x55, 0x76, 0x98, 0x86, 0xbc, 0x65, 0x1d,
+          0x06, 0xb0, 0xcc, 0x53, 0xb0, 0xf6, 0x3b, 0xce, 0x3c, 0x3e, 0x27, 0xd2, 0x60, 0x4b,
+        ],
+      ),
+      Self::P384 => (
+        &[
+          0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+          0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xff, 0xff,
+          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+        ],
+        &[
+          0xb3, 0x31, 0x2f, 0xa7, 0xe2, 0x3e, 0xe7, 0xe4, 0x98, 0x8e, 0x05, 0x6b, 0xe3, 0xf8, 0x2d, 0x19, 0x18, 0x1d,
+          0x9c, 0x6e, 0xfe, 0x81, 0x41, 0x12, 0x03, 0x14, 0x08, 0x8f, 0x50, 0x13, 0x87, 0x5a, 0xc6, 0x56, 0x39, 0x8d,
+          0x8a, 0x2e, 0xd1, 0x9d, 0x2a, 0x85, 0xc8, 0xed, 0xd3, 0xec, 0x2a, 0xef,
+        ],
+      ),
+      Self::P521 => (
+        &[
+          0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+          0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+          0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+          0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ],
+        &[
+          0x00, 0x51, 0x95, 0x3e, 0xb9, 0x61, 0x8e, 0x1c, 0x9a, 0x1f, 0x92, 0x9a, 0x21, 0xa0, 0xb6, 0x85, 0x40, 0xee,
+          0xa2, 0xda, 0x72, 0x5b, 0x99, 0xb3, 0x15, 0xf3, 0xb8, 0xb4, 0x89, 0x91, 0x8e, 0xf1, 0x09, 0xe1, 0x56, 0x19,
+          0x39, 0x51, 0xec, 0x7e, 0x93, 0x7b, 0x16, 0x52, 0xc0, 0xbd, 0x3b, 0xb1, 0xbf, 0x07, 0x35, 0x73, 0xdf, 0x88,
+          0x3d, 0x2c, 0x34, 0xf1, 0xef, 0x45, 0x1f, 0xd4, 0x6b, 0x50, 0x3f, 0x00,
+        ],
+      ),
     }
   }
 
@@ -277,6 +320,7 @@ pub(crate) struct Pair {
   /// `RSAPrivateKey`, a number as wide as the curve's, or the seed.
   pub private: Option<Vec<u8>>,
   signer: OnceLock<Signer>,
+  readers: Readers,
 }
 
 impl Clone for Pair {
@@ -293,13 +337,25 @@ impl PartialEq for Pair {
 
 /// A point that is on the curve, uncompressed: there is no telling the other half
 /// of a compressed one here.
+/// A point in the form that is kept, which has both coordinates, from any.
 fn lc_point(curve: Curve, point: &[u8]) -> Answer<Vec<u8>> {
-  if point.len() != 1 + 2 * curve.width() || point[0] != 4 {
-    return Err(Malformed);
-  }
-  let key = agreement::UnparsedPublicKey::new(curve.agreement(), point);
+  let width = curve.width();
+  let (form, rest) = point.split_first().ok_or(Malformed)?;
+  let whole = match (form, rest.len()) {
+    (4, length) if length == 2 * width => point.to_vec(),
+    // Both, and which of the two it would be besides.
+    (6 | 7, length) if length == 2 * width && rest[length - 1] & 1 == form & 1 => [&[4], rest].concat(),
+    (2 | 3, length) if length == width => {
+      let (field, b) = curve.equation();
+      let field = Modulus::new(field).ok_or(Malformed)?;
+      let y = field.point(rest, b, *form == 3).ok_or(Malformed)?;
+      [&[4], rest, &y].concat()
+    },
+    _ => return Err(Malformed),
+  };
+  let key = agreement::UnparsedPublicKey::new(curve.agreement(), &whole);
   agreement::ParsedPublicKey::try_from(key).map_err(|_| Malformed)?;
-  Ok(point.to_vec())
+  Ok(whole)
 }
 
 /// The public half that belongs to a private key of these.
@@ -309,6 +365,23 @@ fn lc_public(algorithm: &'static agreement::Algorithm, private: &[u8]) -> Answer
   Ok(public.as_ref().to_vec())
 }
 
+/// The private key as the library has it for each other use, where one was made:
+/// it is checked as it is read, which takes longer than most of what is done with it.
+#[derive(Default)]
+struct Readers {
+  agree: OnceLock<agreement::PrivateKey>,
+  oaep: OnceLock<rsa::OaepPrivateDecryptingKey>,
+  pkcs1: OnceLock<rsa::Pkcs1PrivateDecryptingKey>,
+}
+
+fn kept<T>(place: &OnceLock<T>, make: impl FnOnce() -> Answer<T>) -> Answer<&T> {
+  if let Some(made) = place.get() {
+    return Ok(made);
+  }
+  let made = make()?;
+  Ok(place.get_or_init(|| made))
+}
+
 impl Pair {
   fn made(algorithm: Algorithm, public: Vec<u8>, private: Option<Vec<u8>>) -> Self {
     Self {
@@ -316,6 +389,7 @@ impl Pair {
       public,
       private,
       signer: OnceLock::new(),
+      readers: Readers::default(),
     }
   }
 
@@ -600,6 +674,20 @@ impl Pair {
     bits - n.first().map_or(0, |first| first.leading_zeros())
   }
 
+  /// RSA without padding: a number that everybody can turn back.
+  pub fn raw_public(&self, data: &[u8]) -> Answer<Vec<u8>> {
+    let (n, e) = self.rsa_numbers().ok_or(NotFor)?;
+    Ok(Modulus::new(n).ok_or(Malformed)?.power(data, e))
+  }
+
+  /// And one that only the holder of the private key can.
+  pub fn raw_private(&self, data: &[u8]) -> Answer<Vec<u8>> {
+    let (n, _) = self.rsa_numbers().ok_or(NotFor)?;
+    let secrets = self.rsa_secrets().ok_or(NotFor)?;
+    let d = secrets.first().ok_or(Malformed)?;
+    Ok(Modulus::new(n).ok_or(Malformed)?.power(data, d))
+  }
+
   /// From the numbers of a JWK: `n` and `e`, and then none or all of the secrets.
   pub fn from_rsa_numbers(n: &[u8], e: &[u8], secrets: &[Vec<u8>]) -> Answer<Self> {
     let (n, e) = (der::unsigned(n), der::unsigned(e));
@@ -730,7 +818,34 @@ impl Pair {
       Algorithm::X25519 => &agreement::X25519,
       _ => return Err(NotFor),
     };
-    agree(algorithm, self.private.as_ref().ok_or(NotFor)?, &other.public)
+    let private = self.private.as_ref().ok_or(NotFor)?;
+    let own = kept(&self.readers.agree, || {
+      agreement::PrivateKey::from_private_key(algorithm, private).map_err(|_| Malformed)
+    })?;
+    agree_with(own, algorithm, &other.public)
+  }
+
+  /// RSA with the padding of PKCS #1 v1.5.
+  pub fn encrypt_pkcs1(&self, data: &[u8]) -> Answer<Vec<u8>> {
+    let key = rsa::PublicEncryptingKey::from_der(&self.spki()?).map_err(|_| Malformed)?;
+    let key = rsa::Pkcs1PublicEncryptingKey::new(key).map_err(|_| Malformed)?;
+    let mut out = vec![0; key.ciphertext_size()];
+    Ok(key.encrypt(data, &mut out).map_err(|_| Malformed)?.to_vec())
+  }
+
+  pub fn decrypt_pkcs1(&self, sent: &[u8]) -> Answer<Vec<u8>> {
+    let key = kept(&self.readers.pkcs1, || {
+      rsa::Pkcs1PrivateDecryptingKey::new(self.opener()?).map_err(|_| Malformed)
+    })?;
+    if sent.len() != key.key_size_bytes() {
+      return Err(Malformed);
+    }
+    let secret = self.private.as_ref().ok_or(NotFor)?;
+    decrypt_or_make_up(key, secret, sent)
+  }
+
+  fn opener(&self) -> Answer<rsa::PrivateDecryptingKey> {
+    rsa::PrivateDecryptingKey::from_pkcs8(&self.pkcs8()?).map_err(|_| Malformed)
   }
 
   /// RSA-OAEP.
@@ -751,8 +866,9 @@ impl Pair {
   }
 
   pub fn decrypt(&self, kind: Kind, label: &[u8], data: &[u8]) -> Answer<Vec<u8>> {
-    let key = rsa::PrivateDecryptingKey::from_pkcs8(&self.pkcs8()?).map_err(|_| Malformed)?;
-    let key = rsa::OaepPrivateDecryptingKey::new(key).map_err(|_| Malformed)?;
+    let key = kept(&self.readers.oaep, || {
+      rsa::OaepPrivateDecryptingKey::new(self.opener()?).map_err(|_| Malformed)
+    })?;
     let mut out = vec![0; key.min_output_size()];
     let out = key
       .decrypt(
@@ -764,6 +880,23 @@ impl Pair {
       .map_err(|_| Malformed)?;
     Ok(out.to_vec())
   }
+}
+
+/// What RSA with the padding of PKCS #1 v1.5 gives for `sent`.
+///
+/// Whoever can send messages and learn which had good padding can read any other,
+/// so one that has none is not refused: it gives bytes that are always the same for
+/// it, and that nobody without the key can tell from a message.
+fn decrypt_or_make_up(key: &rsa::Pkcs1PrivateDecryptingKey, secret: &[u8], sent: &[u8]) -> Answer<Vec<u8>> {
+  let mut mac = Mac::new(Kind::Sha256, &digest(Kind::Sha256, secret)).map_err(|_| Malformed)?;
+  mac.update(sent);
+  let seed = mac.finish();
+  let most = sent.len().saturating_sub(11);
+  let length = usize::from(u16::from_be_bytes([seed[0], seed[1]])) % (most + 1);
+  let made_up = hkdf(Kind::Sha256, &seed, &[], b"message", most.max(1)).ok_or(Malformed)?;
+  let mut out = vec![0; key.min_output_size()];
+  let found = key.decrypt(sent, &mut out).map(|found| found.to_vec());
+  Ok(found.unwrap_or_else(|_| made_up[..length].to_vec()))
 }
 
 fn oaep(kind: Kind) -> Answer<&'static rsa::OaepAlgorithm> {
@@ -785,8 +918,16 @@ fn imported(kind: Kind, digest: &[u8]) -> Answer<lcd::Digest> {
 /// is none: whoever sent such a key knows it, whatever the other half is.
 pub(super) fn agree(algorithm: &'static agreement::Algorithm, private: &[u8], public: &[u8]) -> Answer<Vec<u8>> {
   let private = agreement::PrivateKey::from_private_key(algorithm, private).map_err(|_| Malformed)?;
+  agree_with(&private, algorithm, public)
+}
+
+fn agree_with(
+  private: &agreement::PrivateKey,
+  algorithm: &'static agreement::Algorithm,
+  public: &[u8],
+) -> Answer<Vec<u8>> {
   let public = agreement::UnparsedPublicKey::new(algorithm, public);
-  let secret = agreement::agree(&private, public, Malformed, |secret| Ok(secret.to_vec()))?;
+  let secret = agreement::agree(private, public, Malformed, |secret| Ok(secret.to_vec()))?;
   if secret.iter().all(|byte| *byte == 0) {
     return Err(Malformed);
   }

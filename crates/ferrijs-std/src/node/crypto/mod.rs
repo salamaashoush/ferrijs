@@ -7,14 +7,19 @@
 //! One instance per realm answers both `require` and `import`, so a key made
 //! through one is an instance of the other's `KeyObject`.
 
+mod cipher;
+mod derive;
+mod exchange;
 mod fault;
 mod generate;
 pub(crate) mod given;
+mod groups;
 mod hash;
 mod keys;
 mod lazy;
 mod objects;
 pub(crate) mod random;
+mod rsa;
 mod signing;
 
 use std::any::Any;
@@ -30,12 +35,24 @@ use fault::{Outcome, Thrown as _};
 use lazy::Base;
 
 const EXPORTS: &[&str] = &[
+  "Cipheriv",
+  "Decipheriv",
+  "DiffieHellman",
+  "DiffieHellmanGroup",
+  "ECDH",
   "Hash",
   "Hmac",
   "KeyObject",
   "Sign",
   "Verify",
+  "checkPrime",
+  "checkPrimeSync",
   "constants",
+  "createCipheriv",
+  "createDecipheriv",
+  "createDiffieHellman",
+  "createDiffieHellmanGroup",
+  "createECDH",
   "createHash",
   "createHmac",
   "createPrivateKey",
@@ -43,20 +60,41 @@ const EXPORTS: &[&str] = &[
   "createSecretKey",
   "createSign",
   "createVerify",
+  "decapsulate",
+  "diffieHellman",
+  "encapsulate",
   "generateKey",
   "generateKeyPair",
   "generateKeyPairSync",
   "generateKeySync",
+  "generatePrime",
+  "generatePrimeSync",
+  "getCipherInfo",
+  "getCiphers",
   "getCurves",
+  "getDiffieHellman",
+  "getFips",
   "getHashes",
   "getRandomValues",
   "hash",
+  "hkdf",
+  "hkdfSync",
+  "pbkdf2",
+  "pbkdf2Sync",
+  "privateDecrypt",
+  "privateEncrypt",
+  "publicDecrypt",
+  "publicEncrypt",
   "randomBytes",
   "randomFill",
   "randomFillSync",
   "randomInt",
   "randomUUID",
   "randomUUIDv7",
+  "scrypt",
+  "scryptSync",
+  "secureHeapUsed",
+  "setFips",
   "sign",
   "subtle",
   "timingSafeEqual",
@@ -79,6 +117,7 @@ const FUNCTIONS: &[(&str, i32, Native)] = &[
   ("getCurves", 0, |call| {
     call.answer(vec!["prime256v1", "secp384r1", "secp521r1"])
   }),
+  ("getFips", 0, |call| call.answer(0)),
   ("getHashes", 0, hash::GET_HASHES),
   ("getRandomValues", 1, random::VALUES),
   ("hash", 3, hash::ONE_SHOT),
@@ -88,12 +127,51 @@ const FUNCTIONS: &[(&str, i32, Native)] = &[
   ("randomInt", 3, random::INT),
   ("randomUUID", 1, random::UUID),
   ("randomUUIDv7", 1, random::UUID_7),
+  ("secureHeapUsed", 0, |call| {
+    let heap = Object::new(call.ctx().clone())?;
+    for (name, value) in [("total", 0.0), ("used", 0.0), ("utilization", f64::NAN), ("min", 2.0)] {
+      heap.set(name, value)?;
+    }
+    call.answer(heap)
+  }),
+  ("setFips", 1, |call| {
+    if super::check::truthy(&call.arg(0))? {
+      let fault = fault::Fault::using(crate::crypto::pair::Refused::Unsupported("FIPS mode is not supported"));
+      return Err(fault.throw(call.ctx()));
+    }
+    call.undefined()
+  }),
   ("sign", 4, signing::ONE_SIGN),
   ("timingSafeEqual", 0, signing::TIMING_SAFE_EQUAL),
   ("verify", 5, signing::ONE_VERIFY),
+  ("createCipheriv", 4, cipher::CREATE_CIPHER),
+  ("createDecipheriv", 4, cipher::CREATE_DECIPHER),
+  ("createECDH", 1, exchange::CREATE_ECDH),
+  ("decapsulate", 3, exchange::DECAPSULATE),
+  ("diffieHellman", 2, exchange::DIFFIE_HELLMAN),
+  ("encapsulate", 2, exchange::ENCAPSULATE),
+  ("getCipherInfo", 2, cipher::GET_CIPHER_INFO),
+  ("getCiphers", 0, cipher::GET_CIPHERS),
+  ("hkdf", 6, derive::HKDF),
+  ("hkdfSync", 5, derive::HKDF_SYNC),
+  ("pbkdf2", 6, derive::PBKDF2),
+  ("pbkdf2Sync", 5, derive::PBKDF2_SYNC),
+  ("privateDecrypt", 2, rsa::PRIVATE_DECRYPT),
+  ("privateEncrypt", 2, rsa::PRIVATE_ENCRYPT),
+  ("publicDecrypt", 2, rsa::PUBLIC_DECRYPT),
+  ("publicEncrypt", 2, rsa::PUBLIC_ENCRYPT),
+  ("scrypt", 3, derive::SCRYPT),
+  ("scryptSync", 3, derive::SCRYPT_SYNC),
+  ("checkPrime", 1, groups::CHECK_PRIME),
+  ("checkPrimeSync", 1, groups::CHECK_PRIME_SYNC),
+  ("createDiffieHellman", 4, groups::CREATE),
+  ("createDiffieHellmanGroup", 1, groups::CREATE_GROUP),
+  ("generatePrime", 3, groups::GENERATE_PRIME),
+  ("generatePrimeSync", 1, groups::GENERATE_PRIME_SYNC),
+  ("getDiffieHellman", 1, groups::CREATE_GROUP),
 ];
 
-const CONSTANTS: &[(&str, i32)] = &[
+const CONSTANTS: &[(&str, i64)] = &[
   ("DH_CHECK_P_NOT_SAFE_PRIME", 2),
   ("DH_CHECK_P_NOT_PRIME", 1),
   ("DH_UNABLE_TO_CHECK_GENERATOR", 4),
@@ -110,6 +188,33 @@ const CONSTANTS: &[(&str, i32)] = &[
   ("POINT_CONVERSION_COMPRESSED", 2),
   ("POINT_CONVERSION_UNCOMPRESSED", 4),
   ("POINT_CONVERSION_HYBRID", 6),
+  ("SSL_OP_ALL", 2_147_485_760),
+  ("SSL_OP_ALLOW_NO_DHE_KEX", 1_024),
+  ("SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION", 262_144),
+  ("SSL_OP_CIPHER_SERVER_PREFERENCE", 4_194_304),
+  ("SSL_OP_CISCO_ANYCONNECT", 32_768),
+  ("SSL_OP_COOKIE_EXCHANGE", 8_192),
+  ("SSL_OP_CRYPTOPRO_TLSEXT_BUG", 2_147_483_648),
+  ("SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS", 2_048),
+  ("SSL_OP_LEGACY_SERVER_CONNECT", 4),
+  ("SSL_OP_NO_COMPRESSION", 131_072),
+  ("SSL_OP_NO_ENCRYPT_THEN_MAC", 524_288),
+  ("SSL_OP_NO_QUERY_MTU", 4_096),
+  ("SSL_OP_NO_RENEGOTIATION", 1_073_741_824),
+  ("SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION", 65_536),
+  ("SSL_OP_NO_SSLv2", 0),
+  ("SSL_OP_NO_SSLv3", 33_554_432),
+  ("SSL_OP_NO_TICKET", 16_384),
+  ("SSL_OP_NO_TLSv1", 67_108_864),
+  ("SSL_OP_NO_TLSv1_1", 268_435_456),
+  ("SSL_OP_NO_TLSv1_2", 134_217_728),
+  ("SSL_OP_NO_TLSv1_3", 536_870_912),
+  ("SSL_OP_PRIORITIZE_CHACHA", 2_097_152),
+  ("SSL_OP_TLS_ROLLBACK_BUG", 8_388_608),
+  ("TLS1_VERSION", 769),
+  ("TLS1_1_VERSION", 770),
+  ("TLS1_2_VERSION", 771),
+  ("TLS1_3_VERSION", 772),
 ];
 
 /// What a realm that loaded the module keeps.
@@ -118,6 +223,11 @@ struct Kept<'js> {
   /// The prototypes of the classes.
   hash: Object<'js>,
   hmac: Object<'js>,
+  cipher: Object<'js>,
+  decipher: Object<'js>,
+  ecdh: Object<'js>,
+  field: Object<'js>,
+  group: Object<'js>,
   sign: Object<'js>,
   verify: Object<'js>,
   key: Object<'js>,
@@ -148,10 +258,13 @@ fn crypto<'js>(ctx: &Ctx<'js>) -> Result<Rc<Kept<'js>>> {
 
 impl<'js> Kept<'js> {
   /// The prototypes of those that are streams, by which kind.
-  fn streams(&self) -> [(Base, [&Object<'js>; 2]); 2] {
+  fn streams(&self) -> [(Base, Vec<&Object<'js>>); 2] {
     [
-      (Base::Transform, [&self.hash, &self.hmac]),
-      (Base::Writable, [&self.sign, &self.verify]),
+      (
+        Base::Transform,
+        vec![&self.hash, &self.hmac, &self.cipher, &self.decipher],
+      ),
+      (Base::Writable, vec![&self.sign, &self.verify]),
     ]
   }
 
@@ -248,6 +361,11 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     module: module.clone(),
     hash: under(None)?,
     hmac: under(None)?,
+    cipher: under(None)?,
+    decipher: under(None)?,
+    ecdh: under(None)?,
+    field: under(None)?,
+    group: under(None)?,
     sign: under(None)?,
     verify: under(None)?,
     secret: under(Some(&key))?,
@@ -260,6 +378,9 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   methods(&module, true, FUNCTIONS)?;
   generate::promised(ctx, &module)?;
   hash::define(ctx, &module, &kept.hash, &kept.hmac)?;
+  cipher::define(ctx, &module, &kept.cipher, &kept.decipher)?;
+  exchange::define(ctx, &module, &kept.ecdh)?;
+  groups::define(ctx, &module, &kept.field, &kept.group)?;
   signing::define(ctx, &module, &kept.sign, &kept.verify)?;
   objects::define(ctx, &module, &kept)?;
   let constants = Object::new(ctx.clone())?;
@@ -267,6 +388,15 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     constants.set(*name, *value)?;
   }
   module.set("constants", constants)?;
+  let drawn: Value<'js> = module.get("randomBytes")?;
+  for alias in ["prng", "pseudoRandomBytes", "rng"] {
+    module.prop(
+      alias,
+      rquickjs::object::Property::from(drawn.clone())
+        .writable()
+        .configurable(),
+    )?;
+  }
   let web: Object<'js> = ctx.globals().get("crypto")?;
   module.set("subtle", web.get::<_, Value<'js>>("subtle")?)?;
   module.set("webcrypto", web)?;

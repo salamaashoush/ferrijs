@@ -273,6 +273,10 @@ fn build(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
   versions.set(identity.name.as_str(), identity.version.as_str())?;
   versions.set("ferrijs", env!("CARGO_PKG_VERSION"))?;
   versions.set("quickjs", crate::identity::quickjs_version())?;
+  // What a Node that is built on a relative of BoringSSL says, as this one is; which
+  // one it is, `process.features.openssl_is_boringssl` has.
+  #[cfg(feature = "crypto")]
+  versions.set("openssl", "0.0.0")?;
   if let Some(napi) = options.napi_version {
     versions.set("napi", napi)?;
   }
@@ -495,6 +499,10 @@ fn features<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     features.set(name, has)?;
   }
   features.set("require_module", true)?;
+  for name in ["tls", "tls_alpn", "tls_sni", "tls_ocsp"] {
+    features.set(name, cfg!(feature = "tls"))?;
+  }
+  features.set("openssl_is_boringssl", cfg!(feature = "crypto"))?;
   features.set("typescript", "strip")?;
   Ok(features)
 }

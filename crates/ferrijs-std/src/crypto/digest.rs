@@ -325,12 +325,36 @@ pub(crate) fn hkdf(kind: Kind, secret: &[u8], salt: &[u8], info: &[u8], length: 
     Kind::Sha256 => hkdf::HKDF_SHA256,
     Kind::Sha384 => hkdf::HKDF_SHA384,
     Kind::Sha512 => hkdf::HKDF_SHA512,
-    _ => return None,
+    _ => return hkdf_by_hand(kind, secret, salt, info, length),
   };
   let mut out = vec![0; length];
   let key = hkdf::Salt::new(algorithm, salt).extract(secret);
   key.expand(&[info], Length(length)).ok()?.fill(&mut out).ok()?;
   Some(out)
+}
+
+/// By RFC 5869, for the others.
+fn hkdf_by_hand(kind: Kind, secret: &[u8], salt: &[u8], info: &[u8], length: usize) -> Option<Vec<u8>> {
+  let mac = |key: &[u8], parts: &[&[u8]]| {
+    let mut mac = Mac::new(kind, key).ok()?;
+    for part in parts {
+      mac.update(part);
+    }
+    Some(mac.finish())
+  };
+  let key = mac(salt, &[secret])?;
+  let (mut out, mut last) = (Vec::with_capacity(length), Vec::new());
+  for index in 1..=u8::MAX {
+    if out.len() >= length {
+      break;
+    }
+    last = mac(&key, &[&last, info, &[index]])?;
+    out.extend_from_slice(&last);
+  }
+  (out.len() >= length).then(|| {
+    out.truncate(length);
+    out
+  })
 }
 
 pub(crate) fn pbkdf2(kind: Kind, secret: &[u8], salt: &[u8], rounds: NonZeroU32, length: usize) -> Option<Vec<u8>> {
@@ -339,10 +363,35 @@ pub(crate) fn pbkdf2(kind: Kind, secret: &[u8], salt: &[u8], rounds: NonZeroU32,
     Kind::Sha256 => pbkdf2::PBKDF2_HMAC_SHA256,
     Kind::Sha384 => pbkdf2::PBKDF2_HMAC_SHA384,
     Kind::Sha512 => pbkdf2::PBKDF2_HMAC_SHA512,
-    _ => return None,
+    _ => return pbkdf2_by_hand(kind, secret, salt, rounds.get(), length),
   };
   let mut out = vec![0; length];
   pbkdf2::derive(algorithm, rounds, salt, secret, &mut out);
+  Some(out)
+}
+
+/// By RFC 8018, for the digests the library has no PBKDF2 over.
+fn pbkdf2_by_hand(kind: Kind, secret: &[u8], salt: &[u8], rounds: u32, length: usize) -> Option<Vec<u8>> {
+  let mac = |parts: &[&[u8]]| {
+    let mut mac = Mac::new(kind, secret).ok()?;
+    for part in parts {
+      mac.update(part);
+    }
+    Some(mac.finish())
+  };
+  let mut out = Vec::with_capacity(length);
+  let mut index = 0u32;
+  while out.len() < length {
+    index = index.checked_add(1)?;
+    let mut last = mac(&[salt, &index.to_be_bytes()])?;
+    let mut sum = last.clone();
+    for _ in 1..rounds {
+      last = mac(&[&last])?;
+      sum.iter_mut().zip(&last).for_each(|(sum, byte)| *sum ^= byte);
+    }
+    out.extend(sum);
+  }
+  out.truncate(length);
   Some(out)
 }
 

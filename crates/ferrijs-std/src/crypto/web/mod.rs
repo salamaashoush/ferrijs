@@ -413,8 +413,8 @@ fn run_cipher(
     Name::AesCtr => cipher::ctr(key, &asked.iv, asked.length.unwrap_or(128), data),
     Name::AesGcm => cipher::gcm(encrypt, key, &how, data),
     Name::ChaCha => cipher::chacha(encrypt, key, &how, data),
-    Name::AesKw if encrypt => cipher::wrap(key, data),
-    Name::AesKw => cipher::unwrap(key, data),
+    Name::AesKw if encrypt => cipher::wrap(key, cipher::WRAP_START, data),
+    Name::AesKw => cipher::unwrap(key, cipher::WRAP_START, data),
     _ => Err(cipher::Failed),
   };
   done.map_err(|_| FAILED)

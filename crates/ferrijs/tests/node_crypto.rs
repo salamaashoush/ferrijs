@@ -117,3 +117,25 @@ async fn callbacks_get_random_bytes_numbers_and_secrets() {
     json!([null, 5, 100_000, true, true, 0, 0, true, 32, "undefined"])
   );
 }
+
+/// Ciphers, key derivation, RSA encryption, Diffie-Hellman and primes: each line
+/// says what came of a call, or what it threw. Recorded in Node 27 with:
+///
+/// ```sh
+/// node --input-type=module -e "import r from './crypto_ciphers.mjs'; console.log(JSON.stringify(r))" > crypto_ciphers.node.json
+/// ```
+#[tokio::test]
+async fn ciphers_and_agreements_come_out_as_in_node() {
+  let realm = Runtime::builder().build().await.expect("runtime");
+  let source = include_str!("fixtures/crypto_ciphers.mjs");
+  let run = realm
+    .eval_module_source("entry.mjs", source, &[], RunOptions::default())
+    .await;
+  let ours = run.result.unwrap_or_else(|error| panic!("{error}\n{:?}", error.stack));
+  let node: serde_json::Value = serde_json::from_str(include_str!("fixtures/crypto_ciphers.node.json")).expect("json");
+  let (ours, node) = (ours.as_array().expect("lines"), node.as_array().expect("lines"));
+  assert_eq!(ours.len(), node.len());
+  for (ours, node) in ours.iter().zip(node) {
+    assert_eq!(ours, node);
+  }
+}

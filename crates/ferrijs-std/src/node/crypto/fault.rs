@@ -19,11 +19,12 @@ pub(super) struct Fault {
 pub(super) type Outcome<T> = Result<T, Fault>;
 
 /// OpenSSL's libraries: number, name, and what stands for it in a code.
-type Library = (u32, &'static str, &'static str);
+pub(super) type Library = (u32, &'static str, &'static str);
 
-const PROVIDER: Library = (0x39, "Provider routines", "");
+pub(super) const PROVIDER: Library = (0x39, "Provider routines", "");
 const DECODER: Library = (0x3c, "DECODER routines", "");
-const EVP: Library = (6, "digital envelope routines", "EVP_");
+pub(super) const EVP: Library = (6, "digital envelope routines", "EVP_");
+pub(super) const RSA: Library = (4, "rsa routines", "RSA_");
 
 impl Fault {
   /// One of Node's own.
@@ -49,7 +50,7 @@ impl Fault {
   }
 
   /// What OpenSSL says, `reason` by its own number.
-  fn openssl((number, name, short): Library, reason: u32, text: &str) -> Self {
+  pub fn openssl((number, name, short): Library, reason: u32, text: &str) -> Self {
     // Where a reason is every library's own, its number says so.
     let packed = (number << 23) | reason;
     let code: String = text

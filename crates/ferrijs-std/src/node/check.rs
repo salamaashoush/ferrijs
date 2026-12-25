@@ -17,9 +17,26 @@ pub(crate) fn invalid_type(ctx: &Ctx<'_>, name: &str, expected: &str, value: &Va
   coded(ctx, "TypeError", "ERR_INVALID_ARG_TYPE", &message)
 }
 
+/// A number as a message shows it: a large one with its thousands apart.
+fn with_separators(value: &Value<'_>) -> Result<String> {
+  let text = text_of(value)?;
+  let is_big = value.is_big_int();
+  let digits = text.trim_start_matches('-');
+  let is_large = digits.len() > 10 || (digits.len() == 10 && digits > "4294967296");
+  let shown = if (is_big || value.is_number()) && is_large && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+    let sign = &text[..text.len() - digits.len()];
+    let (first, rest) = digits.split_at((digits.len() - 1) % 3 + 1);
+    let groups = rest.as_bytes().chunks(3).map(String::from_utf8_lossy);
+    groups.fold(format!("{sign}{first}"), |shown, group| shown + "_" + &group)
+  } else {
+    text
+  };
+  Ok(if is_big { shown + "n" } else { shown })
+}
+
 /// `ERR_OUT_OF_RANGE`. `range` reads on from "It must be".
 pub(crate) fn out_of_range(ctx: &Ctx<'_>, name: &str, range: &str, value: &Value<'_>) -> rquickjs::Error {
-  let shown = text_of(value).unwrap_or_default();
+  let shown = with_separators(value).unwrap_or_default();
   let message = format!("The value of \"{name}\" is out of range. It must be {range}. Received {shown}");
   coded(ctx, "RangeError", "ERR_OUT_OF_RANGE", &message)
 }

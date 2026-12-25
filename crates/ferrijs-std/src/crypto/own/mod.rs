@@ -2,9 +2,12 @@
 //! worth a crate of its own in a host's binary.
 
 pub(crate) mod blake2;
+pub(crate) mod chacha;
 pub(crate) mod keccak;
 pub(crate) mod md5;
 pub(crate) mod ml_kem;
+pub(crate) mod number;
+pub(crate) mod scrypt;
 
 /// Gather input into whole blocks: `block` is called with each full one, but
 /// for the last where `keep_last`, which the end of the input may need to be.

@@ -9,9 +9,10 @@ pub(crate) mod der;
 pub(crate) mod digest;
 pub(crate) mod jwk;
 pub(crate) mod kem;
-mod own;
+pub(crate) mod own;
 pub(crate) mod pair;
 pub(crate) mod random;
+pub(crate) mod running;
 pub(crate) mod web;
 
 pub use web::init;

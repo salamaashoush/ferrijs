@@ -23,7 +23,7 @@ type Outcome = Result<Vec<u8>, Failed>;
 pub(crate) const BLOCK: usize = 16;
 const FULL_TAG: usize = 16;
 
-fn key_of(key: &[u8]) -> Result<UnboundCipherKey, Failed> {
+pub(super) fn key_of(key: &[u8]) -> Result<UnboundCipherKey, Failed> {
   let algorithm = match key.len() {
     16 => &AES_128,
     24 => &AES_192,
@@ -51,21 +51,21 @@ pub(crate) fn cbc(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8]) -> Outcome 
 }
 
 /// The cipher itself, on whole blocks, for what is built on it here.
-struct Blocks(EncryptingKey);
+pub(super) struct Blocks(EncryptingKey);
 
 impl Blocks {
-  fn new(key: &[u8]) -> Result<Self, Failed> {
+  pub fn new(key: &[u8]) -> Result<Self, Failed> {
     Ok(Self(EncryptingKey::ecb(key_of(key)?)?))
   }
 
-  fn encrypt(&self, blocks: &mut [u8]) -> Result<(), Failed> {
+  pub fn encrypt(&self, blocks: &mut [u8]) -> Result<(), Failed> {
     self.0.less_safe_encrypt(blocks, EncryptionContext::None)?;
     Ok(())
   }
 
   /// Counter mode, of whose counter the last `bits` count, and come round to zero
   /// without a carry into the rest.
-  fn count(&self, mut counter: u128, bits: u32, data: &mut [u8]) -> Result<(), Failed> {
+  pub fn count(&self, mut counter: u128, bits: u32, data: &mut [u8]) -> Result<(), Failed> {
     const AT_ONCE: usize = 256;
     let counting = u128::MAX >> (128 - bits);
     let mut stream = [0; BLOCK * AT_ONCE];
@@ -102,15 +102,16 @@ pub(crate) fn ctr(key: &[u8], counter: &[u8], bits: u32, data: &[u8]) -> Outcome
   Ok(out)
 }
 
-const WRAP_START: [u8; 8] = [0xa6; 8];
+/// What a wrapped key begins with where nobody says.
+pub(crate) const WRAP_START: [u8; 8] = [0xa6; 8];
 
 /// AES-KW, by RFC 3394.
-pub(crate) fn wrap(key: &[u8], data: &[u8]) -> Outcome {
+pub(crate) fn wrap(key: &[u8], start: [u8; 8], data: &[u8]) -> Outcome {
   if data.len() < 16 || !data.len().is_multiple_of(8) {
     return Err(Failed);
   }
   let cipher = Blocks::new(key)?;
-  let mut out = [&WRAP_START, data].concat();
+  let mut out = [&start, data].concat();
   let (check, parts) = out.split_at_mut(8);
   let mut step = 0u64;
   let mut block = [0; BLOCK];
@@ -129,7 +130,7 @@ pub(crate) fn wrap(key: &[u8], data: &[u8]) -> Outcome {
   Ok(out)
 }
 
-pub(crate) fn unwrap(key: &[u8], data: &[u8]) -> Outcome {
+pub(crate) fn unwrap(key: &[u8], start: [u8; 8], data: &[u8]) -> Outcome {
   if data.len() < 24 || !data.len().is_multiple_of(8) {
     return Err(Failed);
   }
@@ -150,7 +151,7 @@ pub(crate) fn unwrap(key: &[u8], data: &[u8]) -> Outcome {
       step -= 1;
     }
   }
-  verify_slices_are_equal(&check, &WRAP_START)?;
+  verify_slices_are_equal(&check, &start)?;
   Ok(parts)
 }
 
@@ -219,23 +220,239 @@ pub(crate) fn gcm(encrypt: bool, key: &[u8], how: &Sealed<'_>, data: &[u8]) -> O
   Ok(out)
 }
 
-/// The product in GCM's field, in the same time whatever the two are.
-fn product(a: u128, mut b: u128) -> u128 {
-  let mut sum = 0;
-  for bit in (0..128).rev() {
-    sum ^= b & (a >> bit & 1).wrapping_neg();
-    b = (b >> 1) ^ ((b & 1).wrapping_neg() & (0xe1 << 120));
+/// The low half of the product of two polynomials over bits, in the same time
+/// whatever they are: with the bits four apart, what an ordinary multiplication
+/// carries stays clear of the next.
+fn low_product(x: u64, y: u64) -> u64 {
+  const APART: [u64; 4] = [
+    0x1111_1111_1111_1111,
+    0x2222_2222_2222_2222,
+    0x4444_4444_4444_4444,
+    0x8888_8888_8888_8888,
+  ];
+  let (x, y) = (APART.map(|mask| x & mask), APART.map(|mask| y & mask));
+  let mut product = 0;
+  for (at, mask) in APART.iter().enumerate() {
+    let part = (0..4).fold(0, |sum, i| sum ^ x[i].wrapping_mul(y[(at + 4 - i) % 4]));
+    product |= part & mask;
   }
-  sum
+  product
 }
 
-fn hash_blocks(key: u128, mut state: u128, data: &[u8]) -> u128 {
-  for part in data.chunks(BLOCK) {
-    let mut block = [0; BLOCK];
-    block[..part.len()].copy_from_slice(part);
-    state = product(state ^ u128::from_be_bytes(block), key);
+/// A number of GCM's field as something to multiply by: its halves and their sum,
+/// and the same with the bits the other way round, which gives the high half of a
+/// product.
+#[derive(Clone, Copy)]
+struct Factor([u64; 3], [u64; 3]);
+
+impl Factor {
+  fn new([low, high]: [u64; 2]) -> Self {
+    let (low_reversed, high_reversed) = (low.reverse_bits(), high.reverse_bits());
+    Self(
+      [low, high, low ^ high],
+      [low_reversed, high_reversed, low_reversed ^ high_reversed],
+    )
   }
-  state
+
+  fn times(&self, number: [u64; 2]) -> [u64; 2] {
+    let Self(number, reversed) = Self::new(number);
+    let mut lows: [u64; 3] = std::array::from_fn(|at| low_product(number[at], self.0[at]));
+    let mut highs: [u64; 3] = std::array::from_fn(|at| low_product(reversed[at], self.1[at]));
+    lows[2] ^= lows[0] ^ lows[1];
+    highs[2] ^= highs[0] ^ highs[1];
+    let highs = highs.map(|high| high.reverse_bits() >> 1);
+    let whole = [lows[0], highs[0] ^ lows[2], lows[1] ^ highs[2], highs[1]];
+    // The field's bits are the other way round, so the product is one bit short.
+    let v0 = whole[0] << 1;
+    let mut v1 = whole[1] << 1 | whole[0] >> 63;
+    let mut v2 = whole[2] << 1 | whole[1] >> 63;
+    let mut v3 = whole[3] << 1 | whole[2] >> 63;
+    v2 ^= v0 ^ v0 >> 1 ^ v0 >> 2 ^ v0 >> 7;
+    v1 ^= v0 << 63 ^ v0 << 62 ^ v0 << 57;
+    v3 ^= v1 ^ v1 >> 1 ^ v1 >> 2 ^ v1 >> 7;
+    v2 ^= v1 << 63 ^ v1 << 62 ^ v1 << 57;
+    [v2, v3]
+  }
+
+  /// To the power of 2^128 - 2, by way of those of 2^n - 1 for the n that 127 begins
+  /// with in binary.
+  fn inverse(self) -> [u64; 2] {
+    let square = |value: [u64; 2]| Self::new(value).times(value);
+    let one = [0, 1 << 63];
+    let start = self.times(one);
+    let (mut value, mut ones) = (start, 1);
+    for _ in 0..6 {
+      let shifted = (0..ones).fold(value, |value, _| square(value));
+      value = self.times(square(Self::new(value).times(shifted)));
+      ones = 2 * ones + 1;
+    }
+    square(value)
+  }
+
+  /// To the power of `exponent`, which is no secret.
+  fn power(self, exponent: u128) -> [u64; 2] {
+    let one = [0, 1 << 63];
+    (0..128 - exponent.leading_zeros()).rev().fold(one, |value, bit| {
+      let square = Self::new(value).times(value);
+      if exponent >> bit & 1 == 1 {
+        self.times(square)
+      } else {
+        square
+      }
+    })
+  }
+}
+
+#[allow(clippy::cast_possible_truncation)] // Its two halves.
+fn apart(number: u128) -> [u64; 2] {
+  [number as u64, (number >> 64) as u64]
+}
+
+/// The library's own GHASH, which has the machine's help and is not to be had but
+/// in a tag: of a message that has nothing but associated data, that is
+/// `(hash ^ lengths) * key ^ mask`.
+struct Fast {
+  key: LessSafeKey,
+  mask: [u64; 2],
+  /// What undoes a multiplication by the key.
+  inverse: Factor,
+}
+
+/// From where on that is worth its while.
+const MANY: usize = 2048;
+
+impl Fast {
+  fn new(key: &[u8], blocks: &Blocks, factor: Factor) -> Result<Self, Failed> {
+    let algorithm = match key.len() {
+      16 => &aead::AES_128_GCM,
+      24 => &aead::AES_192_GCM,
+      _ => &aead::AES_256_GCM,
+    };
+    let mut mask = [0; BLOCK];
+    mask[BLOCK - 1] = 1;
+    blocks.encrypt(&mut mask)?;
+    Ok(Self {
+      key: LessSafeKey::new(UnboundKey::new(algorithm, key)?),
+      mask: apart(u128::from_be_bytes(mask)),
+      inverse: Factor::new(factor.inverse()),
+    })
+  }
+
+  /// The hash of whole blocks. The tag stays here, so it gives nothing away that
+  /// the nonce is always the same.
+  fn hash(&self, data: &[u8]) -> Result<[u64; 2], Failed> {
+    let nonce = Nonce::assume_unique_for_key([0; 12]);
+    let tag = self.key.seal_in_place_separate_tag(nonce, Aad::from(data), &mut [])?;
+    let tag = apart(u128::from_be_bytes(tag.as_ref().try_into().map_err(|_| Failed)?));
+    let before = self.inverse.times([tag[0] ^ self.mask[0], tag[1] ^ self.mask[1]]);
+    Ok([before[0], before[1] ^ (data.len() as u64 * 8)])
+  }
+}
+
+/// GHASH, by SP 800-38D: the key, and what has been hashed so far.
+#[derive(Clone)]
+pub(super) struct Hashed {
+  factor: Factor,
+  fast: Option<std::sync::Arc<Fast>>,
+  state: [u64; 2],
+  rest: Vec<u8>,
+}
+
+impl Hashed {
+  pub fn new(key: &[u8]) -> Result<Self, Failed> {
+    let mut zero = [0; BLOCK];
+    Blocks::new(key)?.encrypt(&mut zero)?;
+    Ok(Self {
+      factor: Factor::new(apart(u128::from_be_bytes(zero))),
+      fast: None,
+      state: [0; 2],
+      rest: Vec::new(),
+    })
+  }
+
+  fn block(&mut self, block: &[u8; BLOCK]) {
+    let [low, high] = apart(u128::from_be_bytes(*block));
+    self.state = self.factor.times([self.state[0] ^ low, self.state[1] ^ high]);
+  }
+
+  /// The same as `update`, for much of it. `key` is the one it was made with.
+  pub fn update_fast(&mut self, key: &[u8], mut data: &[u8]) -> Result<(), Failed> {
+    if data.len() >= MANY {
+      let (first, rest) = data.split_at((BLOCK - self.rest.len()) % BLOCK);
+      self.update(first);
+      let (whole, rest) = rest.split_at(rest.len() / BLOCK * BLOCK);
+      let fast = match &self.fast {
+        Some(fast) => fast,
+        None => self
+          .fast
+          .insert(std::sync::Arc::new(Fast::new(key, &Blocks::new(key)?, self.factor)?)),
+      };
+      let made = fast.hash(whole)?;
+      let moved = Factor::new(self.factor.power((whole.len() / BLOCK) as u128)).times(self.state);
+      self.state = [moved[0] ^ made[0], moved[1] ^ made[1]];
+      data = rest;
+    }
+    self.update(data);
+    Ok(())
+  }
+
+  pub fn update(&mut self, mut data: &[u8]) {
+    if !self.rest.is_empty() {
+      let more = (BLOCK - self.rest.len()).min(data.len());
+      self.rest.extend_from_slice(&data[..more]);
+      data = &data[more..];
+      if self.rest.len() < BLOCK {
+        return;
+      }
+      self.pad();
+    }
+    let (blocks, rest) = data.as_chunks::<BLOCK>();
+    for block in blocks {
+      self.block(block);
+    }
+    self.rest.extend_from_slice(rest);
+  }
+
+  /// Fill up to a whole block with zeros.
+  fn pad(&mut self) {
+    if !self.rest.is_empty() {
+      let mut block = [0; BLOCK];
+      block[..self.rest.len()].copy_from_slice(&self.rest);
+      self.rest.clear();
+      self.block(&block);
+    }
+  }
+
+  /// Hash what is only associated with a message, before that.
+  pub fn begin(&mut self, aad: &[u8]) {
+    self.update(aad);
+    self.pad();
+  }
+
+  /// The end: how long the two were, in bytes.
+  pub fn lengths(&mut self, aad: u64, message: u64) {
+    self.pad();
+    let block = ((u128::from(aad) * 8) << 64) | (u128::from(message) * 8);
+    self.block(&block.to_be_bytes());
+  }
+
+  pub fn finish(&self) -> u128 {
+    u128::from(self.state[1]) << 64 | u128::from(self.state[0])
+  }
+
+  /// The counter that a message with this IV begins at.
+  pub fn first(&self, iv: &[u8]) -> u128 {
+    if iv.len() == 12 {
+      let mut start = [0; BLOCK];
+      start[..12].copy_from_slice(iv);
+      start[15] = 1;
+      return u128::from_be_bytes(start);
+    }
+    let mut hash = self.clone();
+    hash.begin(iv);
+    hash.lengths(0, iv.len() as u64);
+    hash.finish()
+  }
 }
 
 /// By SP 800-38D. The library has GCM for IVs of 96 bits only, as nearly
@@ -245,17 +462,16 @@ fn gcm_of_any_iv(encrypt: bool, key: &[u8], how: &Sealed<'_>, data: &[u8]) -> Ou
     return Err(Failed);
   }
   let cipher = Blocks::new(key)?;
-  let mut zero = [0; BLOCK];
-  cipher.encrypt(&mut zero)?;
-  let hash_key = u128::from_be_bytes(zero);
-  let bits = |bytes: &[u8]| bytes.len() as u128 * 8;
-  let start = product(hash_blocks(hash_key, 0, how.iv) ^ bits(how.iv), hash_key);
+  let hash = Hashed::new(key)?;
+  let start = hash.first(how.iv);
   let first = (start & !0xffff_ffff) | (start.wrapping_add(1) & 0xffff_ffff);
 
   let tag_of = |sent: &[u8]| -> Outcome {
-    let state = hash_blocks(hash_key, hash_blocks(hash_key, 0, how.aad), sent);
-    let state = product(state ^ (bits(how.aad) << 64 | bits(sent)), hash_key);
-    let mut tag = state.to_be_bytes().to_vec();
+    let mut hash = hash.clone();
+    hash.begin(how.aad);
+    hash.update(sent);
+    hash.lengths(how.aad.len() as u64, sent.len() as u64);
+    let mut tag = hash.finish().to_be_bytes().to_vec();
     cipher.count(start, 32, &mut tag)?;
     tag.truncate(how.tag);
     Ok(tag)
