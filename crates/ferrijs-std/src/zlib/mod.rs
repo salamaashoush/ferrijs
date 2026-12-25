@@ -338,6 +338,12 @@ const AT_ONCE: Native = |call| {
   let bytes = input(ctx, &call.arg(0), "buffer", ANY)?;
   if options.is_undefined() && bytes.len() <= SMALL && mode.can_wait() {
     let [_, end, _] = mode.family().flushes();
+    if matches!(mode, Mode::Gunzip | Mode::Unzip) {
+      let raw = |engine: &mut Engine, room: &mut Vec<u8>| engine::plain_gzip(engine, &bytes, asked.most, room);
+      if let Ok(Some(out)) = with_idle(ctx, Mode::InflateRaw, raw) {
+        return Buffer(out).into_js(ctx);
+      }
+    }
     let made = with_idle(ctx, mode, |engine, room| {
       all_with(engine, &bytes, asked.most, end, room)
     });

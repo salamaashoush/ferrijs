@@ -127,7 +127,7 @@ fn one(from: &Path, to: &Path, how: &How) -> Outcome<Vec<std::ffi::OsString>> {
     }
   };
   let (shown, target) = (from.display(), to.display());
-  let source = look(from).map_err(|error| Failure::on(error, "cp", from))?;
+  let source = look(from).map_err(|error| Failure::on(error, "lstat", from))?;
   let there = look(to).ok();
   if let Some(there) = &there {
     if is_same(&source, there) {

@@ -32,12 +32,7 @@ fn position(ctx: &Ctx<'_>, value: &Value<'_>, length: usize) -> Result<Option<u6
     return Ok(u64::try_from(at).ok());
   }
   if !value.is_number() {
-    return Err(check::invalid_type(
-      ctx,
-      "position",
-      "an integer or of type bigint",
-      value,
-    ));
+    return Err(check::invalid_type(ctx, "position", "of type bigint or integer", value));
   }
   let at = check::integer(ctx, value, "position", -1.0)?;
   #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Whole, and not negative.
@@ -165,6 +160,17 @@ fn fill(buffer: &Value<'_>, offset: usize, bytes: &[u8]) {
 }
 
 pub(super) fn read_sync<'js>(given: &Given<'js>) -> Result<Work<'js>> {
+  // Fewer than four are the descriptor, the buffer and options.
+  let third = given.at(2);
+  if given.count() <= 3 && !is_absent(&third) && (!third.is_object() || third.is_array() || third.is_function()) {
+    return Err(check::invalid_type(&given.ctx, "options", "of type object", &third));
+  }
+  if let Some(options) = third.as_object() {
+    let offset: Value<'js> = options.get("offset")?;
+    if offset.is_null() {
+      return Err(check::invalid_type(&given.ctx, "offset", "of type number", &offset));
+    }
+  }
   read_into(given, false)
 }
 
@@ -181,7 +187,7 @@ pub(super) fn read_handle<'js>(given: &Given<'js>) -> Result<Work<'js>> {
 /// `validateBufferArray`
 fn views<'js>(given: &Given<'js>) -> Result<Vec<Value<'js>>> {
   let list = given.at(1);
-  let refused = || check::invalid_type(&given.ctx, "buffers", "an instance of ArrayBufferView[]", &list);
+  let refused = || check::invalid_type(&given.ctx, "buffers", "an ArrayBufferView[]", &list);
   let views: Vec<Value<'js>> = list.as_array().ok_or_else(refused)?.iter().collect::<Result<_>>()?;
   if views.iter().all(is_view) {
     Ok(views)

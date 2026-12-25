@@ -56,7 +56,7 @@ impl Problem {
   }
 
   pub(in crate::node) fn into_js<'js>(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-    let error = rquickjs::Exception::from_message(ctx.clone(), &self.message)?;
+    let error = crate::node::system_error::blank(ctx, &self.message)?;
     error.set("code", self.code)?;
     Ok(error.into_value())
   }

@@ -313,7 +313,7 @@ impl<'js> Talk<'js> {
     if let Some(problem) = &end.problem {
       let fill = |init: &Object<'js>| {
         init.set("message", problem.as_str())?;
-        init.set("error", rquickjs::Exception::from_message(self.ctx.clone(), problem)?)
+        init.set("error", crate::node::system_error::blank(&self.ctx, problem)?)
       };
       self.tell("ErrorEvent", "error", fill).await;
     }

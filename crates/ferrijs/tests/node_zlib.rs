@@ -24,3 +24,14 @@ async fn every_format_does_as_in_node() {
     assert_eq!(ours, node);
   }
 }
+
+/// Whole, cut short, damaged at each part, and with more behind it.
+#[tokio::test]
+async fn a_gzip_file_is_read_whichever_way_is_taken() {
+  let realm = Runtime::builder().build().await.expect("runtime");
+  let run = realm
+    .eval_script(include_str!("fixtures/gzip_kinds.js"), &[], RunOptions::default())
+    .await;
+  let node: serde_json::Value = serde_json::from_str(include_str!("fixtures/gzip_kinds.node.json")).expect("json");
+  assert_eq!(run.result.expect("the script runs"), node);
+}

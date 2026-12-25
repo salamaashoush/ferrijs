@@ -1,8 +1,7 @@
 use std::fmt::Write as _;
 use std::io;
 
-use rquickjs::{Array, Ctx, Exception, Result};
-use rquickjs::{IntoJs as _, Value};
+use rquickjs::{Array, Ctx, IntoJs as _, Object, Result, Value};
 
 /// Node's name for an operating system error, and what libuv says of it.
 const ERRORS: &[(i32, &str, &str)] = &[
@@ -158,6 +157,24 @@ pub fn throw_call(ctx: &Ctx<'_>, error: &io::Error, syscall: &str) -> rquickjs::
   build(ctx, error, syscall, None, None)
 }
 
+/// An `Error` as `new Error(message)` makes it. That of the engine's binding has a message
+/// that is listed among its members, and so ends up in every copy of them.
+#[allow(unsafe_code)]
+pub(crate) fn blank<'js>(ctx: &Ctx<'js>, message: &str) -> Result<Object<'js>> {
+  // SAFETY: a live context, and what the engine makes is owned here.
+  let error = unsafe {
+    let made = rquickjs::qjs::JS_NewError(ctx.as_raw().as_ptr());
+    if rquickjs::qjs::JS_IsException(made) {
+      return Err(rquickjs::Error::Exception);
+    }
+    Value::from_raw(ctx.clone(), made)
+  };
+  let error: Object<'js> = error.get()?;
+  let message = rquickjs::object::Property::from(message).writable().configurable();
+  error.prop(rquickjs::atom::PredefinedAtom::Message, message)?;
+  Ok(error)
+}
+
 fn build(ctx: &Ctx<'_>, error: &io::Error, syscall: &str, path: Option<&str>, dest: Option<&str>) -> rquickjs::Error {
   let (code, reason) = describe(error);
   let mut message = format!("{code}: {reason}, {syscall}");
@@ -167,8 +184,8 @@ fn build(ctx: &Ctx<'_>, error: &io::Error, syscall: &str, path: Option<&str>, de
   if let Some(dest) = dest {
     let _ = write!(message, " -> '{dest}'");
   }
-  let built: Result<Exception<'_>> = (|| {
-    let exception = Exception::from_message(ctx.clone(), &message)?;
+  let built: Result<Object<'_>> = (|| {
+    let exception = blank(ctx, &message)?;
     if let Some(errno) = error.raw_os_error() {
       exception.set("errno", -errno.abs())?;
     }
@@ -196,7 +213,7 @@ fn failed<'js>(
   syscall: &str,
   more: &[(&str, Value<'js>)],
 ) -> Result<Value<'js>> {
-  let exception = Exception::from_message(ctx.clone(), message)?;
+  let exception = blank(ctx, message)?;
   exception.set("errno", errno)?;
   exception.set("code", code)?;
   exception.set("syscall", syscall)?;

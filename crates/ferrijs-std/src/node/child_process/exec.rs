@@ -260,6 +260,7 @@ const PASSED_ON: &[&str] = &[
   "uid",
   "windowsHide",
   "windowsVerbatimArguments",
+  "argv0",
 ];
 
 fn exec_given<'js>(ctx: &Ctx<'js>, given: Given<'js>) -> Result<Value<'js>> {

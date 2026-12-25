@@ -1,0 +1,246 @@
+[
+ [
+  30000,
+  "hello he"
+ ],
+ [
+  30000,
+  "hello he"
+ ],
+ [
+  "ERR_BUFFER_TOO_LARGE",
+  null,
+  "Cannot create a Buffer larger than 100 bytes"
+ ],
+ [
+  0,
+  ""
+ ],
+ [
+  0,
+  ""
+ ],
+ [
+  0,
+  ""
+ ],
+ [
+  30000,
+  "hello he"
+ ],
+ [
+  30000,
+  "hello he"
+ ],
+ [
+  "ERR_BUFFER_TOO_LARGE",
+  null,
+  "Cannot create a Buffer larger than 100 bytes"
+ ],
+ [
+  60000,
+  "hello he"
+ ],
+ [
+  60000,
+  "hello he"
+ ],
+ [
+  "ERR_BUFFER_TOO_LARGE",
+  null,
+  "Cannot create a Buffer larger than 100 bytes"
+ ],
+ [
+  30000,
+  "hello he"
+ ],
+ [
+  30000,
+  "hello he"
+ ],
+ [
+  "ERR_BUFFER_TOO_LARGE",
+  null,
+  "Cannot create a Buffer larger than 100 bytes"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "incorrect header check"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "incorrect header check"
+ ],
+ [
+  "ERR_BUFFER_TOO_LARGE",
+  null,
+  "Cannot create a Buffer larger than 100 bytes"
+ ],
+ [
+  "Z_BUF_ERROR",
+  -5,
+  "unexpected end of file"
+ ],
+ [
+  "Z_BUF_ERROR",
+  -5,
+  "unexpected end of file"
+ ],
+ [
+  "ERR_BUFFER_TOO_LARGE",
+  null,
+  "Cannot create a Buffer larger than 100 bytes"
+ ],
+ [
+  "Z_BUF_ERROR",
+  -5,
+  "unexpected end of file"
+ ],
+ [
+  "Z_BUF_ERROR",
+  -5,
+  "unexpected end of file"
+ ],
+ [
+  "ERR_BUFFER_TOO_LARGE",
+  null,
+  "Cannot create a Buffer larger than 100 bytes"
+ ],
+ [
+  "Z_BUF_ERROR",
+  -5,
+  "unexpected end of file"
+ ],
+ [
+  "Z_BUF_ERROR",
+  -5,
+  "unexpected end of file"
+ ],
+ [
+  "Z_BUF_ERROR",
+  -5,
+  "unexpected end of file"
+ ],
+ [
+  "Z_BUF_ERROR",
+  -5,
+  "unexpected end of file"
+ ],
+ [
+  "Z_BUF_ERROR",
+  -5,
+  "unexpected end of file"
+ ],
+ [
+  "Z_BUF_ERROR",
+  -5,
+  "unexpected end of file"
+ ],
+ [
+  "Z_BUF_ERROR",
+  -5,
+  "unexpected end of file"
+ ],
+ [
+  "Z_BUF_ERROR",
+  -5,
+  "unexpected end of file"
+ ],
+ [
+  "Z_BUF_ERROR",
+  -5,
+  "unexpected end of file"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "incorrect length check"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "incorrect length check"
+ ],
+ [
+  "ERR_BUFFER_TOO_LARGE",
+  null,
+  "Cannot create a Buffer larger than 100 bytes"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "incorrect data check"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "incorrect data check"
+ ],
+ [
+  "ERR_BUFFER_TOO_LARGE",
+  null,
+  "Cannot create a Buffer larger than 100 bytes"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "invalid stored block lengths"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "invalid stored block lengths"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "invalid stored block lengths"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "unknown compression method"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "unknown compression method"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "unknown compression method"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "invalid code lengths set"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "invalid code lengths set"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "invalid code lengths set"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "incorrect header check"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "incorrect header check"
+ ],
+ [
+  "Z_DATA_ERROR",
+  -3,
+  "incorrect header check"
+ ]
+]

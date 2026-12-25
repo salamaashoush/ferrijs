@@ -136,7 +136,7 @@ fn on_fd<'js>(call: &Call<'_, 'js>, name: &str) -> Result<(Value<'js>, Vec<Value
 }
 
 fn closed<'js>(ctx: &Ctx<'js>, syscall: &str) -> Result<Value<'js>> {
-  let error = rquickjs::Exception::from_message(ctx.clone(), "file closed")?;
+  let error = crate::node::system_error::blank(ctx, "file closed")?;
   error.set("code", "EBADF")?;
   error.set("syscall", syscall)?;
   Ok(error.into_value())

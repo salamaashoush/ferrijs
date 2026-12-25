@@ -350,3 +350,22 @@ async fn a_grant_by_name_is_not_for_another_program_of_that_name() {
   let run = run_with(Permissions::none().allow_all_run(), &source).await;
   assert_eq!(run.result.expect("ran"), json!("impostor\n"));
 }
+
+#[tokio::test]
+async fn an_error_of_the_system_lists_what_node_lists() {
+  let outcome = run_with(
+    Permissions::all(),
+    "const cp = require('child_process'); const fs = require('fs'); const said = [];
+     const keys = (error) => said.push([Object.keys(error).join(), JSON.stringify({ ...error }).includes('message')]);
+     try { fs.readFileSync('/none') } catch (error) { keys(error) }
+     await fs.promises.readFile('/none').catch(keys);
+     await new Promise((done) => cp.spawn('/none').on('error', (error) => { keys(error); done() }));
+     try { cp.exec('true', { argv0: 'a\\0b' }, () => {}) } catch (error) { said.push(error.code) }
+     return said;",
+  )
+  .await;
+  let out = outcome.result.expect("the script runs");
+  let file = serde_json::json!(["errno,code,syscall,path", false]);
+  let program = serde_json::json!(["errno,code,syscall,path,spawnargs", false]);
+  assert_eq!(out, serde_json::json!([file, file, program, "ERR_INVALID_ARG_VALUE"]));
+}

@@ -277,7 +277,7 @@ pub(super) fn time(ctx: &Ctx<'_>, value: &Value<'_>, name: &str) -> Result<Time>
     Some(number) if number < 0.0 && !value.is_string() => Ok(Time::Now),
     Some(number) => Ok(Time::At(number)),
     None => {
-      let expected = "an instance of Date or Time in seconds";
+      let expected = "an instance of Date or an Time in seconds";
       Err(check::invalid_type(ctx, name, expected, value))
     },
   }

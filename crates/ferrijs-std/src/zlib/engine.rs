@@ -694,6 +694,17 @@ pub(crate) fn crc32c(start: u32, bytes: &[u8]) -> u32 {
   !value
 }
 
+/// What a gzip file of the plainest kind holds, by an engine for raw streams: that can be
+/// used again, where one that reads the header itself cannot. `None` for anything that is
+/// out of the ordinary, which is then read the long way.
+pub(crate) fn plain_gzip(raw: &mut Engine, input: &[u8], most: usize, room: &mut Vec<u8>) -> Option<Vec<u8>> {
+  let body = input.strip_prefix(&[0x1f, 0x8b, 8, 0])?.get(6..)?;
+  let (out, taken) = all_with(raw, body, most, 4, room).ok()??;
+  let (sum, size) = (zlib_rs::crc32::crc32(0, &out), u32::try_from(out.len()).ok()?);
+  let end = [sum.to_le_bytes(), size.to_le_bytes()].concat();
+  (body.get(taken..)? == end).then_some(out)
+}
+
 /// Everything `input` comes to, and how much of it that took. `None` once it is more
 /// than `most`. It goes through `room`, of which there is some afterwards.
 pub(crate) fn all_with(

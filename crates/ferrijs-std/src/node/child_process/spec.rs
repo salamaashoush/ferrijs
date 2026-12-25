@@ -6,8 +6,8 @@ use std::process::Command;
 use rquickjs::{Array, Ctx, Object, Result, Value};
 
 use super::signal;
+use crate::node::check;
 use crate::node::render::text_of;
-use crate::node::{check, coded};
 use crate::utils::native::spread;
 
 pub(super) struct Spec<'js> {
@@ -311,8 +311,7 @@ pub(super) fn failure<'js>(
 ) -> Result<Object<'js>> {
   let (code, _) = crate::node::system_error::known(-errno.abs()).unwrap_or(("UNKNOWN", ""));
   let syscall = format!("{call} {file}");
-  let thrown = coded(ctx, "Error", code, &format!("{syscall} {code}"));
-  let error: Object<'js> = crate::utils::native::caught(ctx, thrown)?.get()?;
+  let error = crate::node::system_error::blank(ctx, &format!("{syscall} {code}"))?;
   error.set("errno", -errno.abs())?;
   error.set("code", code)?;
   error.set("syscall", syscall)?;
