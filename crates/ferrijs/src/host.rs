@@ -26,6 +26,7 @@ use std::hash::Hash;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
+use rquickjs::class::JsClass;
 use rquickjs::function::{Constructor, IntoArgs};
 use rquickjs::{Ctx, FromJs, Function, JsLifetime, Object, Persistent, Value, qjs};
 use rustc_hash::FxHashMap;
@@ -206,6 +207,13 @@ pub mod local {
 pub struct Callback(Persistent<Function<'static>>);
 
 impl Callback {
+  /// Whether it is this very function, as `off(listener)` asks.
+  #[must_use]
+  pub fn is(&self, function: &Function<'_>) -> bool {
+    let kept = self.0.clone().restore(function.ctx());
+    kept.is_ok_and(|kept| kept.as_value() == function.as_value())
+  }
+
   /// Keep `function`.
   #[must_use]
   pub fn save<'js>(ctx: &Ctx<'js>, function: Function<'js>) -> Self {
@@ -610,6 +618,50 @@ impl<T: Send + 'static> Pump<T> {
   pub async fn send(&self, message: T) -> Result<(), SendError> {
     self.sender.send(message).await.map_err(|_| SendError::Closed)
   }
+}
+
+/// Any script value kept past the call that handed it over: an object, a class
+/// instance, a value. A function to call later is better kept as a [`Callback`].
+///
+/// The rules of [`Callback`] hold: it stays on the realm's own thread.
+pub use rquickjs::Persistent as Saved;
+
+struct Identities<K, C>(WeakIdentityCache<K>, std::marker::PhantomData<C>);
+
+/// The one object a script has for `key`: the same each time for as long as the
+/// script holds it, and made anew by `make` otherwise. `page.mainFrame() ===
+/// page.mainFrame()` takes this and nothing else.
+///
+/// Objects of different classes are kept apart, so a key need only be unique within
+/// its class.
+///
+/// # Errors
+///
+/// What `make` fails with.
+pub fn object_for<'js, C, K>(
+  ctx: &Ctx<'js>,
+  key: K,
+  make: impl FnOnce() -> rquickjs::Result<C>,
+) -> rquickjs::Result<rquickjs::Class<'js, C>>
+where
+  C: JsClass<'js>,
+  <C as JsLifetime<'js>>::Changed<'static>: 'static,
+  K: Eq + Hash + 'static,
+{
+  type Of<'js, K, C> = Identities<K, <C as JsLifetime<'js>>::Changed<'static>>;
+  let known = with(ctx, |all: &mut Of<'js, K, C>| all.0.get(ctx, &key)).flatten();
+  if let Some(known) = known {
+    return rquickjs::Class::from_value(known.as_value());
+  }
+  // Not while the others are borrowed: this may run script.
+  let fresh = rquickjs::Class::instance(ctx.clone(), make()?)?;
+  if with(ctx, |_: &mut Of<'js, K, C>| ()).is_none() {
+    let none: Of<'js, K, C> = Identities(WeakIdentityCache::new(), std::marker::PhantomData);
+    set(ctx, none);
+  }
+  let kept = with(ctx, |all: &mut Of<'js, K, C>| all.0.insert(ctx, key, fresh.as_inner()));
+  kept.unwrap_or(Ok(()))?;
+  Ok(fresh)
 }
 
 /// An O(1) identity cache mapping host keys `K` to JS objects via `WeakRef`,

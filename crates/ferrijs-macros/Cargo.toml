@@ -1,0 +1,21 @@
+[package]
+name = "ferrijs-macros"
+description = "The attributes of the ferrijs JavaScript runtime: classes, methods and mixins a host writes in Rust and a script uses. Reached through the `ferrijs` crate."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "extra-traits"] }

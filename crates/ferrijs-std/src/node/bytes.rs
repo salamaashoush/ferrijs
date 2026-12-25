@@ -32,7 +32,7 @@ pub fn buffer_source_bytes(ctx: &Ctx<'_>, value: &Value<'_>) -> rquickjs::Result
       // SAFETY: the property reads happen above; the copy follows.
       let bytes = unsafe { ab.as_bytes() }.ok_or_else(|| throw_named(ctx, "TypeError", "detached ArrayBuffer"))?;
       return bytes
-        .get(offset..offset + len)
+        .get(offset..offset.saturating_add(len))
         .map(<[u8]>::to_vec)
         .ok_or_else(|| throw_named(ctx, "TypeError", "view out of bounds"));
     }

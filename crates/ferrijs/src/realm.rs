@@ -35,6 +35,12 @@ pub struct RealmOptions {
   /// wants no `fetch`, or no `WeakRef`, names it here rather than
   /// re-implementing the install that added it.
   pub remove_globals: Vec<String>,
+  /// The globals there are beside those of the language itself (`Object`, `Map`,
+  /// `Math`, ...), by name. Every other one is deleted after everything installed,
+  /// so that one a later version adds is not there until a host names it.
+  ///
+  /// `None` leaves all there are. `Some(vec![])` leaves the language alone.
+  pub only_globals: Option<Vec<String>>,
   /// Quantise every clock a script can read (`Date.now()`, `new Date()`,
   /// `performance.now()`, `process.hrtime()`) to this resolution. A
   /// high-resolution clock is the instrument of a timing side channel;
@@ -78,6 +84,7 @@ impl Default for RealmOptions {
       eval: true,
       freeze_intrinsics: false,
       remove_globals: Vec::new(),
+      only_globals: None,
       clock_resolution: None,
       lazy_globals: true,
       pin_arenas: true,
@@ -178,6 +185,25 @@ pub fn lockdown(ctx: &Ctx<'_>, options: &RealmOptions) -> rquickjs::Result<()> {
   }
   if options.freeze_intrinsics {
     freeze_intrinsics(ctx)?;
+  }
+  Ok(())
+}
+
+/// The names on the global object.
+pub(crate) fn own_names(ctx: &Ctx<'_>) -> rquickjs::Result<Vec<String>> {
+  let all = rquickjs::Filter::new().string();
+  ctx.globals().own_keys::<String>(all).collect()
+}
+
+/// Delete each global that is neither one of `language` nor of `only`.
+pub(crate) fn keep_only(ctx: &Ctx<'_>, language: &[String], only: &[String]) -> rquickjs::Result<()> {
+  // The engine has it, and the language does not.
+  const OF_THE_WEB: &str = "queueMicrotask";
+  for name in own_names(ctx)? {
+    let is_kept = only.contains(&name) || (language.contains(&name) && name != OF_THE_WEB);
+    if !is_kept {
+      ctx.globals().remove(name.as_str())?;
+    }
   }
   Ok(())
 }

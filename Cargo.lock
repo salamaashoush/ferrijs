@@ -853,6 +853,7 @@ dependencies = [
  "dunce",
  "ferrijs-fetch",
  "ferrijs-intl",
+ "ferrijs-macros",
  "ferrijs-napi",
  "ferrijs-permissions",
  "ferrijs-serde",
@@ -948,6 +949,15 @@ dependencies = [
  "rquickjs",
  "rustc-hash",
  "writeable",
+]
+
+[[package]]
+name = "ferrijs-macros"
+version = "0.13.1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

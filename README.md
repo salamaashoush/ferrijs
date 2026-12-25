@@ -11,6 +11,7 @@ granted until the host grants it.
 ```rust
 use ferrijs::{Permissions, RunOptions, Runtime};
 
+# async fn start() -> Result<(), Box<dyn std::error::Error>> {
 let rt = Runtime::builder()
   .permissions(Permissions::none().allow_read(["./data"]).allow_net(["api.example.com"])?)
   .build()
@@ -22,6 +23,8 @@ let run = rt.eval_script(
   RunOptions::default(),
 ).await;
 println!("{:?} in {}ms", run.result, run.duration_ms);
+# Ok(())
+# }
 ```
 
 ## What a realm has
@@ -94,31 +97,36 @@ microseconds.
 ## Extending
 
 ```rust
+use ferrijs::js::{Function, IntoJs};
+
 struct Acme;
 
 impl ferrijs::Extension for Acme {
   fn name(&self) -> &str { "acme" }
 
-  fn modules(&self, registry: &mut ferrijs::ModuleRegistry) -> Result<(), String> {
-    registry.register(ferrijs::NativeModule::new::<AcmeModule, _>(["acme", "@acme/core"], acme_namespace))
-  }
-
-  fn install(&self, ctx: &rquickjs::Ctx<'_>) -> rquickjs::Result<()> {
-    ctx.globals().set("acmeGlobal", "here")
+  fn globals(&self, globals: &mut ferrijs::Globals) {
+    globals.add("greet", |ctx| {
+      Function::new(ctx.clone(), |name: String| format!("hello {name}"))?.into_js(ctx)
+    });
   }
 }
 
-let rt = Runtime::builder().extension(Acme).build().await?;
+# async fn start() -> Result<(), ferrijs::ScriptError> {
+let rt = ferrijs::Runtime::builder().extension(Acme).build().await?;
+# Ok(())
+# }
 ```
 
-An extension registers native modules (served to `import` and
-`require` from one definition), chains resolver/loader pairs, answers
-`require` ahead of the table, and installs globals once per realm. A
-host with per-run globals installs them in the body it hands to
+A host names no crate but `ferrijs`: `ferrijs::js` has the values and
+functions of a script, and `#[ferrijs::class]` makes a class of a type of the
+host's. An extension declares globals that are made when they are first read,
+registers native modules (served to `import` and `require` from one
+definition), chains resolver/loader pairs, and answers `require` ahead of the
+table. A host with per-run globals installs them in the body it hands to
 `Runtime::run`, which runs under the same bracket as `eval_script`.
 
 [docs/EMBEDDING.md](docs/EMBEDDING.md) covers the rest of the host API:
-state kept in the realm, callbacks and event pumps, errors, value
+classes, state kept in the realm, callbacks and event pumps, errors, value
 conversions and bundles.
 
 ## Building

@@ -1,0 +1,74 @@
+//! What a script has, for the Rust that a script calls: values, functions, classes
+//! and how to go between them and the types of Rust.
+//!
+//! A host needs nothing beside this and the attributes [`class`](crate::class),
+//! [`methods`](crate::methods) and [`mixin`](crate::mixin). There is no other crate
+//! for it to name.
+//!
+//! ```
+//! use ferrijs::js::{Class, Ctx, Function, Object, Opt, Result};
+//!
+//! /// `new Counter(1).add(2)`
+//! #[ferrijs::class]
+//! pub struct Counter {
+//!   count: i32,
+//! }
+//!
+//! #[ferrijs::methods]
+//! impl Counter {
+//!   #[js(constructor)]
+//!   pub fn new(from: Opt<i32>) -> Self {
+//!     Self { count: from.0.unwrap_or(0) }
+//!   }
+//!
+//!   pub fn add(&mut self, more: i32) -> i32 {
+//!     self.count += more;
+//!     self.count
+//!   }
+//! }
+//!
+//! fn install(ctx: &Ctx<'_>) -> Result<()> {
+//!   Class::<Counter>::define(&ctx.globals())
+//! }
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() {
+//! let realm = ferrijs::Runtime::builder()
+//!   .extension(ferrijs::FnExtension::new("counter", install))
+//!   .build()
+//!   .await
+//!   .expect("a realm");
+//! let run = realm.eval_script("return new Counter(1).add(2)", &[], Default::default()).await;
+//! assert_eq!(run.result.expect("runs"), 3);
+//! # }
+//! ```
+
+/// What it can take beside values.
+pub use crate::params::{Bytes, CallSite, CallStack, Options};
+pub use crate::source_map::Position;
+pub use ferrijs_std::abort::Signal;
+/// Values.
+pub use rquickjs::{
+  Array, ArrayBuffer, Atom, BigInt, Ctx, Exception, Function, Null, Object, Promise, String, Symbol, Type, TypedArray,
+  Undefined, Value, function::Constructor,
+};
+/// Failures. A function of a script's that throws leaves [`Error::Exception`], and
+/// what it threw with the context.
+pub use rquickjs::{CatchResultExt, CaughtError, Error, Result};
+/// Classes. [`class`](crate::class) writes what these ask for.
+pub use rquickjs::{
+  Class, JsLifetime,
+  class::{JsClass, Trace, Tracer},
+};
+/// How a value of Rust becomes one of a script, and the other way round.
+pub use rquickjs::{FromJs, IntoAtom, IntoJs, convert::Coerced};
+/// Properties with more to them than a value.
+pub use rquickjs::{
+  atom::PredefinedAtom as WellKnown,
+  object::{Accessor, Filter, Property},
+};
+/// What a function takes and is called with.
+pub use rquickjs::{
+  function::{Args, FromParam, Func, IntoArgs, Opt, ParamRequirement, ParamsAccessor, Rest, This},
+  prelude::Async,
+  promise::{MaybePromise, Promised},
+};

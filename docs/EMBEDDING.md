@@ -4,18 +4,27 @@ How a host puts ferrijs to work: build a realm, give it an API, call
 into it and back out, and run code shipped as a bundle. Every item here
 is public API; the examples use `acme` as the host.
 
+A host depends on `ferrijs` and names nothing else. `ferrijs::js` has what
+a script has (values, functions, objects, errors), and three attributes
+make classes of the host's own types.
+
 ## A realm
 
 ```rust
+# use std::time::Duration;
+# use ferrijs::RunOptions;
+# async fn start() -> Result<(), ferrijs::ScriptError> {
 let realm = ferrijs::Runtime::builder()
   .permissions(ferrijs::Permissions::none())
   .limits(ferrijs::Limits { timeout: Some(Duration::from_secs(5)), ..Default::default() })
-  .extension(Acme)
-  .on_uncaught(|error| tracing::warn!("uncaught: {}", error.message))
+  .on_uncaught(|error| eprintln!("uncaught: {}", error.message))
   .build()
   .await?;
 
 let run = realm.eval_script("return args[0] * 2", &[21.into()], RunOptions::default()).await;
+assert_eq!(run.result?, 42);
+# Ok(())
+# }
 ```
 
 A `Runtime` is one realm: engine, context, event loop and policy. Two
@@ -82,42 +91,123 @@ is absent from it rather than present and refusing:
 
 ## An extension
 
+An extension is one unit of host API. It declares its globals, and each is
+made when a script first reads it, so a realm pays for what its script uses.
+
 ```rust
+use ferrijs::js::{Ctx, Function, IntoJs, Object, Result};
+
 struct Acme;
 
 impl ferrijs::Extension for Acme {
   fn name(&self) -> &str { "acme" }
 
-  fn modules(&self, registry: &mut ferrijs::ModuleRegistry) -> Result<(), String> {
+  fn globals(&self, globals: &mut ferrijs::Globals) {
+    globals.add("greet", |ctx| Function::new(ctx.clone(), greet)?.into_js(ctx));
+  }
+
+  fn modules(&self, registry: &mut ferrijs::ModuleRegistry) -> std::result::Result<(), String> {
     registry.register(ferrijs::NativeModule::from_object::<AcmeModule>(["acme"]))
   }
-
-  fn install(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-    ctx.globals().set("acme", Function::new(ctx.clone(), greet)?)
-  }
 }
-```
 
-`install` runs once per realm. Surface a script may never touch goes
-behind `ferrijs::lazy::define`, so a realm pays for it on first use.
+fn greet(name: String) -> String { format!("hello {name}") }
 
-A module whose exports are one object implements `ObjectModule`: a list
-of names and a `build` function. `import` and `require` then see the
-same values, built once per realm.
-
-```rust
 struct AcmeModule;
 
 impl ferrijs::ObjectModule for AcmeModule {
   const EXPORTS: &'static [&'static str] = &["greet"];
 
-  fn build<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+  fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let module = Object::new(ctx.clone())?;
     module.set("greet", Function::new(ctx.clone(), greet)?)?;
     Ok(module)
   }
 }
 ```
+
+A module whose exports are one object is an `ObjectModule`, as above:
+`import` and `require` see the same values, built once per realm.
+
+`requires` names the extensions that must be there first. The runtime puts
+them in order, and does not build a realm that lacks one. `install` is for
+what must run as the realm is made.
+
+`RealmOptions::only_globals` lists every global a realm has beside those of
+the language. A global that a later version of ferrijs adds is then absent
+until the host names it.
+
+## A class
+
+```rust
+use std::sync::Arc;
+use ferrijs::js::{Bytes, Function, Options, Result};
+
+# struct Page;
+# impl Page {
+#   async fn click(&self, _: u32) {}
+#   fn screenshot(&self) -> Vec<u8> { Vec::new() }
+# }
+#[ferrijs::class]
+pub struct PageJs<'js> {
+  page: Arc<Page>,
+  on_close: Option<Function<'js>>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClickOptions { click_count: u32 }
+
+#[ferrijs::methods(with(Closing))]
+impl<'js> PageJs<'js> {
+  /// `await page.click({ clickCount: 2, signal })`
+  pub async fn click(&self, options: Options<'js, ClickOptions>) -> Result<()> {
+    let click = async { Ok(self.page.click(options.value.click_count).await) };
+    options.signal.race(click).await
+  }
+
+  /// `page.screenshot()` is a `Uint8Array`, which takes the bytes over.
+  pub fn screenshot(&self) -> Bytes { Bytes(self.page.screenshot()) }
+
+  #[js(get)]
+  pub fn is_watched(&self) -> bool { self.on_close.is_some() }
+}
+
+/// Methods that several classes have.
+#[ferrijs::mixin]
+impl Closing {
+  pub fn close(&mut self) -> Result<()> {
+    match self.on_close.take() {
+      Some(listener) => listener.call(()),
+      None => Ok(()),
+    }
+  }
+}
+# fn main() {}
+```
+
+- The class is `Page` in a script: the type's name without `Js`. Methods and
+  accessors are in `camelCase`. `#[js(rename = "...")]` names one otherwise.
+- A field with `'js` in its type holds something of a script and is found by
+  the collector. Any other field may be whatever the host has. Nothing is
+  derived and nothing is `unsafe`.
+- `async` methods answer with a promise.
+- A class is written at the level of a module, not within a function.
+- `Options<T>` reads the last argument into a type of the host's.
+  `options.signal.race(...)` stops when the script aborts its `signal`, with
+  the `AbortError` that Node has.
+- `Bytes` goes out without a copy, and comes in from any buffer or view.
+- `CallSite` and `CallStack`, taken as parameters, are where the script called
+  from, in its original source.
+
+`globals.class::<T>()` lets scripts construct one. `Class::instance` makes one
+to hand out, and `host::object_for(ctx, key, make)` hands out the same object
+for the same key for as long as the script holds it, so that
+`page.mainFrame() === page.mainFrame()`.
+
+A closure cannot say that what it returns is of the realm it was called in. A
+function that answers with a `Value`, an `Object` or a class is written as a
+`fn` with `'js` in its signature.
 
 ## Host state
 
@@ -130,6 +220,8 @@ type from any binding, with no `unsafe` on the host's side:
   channel from code that then runs script. `with` must not run script,
   since a binding the script calls may borrow the same value.
 - `host::take::<T>(ctx)` removes it.
+
+`host::Saved` keeps a script value of any other kind.
 
 ## Calling back into script
 
@@ -171,6 +263,9 @@ dispatching to the loop from inside a poll of that loop waits on
 itself.
 
 ```rust
+# use ferrijs::host;
+# trait Oracle { fn ask(&self, n: i32) -> i32; }
+# struct ScriptOracle(host::SendCallback);
 impl Oracle for ScriptOracle {
   fn ask(&self, n: i32) -> i32 {
     host::with_current(|ctx| self.0.call::<_, i32>(ctx, (n,))).expect("inside a host call").unwrap_or(0)
@@ -183,20 +278,22 @@ impl Oracle for ScriptOracle {
 A binding throws real JavaScript errors that carry their whole message:
 `value::type_error`, `value::range_error`, `value::throw_error` (any
 built-in class, with an optional Node-style `code`) and
-`value::throw_named`. `rquickjs::Error::new_from_js_message` cuts a
-message at 255 bytes and reads "Error converting from js", so it is not
-for script-facing errors.
+`value::throw_named`.
 
 Going the other way, `JsResultExt::or_script_error(ctx)` turns any
-rquickjs failure into a `ScriptError`: a thrown value keeps its name,
+failure of the engine into a `ScriptError`: a thrown value keeps its name,
 message and stack (mapped through a registered bundle), anything else
 is internal. In a job body that is one `?`:
 
 ```rust
+# use ferrijs::{JsResultExt, ScriptError, VmHandle, vm_try, js::Function};
+# async fn total(vm: VmHandle) -> Result<i32, ScriptError> {
 let total = vm_try!(vm => |ctx| {
   let add: Function = ctx.globals().get("add").or_script_error(&ctx)?;
   add.call::<_, i32>((2, 3)).or_script_error(&ctx)
 }).await?;
+# Ok(total)
+# }
 ```
 
 ## Values

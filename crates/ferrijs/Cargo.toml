@@ -52,6 +52,7 @@ schema = ["dep:schemars"]
 js-dump-leaks = ["rquickjs/dump-leaks"]
 
 [dependencies]
+ferrijs-macros = { workspace = true }
 ferrijs-std = { workspace = true }
 ferrijs-permissions = { workspace = true }
 ferrijs-fetch = { workspace = true, optional = true }

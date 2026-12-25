@@ -36,6 +36,7 @@ dbg_macro = "warn"
 
 [workspace.dependencies]
 ferrijs = { path = "crates/ferrijs", version = "0.13.1" }
+ferrijs-macros = { path = "crates/ferrijs-macros", version = "0.13.1" }
 ferrijs-std = { path = "crates/ferrijs-std", version = "0.13.1", default-features = false }
 ferrijs-fetch = { path = "crates/ferrijs-fetch", version = "0.13.1" }
 ferrijs-permissions = { path = "crates/ferrijs-permissions", version = "0.13.1" }

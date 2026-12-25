@@ -47,8 +47,10 @@ pub mod extension;
 pub mod fetch;
 mod from_json;
 pub mod host;
+pub mod js;
 pub mod limits;
 pub mod modules;
+mod params;
 pub mod pool;
 pub mod realm;
 pub mod redact;
@@ -63,10 +65,15 @@ pub mod uncaught;
 pub mod value;
 pub mod vm;
 
+pub use ferrijs_macros::{class, methods, mixin};
+/// What the attributes write names the engine by.
+#[doc(hidden)]
+pub use rquickjs as __engine;
+
 pub use cluster::VmCluster;
 pub use console::{ConsoleCapture, ConsoleSink};
 pub use error::{JsResultExt, ScriptError, ScriptErrorKind};
-pub use extension::{Extension, FnExtension};
+pub use extension::{Extension, FnExtension, Globals};
 #[cfg(feature = "intl")]
 pub use ferrijs_intl as intl;
 #[cfg(feature = "napi")]
@@ -92,3 +99,12 @@ pub use sharded::{ShardedRuntime, ShardedRuntimeBuilder};
 pub use source_map::{CompiledModule, LazyMap, SourceMapper};
 pub use uncaught::UncaughtHook;
 pub use vm::VmHandle;
+
+/// The guides, whose examples are to compile.
+#[cfg(doctest)]
+mod guides {
+  #[doc = include_str!("../../../README.md")]
+  struct Readme;
+  #[doc = include_str!("../../../docs/EMBEDDING.md")]
+  struct Embedding;
+}

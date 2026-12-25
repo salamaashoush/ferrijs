@@ -8,6 +8,9 @@ pub use self::{abort_controller::AbortController, abort_signal::AbortSignal};
 
 mod abort_controller;
 mod abort_signal;
+mod waiting;
+
+pub use waiting::Signal;
 
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   BasePrimordials::init(ctx)?;

@@ -782,6 +782,8 @@ impl Runtime {
     let mut resolvers: Vec<BoxResolver> = Vec::new();
     let mut loaders: Vec<BoxLoader> = Vec::new();
     let mut require_hooks: Vec<Arc<dyn RequireHook>> = Vec::new();
+    let mut config = config;
+    config.extensions = crate::extension::ordered(&config.extensions).map_err(ScriptError::internal)?;
     let registry = if config.extensions.is_empty() && matches!(config.modules.builtins, ferrijs_permissions::Allow::All)
     {
       Arc::clone(ModuleRegistry::std_arc())
@@ -1026,6 +1028,7 @@ impl Runtime {
           let _ = ctx.store_userdata(ArgsAtomUd { rt, atom });
         }
       }
+      let language = realm.only_globals.is_some().then(|| crate::realm::own_names(&ctx)).transpose();
       ferrijs_std::permissions::install(&ctx, permissions);
       ferrijs_std::identity::set(&ctx, identity);
       crate::script_cache::install(&ctx, script_cache);
@@ -1101,6 +1104,9 @@ impl Runtime {
       .map_err(|e| fail("console", e))?;
 
       for extension in &extensions {
+        let mut globals = crate::extension::Globals::default();
+        extension.globals(&mut globals);
+        globals.install(&ctx).map_err(|e| fail(&format!("the globals of `{}`", extension.name()), e))?;
         extension
           .install_async(ctx.clone())
           .await
@@ -1126,6 +1132,9 @@ impl Runtime {
       // script runs.
       if !realm.lazy_globals {
         ferrijs_std::lazy::ensure_all(&ctx).map_err(|e| fail("the lazy globals", e))?;
+      }
+      if let (Some(language), Some(only)) = (language.map_err(|e| fail("the globals", e))?, &realm.only_globals) {
+        crate::realm::keep_only(&ctx, &language, only).map_err(|e| fail("the globals", e))?;
       }
       crate::realm::lockdown(&ctx, &realm).map_err(|e| fail("the realm lockdown", e))?;
       if realm.pin_arenas {
