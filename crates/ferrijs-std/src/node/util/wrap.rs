@@ -119,6 +119,12 @@ fn is_first(ctx: &Ctx<'_>, code: String) -> bool {
     .is_none_or(|warned| warned.0.borrow_mut().insert(code))
 }
 
+/// `process.emitWarning(message, kind)`
+#[cfg(feature = "net")]
+pub(crate) fn warn_as(ctx: &Ctx<'_>, message: &str, kind: &str) -> Result<()> {
+  warn(ctx, &[text(ctx, message)?, text(ctx, kind)?])
+}
+
 /// Say that something of ours is deprecated, the first time.
 pub(crate) fn warn_once(ctx: &Ctx<'_>, code: &str, message: &str) -> Result<()> {
   if is_first(ctx, code.to_owned()) {

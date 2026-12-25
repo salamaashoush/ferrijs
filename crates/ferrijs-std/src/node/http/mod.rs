@@ -171,6 +171,56 @@ fn is_name(value: &Value<'_>) -> Result<bool> {
   Ok(value.is_string() && wire::is_token(text_of(value)?.as_bytes()))
 }
 
+/// The memory of a view: where it begins and how long it is.
+fn view<'js>(ctx: &Ctx<'js>, value: &Value<'js>, name: &str) -> Result<(*mut u8, usize)> {
+  let expected = "an instance of Buffer, TypedArray, or DataView";
+  let refuse = || check::invalid_type(ctx, name, expected, value);
+  if value.as_object().is_none_or(rquickjs::Object::is_array_buffer) {
+    return Err(refuse());
+  }
+  let bytes = crate::utils::bytes::ObjectBytes::from(ctx, value).map_err(|_| {
+    let _ = ctx.catch();
+    refuse()
+  })?;
+  let bytes = bytes.as_bytes(ctx)?;
+  Ok((bytes.as_ptr().cast_mut(), bytes.len()))
+}
+
+fn mask_of<'js>(ctx: &Ctx<'js>, key: &Value<'js>) -> Result<[u8; 4]> {
+  let (at, length) = view(ctx, key, "mask")?;
+  if length != 4 {
+    return Err(check::invalid_value(
+      ctx,
+      "TypeError",
+      "mask",
+      key,
+      "must be 4 bytes long",
+    ));
+  }
+  // SAFETY: four bytes of a live view.
+  #[allow(unsafe_code)]
+  Ok(unsafe { at.cast::<[u8; 4]>().read_unaligned() })
+}
+
+/// `to[i] = from[i] ^ mask[i % 4]`. The two may be the same memory, or overlap as
+/// two views of one buffer do, so it is only ever reached through the pointers.
+#[allow(unsafe_code)]
+fn mask_into(from: *const u8, to: *mut u8, length: usize, mask: [u8; 4]) {
+  let wide = u64::from_ne_bytes([mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3]]);
+  let whole = length - length % 8;
+  // SAFETY: both are `length` bytes of live views, and nothing runs meanwhile that
+  // could take them away.
+  unsafe {
+    for at in (0..whole).step_by(8) {
+      let part = from.add(at).cast::<u64>().read_unaligned();
+      to.add(at).cast::<u64>().write_unaligned(part ^ wide);
+    }
+    for at in whole..length {
+      *to.add(at) = *from.add(at) ^ mask[at % 4];
+    }
+  }
+}
+
 const FUNCTIONS: &[(&str, i32, Native)] = &[
   ("_connectionListener", 1, server::CONNECTED),
   ("createServer", 2, |call| {
@@ -215,6 +265,28 @@ const FUNCTIONS: &[(&str, i32, Native)] = &[
   ("setMaxIdleHTTPParsers", 1, |call| {
     // There are none: a parser here is a few words, made with its connection.
     check::integer(call.ctx(), &call.arg(0), "max", 1.0)?;
+    call.undefined()
+  }),
+  ("websocketMask", 5, |call| {
+    let ctx = call.ctx();
+    let source = view(ctx, &call.arg(0), "source")?;
+    let mask = mask_of(ctx, &call.arg(1))?;
+    let output = view(ctx, &call.arg(2), "output")?;
+    #[allow(clippy::cast_precision_loss)] // The length of something in memory.
+    let (room, most) = (output.1 as f64, source.1 as f64);
+    let offset = check::between(ctx, &call.arg(3), "offset", 0.0, room)?;
+    let length = check::between(ctx, &call.arg(4), "length", 0.0, most)?;
+    if length > room - offset {
+      let range = format!("<= {}", room - offset);
+      return Err(check::out_of_range(ctx, "length", &range, &call.arg(4)));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Within the two.
+    mask_into(source.0, output.0.wrapping_add(offset as usize), length as usize, mask);
+    call.undefined()
+  }),
+  ("websocketUnmask", 2, |call| {
+    let buffer = view(call.ctx(), &call.arg(0), "buffer")?;
+    mask_into(buffer.0, buffer.0, buffer.1, mask_of(call.ctx(), &call.arg(1))?);
     call.undefined()
   }),
   ("validateHeaderName", 2, |call| {
@@ -376,6 +448,8 @@ bundled_module!(
     "request",
     "setMaxIdleHTTPParsers",
     "validateHeaderName",
-    "validateHeaderValue"
+    "validateHeaderValue",
+    "websocketMask",
+    "websocketUnmask"
   ]
 );

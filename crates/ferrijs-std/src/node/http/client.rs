@@ -9,7 +9,7 @@ use rquickjs::object::Property;
 use rquickjs::{Class, Ctx, Function, IntoJs as _, JsLifetime, Object, Result, Value};
 
 use super::outgoing::{self, Message, message};
-use super::server::{MAX_HEADER, faulty, hear, max_header, reset, unhear};
+use super::server::{MAX_HEADER, allow_fields, faulty, hear, max_header, reset, unhear};
 use super::wire::{Flow, Head, Reading, Sink, is_token};
 use super::{Http, http, incoming, instance_warning};
 use crate::buffer::Buffer;
@@ -130,7 +130,15 @@ fn duration(ctx: &Ctx<'_>, value: &Value<'_>, name: &str) -> Result<f64> {
   if ms < 0.0 || !ms.is_finite() {
     return Err(check::out_of_range(ctx, name, "a non-negative finite number", value));
   }
-  Ok(ms.min(LONGEST))
+  if ms > LONGEST {
+    let message = format!(
+      "{} does not fit into a 32-bit signed integer.\nTimer duration was truncated to {LONGEST}.",
+      text_of(value)?
+    );
+    crate::node::util::warn_as(ctx, &message, "TimeoutOverflowWarning")?;
+    return Ok(LONGEST);
+  }
+  Ok(ms)
 }
 
 fn path_of(ctx: &Ctx<'_>, value: &Value<'_>) -> Result<String> {
@@ -748,13 +756,7 @@ impl<'js> Turn<'_, 'js> {
     if is(request, "joinDuplicateHeaders")? {
       answer.set("joinDuplicateHeaders", true)?;
     }
-    let most: Value<'js> = request.get("maxHeadersCount")?;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // It saturates.
-    let most = most
-      .as_number()
-      .filter(|most| *most > 0.0)
-      .map(|most| most as usize * 2);
-    incoming::describe(&answer, head, most)?;
+    incoming::describe(&answer, head)?;
     let method = text_of(&request.get(self.http.n.method.atom())?)?;
     if head.upgrade || (method == "CONNECT" && head.status >= 200) {
       answer.set("upgrade", true)?;
@@ -922,12 +924,27 @@ fn go_through<'js>(ctx: &Ctx<'js>, answering: &Held<'js>, chunk: &[u8]) -> Resul
         http.listen(&socket, false, &http.n.on_drain, &own.drain)?;
       }
       free(ctx, answering)?;
-      if read < bytes.len() {
-        // More than was asked for: whatever it is, the next request must not
-        // have it for its answer.
-        request.set(http.n.keep_alive.atom(), false)?;
+      if bytes[read..].iter().all(|byte| matches!(byte, b'\r' | b'\n')) {
+        return Ok(());
       }
-      return Ok(());
+      // More than was asked for: whatever it is, the next request must not have
+      // it for its answer.
+      let lasts = is(&request, "shouldKeepAlive")?;
+      request.set(http.n.keep_alive.atom(), false)?;
+      // Another answer goes unheard, and with the connection.
+      let rest = bytes[read..].trim_ascii_start();
+      if rest.starts_with(b"HTTP/") || b"HTTP/".starts_with(rest) {
+        return Ok(());
+      }
+      let fault = if lasts {
+        ("HPE_INVALID_CONSTANT", "Expected HTTP/, RTSP/ or ICE/")
+      } else {
+        ("HPE_CLOSED_CONNECTION", "Data after `Connection: close`")
+      };
+      let parsed = read.saturating_sub(bytes.len().saturating_sub(chunk.len()));
+      invoke(&socket, "destroy", &[])?;
+      socket.set("_hadError", true)?;
+      return emit(&request, ("error", faulty(ctx, fault, chunk, parsed)?));
     }
     if flow == Flow::Stop {
       return Ok(());
@@ -987,6 +1004,7 @@ fn begin<'js>(ctx: &Ctx<'js>, request: &Object<'js>, socket: &Object<'js>) -> Re
   request.set("socket", socket.clone())?;
   let most = max_header(request).unwrap_or(MAX_HEADER);
   let mut reading = Reading::new(false, most);
+  allow_fields(request, &mut reading)?;
   reading.expect(text_of(&request.get(http.n.method.atom())?)? == "HEAD");
   let answering = Class::instance(
     ctx.clone(),
@@ -1079,7 +1097,6 @@ fn on_socket<'js>(ctx: &Ctx<'js>, request: &Object<'js>, socket: &Value<'js>, er
     http.listen(socket, false, &http.n.on_error, &http.client.error)?;
     return give_up(ctx, request, &reason, false);
   }
-  let is_closed = is(socket, "closed")?;
   invoke(socket, "destroy", std::slice::from_ref(&reason))?;
   let held = [request.clone().into_value(), reason, socket.clone().into_value()];
   let closed = native(ctx, "", 0, &held, |call| {
@@ -1092,8 +1109,9 @@ fn on_socket<'js>(ctx: &Ctx<'js>, request: &Object<'js>, socket: &Value<'js>, er
     give_up(call.ctx(), &call.held_as(0)?, &error, told)?;
     call.undefined()
   })?;
-  if is_closed {
-    return apply(closed.as_value(), &Value::new_undefined(ctx.clone()), &[]).map(drop);
+  if is(socket, "closed")? {
+    // Its error, if it has one, is on its way.
+    return outgoing::later(ctx, closed.as_value(), &Value::new_undefined(ctx.clone()));
   }
   once(socket, "close", closed)
 }

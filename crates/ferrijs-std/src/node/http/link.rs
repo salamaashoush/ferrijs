@@ -13,7 +13,6 @@ use std::task::Poll;
 use std::time::Duration;
 
 use rquickjs::class::{Trace, Tracer};
-use rquickjs::function::This;
 use rquickjs::object::Property;
 use rquickjs::{Array, Class, Ctx, Function, IntoJs as _, JsLifetime, Object, Result, Value};
 use tokio::io::ReadBuf;
@@ -26,7 +25,7 @@ use super::{Http, http, incoming};
 use crate::buffer::Buffer;
 use crate::node::net::args::{emit, invoke};
 use crate::node::net::{Handle, Order, Orders, Shared, hears, relay};
-use crate::node::streams::writes_nothing;
+use crate::node::streams::{K, streams, writes_nothing};
 use crate::node::{check, system_error};
 use crate::uncaught::tick;
 use crate::utils::instance::instance;
@@ -328,6 +327,13 @@ pub(super) fn settle(m: &Message<'_, '_>) -> Result<()> {
   let Some(link) = link_of(&m.get(&n.socket)?) else {
     return Ok(());
   };
+  let request: Value<'_> = m.get(&n.req)?;
+  if let Some(request) = request.as_object()
+    && check::truthy(&request.get(n.started.atom())?)?
+    && incoming::is_unread(m.http, request)?
+  {
+    incoming::dump(m.http, request)?;
+  }
   if m.is_heard()? {
     tick(
       m.ctx,
@@ -559,20 +565,10 @@ impl Sink for Requests<'_, '_> {
     }
     *self.current = Some(exchange.clone());
 
-    // `server.emit("request", ...)`, without the emitter where there is one
-    // listener to call, which is what it would do.
-    let events: Value<'_> = self.server.get(n.events.atom())?;
-    let listener = events
-      .as_object()
-      .and_then(|events| events.get::<_, Value<'_>>(n.request.atom()).ok())
-      .and_then(Value::into_function);
-    let Exchange { request, response } = exchange;
-    let heard = match listener {
-      Some(listener) => listener
-        .call::<_, Value<'_>>((This(self.server.clone()), request, response))
-        .map(drop),
-      None => emit(self.server, ("request", request, response)),
-    };
+    let streams = streams(ctx)?;
+    let k = K { ctx, s: &streams };
+    let args = [Ref::of(&exchange.request), Ref::of(&exchange.response)];
+    let heard = k.emit(Ref::of(self.server.as_value()), &n.request, &args).map(drop);
     self.report(heard);
     // One at a time: what follows waits for this to be answered.
     Ok(if head.whole { Flow::Stop } else { Flow::Go })
@@ -673,10 +669,7 @@ impl<'js> Talk<'js> {
         let Some(exchange) = current.take() else { break };
         self.link.borrow().exchange.replace(None);
         let request = &exchange.request;
-        let begun = request
-          .get::<_, Value<'js>>(self.http.n.started.atom())
-          .is_ok_and(|begun| begun.as_bool() == Some(true));
-        if self.reading.is_within() || (begun && incoming::is_unread(&self.http, request).unwrap_or(false)) {
+        if self.reading.is_within() {
           self.report(incoming::dump(&self.http, request));
         }
         let signal: Result<Value<'js>> = request.get("_abortController");

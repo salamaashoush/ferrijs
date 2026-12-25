@@ -200,24 +200,55 @@ async fn a_client_that_leaves_aborts_its_request() {
   assert_eq!(out, json!(["aborted", "close"]));
 }
 
-/// The module of `fixtures/http_wire.mjs`, against what Node 27 made of it:
+/// What a module of `fixtures` comes to here and came to in Node 27:
 ///
 /// ```sh
 /// node --input-type=module -e "import r from './http_wire.mjs'; console.log(JSON.stringify(r)); process.exit()" > http_wire.node.json
 /// ```
-#[tokio::test]
-async fn the_bytes_and_the_order_of_events_are_those_of_node() {
+async fn ours_and_node(source: &str, node: &str) -> [serde_json::Map<String, serde_json::Value>; 2] {
   let realm = Runtime::builder().permissions(loopback()).build().await.expect("realm");
-  let source = include_str!("fixtures/http_wire.mjs");
   let run = realm
     .eval_module_source("entry.mjs", source, &[], RunOptions::default())
     .await;
   let ours: serde_json::Value = run.result.unwrap_or_else(|error| panic!("{error}\n{:?}", error.stack));
-  let node: serde_json::Value = serde_json::from_str(include_str!("fixtures/http_wire.node.json")).expect("json");
-  let (ours, node) = (ours.as_object().expect("cases"), node.as_object().expect("cases"));
-  assert_eq!(ours.len(), node.len());
+  let node: serde_json::Value = serde_json::from_str(node).expect("json");
+  [ours, node].map(|seen| seen.as_object().expect("cases").clone())
+}
+
+#[tokio::test]
+async fn the_bytes_and_the_order_of_events_are_those_of_node() {
+  for (source, node) in [
+    (
+      include_str!("fixtures/http_wire.mjs"),
+      include_str!("fixtures/http_wire.node.json"),
+    ),
+    (
+      include_str!("fixtures/http_order.mjs"),
+      include_str!("fixtures/http_order.node.json"),
+    ),
+  ] {
+    let [ours, node] = ours_and_node(source, node).await;
+    assert_eq!(ours.len(), node.len());
+    for (name, node) in node {
+      assert_eq!(ours[&name], node, "{name}");
+    }
+  }
+}
+
+/// Nothing gets through that Node turns away. A few things that it lets by are
+/// turned away here: HTTP/2.0 in the words of 1.1, and a head without a version.
+#[tokio::test]
+async fn what_node_refuses_is_refused() {
+  let [ours, node] = ours_and_node(
+    include_str!("fixtures/http_refused.mjs"),
+    include_str!("fixtures/http_refused.node.json"),
+  )
+  .await;
+  assert!(node.len() > 30);
   for (name, node) in node {
-    assert_eq!(&ours[name], node, "{name}");
+    let strict = ["http 2.0", "no version"].iter().any(|one| name.ends_with(one));
+    let expected = if strict { serde_json::json!([]) } else { node };
+    assert_eq!(ours[&name], expected, "{name}");
   }
 }
 

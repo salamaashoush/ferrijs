@@ -36,6 +36,19 @@ pub(super) fn max_header(options: &Object<'_>) -> Result<usize> {
   Ok(if most == 0 { MAX_HEADER } else { most })
 }
 
+/// Hold a head to `maxHeadersCount`, of a server or of a request.
+pub(super) fn allow_fields(of: &Object<'_>, reading: &mut Reading) -> Result<()> {
+  let most: Value<'_> = of.get("maxHeadersCount")?;
+  #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // It saturates.
+  match most.as_number() {
+    // Which is how a program says that it wants no limit.
+    Some(most) if most <= 0.0 => reading.allow(usize::MAX),
+    Some(most) => reading.allow(most as usize),
+    None => {},
+  }
+  Ok(())
+}
+
 // ---- the connections of a server
 
 /// The connections a server has, each a [`Conversation`] or an [`HttpLink`].
@@ -382,12 +395,21 @@ pub(super) fn converse<'js>(
   socket: &Object<'js>,
   begun: Option<(Object<'js>, Object<'js>)>,
 ) -> Result<Held<'js>> {
+  let mut reading = Reading::new(true, max_header(server)?);
+  allow_fields(server, &mut reading)?;
+  let last = match &begun {
+    Some((_, response)) => !is(response, "shouldKeepAlive")?,
+    None => false,
+  };
+  if last {
+    reading.is_last();
+  }
   let conversation = Class::instance(
     ctx.clone(),
     Conversation {
       server: server.clone(),
       socket: socket.clone(),
-      reading: RefCell::new(Reading::new(true, max_header(server)?)),
+      reading: RefCell::new(reading),
       unread: RefCell::default(),
       busy: Cell::new(false),
       over: Cell::new(false),
@@ -720,13 +742,7 @@ impl<'js> Turn<'_, 'js> {
     if is(&server, "joinDuplicateHeaders")? {
       request.set("joinDuplicateHeaders", true)?;
     }
-    let most: Value<'js> = server.get("maxHeadersCount")?;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // It saturates.
-    let most = most
-      .as_number()
-      .filter(|most| *most > 0.0)
-      .map(|most| most as usize * 2);
-    incoming::describe(&request, head, most)?;
+    incoming::describe(&request, head)?;
     self.conversation.borrow().incoming.replace(Some(request.clone()));
     if self.conversation.borrow().idles.replace(false) {
       let limit: Value<'js> = server.get("timeout")?;

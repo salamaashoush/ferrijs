@@ -149,6 +149,11 @@ pub(super) fn dump<'js>(http: &Http<'js>, message: &Object<'js>) -> Result<()> {
   }
   let data = "data".into_js(message.ctx())?;
   invoke(message, "removeAllListeners", &[data])?;
+  let left: Value<'js> = message.get("readableLength")?;
+  if is(message, &n.complete)? && !is(message, &n.destroyed)? && left.as_number() == Some(0.0) {
+    // There is only its end to be heard, and that is heard at once.
+    return invoke(message, "read", &[number(message.ctx(), 0.0)]).map(drop);
+  }
   invoke(message, "resume", &[]).map(drop)
 }
 
@@ -157,12 +162,9 @@ pub(super) fn is_unread<'js>(http: &Http<'js>, message: &Object<'js>) -> Result<
   if !is(message, &http.n.started)? {
     return Ok(true);
   }
-  let state: Value<'js> = message.get("_readableState")?;
-  let resumed = match state.as_object() {
-    Some(state) => check::truthy(&state.get("resumeScheduled")?)?,
-    None => false,
-  };
-  Ok(!resumed && !check::truthy(&message.get("_consuming")?)?)
+  // Neither flowing nor paused by anybody, and not read from.
+  let flowing: Value<'js> = message.get("readableFlowing")?;
+  Ok(flowing.is_null() && !check::truthy(&message.get("readableDidRead")?)?)
 }
 
 // ---- headers
@@ -315,7 +317,7 @@ const ADD_LINES: Native = |call| {
 };
 
 /// Fill in a message made for a head that was read.
-pub(super) fn describe(message: &Object<'_>, head: &wire::Head<'_>, most: Option<usize>) -> Result<()> {
+pub(super) fn describe(message: &Object<'_>, head: &wire::Head<'_>) -> Result<()> {
   let ctx = message.ctx();
   // What the prototype says already is left to it.
   if head.minor != 1 {
@@ -333,9 +335,8 @@ pub(super) fn describe(message: &Object<'_>, head: &wire::Head<'_>, most: Option
     message.set("url", latin1(ctx, head.url)?)?;
   }
   let raw = wire::raw_fields(ctx, head.text, &head.fields)?;
-  let count = most.map_or(raw.len(), |most| raw.len().min(most));
   #[allow(clippy::cast_precision_loss)] // The lines of one block.
-  let count = number(ctx, count as f64);
+  let count = number(ctx, raw.len() as f64);
   invoke(message, "_addHeaderLines", &[raw.into_value(), count]).map(drop)
 }
 
@@ -382,7 +383,8 @@ const DESTROY: Native = |call| {
     && !check::truthy(&socket.get("destroyed")?)?
   {
     invoke(&socket, "destroy", std::slice::from_ref(&error))?;
-    if instance::<HttpLink<'_>>(socket.as_value()).is_some() {
+    let is_link = instance::<HttpLink<'_>>(socket.as_value()).is_some();
+    if is_link || check::truthy(&socket.get("closed")?)? {
       tell_later(ctx, &message, &error, &done)?;
       return call.undefined();
     }

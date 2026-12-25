@@ -14,6 +14,8 @@ mod system;
 pub(crate) mod types;
 mod wrap;
 
+#[cfg(feature = "net")]
+pub(crate) use wrap::warn_as;
 pub(crate) use wrap::warn_once;
 
 use rquickjs::function::{Func, Opt, Rest};

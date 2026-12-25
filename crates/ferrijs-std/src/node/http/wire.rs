@@ -182,6 +182,9 @@ enum State {
   Trailers,
 }
 
+/// How many fields a head may have where nobody says, as in Node.
+const MOST_FIELDS: usize = 1000;
+
 /// Where in a connection's messages the reading is.
 pub(super) struct Reading {
   request: bool,
@@ -190,6 +193,10 @@ pub(super) struct Reading {
   state: State,
   /// Whether the next response has no body whatever its head says.
   bodiless: bool,
+  /// The most fields a head may have.
+  most_fields: usize,
+  /// Whether the last message said that it is the last.
+  last: bool,
   /// How much of what came was well-formed, once something was not.
   parsed: usize,
 }
@@ -288,6 +295,8 @@ impl Reading {
       most,
       state: State::Head,
       bodiless: false,
+      most_fields: MOST_FIELDS,
+      last: false,
       parsed: 0,
     }
   }
@@ -305,6 +314,16 @@ impl Reading {
       self.state = State::Head;
     }
     ends
+  }
+
+  /// Allow a head this many fields.
+  pub(super) fn allow(&mut self, fields: usize) {
+    self.most_fields = fields;
+  }
+
+  /// What comes after the message in progress is not one.
+  pub(super) fn is_last(&mut self) {
+    self.last = true;
   }
 
   pub(super) fn parsed(&self) -> usize {
@@ -361,6 +380,9 @@ impl Reading {
           if at == bytes.len() {
             break;
           }
+          if self.last {
+            fail!("HPE_CLOSED_CONNECTION", "Data after `Connection: close`");
+          }
           let rest = &bytes[at..];
           let Some(end) = memchr::memmem::find(rest, b"\r\n\r\n").filter(|end| *end <= self.most) else {
             if self.request && !may_be_method(rest) {
@@ -387,6 +409,7 @@ impl Reading {
             },
           };
           let whole = head.whole;
+          self.last = self.request && !head.keep_alive && !head.upgrade;
           self.state = next;
           match sink.head(head)? {
             Flow::Refuse => {
@@ -421,6 +444,9 @@ impl Reading {
         State::ChunkSize => {
           let rest = &bytes[at..];
           let Some(end) = memchr::memmem::find(rest, b"\r\n").filter(|end| *end <= CHUNK_LINE) else {
+            if memchr::memchr(b'\n', rest).is_some_and(|feed| feed <= CHUNK_LINE) {
+              fail!("HPE_CR_EXPECTED", "Missing expected CR after chunk size");
+            }
             hold!(CHUNK_LINE, "HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size");
           };
           let Some(size) = chunk_size(&rest[..end]) else {
@@ -464,10 +490,13 @@ impl Reading {
               hold!(self.most, "HPE_HEADER_OVERFLOW", "Header overflow");
             };
             for line in lines(&rest[..end]) {
-              let Some(field) = field(line) else {
-                fail!("HPE_INVALID_HEADER_TOKEN", "Invalid header token");
-              };
-              trailers.push(field);
+              match field(line) {
+                Ok(field) => trailers.push(field),
+                Err(fault) => {
+                  self.parsed = at;
+                  return Ok(Err(fault));
+                },
+              }
             }
             at += end + 4;
           }
@@ -519,7 +548,10 @@ impl Reading {
     let (mut close, mut keep, mut upgrades, mut upgrade) = (false, false, false, false);
     let (mut host, mut expect) = (false, None);
     for line in lines {
-      let (name, value) = field(line).ok_or(("HPE_INVALID_HEADER_TOKEN", "Invalid header token"))?;
+      let (name, value) = field(line)?;
+      if fields.len() == self.most_fields {
+        return Err(("HPE_HEADER_OVERFLOW", "Header overflow"));
+      }
       fields.push(Place::new(text, name, value));
       // By length first: most are none of these.
       match name.len() {
@@ -675,11 +707,32 @@ fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// A header line. Folded ones and those with a space before the colon have no
 /// name that is a token, and so are none.
-fn field(line: &[u8]) -> Option<(&[u8], &[u8])> {
-  let colon = memchr::memchr(b':', line)?;
+fn field(line: &[u8]) -> std::result::Result<(&[u8], &[u8]), Fault> {
+  const TOKEN: Fault = ("HPE_INVALID_HEADER_TOKEN", "Invalid header token");
+  let colon = memchr::memchr(b':', line).ok_or(TOKEN)?;
   let (name, value) = (&line[..colon], &line[colon + 1..]);
-  let value = value.trim_ascii();
-  (is_token(name) && is_value(value)).then_some((name, value))
+  if !is_token(name) {
+    return Err(TOKEN);
+  }
+  let value = trimmed(value);
+  if is_value(value) {
+    return Ok((name, value));
+  }
+  // Half of a line's end, which somebody on the way may have taken for all of it.
+  Err(match value.iter().find(|byte| matches!(byte, b'\r' | b'\n')) {
+    Some(b'\r') => ("HPE_LF_EXPECTED", "Missing expected LF after header value"),
+    Some(_) => ("HPE_CR_EXPECTED", "Missing expected CR after header value"),
+    None => TOKEN,
+  })
+}
+
+/// Without the spaces and tabs around it, and with anything else: a carriage
+/// return on its own is no space.
+fn trimmed(mut value: &[u8]) -> &[u8] {
+  while let [b' ' | b'\t', rest @ ..] | [rest @ .., b' ' | b'\t'] = value {
+    value = rest;
+  }
+  value
 }
 
 fn chunk_size(line: &[u8]) -> Option<u64> {
