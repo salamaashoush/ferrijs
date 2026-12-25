@@ -77,7 +77,11 @@ impl Cancel {
   /// Whether the run was asked to stop, by the host or by its deadline.
   #[must_use]
   pub fn is_asked(&self) -> bool {
-    self.0.borrow().is_some()
+    self.why().is_some()
+  }
+
+  pub(crate) fn why(&self) -> Option<Asked> {
+    *self.0.borrow()
   }
 
   pub(crate) fn ask(&self, why: Asked) {

@@ -1532,7 +1532,8 @@ impl Runtime {
     };
     let why = tokio::select! {
       biased;
-      done = &mut fut => return (Some(done), None),
+      // The script may hear of it, and be done, before this does.
+      done = &mut fut => return (Some(done), asking.cancel.as_ref().and_then(Cancel::why)),
       () = cancelled => Asked::Cancelled,
       () = expired => Asked::Expired,
     };

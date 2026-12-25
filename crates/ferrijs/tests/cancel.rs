@@ -135,3 +135,17 @@ async fn a_run_that_ends_by_itself_says_so() {
     .await;
   assert_eq!(halted.ended, Ended::Halted);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_is_over_before_its_host_looks_was_stopped_all_the_same() {
+  let realm = realm().await;
+  let options = within(60_000, 5000);
+  let cancel = options.cancel.clone().expect("one");
+  let body: ferrijs::RunBody<()> = Box::new(move |_| {
+    cancel.cancel();
+    Box::pin(async { Ok(()) })
+  });
+  let run = realm.run(options, body).await;
+  assert_eq!(run.ended, Ended::Stopped);
+  assert_eq!(run.result.expect_err("cancelled").kind, ScriptErrorKind::Cancelled);
+}
