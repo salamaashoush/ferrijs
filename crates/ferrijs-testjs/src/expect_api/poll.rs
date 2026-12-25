@@ -1,4 +1,8 @@
-use super::steps::matcher_step_wrapper;
+use ferrijs_std::utils::native::{apply, caught, native};
+use rquickjs::IntoJs as _;
+use rquickjs::function::Constructor;
+
+use super::steps::step_of;
 use super::{
   AssertionFailure, Class, Ctx, Duration, Function, JsLifetime, JsonValue, Object, Opt, POLL_INTERVALS, Persistent,
   PromiseMode, Trace, Value, assertion_to_rq, capture_stack, custom_message, default_timeout, define_accessor,
@@ -35,40 +39,6 @@ impl ExpectPollJs {
       message: self.message.clone(),
       stack: self.stack.clone(),
     }
-  }
-
-  /// What the generic matchers on `expect.poll` read to poll the way the
-  /// native ones do.
-  ///
-  /// # Errors
-  ///
-  /// When the generator cannot be restored into this context or the object
-  /// cannot be built.
-  #[qjs(rename = "_pollInfo")]
-  pub fn poll_info<'js>(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
-    ctx: Ctx<'js>,
-  ) -> rquickjs::Result<Object<'js>> {
-    let info = Object::new(ctx.clone())?;
-    info.set("generator", self.generator.clone().restore(&ctx)?)?;
-    info.set(
-      "timeout",
-      crate::convert::u64_to_f64(crate::convert::duration_ms_to_u64(self.timeout)),
-    )?;
-    info.set(
-      "intervals",
-      self
-        .intervals
-        .iter()
-        .map(|&ms| crate::convert::u64_to_f64(ms))
-        .collect::<Vec<_>>(),
-    )?;
-    info.set("isNot", self.is_not)?;
-    Ok(info)
   }
 
   #[qjs(rename = "_notInner")]
@@ -222,48 +192,120 @@ fn install_poll_settled_refusal<'js>(ctx: &Ctx<'js>, instance: &Value<'js>) -> r
 ///
 /// The poll is one step; the matcher it runs on each value is not a step
 /// of its own, so it is called through the unwrapped matcher.
-const GENERIC_POLL_MATCHERS: &str = r"(target, expect, step) => new Proxy(target, {
-  get(t, prop) {
-    if (typeof prop !== 'string' || prop in t) {
-      const value = Reflect.get(t, prop, t);
-      return typeof value === 'function' ? value.bind(t) : value;
-    }
-    if (!prop.startsWith('to')) return undefined;
-    const poll = step(prop, async (...args) => {
-      const { generator, timeout, intervals, isNot } = t._pollInfo();
-      const deadline = timeout ? Date.now() + timeout : Infinity;
-      let index = 0;
-      let last;
-      for (;;) {
-        const value = await generator();
-        try {
-          const subject = isNot ? expect(value).not : expect(value);
-          const matcher = subject[prop];
-          await (matcher._rawMatcher ?? matcher).apply(subject, args);
-          return;
-        } catch (error) {
-          last = error;
-        }
-        const left = deadline - Date.now();
-        if (left <= 0) break;
-        const step = intervals[Math.min(index++, intervals.length - 1)];
-        await new Promise(resolve => setTimeout(resolve, Math.min(step, left)));
-      }
-      const note = `Timeout ${timeout}ms exceeded while waiting on the predicate`;
-      if (last !== null && typeof last === 'object' && 'message' in last) {
-        last.message = `${last.message}\n\nCall Log:\n- ${note}`;
-        throw last;
-      }
-      throw new Error(note);
-    }, true);
-    return (...args) => poll.apply(t, args);
-  },
-})";
-
 fn with_generic_poll_matchers<'js>(ctx: &Ctx<'js>, instance: Value<'js>) -> rquickjs::Result<Value<'js>> {
-  let wrap: Function<'js> = ctx.eval(GENERIC_POLL_MATCHERS)?;
-  let expect: Value<'js> = ctx.globals().get("expect")?;
-  wrap.call((instance, expect, matcher_step_wrapper(ctx)?))
+  let get = native(ctx, "get", 3, &[], |call| {
+    let (ctx, name) = (call.ctx(), call.arg(1));
+    let target: Object<'_> = call.arg(0).get()?;
+    let atom = rquickjs::Atom::from_value(ctx.clone(), &name)?;
+    if !name.is_string() || target.contains_key(atom.clone())? {
+      let value: Value<'_> = target.get(atom)?;
+      if !value.is_function() {
+        return Ok(value);
+      }
+      // Called on the proxy, it is still the assertion's own.
+      let bound = native(ctx, "", 0, &[value, call.arg(0)], |call| {
+        Ok(call.give(call.pass_on(call.held_ref(0), call.held_ref(1), 0)?))
+      })?;
+      return Ok(bound.into_value());
+    }
+    let text: String = name.get()?;
+    if !text.starts_with("to") {
+      return call.undefined();
+    }
+    let polls = native(ctx, "", 0, &[call.arg(0), name], |call| {
+      let polled = poll_matcher(call.ctx().clone(), call.held_as(0)?, call.held_as(1)?, call.args(0));
+      rquickjs::promise::Promised::from(polled).into_js(call.ctx())
+    })?;
+    let stepped = step_of(ctx, &text, polls.into_value(), true)?;
+    let called = native(ctx, "", 0, &[stepped.into_value(), call.arg(0)], |call| {
+      Ok(call.give(call.pass_on(call.held_ref(0), call.held_ref(1), 0)?))
+    })?;
+    Ok(called.into_value())
+  })?;
+  let handler = Object::new(ctx.clone())?;
+  handler.set("get", get)?;
+  let proxy: Constructor<'js> = ctx.globals().get("Proxy")?;
+  proxy.construct((instance, handler))
+}
+
+/// `expect(value)[matcher](...args)`, which may be a promise.
+async fn try_matcher<'js>(
+  ctx: &Ctx<'js>,
+  value: Value<'js>,
+  is_not: bool,
+  matcher: &str,
+  args: &[Value<'js>],
+) -> rquickjs::Result<()> {
+  let expect: Function<'js> = ctx.globals().get("expect")?;
+  let mut subject: Value<'js> = expect.call((value,))?;
+  if is_not {
+    subject = subject.get::<Object<'js>>()?.get("not")?;
+  }
+  let stepped: Object<'js> = subject.get::<Object<'js>>()?.get(matcher)?;
+  let raw: Value<'js> = stepped.get("_rawMatcher")?;
+  let matcher = if raw.is_function() { raw } else { stepped.into_value() };
+  let answer = apply(&matcher, &subject, args)?;
+  settled(answer).await.map(drop)
+}
+
+/// `await value`
+async fn settled(value: Value<'_>) -> rquickjs::Result<Value<'_>> {
+  let (promise, resolve, _) = value.ctx().promise()?;
+  resolve.call::<_, ()>((value,))?;
+  promise.into_future().await
+}
+
+async fn poll_matcher<'js>(
+  ctx: Ctx<'js>,
+  target: Object<'js>,
+  matcher: String,
+  args: Vec<Value<'js>>,
+) -> rquickjs::Result<()> {
+  let (generator, timeout, intervals, is_not) = {
+    let poll = Class::<ExpectPollJs>::from_value(target.as_value())?;
+    let poll = poll.borrow();
+    let generator = poll.generator.clone().restore(&ctx)?;
+    (generator, poll.timeout, poll.intervals.clone(), poll.is_not)
+  };
+  let start = tokio::time::Instant::now();
+  let mut round = 0;
+  let last = loop {
+    // What the generator throws is not the matcher's to wait out.
+    let value = settled(apply(
+      &generator.clone().into_value(),
+      &Value::new_undefined(ctx.clone()),
+      &[],
+    )?)
+    .await?;
+    let Err(error) = try_matcher(&ctx, value, is_not, &matcher, &args).await else {
+      return Ok(());
+    };
+    let error = caught(&ctx, error)?;
+    let pause = intervals.get(round).or(intervals.last()).copied().unwrap_or_default();
+    round += 1;
+    let mut pause = Duration::from_millis(pause);
+    // Without a limit it goes on until it passes.
+    if !timeout.is_zero() {
+      let left = timeout.saturating_sub(start.elapsed());
+      if left.is_zero() {
+        break error;
+      }
+      pause = pause.min(left);
+    }
+    tokio::time::sleep(pause).await;
+  };
+  let note = format!(
+    "Timeout {}ms exceeded while waiting on the predicate",
+    timeout.as_millis()
+  );
+  if let Some(error) = last.as_object()
+    && error.contains_key("message")?
+  {
+    let said = error.get::<_, rquickjs::Coerced<String>>("message")?.0;
+    error.set("message", format!("{said}\n\nCall Log:\n- {note}"))?;
+    return Err(ctx.throw(last));
+  }
+  Err(crate::convert::throw_named(&ctx, "Error", note))
 }
 
 fn install_poll_not_getter<'js>(ctx: &Ctx<'js>, instance: &Value<'js>) -> rquickjs::Result<()> {

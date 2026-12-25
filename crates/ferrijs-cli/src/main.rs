@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
+use ferrijs::rquickjs::{self, Coerced, Ctx, Function, Object, prelude::This};
 use ferrijs::{
   ConsoleEntry, ConsoleLevel, ConsoleSink, Limits, ModulePolicy, Permissions, RealmOptions, RunOptions, Runtime,
 };
@@ -350,10 +351,27 @@ async fn run_file_with(file: PathBuf, args: Vec<String>, grants: &Grants, stream
 /// End a program that ran to its end as Node does: its `exit` listeners hear
 /// about it, and `process.exitCode` is what the process answers.
 async fn leave(rt: &Runtime, run: &ferrijs::Run<serde_json::Value>) {
-  const LEAVE: &str = "if (process.exitCode || process.listenerCount('exit') > 0) process.exit()";
   if run.result.is_ok() {
-    let _ = rt.eval_script(LEAVE, &[], RunOptions::default()).await;
+    let left = rt.with_sync(|ctx| {
+      // `process.exit` does not come back, so what does is a listener's throw.
+      exit_if_heard(ctx).map_err(|error| rquickjs::CaughtError::from_error(ctx, error).to_string())
+    });
+    if let Ok(Err(thrown)) = left.await {
+      eprintln!("{thrown}");
+      std::process::exit(1);
+    }
   }
+}
+
+fn exit_if_heard(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+  let process: Object<'_> = ctx.globals().get("process")?;
+  let code = process.get::<_, Coerced<bool>>("exitCode")?.0;
+  let count: Function<'_> = process.get("listenerCount")?;
+  if code || count.call::<_, u32>((This(process.clone()), "exit"))? > 0 {
+    let exit: Function<'_> = process.get("exit")?;
+    exit.call::<_, ()>((This(process),))?;
+  }
+  Ok(())
 }
 
 /// Every file in a realm of its own, at most `jobs` at a time, reported

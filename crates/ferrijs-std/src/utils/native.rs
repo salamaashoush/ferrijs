@@ -45,11 +45,18 @@ impl<'a> Args<'a> {
     Args(&room[..count])
   }
 
+  #[must_use]
   pub fn len(self) -> usize {
     self.0.len()
   }
 
+  #[must_use]
+  pub fn is_empty(self) -> bool {
+    self.0.is_empty()
+  }
+
   #[allow(unsafe_code)]
+  #[must_use]
   pub fn at<'c>(self, engine: Engine<'c>, index: usize) -> Ref<'a, 'c> {
     // SAFETY: whatever is passed on is alive for `'a`.
     unsafe { Ref::from_raw(engine, self.0.get(index).copied().unwrap_or(qjs::JS_UNDEFINED)) }
@@ -70,15 +77,18 @@ impl<'js> Call<'_, 'js> {
     unsafe { Value::from_raw(self.ctx.clone(), qjs::JS_DupValue(self.ctx.as_raw().as_ptr(), value)) }
   }
 
+  #[must_use]
   pub fn ctx(&self) -> &Ctx<'js> {
     &self.ctx
   }
 
+  #[must_use]
   pub fn this(&self) -> Value<'js> {
     self.own(self.this)
   }
 
   /// This call's values, for work that is to cost no more than it must.
+  #[must_use]
   pub fn engine(&self) -> Engine<'_> {
     Engine::new(&self.ctx)
   }
@@ -92,6 +102,7 @@ impl<'js> Call<'_, 'js> {
   /// One of the values the function was made with, borrowed. It must not be let
   /// go of with [`Self::hold`] meanwhile.
   #[allow(unsafe_code)]
+  #[must_use]
   pub fn held_ref(&self, index: usize) -> Ref<'_, '_> {
     assert!(index < self.held_count, "a value that is not held");
     // SAFETY: within the function's storage, which its caller keeps alive.
@@ -99,23 +110,28 @@ impl<'js> Call<'_, 'js> {
   }
 
   /// This call's arguments, but for the first `skip`, to pass on.
+  #[must_use]
   pub fn rest(&self, skip: usize) -> Args<'_> {
     Args(self.args.get(skip..).unwrap_or_default())
   }
 
   /// What was passed, from `skip` on.
+  #[must_use]
   pub fn refs(&self, skip: usize) -> Vec<Ref<'_, '_>> {
     (skip..self.args.len()).map(|at| self.arg_ref(at)).collect()
   }
 
+  #[must_use]
   pub fn give(&self, value: Own<'_>) -> Value<'js> {
     value.into_value(&self.ctx)
   }
 
+  #[must_use]
   pub fn this_ref(&self) -> Ref<'_, '_> {
     self.borrow(self.this)
   }
 
+  #[must_use]
   pub fn arg_ref(&self, index: usize) -> Ref<'_, '_> {
     self.borrow(self.args.get(index).copied().unwrap_or(qjs::JS_UNDEFINED))
   }
@@ -127,11 +143,13 @@ impl<'js> Call<'_, 'js> {
   }
 
   /// How many arguments were passed.
+  #[must_use]
   pub fn count(&self) -> usize {
     self.args.len()
   }
 
   /// An argument, `undefined` where there is none.
+  #[must_use]
   pub fn arg(&self, index: usize) -> Value<'js> {
     self
       .args
@@ -139,6 +157,7 @@ impl<'js> Call<'_, 'js> {
       .map_or_else(|| Value::new_undefined(self.ctx.clone()), |value| self.own(*value))
   }
 
+  #[must_use]
   pub fn args(&self, from: usize) -> Vec<Value<'js>> {
     self
       .args
@@ -151,6 +170,7 @@ impl<'js> Call<'_, 'js> {
 
   /// One of the values the function was made with.
   #[allow(unsafe_code)]
+  #[must_use]
   pub fn held(&self, index: usize) -> Value<'js> {
     assert!(index < self.held_count, "a value that is not held");
     // SAFETY: within the function's storage, which its caller keeps alive.

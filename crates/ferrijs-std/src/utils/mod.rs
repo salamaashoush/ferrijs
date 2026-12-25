@@ -19,6 +19,9 @@ pub(crate) mod given;
 pub(crate) mod instance;
 pub(crate) mod iterate;
 pub(crate) mod kept;
-pub(crate) mod native;
-pub(crate) mod raw;
+/// For the crates beside this one, which make functions of their own.
+#[doc(hidden)]
+pub mod native;
+#[doc(hidden)]
+pub mod raw;
 pub(crate) mod routine;

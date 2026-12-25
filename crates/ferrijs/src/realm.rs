@@ -11,8 +11,10 @@
 //! `Function.prototype.constructor` is reachable from any function and
 //! the async and generator constructors are separate objects.
 
+use ferrijs_std::utils::native::{Call, Native, class, constructible, native};
+use ferrijs_std::utils::raw::Ref;
 use rand::RngExt as _;
-use rquickjs::{Ctx, Function, Object, Value, object::Property};
+use rquickjs::{Ctx, Function, IntoJs as _, Object, Value, function::Constructor, object::Property};
 
 /// How the realm is shaped after the extensions install.
 // Four independent boolean toggles; turning each into a two-variant enum
@@ -111,37 +113,49 @@ pub fn precise_date(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   if !cfg!(windows) {
     return Ok(());
   }
-  let now = Function::new(ctx.clone(), || {
-    std::time::SystemTime::now()
-      .duration_since(std::time::UNIX_EPOCH)
-      .map_or(0.0, |since| (since.as_secs_f64() * 1000.0).floor())
-  })?
-  .with_name("now")?;
-  let mut options = rquickjs::context::EvalOptions::default();
-  options.filename = Some(INTERNAL_FILE.to_string());
-  let install: Function<'_> = ctx.eval_with_options(PRECISE_DATE, options)?;
-  install.call((now,))
+  let now = native(ctx, "now", 0, &[], |call| {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    call.answer(now.map_or(0.0, |since| (since.as_secs_f64() * 1000.0).floor()))
+  })?;
+  replace_date(ctx, now.into_value())
 }
 
-/// `Date` replaced by a constructor that shares the real prototype, as in
-/// [`TAME_CLOCKS`], reading "now" from `hostNow`.
-const PRECISE_DATE: &str = r#"
-(hostNow) => {
-  const RealDate = Date;
-  function Date_(...args) {
-    if (!new.target) return new RealDate(hostNow()).toString();
-    return Reflect.construct(RealDate, args.length === 0 ? [hostNow()] : args, new.target);
+/// `Date` replaced by a constructor that reads "now" from `now` and shares the
+/// real prototype, so that a `Date` the host makes (a file's `mtime`) is still
+/// an instance of it.
+fn replace_date<'js>(ctx: &Ctx<'js>, now: Value<'js>) -> rquickjs::Result<()> {
+  let real: Object<'js> = ctx.globals().get("Date")?;
+  let prototype: Object<'js> = real.get("prototype")?;
+  let held = [real.clone().into_value(), now.clone()];
+  let date = class(ctx, "Date", 7, &prototype, &held, |call| {
+    const REAL: usize = 1;
+    const NOW: usize = 2;
+    let of_now = || call.held_ref(NOW).call(call.engine().undefined().by_ref(), &[]);
+    if call.this_ref().is_undefined() || !call.this_ref().is_function() {
+      let made = call.held_ref(REAL).construct(&[of_now()?.by_ref()])?;
+      let text = made.by_ref().get(call.engine().key("toString")?.id())?;
+      return Ok(call.give(text.by_ref().call(made.by_ref(), &[])?));
+    }
+    let made = if call.count() == 0 {
+      call
+        .held_ref(REAL)
+        .construct_as(call.this_ref(), &[of_now()?.by_ref()])?
+    } else {
+      call.held_ref(REAL).construct_as(call.this_ref(), &call.refs(0))?
+    };
+    Ok(call.give(made))
+  })?;
+  for (name, value) in [("now", now), ("parse", real.get("parse")?), ("UTC", real.get("UTC")?)] {
+    date.prop(name, hidden(value))?;
   }
-  Date_.prototype = RealDate.prototype;
-  Object.defineProperty(RealDate.prototype, "constructor", { value: Date_, writable: true, configurable: true });
-  Object.defineProperty(Date_, "name", { value: "Date" });
-  Object.defineProperty(Date_, "length", { value: 7 });
-  Object.defineProperty(Date_, "now", { value: hostNow, writable: true, configurable: true });
-  Object.defineProperty(Date_, "parse", { value: RealDate.parse, writable: true, configurable: true });
-  Object.defineProperty(Date_, "UTC", { value: RealDate.UTC, writable: true, configurable: true });
-  Object.defineProperty(globalThis, "Date", { value: Date_, writable: true, configurable: true });
+  prototype.prop("constructor", hidden(date.clone()))?;
+  ctx.globals().prop("Date", hidden(date))
 }
-"#;
+
+/// A property as the language's own are: there, but not listed.
+fn hidden<T>(value: T) -> Property<T> {
+  Property::from(value).writable().configurable()
+}
 
 /// Apply the lockdown. Runs last at realm creation, after every
 /// extension, so nothing installed afterwards can undo it.
@@ -151,11 +165,10 @@ const PRECISE_DATE: &str = r#"
 /// Propagates the property writes.
 pub fn lockdown(ctx: &Ctx<'_>, options: &RealmOptions) -> rquickjs::Result<()> {
   if let Some(resolution) = options.clock_resolution {
-    let ms = resolution.as_secs_f64() * 1000.0;
-    eval_internal(ctx, &TAME_CLOCKS.replace("__RESOLUTION_MS__", &format!("{ms}")))?;
+    tame_clocks(ctx, resolution.as_secs_f64() * 1000.0)?;
   }
   if !options.eval {
-    eval_internal(ctx, NO_EVAL)?;
+    refuse_eval(ctx)?;
   }
   for name in &options.remove_globals {
     let globals = ctx.globals();
@@ -164,131 +177,206 @@ pub fn lockdown(ctx: &Ctx<'_>, options: &RealmOptions) -> rquickjs::Result<()> {
     }
   }
   if options.freeze_intrinsics {
-    eval_internal(ctx, FREEZE_INTRINSICS)?;
+    freeze_intrinsics(ctx)?;
   }
   Ok(())
 }
 
-/// The runtime's own snippets run under a name a stack reader can tell
-/// from the user's script, so a thrower installed here is not reported
-/// as the user's line.
-fn eval_internal(ctx: &Ctx<'_>, source: &str) -> rquickjs::Result<()> {
-  let mut options = rquickjs::context::EvalOptions::default();
-  options.filename = Some(INTERNAL_FILE.to_string());
-  ctx.eval_with_options::<(), _>(source, options)
+/// The prototypes of the functions that no name in the language leads to: only
+/// syntax makes one, so one of each is made with it.
+fn unnamed_kinds<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<[Object<'js>; 3]> {
+  let made: Vec<Object<'js>> = ctx.eval("[async function () {}, function* () {}, async function* () {}]")?;
+  let mut kinds = made.iter().filter_map(Object::get_prototype);
+  match (kinds.next(), kinds.next(), kinds.next()) {
+    (Some(asynchronous), Some(generator), Some(both)) => Ok([asynchronous, generator, both]),
+    _ => Err(rquickjs::Error::Unknown),
+  }
 }
-
-/// The file name the runtime's own snippets carry in a stack.
-pub const INTERNAL_FILE: &str = "<ferrijs:realm>";
 
 /// Replace every runtime compiler with a thrower. `Function` itself is
 /// replaced on the global and as `Function.prototype.constructor` (the
 /// route from any existing function), and the three constructors that
 /// are only reachable through a prototype get the same treatment.
-const NO_EVAL: &str = r#"
-(() => {
-  const refuse = (what) => function () {
-    throw new EvalError(what + " is not available: this realm was created without eval");
+fn refuse_eval(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+  const REFUSE: Native = |call| {
+    let what: String = call.held_as(0)?;
+    let message = format!("{what} is not available: this realm was created without eval");
+    let class: Constructor<'_> = call.ctx().globals().get("EvalError")?;
+    let error: Value<'_> = class.construct((message,))?;
+    Err(call.ctx().throw(error))
   };
-  const replace = (proto, name) => {
-    const thrower = refuse(name);
-    Object.defineProperty(thrower, "name", { value: name });
-    thrower.prototype = proto;
-    Object.defineProperty(proto, "constructor", { value: thrower, writable: true, configurable: true });
-    return thrower;
-  };
-  const F = replace(Function.prototype, "Function");
-  Object.defineProperty(globalThis, "Function", { value: F, writable: true, configurable: true });
-  replace(Object.getPrototypeOf(async function () {}), "AsyncFunction");
-  replace(Object.getPrototypeOf(function* () {}), "GeneratorFunction");
-  replace(Object.getPrototypeOf(async function* () {}), "AsyncGeneratorFunction");
-  Object.defineProperty(globalThis, "eval", { value: refuse("eval"), writable: true, configurable: true });
-})();
-"#;
+  let globals = ctx.globals();
+  let of_functions: Object<'_> = globals.get::<_, Object<'_>>("Function")?.get("prototype")?;
+  let [asynchronous, generator, both] = unnamed_kinds(ctx)?;
+  for (name, prototype) in [
+    ("Function", &of_functions),
+    ("AsyncFunction", &asynchronous),
+    ("GeneratorFunction", &generator),
+    ("AsyncGeneratorFunction", &both),
+  ] {
+    let refuse = native(ctx, name, 0, &[name.into_js(ctx)?], REFUSE)?;
+    constructible(&refuse);
+    refuse.prop("prototype", Property::from(prototype.clone()).writable())?;
+    prototype.prop("constructor", hidden(refuse.clone()))?;
+    if name == "Function" {
+      globals.prop("Function", hidden(refuse))?;
+    }
+  }
+  let refuse = native(ctx, "eval", 0, &["eval".into_js(ctx)?], REFUSE)?;
+  globals.prop("eval", hidden(refuse))
+}
 
-/// Replace every clock with one that answers in multiples of the
-/// resolution. `Date` is replaced by a constructor that shares the real
-/// prototype, so a `Date` the host creates natively (a file's `mtime`)
-/// is still `instanceof Date`; `performance.now` and `process.hrtime`
-/// are wrapped in place.
-const TAME_CLOCKS: &str = r#"
-(() => {
-  const q = __RESOLUTION_MS__;
-  const floorMs = (ms) => Math.floor(ms / q) * q;
-  const RealDate = Date;
-  const realNow = RealDate.now.bind(RealDate);
-  function TamedDate(...args) {
-    if (!new.target) return new RealDate(floorMs(realNow())).toString();
-    return Reflect.construct(RealDate, args.length === 0 ? [floorMs(realNow())] : args, new.target);
+/// `ms`, in whole multiples of the resolution.
+fn floored(ms: f64, resolution: f64) -> f64 {
+  (ms / resolution).floor() * resolution
+}
+
+/// `owner.now`, by way of `floor`.
+fn tamed<'js>(owner: &Object<'js>, resolution: &Value<'js>, floor: Native) -> rquickjs::Result<Function<'js>> {
+  let held = [owner.get("now")?, owner.clone().into_value(), resolution.clone()];
+  native(owner.ctx(), "now", 0, &held, floor)
+}
+
+/// `process.hrtime.bigint()` in multiples of the resolution: whole nanoseconds, of
+/// which there are fewer than 2^63 for 292 years. The function holds the clock and
+/// the resolution.
+fn tamed_nanos(call: &Call<'_, '_>) -> rquickjs::Result<i64> {
+  let now = call.held_ref(0).call(call.engine().undefined().by_ref(), &[])?;
+  let now = now.into_value(call.ctx());
+  let now = now.into_big_int().ok_or(rquickjs::Error::Unknown)?.to_i64()?;
+  #[allow(clippy::cast_possible_truncation)] // A resolution past 292 years stops the clock.
+  let step = ((call.held_as::<f64>(1)? * 1e6).round() as i64).max(1);
+  Ok(now - now % step)
+}
+
+/// Replace every clock with one that answers in multiples of the resolution, in
+/// milliseconds: `Date`, `performance.now` and `process.hrtime`.
+fn tame_clocks(ctx: &Ctx<'_>, resolution: f64) -> rquickjs::Result<()> {
+  // The clock, what it is called on and the resolution.
+  const FLOORED: Native = |call| {
+    let now = call.held_ref(0).call(call.held_ref(1), &[])?;
+    let now = now.by_ref().as_number().unwrap_or(f64::NAN);
+    call.answer(floored(now, call.held_as(2)?))
+  };
+  let globals = ctx.globals();
+  let resolution = Value::new_number(ctx.clone(), resolution);
+  let date: Object<'_> = globals.get("Date")?;
+  replace_date(ctx, tamed(&date, &resolution, FLOORED)?.into_value())?;
+  let performance: Value<'_> = globals.get("performance")?;
+  if let Some(performance) = performance.as_object()
+    && performance.get::<_, Value<'_>>("now")?.is_function()
+  {
+    performance.prop("now", hidden(tamed(performance, &resolution, FLOORED)?))?;
   }
-  TamedDate.prototype = RealDate.prototype;
-  Object.defineProperty(RealDate.prototype, "constructor", { value: TamedDate, writable: true, configurable: true });
-  Object.defineProperty(TamedDate, "name", { value: "Date" });
-  Object.defineProperty(TamedDate, "length", { value: 7 });
-  TamedDate.now = () => floorMs(realNow());
-  TamedDate.parse = RealDate.parse;
-  TamedDate.UTC = RealDate.UTC;
-  Object.defineProperty(globalThis, "Date", { value: TamedDate, writable: true, configurable: true });
-  if (typeof performance === "object" && typeof performance.now === "function") {
-    const realPerfNow = performance.now.bind(performance);
-    Object.defineProperty(performance, "now", { value: () => floorMs(realPerfNow()), writable: true, configurable: true });
+  let process: Value<'_> = globals.get("process")?;
+  let Some(process) = process.as_object() else {
+    return Ok(());
+  };
+  let real: Value<'_> = process.get("hrtime")?;
+  if !real.is_function() {
+    return Ok(());
   }
-  if (typeof process === "object" && typeof process.hrtime === "function") {
-    const qNs = BigInt(Math.round(q * 1e6));
-    const realHr = process.hrtime;
-    const realBig = realHr.bigint;
-    const quantised = () => {
-      const ns = realBig();
-      return ns - (ns % qNs);
-    };
-    const hrtime = (prev) => {
-      const ns = quantised();
-      let s = Number(ns / 1000000000n), n = Number(ns % 1000000000n);
-      if (Array.isArray(prev)) {
-        s -= prev[0]; n -= prev[1];
-        if (n < 0) { s -= 1; n += 1e9; }
+  let held = [real.get::<Object<'_>>()?.get("bigint")?, resolution.clone()];
+  let tamed = native(ctx, "hrtime", 1, &held, |call| {
+    const SECOND: i64 = 1_000_000_000;
+    let now = tamed_nanos(&call)?;
+    let (mut seconds, mut nanos) = (now / SECOND, now % SECOND);
+    let before: Value<'_> = call.arg(0);
+    if let Some(before) = before.as_array() {
+      seconds -= before.get::<i64>(0)?;
+      nanos -= before.get::<i64>(1)?;
+      if nanos < 0 {
+        seconds -= 1;
+        nanos += SECOND;
       }
-      return [s, n];
-    };
-    hrtime.bigint = quantised;
-    Object.defineProperty(process, "hrtime", { value: hrtime, writable: true, configurable: true });
-  }
-})();
-"#;
+    }
+    call.answer(vec![seconds, nanos])
+  })?;
+  let whole = native(ctx, "bigint", 0, &held, |call| {
+    let now = tamed_nanos(&call)?;
+    call.answer(rquickjs::BigInt::from_i64(call.ctx().clone(), now)?)
+  })?;
+  tamed.set("bigint", whole)?;
+  process.prop("hrtime", hidden(tamed))
+}
 
 /// Deep-freeze the intrinsics a program can reach from `globalThis`
 /// without naming a host global. The walk is by value, not by name, so
 /// it covers the prototypes behind the constructors too.
-const FREEZE_INTRINSICS: &str = r#"
-(() => {
-  const roots = [
-    Object, Function, Array, Number, Boolean, String, Symbol, Date, Promise, RegExp,
-    Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError,
-    JSON, Math, Reflect, Map, Set, WeakMap, WeakSet, ArrayBuffer, DataView,
-    Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array,
-    Uint32Array, Float32Array, Float64Array, BigInt, BigInt64Array, BigUint64Array,
-    Object.getPrototypeOf(async function () {}),
-    Object.getPrototypeOf(function* () {}),
-    Object.getPrototypeOf(async function* () {}),
-    Object.getPrototypeOf([][Symbol.iterator]()),
+fn freeze_intrinsics(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+  const ROOTS: &[&str] = &[
+    "Object",
+    "Function",
+    "Array",
+    "Number",
+    "Boolean",
+    "String",
+    "Symbol",
+    "Date",
+    "Promise",
+    "RegExp",
+    "Error",
+    "EvalError",
+    "RangeError",
+    "ReferenceError",
+    "SyntaxError",
+    "TypeError",
+    "URIError",
+    "JSON",
+    "Math",
+    "Reflect",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "ArrayBuffer",
+    "DataView",
+    "Int8Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "Float32Array",
+    "Float64Array",
+    "BigInt",
+    "BigInt64Array",
+    "BigUint64Array",
   ];
-  const seen = new Set();
-  const freeze = (value) => {
-    if ((typeof value !== "object" && typeof value !== "function") || value === null || seen.has(value)) return;
-    seen.add(value);
-    Object.freeze(value);
-    for (const key of Reflect.ownKeys(value)) {
-      const desc = Object.getOwnPropertyDescriptor(value, key);
-      if (!desc) continue;
-      if ("value" in desc) freeze(desc.value);
-      if (desc.get) freeze(desc.get);
-      if (desc.set) freeze(desc.set);
+  let globals = ctx.globals();
+  let mut left: Vec<Value<'_>> = Vec::with_capacity(256);
+  for name in ROOTS {
+    left.push(globals.get(*name)?);
+  }
+  left.extend(unnamed_kinds(ctx)?.map(Object::into_value));
+  let list = rquickjs::Array::new(ctx.clone())?;
+  let values: Function<'_> = list.as_object().get(rquickjs::atom::PredefinedAtom::SymbolIterator)?;
+  let iterator: Object<'_> = values.call((rquickjs::function::This(list),))?;
+  left.extend(iterator.get_prototype().map(Object::into_value));
+
+  let object: Object<'_> = globals.get("Object")?;
+  let (freeze, describe): (Function<'_>, Function<'_>) =
+    (object.get("freeze")?, object.get("getOwnPropertyDescriptor")?);
+  let mut seen = std::collections::HashSet::new();
+  while let Some(value) = left.pop() {
+    let Some(object) = value.as_object() else { continue };
+    if !seen.insert(Ref::of(&value).address()) {
+      continue;
     }
-    freeze(Object.getPrototypeOf(value));
-  };
-  for (const root of roots) freeze(root);
-})();
-"#;
+    freeze.call::<_, ()>((value.clone(),))?;
+    for name in object.own_keys::<rquickjs::Atom<'_>>(rquickjs::Filter::new().string().symbol()) {
+      let own: Option<Object<'_>> = describe.call((value.clone(), name?.to_value()?))?;
+      for part in ["value", "get", "set"] {
+        if let Some(own) = &own {
+          left.push(own.get(part)?);
+        }
+      }
+    }
+    left.extend(object.get_prototype().map(Object::into_value));
+  }
+  Ok(())
+}
 
 /// Whether `globalThis` has a property called `name`.
 pub fn has_global(ctx: &Ctx<'_>, name: &str) -> bool {

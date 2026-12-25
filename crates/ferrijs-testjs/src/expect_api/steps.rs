@@ -1,5 +1,8 @@
+use ferrijs_std::utils::native::{apply, caught, native};
+use rquickjs::IntoJs as _;
+
 use super::{
-  Class, Ctx, ExpectJs, ExpectPollJs, Function, JsonValue, Object, Opt, Value, capture_stack, define_hidden, type_error,
+  Class, Ctx, ExpectJs, ExpectPollJs, Function, JsonValue, Object, Value, capture_stack, define_hidden, type_error,
 };
 
 // ── Matchers as steps ────────────────────────────────────────────────
@@ -14,36 +17,64 @@ use super::{
 /// is wrapped the same way. Hidden, and not starting with `to`.
 const MATCHER_STEP: &str = "_matcherStep";
 
-/// `step(name, raw, nests)` returns `raw` run as a step. The raw matcher
-/// stays reachable as `_rawMatcher`, for a caller whose matcher call is
-/// part of a step already (`expect.poll` re-running it on each value).
-const MATCHER_STEPS: &str = r"(begin, end) => {
-  const message = error => (error !== null && typeof error === 'object' && 'message' in error)
-    ? String(error.message) : String(error);
-  return (name, raw, nests) => {
-    const stepped = function (...args) {
-      const step = begin(this, name, nests, args[0]);
-      if (step === undefined) return raw.apply(this, args);
-      let result;
-      try {
-        result = raw.apply(this, args);
-      } catch (error) {
-        end(step, message(error));
-        throw error;
-      }
-      if (result !== null && typeof result === 'object' && typeof result.then === 'function') {
-        return result.then(
-          value => { end(step); return value; },
-          error => { end(step, message(error)); throw error; });
-      }
-      end(step);
-      return result;
-    };
-    Object.defineProperty(stepped, 'name', { value: name });
-    Object.defineProperty(stepped, '_rawMatcher', { value: raw });
-    return stepped;
+/// What a matcher that failed says.
+fn message_of(error: &Value<'_>) -> rquickjs::Result<String> {
+  let said = match error.as_object() {
+    Some(object) if object.contains_key("message")? => object.get("message")?,
+    _ => error.clone(),
   };
-}";
+  Ok(said.get::<rquickjs::Coerced<String>>()?.0)
+}
+
+/// `raw` run as a step. It stays reachable as `_rawMatcher`, for a caller whose
+/// matcher call is part of a step already (`expect.poll` re-running it on each
+/// value).
+pub(super) fn step_of<'js>(
+  ctx: &Ctx<'js>,
+  name: &str,
+  raw: Value<'js>,
+  nests: bool,
+) -> rquickjs::Result<Function<'js>> {
+  let held = [raw.clone(), name.into_js(ctx)?, Value::new_bool(ctx.clone(), nests)];
+  let stepped = native(ctx, name, 0, &held, |call| {
+    let ctx = call.ctx();
+    let expected = (call.count() > 0).then(|| call.arg(0));
+    let step = begin_matcher_step(ctx, &call.this(), call.held_as(1)?, call.held_as(2)?, expected);
+    let ran = call
+      .pass_on(call.held_ref(0), call.this_ref(), 0)
+      .map(|answer| call.give(answer));
+    let Some(step) = step else { return ran };
+    let answer = match ran {
+      Ok(answer) => answer,
+      Err(error) => {
+        let error = caught(ctx, error)?;
+        end_matcher_step(ctx, &step, Some(message_of(&error)?));
+        return Err(ctx.throw(error));
+      },
+    };
+    let then = match answer.as_object() {
+      Some(object) if !answer.is_function() => object.get("then")?,
+      _ => call.undefined()?,
+    };
+    if !then.is_function() {
+      end_matcher_step(ctx, &step, None);
+      return Ok(answer);
+    }
+    let step = [step.into_js(ctx)?];
+    let kept = native(ctx, "", 1, &step, |call| {
+      end_matcher_step(call.ctx(), &call.held_as::<String>(0)?, None);
+      Ok(call.arg(0))
+    })?;
+    let broken = native(ctx, "", 1, &step, |call| {
+      let error = call.arg(0);
+      end_matcher_step(call.ctx(), &call.held_as::<String>(0)?, Some(message_of(&error)?));
+      Err(call.ctx().throw(error))
+    })?;
+    apply(&then, &answer, &[kept.into_value(), broken.into_value()])
+  })?;
+  stepped.prop("_rawMatcher", raw)?;
+  Ok(stepped)
+}
 
 /// Soft failures recorded before each open soft step, by step id: a soft
 /// assertion that fails returns normally, and the step learns it failed
@@ -60,20 +91,12 @@ pub(super) fn install_matcher_steps<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()>
     return Ok(());
   }
   let _ = ctx.store_userdata(SoftBaselines::default());
-  let begin = Function::new(
-    ctx.clone(),
-    |ctx: Ctx<'js>, this: Value<'js>, name: String, nests: bool, expected: Opt<Value<'js>>| {
-      begin_matcher_step(&ctx, &this, name, nests, expected.0)
-    },
-  )?;
-  let end = Function::new(
-    ctx.clone(),
-    |ctx: Ctx<'js>, step_id: String, error: Opt<Option<String>>| {
-      end_matcher_step(&ctx, &step_id, error.0.flatten());
-    },
-  )?;
-  let factory: Function<'js> = ctx.eval(MATCHER_STEPS)?;
-  let step: Function<'js> = factory.call((begin, end))?;
+  // For the matchers that come later: `step(name, raw, nests)`.
+  let step = native(ctx, "", 3, &[], |call| {
+    let name: String = call.arg(0).get()?;
+    let made = step_of(call.ctx(), &name, call.arg(1), call.arg(2).as_bool() == Some(true))?;
+    Ok(made.into_value())
+  })?;
   let object_global: Object<'js> = ctx.globals().get("Object")?;
   let own_names: Function<'js> = object_global.get("getOwnPropertyNames")?;
   for (proto, polled) in [
@@ -89,7 +112,7 @@ pub(super) fn install_matcher_steps<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()>
       }
       // What runs inside `toPass` and `expect.poll` is the test's own code.
       let nests = polled || name == "toPass";
-      let stepped: Value<'js> = step.call((name.as_str(), raw, nests))?;
+      let stepped = step_of(ctx, &name, raw, nests)?;
       proto.set(name.as_str(), stepped)?;
     }
     if !polled {
@@ -103,7 +126,6 @@ pub(super) fn install_matcher_steps<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()>
 /// `_matcherStep` (used when an external host registers extra matchers on
 /// `Expect.prototype`).
 pub(super) fn wrap_unstepped_prototype_matchers<'js>(ctx: &Ctx<'js>, proto: &Object<'js>) -> rquickjs::Result<()> {
-  let step = matcher_step_wrapper(ctx)?;
   let object_global: Object<'js> = ctx.globals().get("Object")?;
   let own_names: Function<'js> = object_global.get("getOwnPropertyNames")?;
   let names: Vec<String> = own_names.call((proto.clone(),))?;
@@ -114,7 +136,7 @@ pub(super) fn wrap_unstepped_prototype_matchers<'js>(ctx: &Ctx<'js>, proto: &Obj
       continue;
     }
     let nests = name == "toPass";
-    let stepped: Value<'js> = step.call((name.as_str(), raw, nests))?;
+    let stepped = step_of(ctx, &name, raw, nests)?;
     proto.set(name.as_str(), stepped)?;
   }
   Ok(())

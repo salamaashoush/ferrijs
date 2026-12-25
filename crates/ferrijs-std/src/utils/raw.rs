@@ -32,6 +32,7 @@ unsafe impl JsLifetime<'_> for Id {
 
 impl Id {
   /// One the engine always has.
+  #[must_use]
   pub fn known(name: rquickjs::atom::PredefinedAtom) -> Self {
     Self(name as qjs::JSAtom)
   }
@@ -46,10 +47,17 @@ pub struct Keys<'c> {
 }
 
 impl Keys<'_> {
+  #[must_use]
   pub fn len(&self) -> usize {
     self.count as usize
   }
 
+  #[must_use]
+  pub fn is_empty(&self) -> bool {
+    self.len() == 0
+  }
+
+  #[must_use]
   pub fn at(&self, index: usize) -> Id {
     assert!(index < self.len(), "a name that is not there");
     // SAFETY: within the table, which lives as long as this.
@@ -77,6 +85,7 @@ impl Id {
 
   /// Whether it is an array's index, which the engine keeps in the atom itself
   /// with its top bit for a mark.
+  #[must_use]
   pub fn is_index(self) -> bool {
     self.0 >> 31 != 0
   }
@@ -105,15 +114,18 @@ impl<'js> Name<'js> {
     })
   }
 
+  #[must_use]
   pub fn id(&self) -> Id {
     self.id
   }
 
+  #[must_use]
   pub fn atom(&self) -> Atom<'js> {
     self.atom.clone()
   }
 
   /// The name as a value.
+  #[must_use]
   pub fn value(&self) -> &Value<'js> {
     &self.value
   }
@@ -126,6 +138,7 @@ pub struct Key<'c> {
 }
 
 impl Key<'_> {
+  #[must_use]
   pub fn id(&self) -> Id {
     self.id
   }
@@ -146,6 +159,7 @@ pub struct Engine<'c> {
 }
 
 impl<'c> Engine<'c> {
+  #[must_use]
   pub fn new(ctx: &'c Ctx<'_>) -> Self {
     Self {
       ctx: ctx.as_raw().as_ptr(),
@@ -184,10 +198,12 @@ impl<'c> Engine<'c> {
     }
   }
 
+  #[must_use]
   pub fn null(self) -> Own<'c> {
     self.plain(qjs::JS_NULL)
   }
 
+  #[must_use]
   pub fn number(self, number: f64) -> Own<'c> {
     self.plain(unsafe { qjs::JS_NewNumber(self.ctx, number) })
   }
@@ -229,14 +245,17 @@ impl<'c> Engine<'c> {
     })
   }
 
+  #[must_use]
   pub fn undefined(self) -> Own<'c> {
     self.plain(qjs::JS_UNDEFINED)
   }
 
+  #[must_use]
   pub fn bool(self, is: bool) -> Own<'c> {
     self.plain(if is { qjs::JS_TRUE } else { qjs::JS_FALSE })
   }
 
+  #[must_use]
   pub fn int(self, number: i32) -> Own<'c> {
     self.plain(qjs::JS_MKVAL(qjs::JS_TAG_INT, number))
   }
@@ -254,6 +273,7 @@ impl<'c> Stack<'c> {
   /// How many levels go by between two looks at what is left.
   const UNSEEN: usize = 8;
 
+  #[must_use]
   pub fn new(engine: Engine<'c>) -> Self {
     Self {
       engine,
@@ -320,6 +340,7 @@ impl Drop for Own<'_> {
 }
 
 impl<'c> Own<'c> {
+  #[must_use]
   pub fn by_ref(&self) -> Ref<'_, 'c> {
     Ref {
       engine: self.engine,
@@ -328,6 +349,7 @@ impl<'c> Own<'c> {
     }
   }
 
+  #[must_use]
   pub fn from_value(value: Value<'_>, engine: Engine<'c>) -> Self {
     Ref::<'_, 'c> {
       engine,
@@ -343,6 +365,7 @@ impl<'c> Own<'c> {
     value
   }
 
+  #[must_use]
   pub fn into_value<'js>(self, ctx: &Ctx<'js>) -> Value<'js> {
     // SAFETY: a live value of this context, whose reference goes along.
     unsafe { Value::from_raw(ctx.clone(), self.into_raw()) }
@@ -357,6 +380,7 @@ fn done(code: std::ffi::c_int) -> Result<()> {
 // the one context there is. The engine borrows what it only reads, and takes the
 // reference of what it stores, which `into_raw` hands it.
 impl<'a, 'c> Ref<'a, 'c> {
+  #[must_use]
   pub fn of<'js: 'c>(value: &'a Value<'js>) -> Self
   where
     'a: 'c,
@@ -379,16 +403,19 @@ impl<'a, 'c> Ref<'a, 'c> {
     }
   }
 
+  #[must_use]
   pub fn engine(self) -> Engine<'c> {
     self.engine
   }
 
+  #[must_use]
   pub fn to_own(self) -> Own<'c> {
     self
       .engine
       .plain(unsafe { qjs::JS_DupValue(self.engine.ctx, self.value) })
   }
 
+  #[must_use]
   pub fn to_value<'js>(self, ctx: &Ctx<'js>) -> Value<'js> {
     self.to_own().into_value(ctx)
   }
@@ -399,6 +426,7 @@ impl<'a, 'c> Ref<'a, 'c> {
 
   /// Where an object is, which tells it from every other for as long as it
   /// lives.
+  #[must_use]
   pub fn address(self) -> *mut std::ffi::c_void {
     // SAFETY: only an object has a place, and only the place is read.
     if self.is_object() {
@@ -408,11 +436,13 @@ impl<'a, 'c> Ref<'a, 'c> {
     }
   }
 
+  #[must_use]
   pub fn is_empty_text(self) -> bool {
     self.is_string() && self.len().is_ok_and(|length| length == 0)
   }
 
   /// Whether both are the very same object.
+  #[must_use]
   pub fn is_same(self, other: Ref<'_, '_>) -> bool {
     self.is_object()
       && other.is_object()
@@ -440,26 +470,32 @@ impl<'a, 'c> Ref<'a, 'c> {
     Ok(false)
   }
 
+  #[must_use]
   pub fn is_string(self) -> bool {
     unsafe { qjs::JS_IsString(self.value) }
   }
 
+  #[must_use]
   pub fn is_symbol(self) -> bool {
     unsafe { qjs::JS_VALUE_GET_TAG(self.value) == qjs::JS_TAG_SYMBOL }
   }
 
+  #[must_use]
   pub fn is_null(self) -> bool {
     unsafe { qjs::JS_IsNull(self.value) }
   }
 
+  #[must_use]
   pub fn is_bool(self) -> bool {
     unsafe { qjs::JS_IsBool(self.value) }
   }
 
+  #[must_use]
   pub fn is_promise(self) -> bool {
     unsafe { qjs::JS_IsPromise(self.value) }
   }
 
+  #[must_use]
   pub fn as_number(self) -> Option<f64> {
     if !unsafe { qjs::JS_IsNumber(self.value) } {
       return None;
@@ -471,6 +507,7 @@ impl<'a, 'c> Ref<'a, 'c> {
 
   /// The bytes of a `Uint8Array`, a `Buffer` among them. They are good until
   /// anything runs that could change or detach them.
+  #[must_use]
   pub fn bytes(self) -> Option<&'a [u8]> {
     unsafe {
       if qjs::JS_GetTypedArrayType(self.value).cast_unsigned() != qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 {
@@ -495,6 +532,7 @@ impl<'a, 'c> Ref<'a, 'c> {
   }
 
   /// Where a promise stands: `None` while it is open, then what it came to.
+  #[must_use]
   pub fn outcome(self) -> Option<std::result::Result<Own<'c>, Own<'c>>> {
     unsafe {
       let state = qjs::JS_PromiseState(self.engine.ctx, self.value);
@@ -530,36 +568,54 @@ impl<'a, 'c> Ref<'a, 'c> {
       .own(unsafe { qjs::JS_CallConstructor(self.engine.ctx, self.value, count, args.as_ptr().cast_mut()) })
   }
 
+  /// `Reflect.construct(self, args, of)`
+  pub fn construct_as(self, of: Ref<'_, '_>, args: &[Ref<'_, '_>]) -> Result<Own<'c>> {
+    let args: Vec<qjs::JSValue> = args.iter().map(|arg| arg.value).collect();
+    let count = i32::try_from(args.len()).unwrap_or(i32::MAX);
+    let args = args.as_ptr().cast_mut();
+    self
+      .engine
+      .own(unsafe { qjs::JS_CallConstructor2(self.engine.ctx, self.value, of.value, count, args) })
+  }
+
+  #[must_use]
   pub fn is_undefined(self) -> bool {
     unsafe { qjs::JS_IsUndefined(self.value) }
   }
 
+  #[must_use]
   pub fn is_nullish(self) -> bool {
     unsafe { qjs::JS_IsUndefined(self.value) || qjs::JS_IsNull(self.value) }
   }
 
+  #[must_use]
   pub fn is_object(self) -> bool {
     unsafe { qjs::JS_IsObject(self.value) }
   }
 
+  #[must_use]
   pub fn is_function(self) -> bool {
     unsafe { qjs::JS_IsFunction(self.engine.ctx, self.value) }
   }
 
+  #[must_use]
   pub fn is_array(self) -> bool {
     unsafe { qjs::JS_IsArray(self.value) }
   }
 
+  #[must_use]
   pub fn is_true(self) -> bool {
     unsafe { qjs::JS_ToBool(self.engine.ctx, self.value) == 1 }
   }
 
   /// `===`
+  #[must_use]
   pub fn is(self, other: Ref<'_, '_>) -> bool {
     unsafe { qjs::JS_IsStrictEqual(self.engine.ctx, self.value, other.value) }
   }
 
   /// A whole number, or zero for anything else.
+  #[must_use]
   pub fn int(self) -> i32 {
     unsafe {
       if qjs::JS_VALUE_GET_TAG(self.value) == qjs::JS_TAG_INT {
@@ -655,6 +711,7 @@ impl<'a, 'c> Ref<'a, 'c> {
   }
 
   /// `Object.is`.
+  #[must_use]
   pub fn is_same_value(self, other: Ref<'_, '_>) -> bool {
     unsafe { qjs::JS_IsSameValue(self.engine.ctx, self.value, other.value) }
   }
@@ -671,6 +728,10 @@ impl<'a, 'c> Ref<'a, 'c> {
     let mut length = 0;
     done(unsafe { qjs::JS_GetLength(self.engine.ctx, self.value, &raw mut length) })?;
     Ok(u32::try_from(length).unwrap_or(0))
+  }
+
+  pub fn is_empty(self) -> Result<bool> {
+    Ok(self.len()? == 0)
   }
 
   pub fn cut(self, length: u32) -> Result<()> {
