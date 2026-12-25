@@ -7,7 +7,8 @@ use super::render::text_of;
 use super::{coded, path::received};
 
 /// `ERR_INVALID_ARG_TYPE`. `expected` reads on from "must be".
-pub(crate) fn invalid_type(ctx: &Ctx<'_>, name: &str, expected: &str, value: &Value<'_>) -> rquickjs::Error {
+#[must_use]
+pub fn invalid_type(ctx: &Ctx<'_>, name: &str, expected: &str, value: &Value<'_>) -> rquickjs::Error {
   let subject = match name {
     name if name.ends_with(" argument") => name.to_owned(),
     name if name.contains('.') => format!("\"{name}\" property"),
@@ -35,14 +36,16 @@ fn with_separators(value: &Value<'_>) -> Result<String> {
 }
 
 /// `ERR_OUT_OF_RANGE`. `range` reads on from "It must be".
-pub(crate) fn out_of_range(ctx: &Ctx<'_>, name: &str, range: &str, value: &Value<'_>) -> rquickjs::Error {
+#[must_use]
+pub fn out_of_range(ctx: &Ctx<'_>, name: &str, range: &str, value: &Value<'_>) -> rquickjs::Error {
   let shown = with_separators(value).unwrap_or_default();
   let message = format!("The value of \"{name}\" is out of range. It must be {range}. Received {shown}");
   coded(ctx, "RangeError", "ERR_OUT_OF_RANGE", &message)
 }
 
 /// `ERR_INVALID_ARG_VALUE`, of the class `kind`. `reason` reads on from the name.
-pub(crate) fn invalid_value(ctx: &Ctx<'_>, kind: &str, name: &str, value: &Value<'_>, reason: &str) -> rquickjs::Error {
+#[must_use]
+pub fn invalid_value(ctx: &Ctx<'_>, kind: &str, name: &str, value: &Value<'_>, reason: &str) -> rquickjs::Error {
   let shown =
     super::util::inspect_function(value.ctx()).and_then(|inspect| inspect.call::<_, String>((value.clone(),)));
   let mut shown = match shown {

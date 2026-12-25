@@ -220,7 +220,7 @@ fn paint(colors: bool, style: Option<Style>, text: String) -> String {
 }
 
 /// How many columns `text` takes, its colours aside.
-fn width(text: &str) -> usize {
+pub(super) fn width(text: &str) -> usize {
   strip_ansi(text)
     .chars()
     .map(|c| match u32::from(c) {

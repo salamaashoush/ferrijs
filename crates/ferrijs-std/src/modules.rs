@@ -221,6 +221,7 @@ impl ModuleDef for UtilTypesModule {
 pub struct ConsoleModule;
 
 const CONSOLE_MEMBERS: &[&str] = &[
+  "Console",
   "assert",
   "clear",
   "count",

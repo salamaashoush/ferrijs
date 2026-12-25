@@ -14,6 +14,12 @@ use rquickjs::{Ctx, Function, Object, Type, Value, qjs};
 
 use super::render::{Options, Printer, number_text, text_of, with_text};
 
+/// How many columns of a terminal a text takes, without its escape codes.
+#[must_use]
+pub fn width(text: &str) -> usize {
+  super::render::width(text)
+}
+
 /// Strip ANSI escape sequences from a string.
 ///
 /// Every string that comes from JS is run through this as it is written, so

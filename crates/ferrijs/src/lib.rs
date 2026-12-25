@@ -42,6 +42,7 @@ mod arena;
 mod cancel;
 pub mod cluster;
 pub mod console;
+mod console_class;
 pub mod console_fmt;
 pub mod error;
 pub mod extension;

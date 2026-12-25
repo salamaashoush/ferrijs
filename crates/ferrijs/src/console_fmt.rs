@@ -24,7 +24,7 @@ use rquickjs::function::{Func, Rest};
 use rquickjs::{Ctx, Object, Value};
 use rustc_hash::FxHashMap;
 
-use ferrijs_std::node::inspect::{Inspector, MAX_DEPTH};
+use ferrijs_std::node::inspect::{Inspector, MAX_DEPTH, width};
 
 use crate::console::{ConsoleCapture, strip_ansi};
 use crate::result::ConsoleLevel;
@@ -35,6 +35,8 @@ use crate::result::ConsoleLevel;
 #[derive(Default)]
 struct ConsoleState {
   indent: AtomicUsize,
+  /// How wide one step of it is, where that is not Node's usual 2.
+  width: Option<usize>,
   counts: Mutex<FxHashMap<String, u64>>,
   timers: Mutex<FxHashMap<String, Instant>>,
   /// Set by `console.count` and `console.time`, the only writers of the
@@ -104,6 +106,12 @@ impl ConsoleSlot {
       styled_mask: AtomicU8::new(styled_mask),
       state: ConsoleState::default(),
     }
+  }
+
+  /// With groups that are indented by `width`.
+  pub(crate) fn indented_by(mut self, width: usize) -> Self {
+    self.state.width = Some(width);
+    self
   }
 
   #[inline]
@@ -205,7 +213,7 @@ impl ConsoleSlot {
 
 /// Push one rendered message, indented by the current `console.group` depth
 /// (Node indents every line of a multi-line message).
-fn emit(slot: &ConsoleSlot, level: ConsoleLevel, message: String) {
+pub(crate) fn emit(slot: &ConsoleSlot, level: ConsoleLevel, message: String) {
   if !slot.is_enabled() {
     return;
   }
@@ -214,7 +222,7 @@ fn emit(slot: &ConsoleSlot, level: ConsoleLevel, message: String) {
     slot.with_capture(|c| c.push(level, message));
     return;
   }
-  let prefix = " ".repeat(indent * 2);
+  let prefix = " ".repeat(indent * slot.state.width.unwrap_or(2));
   let indented = message
     .split('\n')
     .map(|line| format!("{prefix}{line}"))
@@ -223,10 +231,14 @@ fn emit(slot: &ConsoleSlot, level: ConsoleLevel, message: String) {
   slot.with_capture(|c| c.push(level, indented));
 }
 
-/// A `label`-taking console method's argument: Node coerces a missing label to
-/// `"default"`.
-fn label_or_default(label: Option<String>) -> String {
-  label.filter(|l| !l.is_empty()).unwrap_or_else(|| "default".to_string())
+type Label<'js> = rquickjs::function::Opt<Value<'js>>;
+
+/// `label = 'default'`, as text.
+fn label_or_default(label: Label<'_>) -> rquickjs::Result<String> {
+  match label.0.filter(|label| !label.is_undefined()) {
+    Some(label) => Ok(label.get::<rquickjs::Coerced<String>>()?.0),
+    None => Ok("default".to_string()),
+  }
 }
 
 /// Node's `label: 1.234ms` duration rendering.
@@ -239,129 +251,116 @@ fn format_duration(elapsed: std::time::Duration) -> String {
   }
 }
 
-/// One `console.table` cell / column set built from the JS value.
+/// What `console.table` shows: a row of names and then one for each entry.
 struct Table {
-  columns: Vec<String>,
-  has_values_column: bool,
-  rows: Vec<TableRow>,
+  headers: Vec<String>,
+  rows: Vec<Vec<String>>,
 }
 
-struct TableRow {
-  index: String,
-  cells: Vec<(String, String)>,
-  value: Option<String>,
-}
-
-/// Column header Node uses for a row that is a primitive rather than an object.
 const VALUES_COLUMN: &str = "Values";
 const INDEX_COLUMN: &str = "(index)";
+const ITERATION_COLUMN: &str = "(iteration index)";
 
-/// Build the table model from `data`, or `None` when `data` is not tabular
-/// (a primitive), in which case the caller logs it plainly like Node does.
-fn build_table(inspector: Inspector, data: &Value<'_>, filter: Option<&[String]>) -> rquickjs::Result<Option<Table>> {
-  let mut columns: Vec<String> = Vec::new();
-  let mut rows: Vec<TableRow> = Vec::new();
-  let mut has_values_column = false;
-
-  let entries: Vec<(String, Value<'_>)> = if let Some(array) = data.as_array() {
-    array
-      .iter::<Value<'_>>()
-      .enumerate()
-      .map(|(i, v)| v.map(|v| (i.to_string(), v)))
-      .collect::<rquickjs::Result<_>>()?
-  } else if let Some(object) = data.as_object().filter(|o| !o.is_function()) {
-    object
-      .props::<String, Value<'_>>()
-      .collect::<rquickjs::Result<Vec<_>>>()?
-  } else {
-    return Ok(None);
-  };
-
-  for (index, value) in entries {
-    let inner = value
-      .as_array()
-      .map(|a| {
-        a.iter::<Value<'_>>()
-          .enumerate()
-          .map(|(i, v)| v.map(|v| (i.to_string(), v)))
-          .collect::<rquickjs::Result<Vec<_>>>()
-      })
-      .or_else(|| {
-        value
-          .as_object()
-          .filter(|o| !o.is_function())
-          .map(|o| o.props::<String, Value<'_>>().collect::<rquickjs::Result<Vec<_>>>())
-      })
-      .transpose()?;
-
-    if let Some(props) = inner {
-      let mut cells = Vec::with_capacity(props.len());
-      for (key, val) in props {
-        if filter.is_some_and(|f| !f.contains(&key)) {
-          continue;
-        }
-        if !columns.contains(&key) {
-          columns.push(key.clone());
-        }
-        let mut rendered = String::new();
-        inspector.value(&mut rendered, &val, 1)?;
-        cells.push((key, rendered));
-      }
-      rows.push(TableRow {
-        index,
-        cells,
-        value: None,
-      });
-    } else {
-      has_values_column = true;
-      let mut rendered = String::new();
-      inspector.value(&mut rendered, &value, 1)?;
-      rows.push(TableRow {
-        index,
-        cells: Vec::new(),
-        value: Some(rendered),
-      });
-    }
+/// A value in one cell, of which nothing nested is shown, and nothing at all of an object
+/// with more than two members.
+fn cell(inspector: Inspector, value: &Value<'_>) -> rquickjs::Result<String> {
+  let mut is_wide = false;
+  if let Some(object) = value.as_object().filter(|_| !value.is_array() && !value.is_function()) {
+    is_wide = object.keys::<Value<'_>>().take(3).count() > 2;
   }
-
-  Ok(Some(Table {
-    columns,
-    has_values_column,
-    rows,
-  }))
+  let mut out = String::new();
+  let inspector = inspector.quoted().with_depth(0);
+  inspector.value(&mut out, value, usize::from(is_wide))?;
+  Ok(out)
 }
 
-/// Render the table model with Node's box-drawing frame. Column widths are
-/// counted in `char`s: wide CJK / emoji cells under-measure, exactly as they
-/// do in Node's own implementation.
-fn render_table(table: &Table) -> String {
-  let mut headers = vec![INDEX_COLUMN.to_string()];
-  headers.extend(table.columns.iter().cloned());
-  if table.has_values_column {
-    headers.push(VALUES_COLUMN.to_string());
+fn is_a(object: &Object<'_>, class: &str) -> rquickjs::Result<bool> {
+  let class: Value<'_> = object.ctx().globals().get(class)?;
+  Ok(class.as_object().is_some_and(|class| object.is_instance_of(class)))
+}
+
+/// The entries of a `Map` or a `Set`, without calling what a script may have put on it.
+fn spread<'js>(object: &Object<'js>) -> rquickjs::Result<Vec<Value<'js>>> {
+  let array: Object<'js> = object.ctx().globals().get("Array")?;
+  let from: rquickjs::Function<'js> = array.get("from")?;
+  from.call((object.clone(),))
+}
+
+/// The table of `data`, or `None` when it has no parts, in which case it is logged.
+fn build_table(inspector: Inspector, data: &Value<'_>, filter: Option<&[String]>) -> rquickjs::Result<Option<Table>> {
+  let Some(object) = data.as_object().filter(|_| !data.is_function()) else {
+    return Ok(None);
+  };
+  let numbered = |names: &[&str], cells: Vec<Vec<String>>| {
+    let rows = cells.into_iter().enumerate();
+    Ok(Some(Table {
+      headers: std::iter::once(&ITERATION_COLUMN)
+        .chain(names)
+        .map(ToString::to_string)
+        .collect(),
+      rows: rows
+        .map(|(at, cells)| std::iter::once(at.to_string()).chain(cells).collect())
+        .collect(),
+    }))
+  };
+  if is_a(object, "Map")? {
+    let mut cells = Vec::new();
+    for entry in spread(object)? {
+      let entry: rquickjs::Array<'_> = entry.get()?;
+      cells.push(vec![cell(inspector, &entry.get(0)?)?, cell(inspector, &entry.get(1)?)?]);
+    }
+    return numbered(&["Key", VALUES_COLUMN], cells);
+  }
+  if is_a(object, "Set")? {
+    let values = spread(object)?;
+    let cells = values.iter().map(|value| Ok(vec![cell(inspector, value)?]));
+    return numbered(&[VALUES_COLUMN], cells.collect::<rquickjs::Result<_>>()?);
   }
 
-  let body: Vec<Vec<String>> = table
-    .rows
-    .iter()
-    .map(|row| {
-      let mut cells = vec![row.index.clone()];
-      for column in &table.columns {
-        cells.push(
-          row
-            .cells
-            .iter()
-            .find(|(k, _)| k == column)
-            .map_or_default(|(_, v)| v.clone()),
-        );
-      }
-      if table.has_values_column {
-        cells.push(row.value.clone().unwrap_or_default());
-      }
-      cells
-    })
-    .collect();
+  let mut columns: Vec<String> = filter.unwrap_or_default().to_vec();
+  let mut has_values = false;
+  // Each with its name, what it has in the columns, and what it is if it has none.
+  let mut entries: Vec<(String, FxHashMap<usize, String>, Option<String>)> = Vec::new();
+  for entry in object.props::<String, Value<'_>>() {
+    let (index, value) = entry?;
+    let mut cells = FxHashMap::default();
+    let Some(inner) = value.as_object() else {
+      has_values |= filter.is_none();
+      let value = filter.is_none().then(|| cell(inspector, &value)).transpose()?;
+      entries.push((index, cells, value));
+      continue;
+    };
+    for prop in inner.props::<String, Value<'_>>() {
+      let (name, value) = prop?;
+      let known = columns.iter().position(|column| *column == name);
+      let at = match (known, filter) {
+        (Some(at), _) => at,
+        (None, Some(_)) => continue,
+        (None, None) => {
+          columns.push(name);
+          columns.len() - 1
+        },
+      };
+      cells.insert(at, cell(inspector, &value)?);
+    }
+    entries.push((index, cells, None));
+  }
+  let count = columns.len();
+  let rows = entries.into_iter().map(|(index, mut cells, value)| {
+    let own = (0..count).map(|at| cells.remove(&at).unwrap_or_default());
+    let value = has_values.then(|| value.unwrap_or_default());
+    std::iter::once(index).chain(own).chain(value).collect()
+  });
+  let rows = rows.collect();
+  let mut headers = vec![INDEX_COLUMN.to_string()];
+  headers.extend(columns);
+  headers.extend(has_values.then(|| VALUES_COLUMN.to_string()));
+  Ok(Some(Table { headers, rows }))
+}
 
+/// The table in the frame that Node draws.
+fn render_table(table: &Table) -> String {
+  let Table { headers, rows: body } = table;
   let widths: Vec<usize> = headers
     .iter()
     .enumerate()
@@ -369,8 +368,8 @@ fn render_table(table: &Table) -> String {
       body
         .iter()
         .filter_map(|row| row.get(i))
-        .map(|c| c.chars().count())
-        .chain(std::iter::once(h.chars().count()))
+        .map(|cell| width(cell))
+        .chain(std::iter::once(width(h)))
         .max()
         .unwrap_or(0)
     })
@@ -391,7 +390,7 @@ fn render_table(table: &Table) -> String {
     let mut s = String::from("│");
     for (i, w) in widths.iter().enumerate() {
       let cell = cells.get(i).map_or_default(String::as_str);
-      let pad = w.saturating_sub(cell.chars().count());
+      let pad = w.saturating_sub(width(cell));
       s.push(' ');
       s.push_str(cell);
       s.push_str(&" ".repeat(pad));
@@ -400,7 +399,7 @@ fn render_table(table: &Table) -> String {
     s
   };
 
-  let mut out = vec![rule("┌", "┬", "┐"), line(&headers), rule("├", "┼", "┤")];
+  let mut out = vec![rule("┌", "┬", "┐"), line(headers), rule("├", "┼", "┤")];
   out.extend(body.iter().map(|row| line(row)));
   out.push(rule("└", "┴", "┘"));
   out.join("\n")
@@ -422,14 +421,6 @@ unsafe impl rquickjs::JsLifetime<'_> for ConsoleSlotUd {
   type Changed<'to> = ConsoleSlotUd;
 }
 
-const LOG_LEVELS: [ConsoleLevel; 5] = [
-  ConsoleLevel::Log,
-  ConsoleLevel::Info,
-  ConsoleLevel::Warn,
-  ConsoleLevel::Error,
-  ConsoleLevel::Debug,
-];
-
 #[allow(unsafe_code)]
 unsafe extern "C" fn console_log_cfunc(
   raw_ctx: *mut rquickjs::qjs::JSContext,
@@ -450,7 +441,7 @@ unsafe extern "C" fn console_log_cfunc(
     return rquickjs::qjs::JS_UNDEFINED;
   }
   let idx = (magic as usize) & 0x7;
-  let level = LOG_LEVELS[idx];
+  let level = LOGGING[idx].1;
   let styled = ud.0.is_styled_idx(idx);
   let inspector = Inspector::new(styled);
   let mut msg = String::with_capacity(64);
@@ -470,29 +461,52 @@ unsafe extern "C" fn console_log_cfunc(
 #[allow(unsafe_code)]
 pub fn install_console_slot(ctx: &Ctx<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
   ferrijs_std::utils::userdata::keep(ctx, ConsoleSlotUd(Arc::clone(slot)));
+  let console = Object::new(ctx.clone())?;
+  let raw_ctx = ctx.as_raw().as_ptr();
+  for (idx, (name, _)) in (0i32..).zip(LOGGING) {
+    let func =
+      unsafe { rquickjs::qjs::JS_NewCFunctionData(raw_ctx, Some(console_log_cfunc), 0, idx, 0, std::ptr::null_mut()) };
+    console.set(name, unsafe { Value::from_raw(ctx.clone(), func) })?;
+  }
+  fill(&console, slot)?;
+  crate::console_class::offer(&console)?;
+  ctx.globals().set("console", console)
+}
+
+/// A console that writes through `slot`, for a script that makes one of its own.
+pub(crate) fn console_over<'js>(ctx: &Ctx<'js>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<Object<'js>> {
+  let console = Object::new(ctx.clone())?;
+  for (name, level) in LOGGING {
+    let slot = Arc::clone(slot);
+    let inspector = Inspector::new(slot.with_capture(|capture| capture.styled_for(level)).unwrap_or(false));
+    let log = move |args: Rest<Value<'_>>| -> rquickjs::Result<()> {
+      let mut message = String::with_capacity(64);
+      inspector.args(&mut message, &args.0)?;
+      emit(&slot, level, message);
+      Ok(())
+    };
+    console.set(name, Func::from(log))?;
+  }
+  fill(&console, slot)?;
+  Ok(console)
+}
+
+const LOGGING: [(&str, ConsoleLevel); 5] = [
+  ("log", ConsoleLevel::Log),
+  ("info", ConsoleLevel::Info),
+  ("warn", ConsoleLevel::Warn),
+  ("error", ConsoleLevel::Error),
+  ("debug", ConsoleLevel::Debug),
+];
+
+/// Every method but those that log a line.
+fn fill(console: &Object<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
   let styled = |level| slot.with_capture(|c| c.styled_for(level)).unwrap_or(false);
   // `log` and `error` land on different streams, so whether ANSI styling is
   // safe is decided per level, not once for the whole console.
   let log_inspector = Inspector::new(styled(ConsoleLevel::Log));
   let error_inspector = Inspector::new(styled(ConsoleLevel::Error));
   let trace_inspector = Inspector::new(styled(ConsoleLevel::Trace));
-  let console = Object::new(ctx.clone())?;
-  let raw_ctx = ctx.as_raw().as_ptr();
-
-  for (idx, (name, level)) in [
-    (0i32, ("log", ConsoleLevel::Log)),
-    (1i32, ("info", ConsoleLevel::Info)),
-    (2i32, ("warn", ConsoleLevel::Warn)),
-    (3i32, ("error", ConsoleLevel::Error)),
-    (4i32, ("debug", ConsoleLevel::Debug)),
-  ] {
-    let magic = idx | if styled(level) { 0x10 } else { 0 };
-    let func = unsafe {
-      rquickjs::qjs::JS_NewCFunctionData(raw_ctx, Some(console_log_cfunc), 0, magic, 0, std::ptr::null_mut())
-    };
-    console.set(name, unsafe { Value::from_raw(ctx.clone(), func) })?;
-  }
-
   {
     let slot = slot.clone();
     console.set(
@@ -564,8 +578,17 @@ pub fn install_console_slot(ctx: &Ctx<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs:
       "table",
       Func::from(
         move |data: Value<'_>, columns: rquickjs::function::Opt<Value<'_>>| -> rquickjs::Result<()> {
+          let columns = columns.0.filter(|columns| !columns.is_undefined());
+          if let Some(columns) = columns.as_ref().filter(|columns| !columns.is_array()) {
+            let expected = "an instance of Array";
+            return Err(ferrijs_std::node::check::invalid_type(
+              columns.ctx(),
+              "properties",
+              expected,
+              columns,
+            ));
+          }
           let filter: Option<Vec<String>> = columns
-            .0
             .as_ref()
             .and_then(Value::as_array)
             .map(|a| a.iter::<String>().collect::<rquickjs::Result<Vec<_>>>())
@@ -574,7 +597,7 @@ pub fn install_console_slot(ctx: &Ctx<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs:
           match build_table(log_inspector, &data, filter.as_deref())? {
             Some(table) => msg.push_str(&render_table(&table)),
             // A primitive has no table shape — Node logs it as-is.
-            None => log_inspector.quoted().value(&mut msg, &data, 0)?,
+            None => log_inspector.args(&mut msg, std::slice::from_ref(&data))?,
           }
           emit(&slot, ConsoleLevel::Log, msg);
           Ok(())
@@ -616,8 +639,8 @@ pub fn install_console_slot(ctx: &Ctx<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs:
     let slot = slot.clone();
     console.set(
       "count",
-      Func::from(move |label: rquickjs::function::Opt<String>| -> rquickjs::Result<()> {
-        let label = label_or_default(label.0);
+      Func::from(move |label: Label<'_>| -> rquickjs::Result<()> {
+        let label = label_or_default(label)?;
         slot.state.used.store(true, Ordering::Relaxed);
         let n = slot.state.counts.lock().map_or(0, |mut c| {
           let n = c.entry(label.clone()).or_insert(0);
@@ -634,11 +657,12 @@ pub fn install_console_slot(ctx: &Ctx<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs:
     let slot = slot.clone();
     console.set(
       "countReset",
-      Func::from(move |label: rquickjs::function::Opt<String>| {
-        let label = label_or_default(label.0);
+      Func::from(move |label: Label<'_>| -> rquickjs::Result<()> {
+        let label = label_or_default(label)?;
         if let Ok(mut counts) = slot.state.counts.lock() {
           counts.remove(&label);
         }
+        Ok(())
       }),
     )?;
   }
@@ -647,8 +671,8 @@ pub fn install_console_slot(ctx: &Ctx<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs:
     let slot = slot.clone();
     console.set(
       "time",
-      Func::from(move |label: rquickjs::function::Opt<String>| {
-        let label = label_or_default(label.0);
+      Func::from(move |label: Label<'_>| -> rquickjs::Result<()> {
+        let label = label_or_default(label)?;
         slot.state.used.store(true, Ordering::Relaxed);
         let duplicate = slot
           .state
@@ -662,6 +686,7 @@ pub fn install_console_slot(ctx: &Ctx<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs:
             format!("Label '{}' already exists for console.time()", strip_ansi(&label)),
           );
         }
+        Ok(())
       }),
     )?;
   }
@@ -670,35 +695,33 @@ pub fn install_console_slot(ctx: &Ctx<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs:
     let slot = slot.clone();
     console.set(
       name,
-      Func::from(
-        move |label: rquickjs::function::Opt<String>, args: Rest<Value<'_>>| -> rquickjs::Result<()> {
-          let label = label_or_default(label.0);
-          let started = slot.state.timers.lock().ok().and_then(|mut t| {
-            if remove {
-              t.remove(&label)
-            } else {
-              t.get(&label).copied()
-            }
-          });
-          let Some(started) = started else {
-            // Node emits this through `process.emitWarning`, which lands on
-            // stderr with exactly this text.
-            emit(
-              &slot,
-              ConsoleLevel::Warn,
-              format!("No such label '{}' for console.{name}()", strip_ansi(&label)),
-            );
-            return Ok(());
-          };
-          let mut msg = format!("{}: {}", strip_ansi(&label), format_duration(started.elapsed()));
-          if !args.0.is_empty() {
-            msg.push(' ');
-            log_inspector.args(&mut msg, &args.0)?;
+      Func::from(move |label: Label<'_>, args: Rest<Value<'_>>| -> rquickjs::Result<()> {
+        let label = label_or_default(label)?;
+        let started = slot.state.timers.lock().ok().and_then(|mut t| {
+          if remove {
+            t.remove(&label)
+          } else {
+            t.get(&label).copied()
           }
-          emit(&slot, ConsoleLevel::Log, msg);
-          Ok(())
-        },
-      ),
+        });
+        let Some(started) = started else {
+          // Node emits this through `process.emitWarning`, which lands on
+          // stderr with exactly this text.
+          emit(
+            &slot,
+            ConsoleLevel::Warn,
+            format!("No such label '{}' for console.{name}()", strip_ansi(&label)),
+          );
+          return Ok(());
+        };
+        let mut msg = format!("{}: {}", strip_ansi(&label), format_duration(started.elapsed()));
+        if !args.0.is_empty() {
+          msg.push(' ');
+          log_inspector.args(&mut msg, &args.0)?;
+        }
+        emit(&slot, ConsoleLevel::Log, msg);
+        Ok(())
+      }),
     )?;
   }
 
@@ -755,10 +778,15 @@ pub fn install_console_slot(ctx: &Ctx<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs:
   // that exist so instrumented code runs unmodified. We have no inspector,
   // so they are always no-ops — present, and honest about doing nothing.
   for name in ["profile", "profileEnd", "timeStamp"] {
-    console.set(name, Func::from(|_label: rquickjs::function::Opt<String>| {}))?;
+    console.set(name, Func::from(|_label: Label<'_>| {}))?;
+  }
+  for entry in console.props::<String, Value<'_>>() {
+    let (name, method) = entry?;
+    if let Some(method) = method.as_function() {
+      method.set_name(name)?;
+    }
   }
 
-  ctx.globals().set("console", console)?;
   Ok(())
 }
 
