@@ -103,8 +103,9 @@ pub struct RunOptions {
   /// body has answered, as Node ends a program: timers fire and promises
   /// nobody awaited settle first, within the same budget. An `unref`'d timer
   /// is not waited for. What another run of the realm is doing is, so this is
-  /// for a realm with one run at a time; a realm of a
-  /// [`VmCluster`](crate::VmCluster) shares its engine and ignores it.
+  /// for a realm with one run at a time. A realm of a
+  /// [`VmCluster`](crate::VmCluster), whose engine stays on the cluster's thread,
+  /// ignores it.
   pub until_idle: bool,
   /// Stops the run from outside. See [`Cancel`](crate::Cancel).
   pub cancel: Option<crate::Cancel>,
@@ -251,7 +252,7 @@ impl TimeoutState {
       next_token: AtomicU64::new(1),
       timed_out: AtomicBool::new(false),
       unbounded: AtomicU32::new(0),
-      turn: AtomicU32::new(1),
+      turn: AtomicU32::new(2),
       inside: AtomicU32::new(0),
       seen_turn: AtomicU32::new(0),
       seen_at_ms: AtomicU64::new(0),
@@ -328,11 +329,22 @@ impl TimeoutState {
     u64::try_from(self.clock.parked_now().as_millis()).unwrap_or(u64::MAX)
   }
 
+  /// Whether a run with a budget, or one without, is in progress.
+  fn has_run(&self) -> bool {
+    self.fast_ms.load(Ordering::Relaxed) != Self::DISARMED
+      || self.earliest_ms.load(Ordering::Relaxed) != Self::DISARMED
+      || self.unbounded.load(Ordering::Relaxed) != 0
+  }
+
   /// The realm's loop is entered, or starts on another job.
+  ///
+  /// Whose time the turn takes is settled here. A run that is submitted during a turn
+  /// begins with one of its own, so what spins in this one does not get its budget.
   pub fn next_turn(&self) {
-    // Written by the loop alone.
-    let turn = self.turn.load(Ordering::Relaxed).wrapping_add(1);
-    self.turn.store(turn, Ordering::Relaxed);
+    // Written by the loop alone. The lowest bit says whether a run is in progress.
+    let turn = self.turn.load(Ordering::Relaxed);
+    let next = (turn | 1).wrapping_add(1) | u32::from(self.has_run());
+    self.turn.store(next, Ordering::Relaxed);
   }
 
   /// The realm's thread enters its loop. Scripts run only inside.
@@ -359,13 +371,9 @@ impl TimeoutState {
     if self.expired() {
       return true;
     }
-    let is_armed = self.fast_ms.load(Ordering::Relaxed) != Self::DISARMED
-      || self.earliest_ms.load(Ordering::Relaxed) != Self::DISARMED;
     // A realm that a debugger may hold is left to the interrupt handler.
-    !is_armed
-      && self.never_parks
-      && self.unbounded.load(Ordering::Relaxed) == 0
-      && u64::try_from(busy.as_millis()).unwrap_or(u64::MAX) >= self.turn_limit_ms
+    let is_left_behind = self.turn.load(Ordering::Relaxed) & 1 == 0;
+    is_left_behind && self.never_parks && u64::try_from(busy.as_millis()).unwrap_or(u64::MAX) >= self.turn_limit_ms
   }
 
   /// A run without a budget begins.
@@ -387,12 +395,10 @@ impl TimeoutState {
       self.timed_out.store(true, Ordering::Relaxed);
       return true;
     }
-    let is_armed = self.fast_ms.load(Ordering::Relaxed) != Self::DISARMED
-      || self.earliest_ms.load(Ordering::Relaxed) != Self::DISARMED;
-    if is_armed || self.unbounded.load(Ordering::Relaxed) != 0 || self.turn_limit_ms == Self::DISARMED {
+    let turn = self.turn.load(Ordering::Relaxed);
+    if turn & 1 == 1 || self.turn_limit_ms == Self::DISARMED {
       return false;
     }
-    let turn = self.turn.load(Ordering::Relaxed);
     let elapsed = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
     let now = elapsed.saturating_sub(self.parked_ms());
     if self.seen_turn.swap(turn, Ordering::Relaxed) != turn {

@@ -400,6 +400,7 @@ pub(crate) async fn drive_vm_loop(
           Some(first) => {
             let mut cur = Some(first);
             while let Some(msg) = cur {
+              turns.next_turn();
               match msg {
                 VmMessage::Inline(f) => {
                   let mut f = Some(f);
@@ -414,9 +415,6 @@ pub(crate) async fn drive_vm_loop(
                 VmMessage::Spawn(job) => ctx.spawn(job(ctx.clone())),
               }
               cur = rx.try_recv().ok();
-              if cur.is_some() {
-                turns.next_turn();
-              }
             }
           },
           None => break,

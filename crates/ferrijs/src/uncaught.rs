@@ -30,8 +30,8 @@ pub type UncaughtHook = Arc<dyn Fn(ScriptError) + Send + Sync>;
 /// The run in progress, as the handler sees it. The handler writes it on
 /// the VM thread and the run reads it from the caller's; the locks are
 /// taken only once an exception or a parked run needs them.
-#[derive(Default)]
 pub(crate) struct Watch {
+  timeout: Arc<TimeoutState>,
   active: AtomicBool,
   failed: AtomicBool,
   error: Mutex<Option<ScriptError>>,
@@ -39,6 +39,21 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
+  pub(crate) fn new(timeout: Arc<TimeoutState>) -> Self {
+    Self {
+      timeout,
+      active: AtomicBool::new(false),
+      failed: AtomicBool::new(false),
+      error: Mutex::default(),
+      waker: Mutex::default(),
+    }
+  }
+
+  /// Whether the realm's interpreter was halted.
+  pub(crate) fn is_halted(&self) -> bool {
+    self.timeout.timed_out.load(Ordering::Relaxed)
+  }
+
   pub(crate) fn failed(&self) -> bool {
     self.failed.load(Ordering::Relaxed)
   }
@@ -67,7 +82,6 @@ fn to_error<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> ScriptError {
 pub(crate) fn install(
   ctx: &Ctx<'_>,
   watch: Arc<Watch>,
-  timeout: Arc<TimeoutState>,
   hook: Option<UncaughtHook>,
   redactor: Option<Arc<dyn Redactor>>,
 ) {
@@ -76,7 +90,7 @@ pub(crate) fn install(
     Box::new(move |ctx, value| {
       // A halted interpreter unwinds through whatever callback it was in;
       // that is the run's timeout, which the run reports itself.
-      if timeout.timed_out.load(Ordering::Relaxed) {
+      if watch.is_halted() {
         return;
       }
       let mut error = to_error(ctx, value);

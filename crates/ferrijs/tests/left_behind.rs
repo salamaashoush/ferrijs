@@ -190,3 +190,42 @@ async fn native_calls_do_not_outlast_the_deadline() {
     tokio::time::sleep(Duration::from_millis(20)).await;
   }
 }
+
+/// The budget of a run is its own. What spins already when it is submitted does not
+/// get it, and the run does not answer from a realm that was halted before it began.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_lends_its_budget_to_nobody() {
+  for spin in [
+    "while (true) {}",
+    "const items = new Uint8Array(1 << 24); while (true) items.indexOf(1)",
+  ] {
+    let realm = realm(brief()).await;
+    let left = format!("setTimeout(() => {{ {spin} }}, 1); return 0");
+    assert!(eval(&realm, &left).await.result.is_ok());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let options = |timeout| RunOptions {
+      timeout,
+      ..RunOptions::default()
+    };
+    let started = Instant::now();
+    let run = realm
+      .eval_script("return 1", &[], options(Some(Duration::from_secs(15))))
+      .await;
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(run.poisoned && realm.poisoned());
+    let error = run.result.expect_err("no answer from a halted realm");
+    assert!(error.message.contains("poisoned"), "{error}");
+  }
+
+  // A run may take longer than the realm's own limit, from its first turn on.
+  let realm = realm(brief()).await;
+  let options = RunOptions {
+    timeout: Some(Duration::from_secs(15)),
+    ..RunOptions::default()
+  };
+  let source = "
+    const busy = (ms) => { const until = Date.now() + ms; while (Date.now() < until) {} };
+    busy(600); await new Promise((go) => setTimeout(go, 5)); busy(600); return 'over'";
+  let run = realm.eval_script(source, &[], options).await;
+  assert_eq!(run.result.expect("runs"), "over");
+}

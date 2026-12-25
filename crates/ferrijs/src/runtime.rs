@@ -1045,9 +1045,8 @@ impl Runtime {
     let intl = config.intl.clone();
     let realm = config.realm.clone();
     let extensions = config.extensions.clone();
-    let uncaught = Arc::new(crate::uncaught::Watch::default());
+    let uncaught = Arc::new(crate::uncaught::Watch::new(Arc::clone(&timeout)));
     let install_uncaught = Arc::clone(&uncaught);
-    let uncaught_timeout = Arc::clone(&timeout);
     let on_uncaught = config.on_uncaught.clone();
     let uncaught_redactor = config.redactor.clone();
     let fail_on_unhandled_rejection = config.fail_on_unhandled_rejection;
@@ -1072,7 +1071,7 @@ impl Runtime {
       ferrijs_std::permissions::install(&ctx, permissions);
       ferrijs_std::identity::set(&ctx, identity);
       crate::script_cache::install(&ctx, script_cache);
-      crate::uncaught::install(&ctx, install_uncaught, uncaught_timeout, on_uncaught, uncaught_redactor);
+      crate::uncaught::install(&ctx, install_uncaught, on_uncaught, uncaught_redactor);
       ferrijs_std::uncaught::rejections::track(&ctx, fail_on_unhandled_rejection);
 
       let fail =
@@ -1370,9 +1369,7 @@ impl Runtime {
     let started = Instant::now();
     if self.poisoned() {
       return Run {
-        result: Err(ScriptError::internal(
-          "this realm is poisoned by an earlier cancellation, timeout or allocation fault; build a new one",
-        )),
+        result: Err(poisoned_error()),
         duration_ms: 0,
         console: Vec::new(),
         poisoned: true,
@@ -1456,6 +1453,10 @@ impl Runtime {
     let parked = &parked_lease.parked;
     let watch = Arc::clone(&self.uncaught);
     let fut = crate::vm::vm_with_parked!(reservation, Arc::clone(parked) => |ctx| {
+      if watch.is_halted() {
+        // Something was halted while this waited for its turn.
+        return Err(poisoned_error());
+      }
       crate::uncaught::guard(watch, body(ctx)).await
     });
 
@@ -1650,9 +1651,11 @@ impl Runtime {
         ended: Ended::Finished,
       },
       Err(mut err) => {
-        let timed_out = self.timeout.timed_out.load(Ordering::Relaxed);
+        // It never began, and keeps the error that says so.
+        let refused = err.message == POISONED;
+        let timed_out = !refused && self.timeout.timed_out.load(Ordering::Relaxed);
         let oom = is_oom(&err);
-        let poisoned = timed_out || oom || self.vm.is_closed();
+        let poisoned = refused || timed_out || oom || self.vm.is_closed();
         if timed_out {
           // A run with no budget of its own was halted by the host's
           // deadline, whose length is the host's to know: the run's own
@@ -2066,6 +2069,13 @@ pub fn install_args(ctx: &Ctx<'_>, args: &[serde_json::Value]) -> Result<(), Scr
 /// arbitrary, so the heap cannot be trusted afterwards.
 fn is_oom(err: &ScriptError) -> bool {
   err.kind == ScriptErrorKind::MemoryLimit || err.message.to_ascii_lowercase().contains("out of memory")
+}
+
+const POISONED: &str =
+  "this realm is poisoned by an earlier cancellation, timeout or allocation fault; build a new one";
+
+fn poisoned_error() -> ScriptError {
+  ScriptError::internal(POISONED)
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
