@@ -1,488 +1,500 @@
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0
-use std::{
-  cell::RefCell,
-  collections::{HashMap, HashSet},
-  rc::Rc,
-};
+//! `URLSearchParams`, after the URL Standard and Node 27's `lib/internal/url.js`.
+//!
+//! The pairs are kept as they were parsed. Those of a `URL` are shared with it: it
+//! has its query from them once somebody asks for it after they changed, and they
+//! are read from its query again once that was set.
 
-use crate::utils::{
-  bytes::get_lossy_string,
-  class::{IterKind, iterator_result, live_iterator},
-  primordials::{BasePrimordials, Primordial},
-  string::get_coerced_defined_string,
-};
-use rquickjs::{
-  Array, Class, Coerced, Ctx, Exception, FromJs, Function, IntoJs, Null, Object, Result, Symbol, Value,
-  atom::PredefinedAtom, class::Trace, function::Opt, prelude::This,
-};
-use url::Url;
+use std::cell::{Cell, Ref, RefCell};
+use std::rc::Rc;
 
-use super::convert_trailing_space;
+use rquickjs::atom::PredefinedAtom;
+use rquickjs::class::Trace;
+use rquickjs::convert::Coerced;
+use rquickjs::function::Opt;
+use rquickjs::object::{Filter, Property};
+use rquickjs::{Array, Class, Ctx, JsLifetime, Null, Object, Result, Value};
+use url::{Url, form_urlencoded};
 
-/// Represents `URLSearchParams` in the JavaScript context
-///
-/// <https://developer.mozilla.org/en-US/docs/Web/API/URLSearchParams>
-///
-/// # Examples
-///
-/// ```rust,ignore
-/// // This is JavaScript
-/// const params = new URLSearchParams();
-/// params.set("foo", "bar");
-/// ```
-#[derive(Clone, Trace, rquickjs::JsLifetime)]
+use crate::node::{check, coded};
+use crate::utils::bytes::get_lossy_string;
+use crate::utils::instance::instance;
+use crate::utils::native::{Call, Native, apply, getter, methods};
+use crate::utils::primordials::{BasePrimordials, Primordial as _};
+use crate::utils::stepping::{Steps, stepper};
+
+pub(super) type Pairs = Vec<(String, String)>;
+
+/// A list of pairs, and the URL whose query they are if they are of one.
+#[derive(Default)]
+pub(super) struct Query {
+  url: Option<RefCell<Url>>,
+  /// `None` until somebody wants them, and once the URL has another query.
+  pairs: RefCell<Option<Pairs>>,
+  /// Whether they changed since the URL was told.
+  changed: Cell<bool>,
+}
+
+fn parsed(query: &str) -> Pairs {
+  form_urlencoded::parse(query.as_bytes()).into_owned().collect()
+}
+
+impl Query {
+  fn of_pairs(pairs: Pairs) -> Self {
+    Self {
+      pairs: RefCell::new(Some(pairs)),
+      ..Self::default()
+    }
+  }
+
+  pub fn of_url(url: Url) -> Self {
+    Self {
+      url: Some(RefCell::new(url)),
+      ..Self::default()
+    }
+  }
+
+  fn load(&self) {
+    let mut pairs = self.pairs.borrow_mut();
+    if pairs.is_none() {
+      let url = self.url.as_ref().map(RefCell::borrow);
+      *pairs = Some(url.and_then(|url| url.query().map(parsed)).unwrap_or_default());
+    }
+  }
+
+  fn read<T>(&self, body: impl FnOnce(&Pairs) -> T) -> T {
+    self.load();
+    body(self.pairs.borrow().as_ref().unwrap_or(&Vec::new()))
+  }
+
+  fn change(&self, body: impl FnOnce(&mut Pairs)) {
+    self.load();
+    body(self.pairs.borrow_mut().get_or_insert_default());
+    self.changed.set(true);
+  }
+
+  /// Give the URL its query, if that changed.
+  fn tell(&self) {
+    if !self.changed.replace(false) {
+      return;
+    }
+    let Some(url) = &self.url else { return };
+    let query = self.read(|pairs| (!pairs.is_empty()).then(|| written(pairs)));
+    let mut url = url.borrow_mut();
+    super::convert_trailing_space(&mut url);
+    url.set_query(query.as_deref());
+  }
+
+  pub fn url(&self) -> Option<Ref<'_, Url>> {
+    self.tell();
+    self.url.as_ref().map(RefCell::borrow)
+  }
+
+  /// Change the URL. The pairs are read from it again if its query is another then.
+  pub fn change_url<T>(&self, is_query: bool, body: impl FnOnce(&mut Url) -> T) -> Option<T> {
+    self.tell();
+    let mut url = self.url.as_ref()?.borrow_mut();
+    super::convert_trailing_space(&mut url);
+    let done = body(&mut url);
+    if is_query {
+      self.pairs.replace(None);
+    }
+    Some(done)
+  }
+}
+
+fn written(pairs: &Pairs) -> String {
+  let mut out = form_urlencoded::Serializer::new(String::new());
+  out.extend_pairs(pairs);
+  out.finish()
+}
+
+/// A value as the text that the web has everywhere: with no half of a character.
+pub(super) fn text<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<String> {
+  if value.is_string() {
+    return get_lossy_string(value.clone());
+  }
+  if value.is_symbol() {
+    let message = "Cannot convert a Symbol value to a string";
+    return Err(rquickjs::Exception::throw_type(ctx, message));
+  }
+  get_lossy_string(value.get::<Coerced<rquickjs::String<'js>>>()?.0.into_value())
+}
+
+/// See the [module](self).
+#[derive(Trace, JsLifetime)]
 #[rquickjs::class]
 pub struct URLSearchParams {
-  // URL and URLSearchParams work together to manipulate URLs, so using a
-  // reference counter (Rc) allows them to have shared ownership of the
-  // undering Url, and a RefCell allows interior mutability.
   #[qjs(skip_trace)]
-  pub url: Rc<RefCell<Url>>,
-}
-
-// URLSearchParams is designed to operate directly on the underlying Url to
-// avoid maintaining derived state that can get out of sync. When it's used
-// independently, it still needs a valid URL (http://example.com), but this
-// doesn't have any effect on using URLSearchParams with URL as the params are
-// stringified when added to a URL.
-//
-// ```js
-// const params = new URLSearchParams("foo=bar");
-// const url = new URL("http://github.com");
-// url.search = params; // This works as expected
-// ```
-#[rquickjs::methods(rename_all = "camelCase")]
-impl<'js> URLSearchParams {
-  #[qjs(constructor)]
-  pub fn new(ctx: Ctx<'js>, init: Opt<Value<'js>>) -> Result<Self> {
-    if let Some(init) = init.into_inner() {
-      if init.is_string() {
-        let string = get_lossy_string(init)?;
-        return Ok(Self::from_str(string));
-      } else if init.is_array() {
-        return Self::from_array(&ctx, unsafe { init.into_array().unwrap_unchecked() });
-      } else if init.is_object() {
-        return Self::from_object(&ctx, unsafe { init.into_object().unwrap_unchecked() });
-      } else if !init.is_undefined() {
-        // WebIDL: the init union is not nullable, so anything that
-        // is neither a sequence nor a record converts to USVString
-        // — `new URLSearchParams(null)` parses the query "null"
-        // and `new URLSearchParams(42)` the query "42", the way
-        // every browser engine does.
-        return Ok(Self::from_str(Coerced::<String>::from_js(&ctx, init)?.0));
-      }
-    }
-    let url: Url = unsafe { "http://example.com".parse().unwrap_unchecked() };
-
-    Ok(URLSearchParams {
-      url: Rc::new(RefCell::new(url)),
-    })
-  }
-
-  //
-  // Properties
-  //
-
-  #[qjs(get)]
-  #[must_use]
-  pub fn size(&self) -> usize {
-    self.url.borrow().query_pairs().count()
-  }
-
-  #[qjs(prop, rename = PredefinedAtom::SymbolToStringTag, configurable)]
-  #[must_use]
-  pub fn to_string_tag() -> &'static str {
-    stringify!(URLSearchParams)
-  }
-
-  //
-  // Instance methods
-  //
-
-  pub fn append(&mut self, key: Coerced<String>, value: Coerced<String>) {
-    convert_trailing_space(&mut self.url.borrow_mut());
-
-    self
-      .url
-      .borrow_mut()
-      .query_pairs_mut()
-      .append_pair(key.as_str(), value.as_str());
-    self.sync_query();
-  }
-
-  pub fn delete(&mut self, key: Coerced<String>, value: Opt<Value<'js>>) {
-    convert_trailing_space(&mut self.url.borrow_mut());
-
-    let key = key.0;
-
-    let value = get_coerced_defined_string(value.0.as_ref());
-
-    let new_pairs: Vec<_> = self
-      .url
-      .borrow()
-      .query_pairs()
-      .filter(|(k, v)| {
-        if let Some(value) = value.as_ref() {
-          return !(*k == key && *v == *value);
-        }
-        *k != key
-      })
-      .map(|(k, v)| (k.to_string(), v.to_string()))
-      .collect();
-
-    if new_pairs.is_empty() {
-      self.url.borrow_mut().set_query(None);
-    } else {
-      self.url.borrow_mut().query_pairs_mut().clear().extend_pairs(new_pairs);
-    }
-    self.sync_query();
-  }
-
-  pub fn entries(
-    this: This<Class<'js, URLSearchParams>>,
-    ctx: Ctx<'js>,
-  ) -> Result<Class<'js, URLSearchParamsIter<'js>>> {
-    URLSearchParamsIter::new(&ctx, this.0, IterKind::Entries)
-  }
-
-  pub fn for_each(this: This<Class<'js, URLSearchParams>>, callback: Function<'js>) -> Result<()> {
-    // Re-read each index so the callback's mutations are observed.
-    let mut index = 0;
-    loop {
-      let pair = this
-        .0
-        .borrow()
-        .url
-        .borrow()
-        .query_pairs()
-        .nth(index)
-        .map(|(k, v)| (k.to_string(), v.to_string()));
-      let Some((k, v)) = pair else {
-        break;
-      };
-      () = callback.call((v, k, this.0.clone()))?;
-      index += 1;
-    }
-    Ok(())
-  }
-
-  pub fn get(&mut self, ctx: Ctx<'js>, key: String) -> Result<Value<'js>> {
-    match self.url.borrow().query_pairs().find(|(k, _)| *k == key).map(|(_, v)| v) {
-      Some(value) => value.into_js(&ctx),
-      None => Null.into_js(&ctx),
-    }
-  }
-
-  pub fn get_all(&mut self, key: String) -> Vec<String> {
-    self
-      .url
-      .borrow()
-      .query_pairs()
-      .filter_map(|(k, v)| if k == key { Some(v.to_string()) } else { None })
-      .collect()
-  }
-
-  #[must_use]
-  pub fn has(&self, key: Coerced<String>, value: Opt<Value<'js>>) -> bool {
-    let value = get_coerced_defined_string(value.0.as_ref());
-    let key = key.0;
-    self.url.borrow().query_pairs().any(|(k, v)| {
-      if let Some(value) = value.as_ref() {
-        return *k == key && *v == *value;
-      }
-      *k == key
-    })
-  }
-
-  pub fn keys(this: This<Class<'js, URLSearchParams>>, ctx: Ctx<'js>) -> Result<Class<'js, URLSearchParamsIter<'js>>> {
-    URLSearchParamsIter::new(&ctx, this.0, IterKind::Keys)
-  }
-
-  pub fn set(&mut self, key: Coerced<String>, value: Coerced<String>) {
-    convert_trailing_space(&mut self.url.borrow_mut());
-
-    let key = key.0;
-    let value = value.0;
-
-    // Use a HashSet just to filter duplicates
-    let mut uniques = HashSet::new();
-    let mut new_query_pairs: Vec<(String, String)> = Vec::new();
-
-    for (k, v) in self.url.borrow().query_pairs() {
-      // Update the value for an existing key
-      let value = if k == key { value.clone() } else { v.to_string() };
-
-      let query_pair = (k.to_string(), value);
-      if uniques.insert(query_pair.clone()) {
-        new_query_pairs.push(query_pair);
-      }
-    }
-
-    // Append a new key/value pair
-    let query_pair = (key, value);
-    if uniques.insert(query_pair.clone()) {
-      new_query_pairs.push(query_pair);
-    }
-
-    self
-      .url
-      .borrow_mut()
-      .query_pairs_mut()
-      .clear()
-      .extend_pairs(new_query_pairs);
-    self.sync_query();
-  }
-
-  pub fn sort(&mut self) {
-    let mut new_pairs: Vec<(String, String)> = self.url.borrow().query_pairs().into_owned().collect();
-    new_pairs.sort_by(|(a, _), (b, _)| {
-      // Spec requires sorting by UTF-16 code units
-      let a_utf16 = a.encode_utf16();
-      let b_utf16 = b.encode_utf16();
-      a_utf16.cmp(b_utf16)
-    });
-
-    if new_pairs.is_empty() {
-      self.url.borrow_mut().set_query(None);
-    } else {
-      self.url.borrow_mut().query_pairs_mut().clear().extend_pairs(new_pairs);
-    }
-    self.sync_query();
-  }
-
-  #[must_use]
-  pub fn to_string(&self) -> String {
-    // The Url create doesn't properly encode query params for all edge
-    // cases, so we need to construct the query string by percent-encoding
-    // each key/value
-    // TODO: This should probably be fixed in the Url crate
-    let url = self.url.borrow();
-    url.query_pairs().fold(
-      String::with_capacity(url.query().map_or(0, str::len)),
-      |mut acc, (key, value)| {
-        if !acc.is_empty() {
-          acc.push('&');
-        }
-        url::form_urlencoded::byte_serialize(key.as_bytes()).for_each(|b| acc.push_str(b));
-        acc.push('=');
-        url::form_urlencoded::byte_serialize(value.as_bytes()).for_each(|b| acc.push_str(b));
-        acc
-      },
-    )
-  }
-
-  pub fn values(
-    this: This<Class<'js, URLSearchParams>>,
-    ctx: Ctx<'js>,
-  ) -> Result<Class<'js, URLSearchParamsIter<'js>>> {
-    URLSearchParamsIter::new(&ctx, this.0, IterKind::Values)
-  }
-
-  #[qjs(rename = PredefinedAtom::SymbolIterator)]
-  pub fn iterator(
-    this: This<Class<'js, URLSearchParams>>,
-    ctx: Ctx<'js>,
-  ) -> Result<Class<'js, URLSearchParamsIter<'js>>> {
-    URLSearchParamsIter::new(&ctx, this.0, IterKind::Entries)
-  }
-}
-
-impl<'js> URLSearchParams {
-  fn read_entry(&self, index: usize, ctx: &Ctx<'js>) -> Result<Option<(Value<'js>, Value<'js>)>> {
-    let pair = self
-      .url
-      .borrow()
-      .query_pairs()
-      .nth(index)
-      .map(|(k, v)| (k.to_string(), v.to_string()));
-    match pair {
-      Some((k, v)) => Ok(Some((k.into_js(ctx)?, v.into_js(ctx)?))),
-      None => Ok(None),
-    }
-  }
-
-  /// Re-serialize the query string with proper percent-encoding.
-  /// The url crate doesn't encode commas, so we rebuild the query
-  /// using `form_urlencoded::byte_serialize` after each mutation.
-  fn sync_query(&self) {
-    let query = self.to_string();
-    let mut url = self.url.borrow_mut();
-    if query.is_empty() {
-      url.set_query(None);
-    } else {
-      url.set_query(Some(&query));
-    }
-  }
-
-  #[allow(clippy::should_implement_trait)]
-  #[must_use]
-  pub fn from_str(query: String) -> Self {
-    let query = if query.starts_with('?') {
-      query
-    } else {
-      ["?", &query].concat()
-    };
-    let url = unsafe {
-      "http://example.com"
-        .parse::<Url>()
-        .unwrap_unchecked()
-        .join(&query)
-        .unwrap_unchecked()
-    };
-    Self {
-      url: Rc::new(RefCell::new(url)),
-    }
-  }
-
-  /// A URL to carry a query that has none of its own.
-  #[expect(clippy::expect_used, reason = "the literal is a valid URL")]
-  fn carrier() -> Url {
-    Url::parse("http://example.com").expect("a valid URL")
-  }
-
-  pub fn from_url(url: &Rc<RefCell<Url>>) -> Self {
-    Self { url: Rc::clone(url) }
-  }
-
-  pub fn from_array(ctx: &Ctx<'js>, array: Array<'js>) -> Result<Self> {
-    let mut url: Url = Self::carrier();
-    let query_pairs: Vec<(String, String)> = array
-      .into_iter()
-      .map(|value| {
-        if let Ok(value) = value
-          && let Some(pair) = value.as_array()
-          && pair.len() == 2
-        {
-          let key_val: Value<'_> = pair.get(0)?;
-          let val_val: Value<'_> = pair.get(1)?;
-          let key = if key_val.is_string() {
-            get_lossy_string(key_val)?
-          } else {
-            Coerced::<String>::from_js(ctx, key_val)?.0
-          };
-          let value = if val_val.is_string() {
-            get_lossy_string(val_val)?
-          } else {
-            Coerced::<String>::from_js(ctx, val_val)?.0
-          };
-          return Ok((key, value));
-        }
-        Err(Exception::throw_type(
-          ctx,
-          "Invalid tuple: Each query pair must be an iterable [name, value] tuple",
-        ))
-      })
-      .collect::<Result<Vec<_>>>()?
-      .into_iter()
-      .collect();
-
-    url.query_pairs_mut().extend_pairs(query_pairs);
-
-    Ok(Self {
-      url: Rc::new(RefCell::new(url)),
-    })
-  }
-
-  pub fn from_object(ctx: &Ctx<'js>, object: Object<'js>) -> Result<Self> {
-    let iterator = Symbol::iterator(ctx.clone());
-    if object.contains_key(iterator)? {
-      let query_pairs: Array<'_> = BasePrimordials::get(ctx)?.function_array_from.call((object,))?;
-      return Self::from_array(ctx, query_pairs);
-    }
-
-    let mut url: Url = Self::carrier();
-    let raw_pairs: Vec<(String, String)> = object
-      .keys::<Value<'js>>()
-      .map(|key| {
-        let key = key?;
-        let key_string = if key.is_string() {
-          get_lossy_string(key.clone())?
-        } else {
-          Coerced::<String>::from_js(ctx, key.clone())?.0
-        };
-        let value_val: Value<'_> = object.get(key)?;
-        let value = if value_val.is_string() {
-          get_lossy_string(value_val)?
-        } else {
-          Coerced::<String>::from_js(ctx, value_val)?.0
-        };
-        Ok((key_string, value))
-      })
-      .collect::<Result<Vec<_>>>()?;
-
-    // WebIDL record conversion: when multiple input keys normalise to the
-    // same string (e.g. two different lone surrogates both map to U+FFFD),
-    // the *last* value wins. Preserve original iteration order for keys
-    // that were only seen once.
-    let mut order: Vec<String> = Vec::with_capacity(raw_pairs.len());
-    let mut map: HashMap<String, String> = HashMap::with_capacity(raw_pairs.len());
-    for (k, v) in raw_pairs {
-      if !map.contains_key(&k) {
-        order.push(k.clone());
-      }
-      map.insert(k, v);
-    }
-    let query_pairs: Vec<(String, String)> = order
-      .into_iter()
-      .map(|k| {
-        let v = map.remove(&k).unwrap_or_default();
-        (k, v)
-      })
-      .collect();
-
-    url.query_pairs_mut().extend_pairs(query_pairs);
-
-    Ok(Self {
-      url: Rc::new(RefCell::new(url)),
-    })
-  }
-}
-
-/// Live iterator over a [`URLSearchParams`]. Re-reads on each `next()` so
-/// mutations during iteration are observed.
-#[derive(Trace, rquickjs::JsLifetime)]
-#[rquickjs::class]
-pub struct URLSearchParamsIter<'js> {
-  params: Class<'js, URLSearchParams>,
-  #[qjs(skip_trace)]
-  index: usize,
-  #[qjs(skip_trace)]
-  kind: IterKind,
-}
-
-impl<'js> URLSearchParamsIter<'js> {
-  fn new(ctx: &Ctx<'js>, params: Class<'js, URLSearchParams>, kind: IterKind) -> Result<Class<'js, Self>> {
-    live_iterator(ctx, Self { params, index: 0, kind })
-  }
+  query: Rc<Query>,
 }
 
 #[rquickjs::methods]
-impl<'js> URLSearchParamsIter<'js> {
-  fn next(&mut self, ctx: Ctx<'js>) -> Result<Object<'js>> {
-    let entry = self.params.borrow().read_entry(self.index, &ctx)?;
-    if entry.is_some() {
-      self.index += 1;
+impl<'js> URLSearchParams {
+  #[qjs(constructor)]
+  pub fn new(ctx: Ctx<'js>, init: Opt<Value<'js>>) -> Result<Self> {
+    let init = init.0.filter(|init| !init.is_undefined());
+    let pairs = match (&init, init.as_ref().and_then(Value::as_object)) {
+      (None, _) => Pairs::new(),
+      (Some(init), Some(object)) => given(&ctx, init, object)?,
+      (Some(init), None) => {
+        let text = text(&ctx, init)?;
+        parsed(text.strip_prefix('?').unwrap_or(&text))
+      },
+    };
+    Ok(Self {
+      query: Rc::new(Query::of_pairs(pairs)),
+    })
+  }
+}
+
+impl URLSearchParams {
+  pub(super) fn of(query: &Rc<Query>) -> Self {
+    Self {
+      query: Rc::clone(query),
     }
-    iterator_result(&ctx, self.kind, entry)
   }
 
-  #[qjs(rename = PredefinedAtom::SymbolIterator)]
-  fn iter(this: This<Class<'js, Self>>) -> Class<'js, Self> {
-    this.0
+  /// What `toString` answers.
+  #[must_use]
+  pub fn serialized(&self) -> String {
+    self.query.read(written)
   }
+}
+
+fn no_tuple(ctx: &Ctx<'_>) -> rquickjs::Error {
+  let message = "Each query pair must be an iterable [name, value] tuple";
+  coded(ctx, "TypeError", "ERR_INVALID_TUPLE", message)
+}
+
+/// The pairs of an object: another list of them, what it iterates over, or its own
+/// properties.
+fn given<'js>(ctx: &Ctx<'js>, init: &Value<'js>, object: &Object<'js>) -> Result<Pairs> {
+  let method: Value<'js> = object.get(PredefinedAtom::SymbolIterator)?;
+  if let Some(other) = instance::<URLSearchParams>(init) {
+    let own = Class::<URLSearchParams>::prototype(ctx)?;
+    let own: Option<Value<'js>> = own.map(|own| own.get(PredefinedAtom::SymbolIterator)).transpose()?;
+    if own.as_ref() == Some(&method) {
+      return Ok(other.borrow().query.read(Clone::clone));
+    }
+  }
+  if method.is_undefined() || method.is_null() {
+    return record(ctx, object);
+  }
+  if !method.is_function() {
+    let message = "Query pairs must be iterable";
+    return Err(coded(ctx, "TypeError", "ERR_ARG_NOT_ITERABLE", message));
+  }
+  let mut pairs = Pairs::new();
+  each(ctx, init, &method, |pair| {
+    if let Some(array) = pair.as_array() {
+      if array.len() != 2 {
+        return Err(no_tuple(ctx));
+      }
+      pairs.push((text(ctx, &array.get(0)?)?, text(ctx, &array.get(1)?)?));
+      return Ok(());
+    }
+    let method: Value<'js> = match pair.as_object() {
+      Some(pair) => pair.get(PredefinedAtom::SymbolIterator)?,
+      None => return Err(no_tuple(ctx)),
+    };
+    if !method.is_function() {
+      return Err(no_tuple(ctx));
+    }
+    let mut parts = Vec::new();
+    each(ctx, &pair, &method, |part| {
+      // No more is kept of one that has too many.
+      if parts.len() < 3 {
+        parts.push(text(ctx, &part)?);
+      }
+      Ok(())
+    })?;
+    let [name, value] = <[String; 2]>::try_from(parts).map_err(|_| no_tuple(ctx))?;
+    pairs.push((name, value));
+    Ok(())
+  })?;
+  Ok(pairs)
+}
+
+/// `for (const item of of)`. The iterator is told when `body` fails.
+fn each<'js>(
+  ctx: &Ctx<'js>,
+  of: &Value<'js>,
+  method: &Value<'js>,
+  mut body: impl FnMut(Value<'js>) -> Result<()>,
+) -> Result<()> {
+  let not_iterator = || rquickjs::Exception::throw_type(ctx, "Result of the Symbol.iterator method is not an object");
+  let iterator = apply(method, of, &[])?;
+  let object = iterator.as_object().ok_or_else(not_iterator)?;
+  let next: Value<'js> = object.get(PredefinedAtom::Next)?;
+  loop {
+    let step = apply(&next, &iterator, &[])?;
+    let step = step.as_object().ok_or_else(not_iterator)?;
+    if check::truthy(&step.get(PredefinedAtom::Done)?)? {
+      return Ok(());
+    }
+    if let Err(error) = body(step.get(PredefinedAtom::Value)?) {
+      let thrown = ctx.catch();
+      let end: Value<'js> = object.get("return")?;
+      if end.is_function() {
+        // What it fails with is not what went wrong first.
+        let _ = apply(&end, &iterator, &[]);
+        let _ = ctx.catch();
+      }
+      return Err(if error.is_exception() { ctx.throw(thrown) } else { error });
+    }
+  }
+}
+
+fn record<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Result<Pairs> {
+  let mut pairs = Pairs::new();
+  let names = Filter::new().string().symbol().enum_only();
+  for name in object.own_keys::<Value<'js>>(names) {
+    let name = name?;
+    let (key, value) = (text(ctx, &name)?, text(ctx, &object.get(name)?)?);
+    // Two names are one only where something was put in the place of a half.
+    let known = if key.contains(char::REPLACEMENT_CHARACTER) {
+      pairs.iter_mut().find(|(known, _)| *known == key)
+    } else {
+      None
+    };
+    match known {
+      Some((_, known)) => *known = value,
+      None => pairs.push((key, value)),
+    }
+  }
+  Ok(pairs)
+}
+
+fn no_this(ctx: &Ctx<'_>, name: &str) -> rquickjs::Error {
+  let message = format!("Value of \"this\" must be of type {name}");
+  coded(ctx, "TypeError", "ERR_INVALID_THIS", &message)
+}
+
+/// The list a method is called on, once it has as many arguments as it takes.
+fn on(call: &Call<'_, '_>, names: &[&str]) -> Result<Rc<Query>> {
+  let Some(this) = instance::<URLSearchParams>(&call.this()) else {
+    return Err(no_this(call.ctx(), "URLSearchParams"));
+  };
+  if call.count() < names.len() {
+    return Err(check::missing(call.ctx(), names));
+  }
+  let query = Rc::clone(&this.borrow().query);
+  Ok(query)
+}
+
+fn arg(call: &Call<'_, '_>, at: usize) -> Result<String> {
+  text(call.ctx(), &call.arg(at))
+}
+
+/// The second argument, where it is there to tell pairs of one name apart.
+fn wanted(call: &Call<'_, '_>) -> Result<Option<String>> {
+  let value = call.arg(1);
+  if value.is_undefined() {
+    return Ok(None);
+  }
+  text(call.ctx(), &value).map(Some)
+}
+
+const METHODS: &[(&str, i32, Native)] = &[
+  ("append", 2, |call| {
+    let query = on(&call, &["name", "value"])?;
+    let pair = (arg(&call, 0)?, arg(&call, 1)?);
+    query.change(|pairs| pairs.push(pair));
+    call.undefined()
+  }),
+  ("delete", 1, |call| {
+    let query = on(&call, &["name"])?;
+    let (name, value) = (arg(&call, 0)?, wanted(&call)?);
+    let is_one = |pair: &(String, String)| pair.0 == name && value.as_ref().is_none_or(|value| pair.1 == *value);
+    query.change(|pairs| pairs.retain(|pair| !is_one(pair)));
+    call.undefined()
+  }),
+  ("get", 1, |call| {
+    let query = on(&call, &["name"])?;
+    let name = arg(&call, 0)?;
+    query.read(|pairs| match pairs.iter().find(|pair| pair.0 == name) {
+      Some((_, value)) => call.answer(value.as_str()),
+      None => call.answer(Null),
+    })
+  }),
+  ("getAll", 1, |call| {
+    let query = on(&call, &["name"])?;
+    let name = arg(&call, 0)?;
+    query.read(|pairs| {
+      let all = pairs.iter().filter(|pair| pair.0 == name);
+      call.answer(all.map(|(_, value)| value.as_str()).collect::<Vec<_>>())
+    })
+  }),
+  ("has", 1, |call| {
+    let query = on(&call, &["name"])?;
+    let (name, value) = (arg(&call, 0)?, wanted(&call)?);
+    let is_one = |pair: &(String, String)| pair.0 == name && value.as_ref().is_none_or(|value| pair.1 == *value);
+    call.answer(query.read(|pairs| pairs.iter().any(is_one)))
+  }),
+  ("set", 2, |call| {
+    let query = on(&call, &["name", "value"])?;
+    let (name, value) = (arg(&call, 0)?, arg(&call, 1)?);
+    query.change(|pairs| {
+      // The first of the name has the value, and there are no others.
+      let Some(first) = pairs.iter().position(|pair| pair.0 == name) else {
+        pairs.push((name, value));
+        return;
+      };
+      pairs[first].1 = value;
+      let mut at = 0;
+      pairs.retain(|pair| {
+        at += 1;
+        at <= first + 1 || pair.0 != name
+      });
+    });
+    call.undefined()
+  }),
+  ("sort", 0, |call| {
+    let query = on(&call, &[])?;
+    query.change(|pairs| pairs.sort_by(|one, other| one.0.encode_utf16().cmp(other.0.encode_utf16())));
+    call.undefined()
+  }),
+  ("entries", 0, |call| iterate(&call, Kind::Pairs)),
+  ("forEach", 1, |call| {
+    let query = on(&call, &[])?;
+    let callback = call.arg(0);
+    check::function(call.ctx(), &callback, "callback")?;
+    let (this, params) = (call.arg(1), call.this());
+    let mut at = 0;
+    // Read anew each time, since what is called may change them.
+    while let Some((name, value)) = query.read(|pairs| pairs.get(at).cloned()) {
+      apply(
+        &callback,
+        &this,
+        &[call.answer(value)?, call.answer(name)?, params.clone()],
+      )?;
+      at += 1;
+    }
+    call.undefined()
+  }),
+  ("keys", 0, |call| iterate(&call, Kind::Names)),
+  ("values", 0, |call| iterate(&call, Kind::Values)),
+  ("toString", 0, |call| call.answer(on(&call, &[])?.read(written))),
+];
+
+#[derive(Clone, Copy)]
+enum Kind {
+  Names,
+  Values,
+  Pairs,
+}
+
+/// An iterator over a list as it is at each step.
+#[derive(Trace, JsLifetime)]
+#[rquickjs::class]
+pub struct URLSearchParamsIterator {
+  #[qjs(skip_trace)]
+  query: Rc<Query>,
+  #[qjs(skip_trace)]
+  at: Cell<usize>,
+  #[qjs(skip_trace)]
+  kind: Kind,
+}
+
+fn iterate<'js>(call: &Call<'_, 'js>, kind: Kind) -> Result<Value<'js>> {
+  let iterator = URLSearchParamsIterator {
+    query: on(call, &[])?,
+    at: Cell::new(0),
+    kind,
+  };
+  Ok(Class::instance(call.ctx().clone(), iterator)?.into_value())
+}
+
+impl URLSearchParamsIterator {
+  fn item<'js>(&self, ctx: &Ctx<'js>, at: usize) -> Result<Option<Value<'js>>> {
+    let text = |text: &str| Ok::<_, rquickjs::Error>(rquickjs::String::from_str(ctx.clone(), text)?.into_value());
+    self.query.read(|pairs| {
+      let Some((name, value)) = pairs.get(at) else {
+        return Ok(None);
+      };
+      Ok(Some(match self.kind {
+        Kind::Names => text(name)?,
+        Kind::Values => text(value)?,
+        Kind::Pairs => {
+          let pair = Array::new(ctx.clone())?;
+          pair.set(0, text(name)?)?;
+          pair.set(1, text(value)?)?;
+          pair.into_value()
+        },
+      }))
+    })
+  }
+}
+
+impl Steps for URLSearchParamsIterator {
+  fn step<'js>(ctx: &Ctx<'js>, this: &Value<'js>) -> Result<Option<Value<'js>>> {
+    let Some(iterator) = instance::<Self>(this) else {
+      return Err(no_this(ctx, "URLSearchParamsIterator"));
+    };
+    let iterator = iterator.borrow();
+    let at = iterator.at.get();
+    let item = iterator.item(ctx, at)?;
+    if item.is_some() {
+      iterator.at.set(at + 1);
+    }
+    Ok(item)
+  }
+}
+
+/// What is left of an iterator, for it to be shown.
+pub(crate) fn left<'js>(ctx: &Ctx<'js>, value: &Value<'js>, most: usize) -> Result<Option<Vec<Value<'js>>>> {
+  let Some(iterator) = instance::<URLSearchParamsIterator>(value) else {
+    return Ok(None);
+  };
+  let iterator = iterator.borrow();
+  let from = iterator.at.get();
+  let mut left = Vec::new();
+  while left.len() < most
+    && let Some(item) = iterator.item(ctx, from + left.len())?
+  {
+    left.push(item);
+  }
+  Ok(Some(left))
+}
+
+pub(super) fn define(ctx: &Ctx<'_>) -> Result<()> {
+  crate::lazy::define_class::<URLSearchParams>(ctx)?;
+  if let Some(prototype) = Class::<URLSearchParams>::prototype(ctx)? {
+    methods(&prototype, true, METHODS)?;
+    getter(&prototype, true, "size", |call| {
+      call.answer(on(&call, &[])?.read(Vec::len))
+    })?;
+    let entries: Value<'_> = prototype.get("entries")?;
+    prototype.prop(
+      PredefinedAtom::SymbolIterator,
+      Property::from(entries).writable().configurable(),
+    )?;
+    tag(&prototype, "URLSearchParams")?;
+  }
+  if let Some(prototype) = Class::<URLSearchParamsIterator>::prototype(ctx)? {
+    let next = stepper::<URLSearchParamsIterator>(ctx, "next")?;
+    prototype.prop(
+      PredefinedAtom::Next,
+      Property::from(next).writable().enumerable().configurable(),
+    )?;
+    tag(&prototype, "URLSearchParams Iterator")?;
+    BasePrimordials::init(ctx)?;
+    prototype.set_prototype(Some(&BasePrimordials::get(ctx)?.prototype_iterator))?;
+  }
+  Ok(())
+}
+
+pub(super) fn tag(prototype: &Object<'_>, name: &str) -> Result<()> {
+  prototype.prop(PredefinedAtom::SymbolToStringTag, Property::from(name).configurable())
 }
 
 #[cfg(test)]
 mod tests {
   use crate::test::test_sync_with;
-  use rquickjs::{CatchResultExt, Class};
-
-  use super::*;
+  use rquickjs::CatchResultExt;
 
   fn setup(ctx: &rquickjs::Ctx<'_>) {
-    BasePrimordials::init(ctx).unwrap();
-    Class::<URLSearchParams>::define(&ctx.globals()).unwrap();
+    crate::url::init(ctx).unwrap();
   }
 
   #[tokio::test]

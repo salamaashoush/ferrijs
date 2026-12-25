@@ -44,8 +44,13 @@ unsafe impl JsLifetime<'_> for Cwd {
 
 /// `path` from `base`, which is absolute, without a `.` or `..` in it.
 pub(crate) fn resolved(base: &str, path: &str) -> String {
+  resolved_as(cfg!(windows), base, path)
+}
+
+/// The same for paths of Windows or of the others, wherever this runs.
+pub(crate) fn resolved_as(windows: bool, base: &str, path: &str) -> String {
   let path = [path.to_owned()];
-  if cfg!(windows) {
+  if windows {
     win32::resolve(base, &mut |_| None, &path)
   } else {
     posix::resolve(base, &path)

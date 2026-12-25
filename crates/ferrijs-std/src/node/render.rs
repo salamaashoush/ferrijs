@@ -1033,7 +1033,21 @@ impl<'js> Printer<'js> {
           if constructor != Some("Object") || !tag.is_empty() {
             parts.open = prefix(constructor, tag, fallback, "") + "{";
           }
-          if let Some(shown) = self.web(object, constructor)? {
+          let ctx = object.ctx();
+          if let Some(left) = crate::url::url_search_params::left(ctx, object.as_value(), self.options.max_array)? {
+            if deep {
+              return Ok(Err(self.style(SPECIAL, "[Object]")));
+            }
+            parts.open = format!("{tag} {{");
+            for item in left {
+              parts
+                .entries
+                .push(self.indented(2, |printer| printer.print(&item, level + 1))?);
+            }
+          } else if let Some(shown) = self.web(object, constructor)? {
+            if deep && constructor == Some("URLSearchParams") {
+              return Ok(Err(self.style(SPECIAL, "[Object]")));
+            }
             if deep {
               return Ok(Err(self.style(SPECIAL, named(fallback))));
             }

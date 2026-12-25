@@ -1,26 +1,18 @@
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0
-#![allow(clippy::inherent_to_string)]
+//! `node:url` and the global `URL` and `URLSearchParams`.
+
+mod file;
 mod legacy;
 pub mod url_class;
 pub mod url_search_params;
 
-use std::{path::PathBuf, str::FromStr};
-
-use crate::utils::{
-  primordials::{BasePrimordials, Primordial},
-  result::ResultExt,
-};
-use rquickjs::{
-  Class, Coerced, Ctx, Exception, Result, Value,
-  function::Func,
-  module::{Declarations, Exports, ModuleDef},
-  prelude::Opt,
-};
+use rquickjs::convert::Coerced;
+use rquickjs::function::{Func, Opt};
+use rquickjs::module::{Declarations, Exports, ModuleDef};
+use rquickjs::{Class, Ctx, Object, Result, Value};
 use url::{Url, quirks};
 
-use self::url_class::{URL, url_to_http_options};
-use self::url_search_params::URLSearchParams;
+use self::url_class::URL;
+use crate::utils::native::{Call, methods};
 
 /// Returns whether the given scheme is a [special scheme](https://url.spec.whatwg.org/#special-scheme).
 #[must_use]
@@ -38,180 +30,109 @@ pub fn domain_to_ascii(domain: &str) -> String {
   quirks::domain_to_ascii(domain)
 }
 
-// Node resolves the path before converting it, so a root-relative path like
-// `/tmp/x` is accepted everywhere: on Windows it names the current drive, which
-// is what `path.resolve` does there. `Url::from_file_path` alone rejects it,
-// because a Windows absolute path needs a drive or UNC prefix.
-//
-// `options` is ignored: it only selects Windows vs POSIX parsing, and the host
-// platform already decides that here.
-pub fn path_to_file_url<'js>(ctx: Ctx<'js>, path: String, _: Opt<Value<'_>>) -> Result<URL<'js>> {
-  let resolved =
-    std::path::absolute(&path).map_err(|_| Exception::throw_type(&ctx, &["Path is not absolute: ", &path].concat()))?;
-  let url = Url::from_file_path(&resolved)
-    .map_err(|()| Exception::throw_type(&ctx, &["Path is not absolute: ", &path].concat()))?;
-
-  URL::from_url(ctx, url)
-}
-
-//options are ignored, no windows support yet
-pub fn file_url_to_path<'js>(ctx: Ctx<'js>, url: Value<'js>) -> Result<String> {
-  let url_string = if let Ok(url) = Class::<URL<'_>>::from_value(&url) {
-    url.borrow().to_string()
-  } else {
-    url.get::<Coerced<String>>()?.to_string()
-  };
-
-  // Node checks the scheme, refuses a host it cannot address locally,
-  // drops the query and fragment, and PERCENT-DECODES the path — an
-  // undecoded `%20` reaches the filesystem as three literal
-  // characters, so a path with a space silently fails to open.
-  let rest = url_string
-    .strip_prefix("file://")
-    .ok_or_else(|| Exception::throw_type(&ctx, "The URL must be of scheme file"))?;
-  let path = match rest.find('/') {
-    Some(0) => rest,
-    _ => return Err(Exception::throw_type(&ctx, "File URL host is not supported")),
-  };
-  let path = path.split(['?', '#']).next().unwrap_or(path);
-  let decoded = decode_file_url_path(&ctx, path)?;
-  let decoded = strip_windows_drive_prefix(&decoded);
-
-  Ok(
-    PathBuf::from_str(&decoded)
-      .or_throw(&ctx)?
-      .to_string_lossy()
-      .to_string(),
-  )
-}
-
-// A file URL spells a Windows path as `/C:/dir/file`, with a leading slash the
-// filesystem does not want and separators the wrong way round. Node hands back
-// `C:\dir\file`, so the slash goes and the separators turn. On any other
-// platform the path is already what it should be.
-#[cfg(windows)]
-fn strip_windows_drive_prefix(path: &str) -> String {
-  let bytes = path.as_bytes();
-  let has_drive = bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':';
-  if has_drive {
-    path[1..].replace('/', "\\")
-  } else {
-    path.replace('/', "\\")
-  }
-}
-
-#[cfg(not(windows))]
-fn strip_windows_drive_prefix(path: &str) -> String {
-  path.to_string()
-}
-
-/// Percent-decode a `file:` URL's path. An ENCODED separator is
-/// refused rather than decoded: `%2F` inside a segment would otherwise
-/// become a path separator and change which file is named.
-fn decode_file_url_path(ctx: &Ctx<'_>, path: &str) -> Result<String> {
-  let bytes = path.as_bytes();
-  let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-  let mut i = 0;
-  while i < bytes.len() {
-    if bytes[i] == b'%' && i + 2 < bytes.len() {
-      let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-      match u8::from_str_radix(hex, 16) {
-        Ok(byte) => {
-          if byte == b'/' {
-            return Err(Exception::throw_type(
-              ctx,
-              "File URL path must not include encoded / characters",
-            ));
-          }
-          out.push(byte);
-          i += 3;
-          continue;
-        },
-        Err(_) => return Err(Exception::throw_type(ctx, "Invalid percent-encoding in file URL")),
-      }
-    }
-    out.push(bytes[i]);
-    i += 1;
-  }
-  String::from_utf8(out).map_err(|_| Exception::throw_type(ctx, "File URL path is not valid UTF-8"))
-}
-
 /// `url.format(url, options)`, of either kind of URL.
 fn format<'js>(ctx: Ctx<'js>, url: Value<'js>, options: Opt<Value<'js>>) -> Result<String> {
-  let Ok(standard) = Class::<URL<'js>>::from_value(&url) else {
+  let Some(standard) = crate::utils::instance::instance::<URL<'js>>(&url) else {
     return legacy::format(&ctx, &url);
   };
-  if let Some(options) = &options.0
-    && crate::node::check::truthy(options)?
-  {
-    crate::node::check::object(&ctx, options, "options")?;
-  }
-  url_format(standard, options)
+  let options = match &options.0 {
+    Some(options) if crate::node::check::truthy(options)? => {
+      Some(crate::node::check::object(&ctx, options, "options")?)
+    },
+    _ => None,
+  };
+  url_format(&standard, options.as_ref())
 }
 
-pub fn url_format<'js>(url: Class<'js, URL<'js>>, options: Opt<Value<'js>>) -> Result<String> {
-  let url = url.borrow();
-  let mut string = url.protocol();
-  string.push_str("//");
-
-  let mut include_fragment = true;
-  let mut unicode_encode = false;
-  let mut include_auth = true;
-  let mut include_search = true;
-
-  // Parse options if provided
-  if let Some(options) = options.into_inner()
-    && let Some(options) = options.as_object()
-  {
-    if let Ok(value) = options.get("unicode") {
-      unicode_encode = value;
+fn url_format<'js>(url: &Class<'js, URL<'js>>, options: Option<&Object<'js>>) -> Result<String> {
+  let is = |name: &str, default: bool| -> Result<bool> {
+    let value: Option<Value<'js>> = options.map(|options| options.get(name)).transpose()?;
+    match value.filter(|value| !value.is_undefined() && !value.is_null()) {
+      Some(value) => crate::node::check::truthy(&value),
+      None => Ok(default),
     }
-    if let Ok(value) = options.get("auth") {
-      include_auth = value;
+  };
+  let (unicode, auth) = (is("unicode", false)?, is("auth", true)?);
+  let (fragment, search) = (is("fragment", true)?, is("search", true)?);
+  let mut url = url.borrow().read(Clone::clone);
+  if !fragment {
+    url.set_fragment(None);
+  }
+  if !search {
+    url.set_query(None);
+  }
+  if !auth {
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+  }
+  let whole = String::from(url.as_str());
+  let Some(host) = url.host_str().filter(|_| unicode) else {
+    return Ok(whole);
+  };
+  // The host follows the credentials, if there are any, and is nowhere before.
+  let start = &url[..url::Position::BeforeHost];
+  Ok(format!(
+    "{start}{}{}",
+    domain_to_unicode(host),
+    &whole[start.len() + host.len()..]
+  ))
+}
+
+/// `urlToHttpOptions(url)`
+fn to_http_options<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
+  let ctx = call.ctx();
+  let url = crate::node::check::object(ctx, &call.arg(0), "url")?;
+  let get = |name: &str| url.get::<_, Value<'js>>(name);
+  let part = |name: &str| -> Result<String> {
+    let value = get(name)?;
+    if crate::node::check::truthy(&value)? {
+      url_search_params::text(ctx, &value)
+    } else {
+      Ok(String::new())
     }
-    if let Ok(value) = options.get("fragment") {
-      include_fragment = value;
-    }
-    if let Ok(value) = options.get("search") {
-      include_search = value;
-    }
+  };
+  let options = Object::new_proto(ctx.clone(), None)?;
+  // What a script added to a URL goes along, and of nothing else.
+  if crate::utils::instance::instance::<URL<'js>>(url.as_value()).is_some() {
+    crate::utils::native::assign(&options, url.as_value())?;
   }
-
-  if include_auth {
-    let username = url.username();
-    let password = url.password();
-    if !username.is_empty() {
-      string.push_str(&username);
-      if !password.is_empty() {
-        string.push(':');
-        string.push_str(&password);
-      }
-      string.push('@');
-    }
+  let (host, path, search) = (part("hostname")?, part("pathname")?, part("search")?);
+  options.set("protocol", get("protocol")?)?;
+  // A socket takes an address without the brackets.
+  let bare = host.strip_prefix('[').and_then(|host| host.strip_suffix(']'));
+  options.set("hostname", bare.unwrap_or(&host))?;
+  options.set("hash", get("hash")?)?;
+  options.set("search", get("search")?)?;
+  options.set("pathname", get("pathname")?)?;
+  options.set("path", format!("{path}{search}"))?;
+  options.set("href", get("href")?)?;
+  let port = get("port")?;
+  if !port.is_string() || !part("port")?.is_empty() {
+    options.set("port", port.get::<Coerced<f64>>()?.0)?;
   }
-
-  if unicode_encode {
-    string.push_str(&domain_to_unicode(&url.host()));
-  } else {
-    string.push_str(&url.host());
+  let (name, password) = (part("username")?, part("password")?);
+  if !name.is_empty() || !password.is_empty() {
+    let plain = |part: &str| {
+      percent_encoding::percent_decode_str(part)
+        .decode_utf8_lossy()
+        .into_owned()
+    };
+    options.set("auth", format!("{}:{}", plain(&name), plain(&password)))?;
   }
+  Ok(options.into_value())
+}
 
-  string.push_str(&url.pathname());
-
-  if include_search {
-    string.push_str(&url.search());
+/// A function of a domain, which is made text of.
+fn of_domain<'js>(call: &Call<'_, 'js>, body: fn(&str) -> String) -> Result<Value<'js>> {
+  if call.count() == 0 {
+    return Err(crate::node::check::missing(call.ctx(), &["domain"]));
   }
-
-  if include_fragment {
-    string.push_str(&url.hash());
-  }
-
-  Ok(string)
+  call.answer(body(&url_search_params::text(call.ctx(), &call.arg(0))?))
 }
 
 /// Encode trailing space as `%20` in opaque paths before a setter runs.
 ///
-/// Used by [`URLSearchParams`] which mutates the shared [`Url`] directly.
+/// Also before the query is written that `searchParams` changed.
 pub fn convert_trailing_space(url: &mut Url) {
   if is_special_scheme(url.scheme()) {
     return;
@@ -376,11 +297,20 @@ pub fn strip_path_sentinel(url: &mut Url) {
 }
 
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
-  let globals = ctx.globals();
-
-  Class::<URLSearchParams>::define(&globals)?;
-  Class::<URL<'_>>::define(&globals)?;
-
+  url_search_params::define(ctx)?;
+  crate::lazy::define_class::<URL<'_>>(ctx)?;
+  if let Some(prototype) = Class::<URL<'_>>::prototype(ctx)? {
+    url_search_params::tag(&prototype, "URL")?;
+    let class: Object<'_> = prototype.get("constructor")?;
+    // As a script finds those of every class of the web.
+    for (holder, names) in [(&prototype, ["toString", "toJSON"]), (&class, ["canParse", "parse"])] {
+      for name in names {
+        let method: Value<'_> = holder.get(name)?;
+        let method = rquickjs::object::Property::from(method).enumerable();
+        holder.prop(name, method.writable().configurable())?;
+      }
+    }
+  }
   Ok(())
 }
 
@@ -393,20 +323,26 @@ pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<rquickjs::Object<'js>> {
   if let Some(loaded) = ctx.userdata::<Loaded<'js>>() {
     return Ok(loaded.0.clone());
   }
-  BasePrimordials::init(ctx)?;
   let module = rquickjs::Object::new(ctx.clone())?;
   legacy::install(ctx, &module)?;
-  for name in ["URL", "URLSearchParams"] {
-    module.set(name, ctx.globals().get::<_, Value<'js>>(name)?)?;
+  for name in ["URL", "URLSearchParams", "URLPattern"] {
+    let class: Value<'js> = ctx.globals().get(name)?;
+    if !class.is_undefined() {
+      module.set(name, class)?;
+    }
   }
-  module.set("urlToHttpOptions", Func::from(url_to_http_options))?;
-  module.set(
-    "domainToUnicode",
-    Func::from(|domain: String| domain_to_unicode(&domain)),
+  methods(
+    &module,
+    true,
+    &[
+      ("urlToHttpOptions", 1, to_http_options),
+      ("domainToUnicode", 1, |call| of_domain(&call, domain_to_unicode)),
+      ("domainToASCII", 1, |call| of_domain(&call, domain_to_ascii)),
+      ("fileURLToPath", 1, file::to_path),
+      ("fileURLToPathBuffer", 1, file::to_path_buffer),
+      ("pathToFileURL", 1, file::of_path),
+    ],
   )?;
-  module.set("domainToASCII", Func::from(|domain: String| domain_to_ascii(&domain)))?;
-  module.set("fileURLToPath", Func::from(file_url_to_path))?;
-  module.set("pathToFileURL", Func::from(path_to_file_url))?;
   module.set("format", Func::from(format))?;
   let _ = ctx.store_userdata(Loaded(module.clone()));
   Ok(module)
@@ -414,11 +350,14 @@ pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<rquickjs::Object<'js>> {
 
 const EXPORTS: &[&str] = &[
   "URL",
+  #[cfg(feature = "urlpattern")]
+  "URLPattern",
   "URLSearchParams",
   "Url",
   "domainToASCII",
   "domainToUnicode",
   "fileURLToPath",
+  "fileURLToPathBuffer",
   "format",
   "parse",
   "pathToFileURL",

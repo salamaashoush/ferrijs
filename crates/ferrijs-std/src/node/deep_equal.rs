@@ -230,7 +230,7 @@ impl<'c> Comparison<'c, '_> {
   fn is_one_url(&self, a: Ref<'_, 'c>, b: Ref<'_, 'c>) -> bool {
     let read = |value: Ref<'_, 'c>| Class::<URL<'_>>::from_value(&value.to_value(self.ctx)).ok();
     match (read(a), read(b)) {
-      (Some(a), Some(b)) => a.borrow().to_string() == b.borrow().to_string(),
+      (Some(a), Some(b)) => a.borrow().read(|a| b.borrow().read(|b| a == b)),
       (None, None) => true,
       _ => false,
     }

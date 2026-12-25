@@ -88,7 +88,7 @@ pub(crate) fn extract_body<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> rquickjs::Res
   }
   if let Ok(params) = Class::<URLSearchParams>::from_value(v) {
     return Ok(Some(ExtractedBody::bytes(
-      params.borrow().to_string().into_bytes(),
+      params.borrow().serialized().into_bytes(),
       Some("application/x-www-form-urlencoded;charset=UTF-8"),
     )));
   }

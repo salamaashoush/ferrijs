@@ -2,7 +2,6 @@ pub(crate) mod alloc;
 pub(crate) mod any_of;
 pub(crate) mod array_buffer;
 pub mod bytes;
-pub(crate) mod class;
 pub(crate) mod error_messages;
 pub(crate) mod macros;
 pub(crate) mod mc_oneshot;
@@ -15,7 +14,6 @@ pub(crate) mod string;
 pub(crate) mod sysinfo;
 
 pub(crate) mod given;
-#[cfg(feature = "net")]
 pub(crate) mod instance;
 pub(crate) mod iterate;
 pub(crate) mod kept;
@@ -25,3 +23,4 @@ pub mod native;
 #[doc(hidden)]
 pub mod raw;
 pub(crate) mod routine;
+pub mod stepping;
