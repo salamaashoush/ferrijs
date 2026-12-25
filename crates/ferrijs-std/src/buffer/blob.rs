@@ -199,6 +199,8 @@ impl<'js> Blob<'js> {
 
 impl<'js> Blob<'js> {
   pub fn from_bytes(ctx: &Ctx<'js>, data: Vec<u8>, content_type: Option<String>) -> Result<Self> {
+    // The class is whole once its global is there, which no script need have asked for.
+    crate::lazy::ensure(ctx, "Blob")?;
     let mime_type = content_type.map_or_default(normalize_type);
     let data = weight::buffer(ctx, data)?;
     Ok(Self { data, mime_type })

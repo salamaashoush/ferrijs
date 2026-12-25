@@ -26,6 +26,7 @@ pub mod multipart;
 mod request;
 mod response;
 pub mod streams;
+mod websocket;
 
 pub use backend::{Client, FetchBackend, FetchFuture, FetchRequest};
 /// The engine underneath, for a host implementing its own backend.
@@ -99,19 +100,20 @@ pub fn install_headers(ctx: &Ctx<'_>) -> Result<()> {
   ctx.globals().prop("Headers", headers.writable().configurable())
 }
 
-/// Install `globalThis.fetch` over `backend`, with the classes it
-/// speaks. A realm's `net` grant applies to every request it sends.
+/// Install `globalThis.fetch` over `backend`, with the classes it speaks, and
+/// `WebSocket`, which connects through it as well. A realm's `net` grant applies to every request it sends.
 ///
 /// # Errors
 ///
 /// Propagates the global writes.
 pub fn install(ctx: &Ctx<'_>, backend: Arc<dyn FetchBackend>) -> Result<()> {
   define_classes(ctx)?;
-  let f = function(ctx, backend)?;
-  ctx.globals().set("fetch", f)
+  let f = function(ctx, Arc::clone(&backend))?;
+  ctx.globals().set("fetch", f)?;
+  ferrijs_std::web::websocket::install(ctx, std::rc::Rc::new(websocket::Through(backend)))
 }
 
-/// Register `fetch`, `Headers`, `Request`, and `Response` behind lazy global
+/// Register `fetch`, `Headers`, `Request`, `Response` and `WebSocket` behind lazy global
 /// accessors so a realm that never touches Fetch skips constructing the three
 /// class prototypes and closure at startup.
 ///
@@ -119,9 +121,8 @@ pub fn install(ctx: &Ctx<'_>, backend: Arc<dyn FetchBackend>) -> Result<()> {
 ///
 /// Propagates the accessor definitions.
 pub fn install_lazy(ctx: &Ctx<'_>, backend: Arc<dyn FetchBackend>) -> Result<()> {
-  ferrijs_std::lazy::define_platform(ctx, &["fetch", "Headers", "Request", "Response"], move |ctx| {
-    install(ctx, backend)
-  })
+  let names = ["fetch", "Headers", "Request", "Response", "WebSocket"];
+  ferrijs_std::lazy::define_platform(ctx, &names, move |ctx| install(ctx, backend))
 }
 
 /// A `fetch` function over `backend`, not installed anywhere: for a
@@ -209,15 +210,7 @@ fn send<'js>(
       ferrijs_fetch::Body::from_stream(streams::to_byte_stream(ctx, &stream)?)
     },
   };
-  // The realm's container with whatever the backend adds, taken inside the call so
-  // that the backend sees the caller's context. The metadata endpoints of the clouds
-  // are closed to a script whatever it was granted; loopback is not, for the servers
-  // of one's own.
-  let net_guard = ferrijs_std::permissions::container(ctx).map(|container| NetGuard {
-    policy: Some(backend.net_policy(ctx, container)),
-    block_metadata: true,
-    block_private: false,
-  });
+  let net_guard = guard(ctx, &*backend);
   let wire = FetchRequest {
     headers: request.headers.take().into_pairs(),
     body,
@@ -258,6 +251,17 @@ fn send<'js>(
       .map(FetchResponseJs::answered)
       .map_err(|error| fetch_failure(&ctx, error))
   }))
+}
+
+/// The realm's container with whatever the backend adds, taken inside the call so that
+/// the backend sees the caller's context. The metadata endpoints of the clouds are closed
+/// to a script whatever it was granted; loopback is not, for the servers of one's own.
+fn guard(ctx: &Ctx<'_>, backend: &dyn FetchBackend) -> Option<NetGuard> {
+  ferrijs_std::permissions::container(ctx).map(|container| NetGuard {
+    policy: Some(backend.net_policy(ctx, container)),
+    block_metadata: true,
+    block_private: false,
+  })
 }
 
 /// The reason a signal aborted for, thrown.

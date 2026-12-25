@@ -128,6 +128,23 @@ impl Body {
     }
   }
 
+  /// The connection itself, after an answer of `101`: what comes from it and goes to
+  /// it is no longer HTTP.
+  ///
+  /// # Errors
+  ///
+  /// [`FetchError::Body`] for a body that did not come from the network, or when the
+  /// server did not switch.
+  pub async fn into_upgraded(
+    self,
+  ) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + use<>, FetchError> {
+    let Inner::Response(response) = self.0 else {
+      return Err(FetchError::Body("there is no connection beneath this body".to_string()));
+    };
+    let upgraded = response.upgrade().await;
+    upgraded.map_err(|error| FetchError::Body(format!("the connection was not handed over: {error}")))
+  }
+
   /// Convert the body into a chunk stream (for a WHATWG `Response.body`
   /// `ReadableStream`). An empty body yields an empty stream.
   #[must_use = "a stream does nothing until it is polled"]

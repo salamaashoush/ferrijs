@@ -29,7 +29,7 @@ println!("{:?} in {}ms", run.result, run.duration_ms);
 
 ## What a realm has
 
-- **The web platform**: `fetch`, `Headers`, `Request`, `Response`, the
+- **The web platform**: `fetch`, `Headers`, `Request`, `Response`, `WebSocket`, the
   Streams API, `URL`, `URLSearchParams`, `TextEncoder` / `TextDecoder`,
   `crypto` (WebCrypto with ML-DSA, ML-KEM, SHA-3 and the classics),
   `AbortController`, `Event` / `EventTarget`, `MessageChannel`,

@@ -17,6 +17,7 @@ pub mod performance_observer;
 pub mod timers;
 #[cfg(feature = "urlpattern")]
 pub mod url_pattern;
+pub mod websocket;
 
 use base64::Engine as _;
 use base64::engine::GeneralPurpose;

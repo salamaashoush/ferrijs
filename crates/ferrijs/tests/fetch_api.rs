@@ -1352,3 +1352,12 @@ async fn a_message_keeps_what_is_done_to_its_headers() {
     ])
   );
 }
+
+#[tokio::test]
+async fn a_body_read_as_a_blob_is_a_whole_blob() {
+  // The first `Blob` of the realm, which no script has asked for by name.
+  let realm = Runtime::builder().build().await.expect("runtime");
+  let source = "const blob = await new Response('text').blob(); return [blob.constructor.name, String(blob)]";
+  let run = realm.eval_script(source, &[], RunOptions::default()).await;
+  assert_eq!(run.result.expect("runs"), serde_json::json!(["Blob", "[object Blob]"]));
+}

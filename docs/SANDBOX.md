@@ -60,7 +60,7 @@ host's layer.
 |---------|-------------------------------------------------|---------------------------------------------|
 | `read`  | directories or files, with everything under them | every `fs` read, `stat`, `readdir`, `open`  |
 | `write` | likewise                                        | every `fs` write, `mkdir`, `rm`, `rename`, `chmod`, `symlink` |
-| `net`   | hosts, optionally with a port; `*.` wildcards    | `fetch` on the first URL and every redirect hop; every `node:net` connection, on the name before it is looked up, and listener. A socket that is a file takes `read` and `write` on it instead |
+| `net`   | hosts, optionally with a port; `*.` wildcards    | `fetch` on the first URL and every redirect hop; `WebSocket` on its URL; every `node:net` connection, on the name before it is looked up, and listener. A socket that is a file takes `read` and `write` on it instead |
 | `env`   | variable names                                  | what `process.env` starts out with          |
 | `sys`   | facts about the host: hostname, release, uptime, load, interfaces, memory, uid, gid, username, cpus, homedir, priority | each `os` member |
 | `run`   | programs, by name (found on `PATH`) or path      | every `child_process` start, on the program it executes (the shell, for `shell` and `exec`) |
@@ -101,8 +101,9 @@ about existing descriptors.
 the realm serves at all. A module not served cannot be imported or
 required; there is nothing to refuse. `ModulePolicy::no_files` serves
 nothing from disk. `Builder::without_fetch` installs no `fetch`, no
-`Headers`, no `Request`, no `Response`. `RealmOptions::remove_globals`
-deletes any global by name after every extension installed.
+`Headers`, no `Request`, no `Response`, no `WebSocket`.
+`RealmOptions::remove_globals` deletes any global by name after every
+extension installed.
 
 ## Narrowing at runtime
 

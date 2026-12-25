@@ -89,7 +89,7 @@ is absent from it rather than present and refusing:
 | `crypto` | `node:crypto`, `crypto`, `CryptoKey`, `SubtleCrypto` |
 | `brotli`, `zstd` | those codecs in `node:zlib`; gzip and deflate are always there |
 | `urlpattern` | `URLPattern` |
-| `fetch` | `fetch`, `Headers`, `Request`, `Response` |
+| `fetch` | `fetch`, `Headers`, `Request`, `Response`, `WebSocket` |
 | `napi` | native addons, still under the `ffi` grant |
 | `intl` | `Intl`, with the locale data in the binary; not on by default |
 
