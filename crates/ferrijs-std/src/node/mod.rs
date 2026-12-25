@@ -4,7 +4,6 @@ use rquickjs::{Ctx, Object, Value};
 
 pub mod assert;
 pub mod async_context;
-pub mod buffer;
 pub(crate) mod bundled;
 pub mod bytes;
 pub mod check;

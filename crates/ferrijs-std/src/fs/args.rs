@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use rquickjs::{Ctx, Object, Result, Value};
 
 use crate::buffer::Buffer;
-use crate::encoding::Encoder;
+use crate::buffer::coding::{Coding, bytes_of, decoded};
 use crate::node::check;
 use crate::node::render::with_text;
+use crate::utils::raw::Engine;
 use crate::utils::raw::Ref;
 
 /// The arguments of a call. One that was not passed is `undefined`.
@@ -20,7 +21,7 @@ pub(super) struct Given<'js> {
 #[derive(Clone, PartialEq)]
 pub(super) enum Encoding {
   Buffer,
-  Text(Encoder),
+  Text(Coding),
 }
 
 /// An options argument that is an object, a string for its encoding, or nothing.
@@ -135,7 +136,7 @@ pub(super) fn encoding(ctx: &Ctx<'_>, value: &Value<'_>) -> Result<Option<Encodi
   let known = match value.as_string() {
     Some(name) => match name.to_string()?.as_str() {
       "buffer" => Some(Encoding::Buffer),
-      name => Encoder::from_str(name).ok().map(Encoding::Text),
+      name => Coding::named(name.as_bytes()).map(Encoding::Text),
     },
     None => None,
   };
@@ -291,7 +292,7 @@ fn is_date(object: &Object<'_>) -> bool {
 /// Bytes a script gave: a view, or text in an encoding.
 pub(super) fn data(ctx: &Ctx<'_>, value: &Value<'_>, encoding: Option<&Encoding>, name: &str) -> Result<Vec<u8>> {
   if value.is_string() {
-    return text_bytes(ctx, value, encoding);
+    return text_bytes(value, encoding);
   }
   view_bytes(value)
     .map(<[u8]>::to_vec)
@@ -303,19 +304,12 @@ pub(super) fn not_data(ctx: &Ctx<'_>, value: &Value<'_>, name: &str) -> rquickjs
   check::invalid_type(ctx, name, expected, value)
 }
 
-pub(super) fn text_bytes(ctx: &Ctx<'_>, value: &Value<'_>, encoding: Option<&Encoding>) -> Result<Vec<u8>> {
-  match encoding {
-    None | Some(Encoding::Buffer | Encoding::Text(Encoder::Utf8)) => with_text(value, |bytes| {
-      // Half of a surrogate pair is no UTF-8.
-      match std::str::from_utf8(bytes) {
-        Ok(_) => bytes.to_vec(),
-        Err(_) => crate::utils::bytes::get_lossy_string(value.clone()).map_or_default(String::into_bytes),
-      }
-    }),
-    Some(Encoding::Text(encoder)) => encoder
-      .decode_from_string(value.get()?)
-      .map_err(|message| rquickjs::Exception::throw_type(ctx, &message)),
-  }
+pub(super) fn text_bytes(value: &Value<'_>, encoding: Option<&Encoding>) -> Result<Vec<u8>> {
+  let coding = match encoding {
+    None | Some(Encoding::Buffer) => Coding::Utf8,
+    Some(Encoding::Text(coding)) => *coding,
+  };
+  bytes_of(value, coding)
 }
 
 /// The memory behind a view of any class. It is good until anything runs that
@@ -376,14 +370,7 @@ pub(super) fn answer_bytes<'js>(ctx: &Ctx<'js>, bytes: Vec<u8>, encoding: Option
   use rquickjs::IntoJs as _;
   match encoding {
     None | Some(Encoding::Buffer) => Buffer(bytes).into_js(ctx),
-    Some(Encoding::Text(Encoder::Utf8)) => match String::from_utf8(bytes) {
-      Ok(text) => text.into_js(ctx),
-      Err(error) => String::from_utf8_lossy(error.as_bytes()).into_js(ctx),
-    },
-    Some(Encoding::Text(encoder)) => encoder
-      .encode_to_string(&bytes, true)
-      .map_err(|message| rquickjs::Exception::throw_message(ctx, &message))?
-      .into_js(ctx),
+    Some(Encoding::Text(coding)) => Ok(decoded(Engine::new(ctx), &bytes, *coding)?.into_value(ctx)),
   }
 }
 
@@ -393,6 +380,6 @@ pub(super) fn answer_name<'js>(
   name: &std::ffi::OsStr,
   encoding: Option<&Encoding>,
 ) -> Result<Value<'js>> {
-  let utf8 = Encoding::Text(Encoder::Utf8);
+  let utf8 = Encoding::Text(Coding::Utf8);
   answer_bytes(ctx, name.as_encoded_bytes().to_vec(), Some(encoding.unwrap_or(&utf8)))
 }

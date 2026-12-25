@@ -136,10 +136,7 @@ pub(crate) fn wrapper<'js, C: rquickjs::class::JsClass<'js>>(ctx: &Ctx<'js>, bod
 /// Show the members `names` of a class of ours, whose getters check `this`.
 pub(crate) fn members<'js>(call: &Call<'_, 'js>, class: &str, names: &[&str]) -> Result<Value<'js>> {
   let ctx = call.ctx();
-  let wrong = || {
-    let message = format!("Value of \"this\" must be of type {class}");
-    crate::node::coded(ctx, "TypeError", "ERR_INVALID_THIS", &message)
-  };
+  let wrong = || crate::node::check::invalid_this(ctx, class);
   let this = call.this();
   let this = this.as_object().ok_or_else(wrong)?;
   let shown = Object::new(ctx.clone())?;

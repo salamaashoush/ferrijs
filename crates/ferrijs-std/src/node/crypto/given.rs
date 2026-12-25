@@ -3,12 +3,12 @@
 use rquickjs::{Ctx, IntoJs as _, Object, Result, Value};
 
 use crate::buffer::Buffer;
-use crate::encoding::Encoder;
+use crate::buffer::coding::{self, Coding, decoded};
 use crate::node::render::text_of;
 use crate::node::util::types::{Class, class_of};
 use crate::node::{check, coded};
-use crate::utils::bytes::{ObjectBytes, get_lossy_string};
-use crate::utils::raw::Ref;
+use crate::utils::bytes::ObjectBytes;
+use crate::utils::raw::{Engine, Ref};
 
 pub(super) const BYTES: &str = "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView";
 pub(super) const VIEW: &str = "of type string or an instance of Buffer, TypedArray, or DataView";
@@ -19,7 +19,7 @@ pub(super) fn unknown_encoding(ctx: &Ctx<'_>, name: &str) -> rquickjs::Error {
 }
 
 /// An encoding by its name; `None` for `buffer`, or for none at all.
-pub(super) fn output_encoding<'js>(ctx: &Ctx<'js>, encoding: &Value<'js>) -> Result<Option<Encoder>> {
+pub(super) fn output_encoding<'js>(ctx: &Ctx<'js>, encoding: &Value<'js>) -> Result<Option<Coding>> {
   if encoding.is_undefined() || !check::truthy(encoding)? {
     return Ok(None);
   }
@@ -27,41 +27,30 @@ pub(super) fn output_encoding<'js>(ctx: &Ctx<'js>, encoding: &Value<'js>) -> Res
   if name.eq_ignore_ascii_case("buffer") {
     return Ok(None);
   }
-  Encoder::from_str(&name)
+  Coding::named(name.as_bytes())
     .map(Some)
-    .map_err(|_| unknown_encoding(ctx, &name))
+    .ok_or_else(|| unknown_encoding(ctx, &name))
 }
 
 /// Bytes as `encoding` has them: a string, or a `Buffer`.
-pub(super) fn encoded<'js>(ctx: &Ctx<'js>, bytes: Vec<u8>, encoding: Option<&Encoder>) -> Result<Value<'js>> {
+pub(super) fn encoded<'js>(ctx: &Ctx<'js>, bytes: Vec<u8>, encoding: Option<Coding>) -> Result<Value<'js>> {
   match encoding {
     None => Buffer(bytes).into_js(ctx),
-    Some(encoder) => encoder
-      .encode_to_string(&bytes, true)
-      .map_err(|message| rquickjs::Exception::throw_message(ctx, &message))?
-      .into_js(ctx),
+    Some(coding) => Ok(decoded(Engine::new(ctx), &bytes, coding)?.into_value(ctx)),
   }
 }
 
 /// How the text of a string is to be read. UTF-8 for anything that is not the
 /// name of an encoding and not a string either.
-fn input_encoding<'js>(ctx: &Ctx<'js>, encoding: &Value<'js>) -> Result<Encoder> {
+fn input_encoding<'js>(ctx: &Ctx<'js>, encoding: &Value<'js>) -> Result<Coding> {
   if !encoding.is_string() {
-    return Ok(Encoder::Utf8);
+    return Ok(Coding::Utf8);
   }
   let name = text_of(encoding)?;
   if name.is_empty() || name.eq_ignore_ascii_case("buffer") {
-    return Ok(Encoder::Utf8);
+    return Ok(Coding::Utf8);
   }
-  Encoder::from_str(&name).map_err(|_| unknown_encoding(ctx, &name))
-}
-
-fn text_bytes(text: &Value<'_>, encoder: &Encoder) -> Result<Vec<u8>> {
-  Ok(
-    encoder
-      .decode_from_string(get_lossy_string(text.clone())?)
-      .unwrap_or_default(),
-  )
+  Coding::named(name.as_bytes()).ok_or_else(|| unknown_encoding(ctx, &name))
 }
 
 /// Do something with the bytes of a string or a view, which are not copied where
@@ -90,19 +79,12 @@ fn look_at<'js>(
   expected: &str,
   use_them: &mut dyn FnMut(&[u8]),
 ) -> Result<()> {
-  if let Some(text) = value.as_string() {
-    let encoder = input_encoding(ctx, encoding)?;
-    if matches!(encoder, Encoder::Utf8) {
-      let text = text.clone().to_cstring()?;
-      // The engine spells a lone surrogate with bytes that are no UTF-8, and all
-      // of those begin with this one.
-      if memchr::memchr(0xed, text.as_bytes()).is_none() {
-        use_them(text.as_bytes());
-        return Ok(());
-      }
-    }
-    use_them(&text_bytes(value, &encoder)?);
-    return Ok(());
+  if value.is_string() {
+    let coding = input_encoding(ctx, encoding)?;
+    return coding::encoded(Ref::of(value), coding, |bytes| {
+      use_them(bytes);
+      Ok(())
+    });
   }
   if let Some(bytes) = Ref::of(value).bytes() {
     use_them(bytes);

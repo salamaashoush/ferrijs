@@ -211,7 +211,7 @@ pub(crate) fn open_pem(how: &str, body: &[u8], passphrase: &[u8]) -> Result<Vec<
   let (name, iv) = how.split_once(',').ok_or(Malformed)?;
   let cipher = Listed::named(name.trim()).filter(|cipher| cipher.iv() == 16 && can_seal(cipher));
   let cipher = cipher.ok_or(Unsupported("this cipher is not supported for private keys"))?;
-  let iv = crate::encoding::bytes_from_hex(iv.trim().as_bytes()).map_err(|_| Malformed)?;
+  let iv = crate::buffer::coding::from_hex(iv.trim().as_bytes());
   run(false, cipher, &stretch(passphrase, &iv, cipher.key)?, &iv, body)
 }
 

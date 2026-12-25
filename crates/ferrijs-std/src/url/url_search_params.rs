@@ -222,15 +222,10 @@ fn record<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Result<Pairs> {
   Ok(pairs)
 }
 
-fn no_this(ctx: &Ctx<'_>, name: &str) -> rquickjs::Error {
-  let message = format!("Value of \"this\" must be of type {name}");
-  coded(ctx, "TypeError", "ERR_INVALID_THIS", &message)
-}
-
 /// The list a method is called on, once it has as many arguments as it takes.
 fn on(call: &Call<'_, '_>, names: &[&str]) -> Result<Rc<Query>> {
   let Some(this) = instance::<URLSearchParams>(&call.this()) else {
-    return Err(no_this(call.ctx(), "URLSearchParams"));
+    return Err(check::invalid_this(call.ctx(), "URLSearchParams"));
   };
   if call.count() < names.len() {
     return Err(check::missing(call.ctx(), names));
@@ -386,7 +381,7 @@ impl URLSearchParamsIterator {
 impl Steps for URLSearchParamsIterator {
   fn step<'js>(ctx: &Ctx<'js>, this: &Value<'js>) -> Result<Option<Value<'js>>> {
     let Some(iterator) = instance::<Self>(this) else {
-      return Err(no_this(ctx, "URLSearchParamsIterator"));
+      return Err(check::invalid_this(ctx, "URLSearchParamsIterator"));
     };
     let iterator = iterator.borrow();
     let at = iterator.at.get();

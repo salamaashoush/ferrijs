@@ -12,6 +12,7 @@ use std::io::Write as _;
 
 use rquickjs::{Ctx, Error, Function, Object, Result, Value, qjs};
 
+use crate::utils::chars::Text;
 use crate::utils::literal::literal;
 use crate::utils::raw::{Engine, Id, Own, Ref, Stack};
 use crate::utils::weight::check_room;
@@ -59,47 +60,6 @@ impl Drop for Writer<'_, '_> {
       // SAFETY: the reference taken when it was noted.
       unsafe { qjs::JS_FreeAtom(self.engine.raw(), known.atom) };
     }
-  }
-}
-
-/// Text of the engine's, for as long as it is looked at.
-pub(super) struct Text {
-  raw: *mut qjs::JSContext,
-  start: *const std::ffi::c_char,
-  length: usize,
-}
-
-impl Text {
-  fn new(raw: *mut qjs::JSContext, read: impl FnOnce(*mut qjs::size_t) -> *const std::ffi::c_char) -> Result<Self> {
-    let mut length = 0;
-    let start = read(&raw mut length);
-    if start.is_null() {
-      return Err(Error::Exception);
-    }
-    Ok(Self {
-      raw,
-      start,
-      length: length as usize,
-    })
-  }
-
-  pub(super) fn of(value: Ref<'_, '_>) -> Result<Self> {
-    let raw = value.engine().raw();
-    Self::new(raw, |length| unsafe {
-      qjs::JS_ToCStringLen2(raw, length, value.raw(), false)
-    })
-  }
-
-  pub(super) fn bytes(&self) -> &[u8] {
-    // SAFETY: that many bytes, until they are given back.
-    unsafe { std::slice::from_raw_parts(self.start.cast(), self.length) }
-  }
-}
-
-impl Drop for Text {
-  fn drop(&mut self) {
-    // SAFETY: it is given back once.
-    unsafe { qjs::JS_FreeCString(self.raw, self.start) }
   }
 }
 
@@ -290,7 +250,7 @@ impl<'a, 'js> Writer<'a, 'js> {
   fn value(&mut self, value: Ref<'_, '_>, place: Place) -> Result<bool> {
     if value.is_string() {
       let text = Text::of(value)?;
-      self.make_room(text.length * 6 + 2)?;
+      self.make_room(text.len() * 6 + 2)?;
       quote(&mut self.out, text.bytes());
       return Ok(true);
     }
@@ -437,9 +397,9 @@ impl<'a, 'js> Writer<'a, 'js> {
     let place = id.raw() as usize % NAMES;
     if self.names[place].as_ref().is_none_or(|known| known.atom != id.raw()) {
       let name = Text::new(raw, |length| unsafe { qjs::JS_AtomToCStringLen(raw, length, id.raw()) })?;
-      if name.length > 256 {
+      if name.len() > 256 {
         // Not worth keeping.
-        self.make_room(name.length * 6 + 4)?;
+        self.make_room(name.len() * 6 + 4)?;
         quote(&mut self.out, name.bytes());
         self.out.push(b':');
         if !self.gap.is_empty() {
@@ -447,7 +407,7 @@ impl<'a, 'js> Writer<'a, 'js> {
         }
         return Ok(());
       }
-      let mut text = Vec::with_capacity(name.length + 4);
+      let mut text = Vec::with_capacity(name.len() + 4);
       quote(&mut text, name.bytes());
       text.push(b':');
       if !self.gap.is_empty() {
@@ -493,7 +453,7 @@ impl<'a, 'js> Writer<'a, 'js> {
       let text = engines.call(nothing.by_ref(), &[value, nothing.by_ref(), gap.by_ref()])?;
       if text.by_ref().is_string() {
         let text = Text::of(text.by_ref())?;
-        self.make_room(text.length)?;
+        self.make_room(text.len())?;
         self.out.extend_from_slice(text.bytes());
         return Ok(true);
       }

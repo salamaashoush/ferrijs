@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 
 use rquickjs::atom::PredefinedAtom;
 use rquickjs::function::This;
-use rquickjs::{Ctx, Function, Object, Result, Value, qjs};
+use rquickjs::{Ctx, Function, JsLifetime, Object, Result, Value, qjs};
 
 use super::inspect::strip_ansi;
 
@@ -375,6 +375,43 @@ pub(crate) fn with_text<R>(value: &Value<'_>, read: impl FnOnce(&[u8]) -> R) -> 
     qjs::JS_FreeCString(raw, text);
     Ok(answer)
   }
+}
+
+fn hex(bytes: &[u8], most: usize) -> String {
+  let mut text = String::with_capacity(bytes.len().min(most) * 3);
+  for (index, byte) in bytes.iter().take(most).enumerate() {
+    let _ = write!(text, "{}{byte:02x}", if index > 0 { " " } else { "" });
+  }
+  if bytes.len() > most {
+    let _ = write!(text, " ... {}", more(bytes.len() - most, "byte"));
+  }
+  text
+}
+
+/// `<Buffer 68 69>`
+pub(crate) fn buffer_text<'js>(ctx: &Ctx<'js>, buffer: &Value<'js>) -> Result<String> {
+  #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // It is no less than zero.
+  let most = buffer_bytes_shown(ctx) as usize;
+  let bytes = crate::utils::bytes::ObjectBytes::from(ctx, buffer)?;
+  Ok(format!("<Buffer {}>", hex(bytes.as_bytes(ctx)?, most)))
+}
+
+/// `buffer.INSPECT_MAX_BYTES`, where a script changed it.
+#[derive(Clone, Copy)]
+struct MostBytes(f64);
+
+// SAFETY: a number.
+#[allow(unsafe_code)]
+unsafe impl JsLifetime<'_> for MostBytes {
+  type Changed<'to> = MostBytes;
+}
+
+pub(crate) fn buffer_bytes_shown(ctx: &Ctx<'_>) -> f64 {
+  ctx.userdata::<MostBytes>().map_or(50.0, |most| most.0)
+}
+
+pub(crate) fn show_buffer_bytes(ctx: &Ctx<'_>, most: f64) {
+  crate::utils::userdata::keep(ctx, MostBytes(most));
 }
 
 pub(crate) fn text_of(value: &Value<'_>) -> Result<String> {
@@ -906,7 +943,7 @@ impl<'js> Printer<'js> {
     if class == "Array" || typed {
       let length: usize = object.get(PredefinedAtom::Length)?;
       if typed && self.options.custom && constructor == Some("Buffer") {
-        return Ok(Err(self.buffer(object, length)?));
+        return Ok(Err(buffer_text(&self.ctx, object.as_value())?));
       }
       let start = if typed || constructor != Some("Array") || !tag.is_empty() {
         prefix(constructor, tag, class, &format!("({length})"))
@@ -1230,28 +1267,6 @@ impl<'js> Printer<'js> {
     })
   }
 
-  fn hex(bytes: &[u8], most: usize) -> String {
-    let mut text = String::with_capacity(bytes.len().min(most) * 3);
-    for (index, byte) in bytes.iter().take(most).enumerate() {
-      let _ = write!(text, "{}{byte:02x}", if index > 0 { " " } else { "" });
-    }
-    if bytes.len() > most {
-      let _ = write!(text, " ... {}", more(bytes.len() - most, "byte"));
-    }
-    text
-  }
-
-  fn buffer(&self, object: &Object<'js>, length: usize) -> Result<String> {
-    const SHOWN: usize = 50;
-    let bytes = crate::utils::bytes::ObjectBytes::from(&self.ctx, object.as_value())?;
-    let text = Self::hex(bytes.as_bytes(&self.ctx)?, SHOWN);
-    Ok(if length == 0 {
-      "<Buffer >".to_owned()
-    } else {
-      format!("<Buffer {text}>")
-    })
-  }
-
   fn array_buffer(&self, object: &Object<'js>) -> Result<Vec<String>> {
     let contents = self.style(SPECIAL, "[Uint8Contents]");
     let Ok(bytes) = crate::utils::bytes::ObjectBytes::from(&self.ctx, object.as_value()) else {
@@ -1261,7 +1276,7 @@ impl<'js> Printer<'js> {
     let bytes = bytes.as_bytes(&self.ctx)?;
     let length = self.style(NUMBER, bytes.len().to_string());
     Ok(vec![
-      format!("{contents}: <{}>", Self::hex(bytes, self.options.max_array)),
+      format!("{contents}: <{}>", hex(bytes, self.options.max_array)),
       format!("{}: {length}", self.style(STRING, "[byteLength]")),
     ])
   }

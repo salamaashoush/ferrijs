@@ -13,7 +13,8 @@ use rquickjs::object::Property;
 use rquickjs::{Ctx, Function, JsLifetime, Object, Result, Value};
 
 use self::read::Reader;
-use self::write::{Text, Writer};
+use self::write::Writer;
+use crate::utils::chars::Text;
 use crate::utils::native::{Call, native};
 use crate::utils::raw::{Engine, Ref};
 

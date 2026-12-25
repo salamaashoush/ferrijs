@@ -28,7 +28,9 @@ use rquickjs::{Ctx, Function, JsLifetime, Object, Result, Value};
 
 use super::events::emitter::{Emitters, emitters};
 use super::{check, make_error};
+use crate::buffer::coding::Coding;
 use crate::uncaught::{Tick, tick};
+use crate::utils::chars::Text;
 use crate::utils::kept::{Kept, Kind, Record};
 use crate::utils::native::{Args, Call, Native, native_raw};
 use crate::utils::raw::{Engine, Name, Own, Ref};
@@ -419,7 +421,7 @@ impl<'a, 'js> K<'a, 'js> {
     if !encoding.is_string() {
       return Ok(false);
     }
-    Ok(crate::encoding::Encoder::from_str(&super::render::text_of(&encoding.to_value(self.ctx))?).is_ok())
+    Ok(Coding::named(Text::of(encoding)?.bytes()).is_some())
   }
 
   fn unknown_encoding(self, encoding: Ref<'_, '_>) -> rquickjs::Error {

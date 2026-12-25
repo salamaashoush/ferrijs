@@ -93,8 +93,8 @@ async fn buffer_is_a_uint8array_subclass_with_node_surface() {
   assert_eq!(value["atobIsGlobal"], serde_json::Value::Bool(true));
 }
 
-/// Node's `latin1` / `binary` is ISO-8859-1 and its `ascii` masks the
-/// high bit — neither is UTF-8, and neither is the WHATWG
+/// Node's `latin1` / `binary` is ISO-8859-1 and its `ascii` is read without
+/// the high bit — neither is UTF-8, and neither is the WHATWG
 /// `windows-1252` a `TextDecoder` means by the same label.
 #[tokio::test(flavor = "multi_thread")]
 async fn buffer_latin1_and_ascii_are_node_encodings() {
@@ -123,8 +123,8 @@ async fn buffer_latin1_and_ascii_are_node_encodings() {
   );
   assert_eq!(
     value["asciiMasked"],
-    serde_json::json!([0x69]),
-    "ascii masks the high bit"
+    serde_json::json!([0xe9]),
+    "written as latin1, and only read without the high bit"
   );
   assert_eq!(value["asciiDecode"], "i");
   assert_eq!(

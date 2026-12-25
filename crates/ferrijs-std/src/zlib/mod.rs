@@ -12,6 +12,7 @@ use rquickjs::object::Property;
 use rquickjs::{Ctx, IntoJs as _, JsLifetime, Object, Result, Value};
 
 use crate::buffer::Buffer;
+use crate::buffer::coding::{Coding, bytes_of};
 use crate::node::{async_context, check, coded};
 use crate::utils::bytes::ObjectBytes;
 use crate::utils::native::{Call, Native, apply, caught, class, constructible, native};
@@ -371,19 +372,10 @@ const LATER: Native = |call| {
     Some(options) if data.is_string() => options.get::<_, Value<'_>>("defaultEncoding")?,
     _ => call.undefined()?,
   };
-  let bytes = match encoding.as_string() {
-    Some(encoding) => {
-      let encoding = encoding.to_string()?;
-      let known = crate::encoding::Encoder::from_str(&encoding);
-      let known = known.map_err(|_| {
-        let message = format!("Unknown encoding: {encoding}");
-        coded(ctx, "TypeError", "ERR_UNKNOWN_ENCODING", &message)
-      })?;
-      known
-        .decode_from_string(crate::utils::bytes::get_lossy_string(data)?)
-        .unwrap_or_default()
-    },
-    None => input(ctx, &data, "chunk", expected)?,
+  let bytes = if encoding.is_string() {
+    bytes_of(&data, Coding::of(ctx, Ref::of(&encoding))?)?
+  } else {
+    input(ctx, &data, "chunk", expected)?
   };
   #[cfg(feature = "zstd")]
   if mode == Mode::ZstdCompress && asked.setup.size.is_none() {

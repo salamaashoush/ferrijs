@@ -183,8 +183,7 @@ impl<'a, 'b, 'js> Given<'a, 'b, 'js> {
   fn new(call: &'a Call<'b, 'js>, method: &'static str, least: usize) -> Result<Self> {
     let ctx = call.ctx();
     if Class::<SubtleCrypto>::from_value(&call.this()).is_err() {
-      let message = "Value of \"this\" must be of type SubtleCrypto";
-      return Err(coded(ctx, "TypeError", "ERR_INVALID_THIS", message));
+      return Err(check::invalid_this(ctx, "SubtleCrypto"));
     }
     let count = call.count();
     if count < least {

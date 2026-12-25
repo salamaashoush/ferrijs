@@ -2,30 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use rquickjs::{
-  Ctx, Error, Exception, FromJs, IntoAtom, Object, Result, Value,
+  Ctx, Error, Exception, Object, Result,
   atom::PredefinedAtom,
   function::{Constructor, IntoJsFunc},
   object::Property,
 };
-
-pub trait ObjectExt<'js> {
-  fn get_optional<K: IntoAtom<'js> + Clone, V: FromJs<'js>>(&self, k: K) -> Result<Option<V>>;
-}
-
-impl<'js> ObjectExt<'js> for Object<'js> {
-  fn get_optional<K: IntoAtom<'js> + Clone, V: FromJs<'js> + Sized>(&self, k: K) -> Result<Option<V>> {
-    self.get::<K, Option<V>>(k)
-  }
-}
-
-impl<'js> ObjectExt<'js> for Value<'js> {
-  fn get_optional<K: IntoAtom<'js> + Clone, V: FromJs<'js>>(&self, k: K) -> Result<Option<V>> {
-    if let Some(obj) = self.as_object() {
-      return obj.get_optional(k);
-    }
-    Ok(None)
-  }
-}
 
 #[must_use]
 pub fn not_a_object_error(ctx: &Ctx<'_>, object_name: &str) -> Error {

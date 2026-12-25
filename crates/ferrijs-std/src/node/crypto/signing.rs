@@ -231,7 +231,7 @@ const SIGN_IT: Native = |call| {
   let options = options(ctx, &given)?;
   let (kind, digest) = finished(ctx, &of_this(&call)?)?;
   let signature = sign_digest(&key, kind, &digest, &options).or_throw(ctx)?;
-  encoded(ctx, signature, output_encoding(ctx, &call.arg(1))?.as_ref())
+  encoded(ctx, signature, output_encoding(ctx, &call.arg(1))?)
 };
 
 const VERIFY_IT: Native = |call| {

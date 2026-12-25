@@ -42,6 +42,7 @@ mod call_site;
 pub mod context;
 #[cfg(feature = "crypto")]
 mod crypto;
+#[cfg(feature = "crypto")]
 mod encoding;
 pub mod ending;
 pub mod events;

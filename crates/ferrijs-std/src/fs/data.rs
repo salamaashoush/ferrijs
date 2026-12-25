@@ -233,8 +233,8 @@ fn to_write(given: &Given<'_>) -> Result<(Vec<u8>, Option<u64>)> {
       let message = format!("Unknown encoding: {}", crate::node::render::text_of(&named)?);
       return Err(crate::node::coded(ctx, "TypeError", "ERR_UNKNOWN_ENCODING", &message));
     };
-    let bytes = text_bytes(ctx, &source, encoding.as_ref())?;
-    let text: String = if encoding == Some(Encoding::Text(crate::encoding::Encoder::Hex)) {
+    let bytes = text_bytes(&source, encoding.as_ref())?;
+    let text: String = if encoding == Some(Encoding::Text(crate::buffer::coding::Coding::Hex)) {
       source.get()?
     } else {
       String::new()

@@ -1,88 +1,101 @@
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0
-use crate::utils::{bytes::get_lossy_string, result::ResultExt};
-use rquickjs::{
-  Coerced, Ctx, Exception, FromJs as _, Object, Result, TypedArray, Value, atom::PredefinedAtom, function::Opt,
-};
+//! `TextEncoder`, after the Encoding Standard and Node 27.
 
+use rquickjs::{Class, Ctx, Object, Result, TypedArray};
+
+use crate::buffer::coding::{Coding, encoded, fitting, memory, place};
+use crate::node::check;
+use crate::utils::instance::instance;
+use crate::utils::literal::Literal as _;
+use crate::utils::native::{Call, Native, class, getter, methods};
+use crate::utils::raw::Ref;
+use crate::utils::weight;
+
+const NAME: &str = "TextEncoder";
+
+/// What a `TextEncoder` is, below its prototype.
 #[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
 #[rquickjs::class]
-pub struct TextEncoder {}
+struct TextEncoder {}
 
-impl Default for TextEncoder {
-  fn default() -> Self {
-    Self::new()
+fn on(call: &Call<'_, '_>) -> Result<()> {
+  match instance::<TextEncoder>(&call.this()) {
+    Some(_) => Ok(()),
+    None => Err(check::invalid_this(call.ctx(), NAME)),
   }
 }
 
-#[rquickjs::methods(rename_all = "camelCase")]
-impl TextEncoder {
-  #[qjs(constructor)]
-  #[must_use]
-  pub fn new() -> Self {
-    Self {}
+/// A `Uint8Array` of a copy.
+fn copied<'js>(ctx: &Ctx<'js>, bytes: &[u8]) -> Result<TypedArray<'js, u8>> {
+  if bytes.len() < weight::SMALL {
+    // The engine has room for so little, and counts it itself.
+    return TypedArray::new_copy(ctx.clone(), bytes);
   }
+  weight::check_room(ctx, bytes.len())?;
+  weight::view(ctx, bytes.to_vec())
+}
 
-  #[qjs(get)]
-  fn encoding(&self) -> &'static str {
-    "utf-8"
+const ENCODE: Native = |call| {
+  on(&call)?;
+  let ctx = call.ctx();
+  let given = call.arg(0);
+  if given.is_undefined() {
+    return Ok(copied(ctx, &[])?.into_value());
   }
+  let text = if given.is_string() {
+    given
+  } else {
+    given.get::<rquickjs::Coerced<rquickjs::String<'_>>>()?.0.into_value()
+  };
+  let mut made = None;
+  encoded(Ref::of(&text), Coding::Utf8, |bytes| {
+    made = Some(copied(ctx, bytes)?);
+    Ok(())
+  })?;
+  call.answer(made)
+};
 
-  #[qjs(prop, rename = PredefinedAtom::SymbolToStringTag, configurable)]
-  #[must_use]
-  pub fn to_string_tag() -> &'static str {
-    stringify!(TextEncoder)
-  }
+#[allow(unsafe_code)]
+const ENCODE_INTO: Native = |call| {
+  on(&call)?;
+  let ctx = call.ctx();
+  let (text, into) = (call.arg(0), call.arg(1));
+  check::string(ctx, &text, "src")?;
+  let Some(into) = place(Ref::of(&into)) else {
+    return Err(check::invalid_type(ctx, "dest", "an instance of Uint8Array", &into));
+  };
+  let (mut read, mut written) = (0, 0);
+  encoded(Ref::of(&text), Coding::Utf8, |bytes| {
+    // SAFETY: the engine's memory, which nothing gives away before this is done.
+    let into = unsafe { memory(into) };
+    written = fitting(bytes, Coding::Utf8, into.len());
+    into[..written].copy_from_slice(&bytes[..written]);
+    // Two units for a character of four bytes, one for any other.
+    let units = |byte: &u8| usize::from(byte & 0xC0 != 0x80) + usize::from(*byte >= 0xF0);
+    read = into[..written].iter().map(units).sum();
+    Ok(())
+  })?;
+  let answer = Object::new(ctx.clone())?;
+  answer.write("read", read)?;
+  answer.write("written", written)?;
+  Ok(answer.into_value())
+};
 
-  pub fn encode<'js>(&self, ctx: Ctx<'js>, string: Opt<Value<'js>>) -> Result<Value<'js>> {
-    if let Some(string) = string.0.filter(|string| !string.is_undefined()) {
-      let string = if string.is_string() {
-        string
-      } else {
-        Coerced::<rquickjs::String<'js>>::from_js(&ctx, string)?.0.into_value()
-      };
-      let bytes = get_lossy_string(string)?.into_bytes();
-      return crate::utils::weight::view(&ctx, bytes).map(TypedArray::into_value);
-    }
-
-    TypedArray::new(ctx.clone(), []).map(|m: TypedArray<'_, u8>| m.into_value())
-  }
-
-  pub fn encode_into<'js>(&self, ctx: Ctx<'js>, src: Value<'js>, dst: Value<'js>) -> Result<Object<'js>> {
-    if !src.is_string() {
-      return Err(Exception::throw_type(&ctx, "src must be a string"));
-    }
-    let src = get_lossy_string(src)?;
-    let src = src.as_str();
-    if let Ok(typed_array) = TypedArray::<u8>::from_value(dst) {
-      let dst_length = typed_array.len();
-      let dst_offset: usize = typed_array.get("byteOffset")?;
-      let array_buffer = typed_array.arraybuffer()?;
-      let raw = array_buffer.as_raw().ok_or("ArrayBuffer is detached").or_throw(&ctx)?;
-
-      let dst = unsafe { std::slice::from_raw_parts_mut(raw.cast::<u8>().as_ptr().add(dst_offset), dst_length) };
-
-      let mut written = 0;
-      let dst_len = dst.len();
-      for ch in src.chars() {
-        let len = ch.len_utf8();
-        if written + len > dst_len {
-          break;
-        }
-        written += len;
-      }
-      dst[..written].copy_from_slice(&src.as_bytes()[..written]);
-      let read: usize = src[..written].chars().map(char::len_utf16).sum();
-
-      let obj = Object::new(ctx)?;
-      obj.set("read", read)?;
-      obj.set("written", written)?;
-      Ok(obj)
-    } else {
-      Err(Exception::throw_type(
-        &ctx,
-        "The \"dest\" argument must be an instance of Uint8Array.",
-      ))
-    }
-  }
+pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
+  let Some(prototype) = Class::<TextEncoder>::prototype(ctx)? else {
+    return Ok(());
+  };
+  getter(&prototype, true, "encoding", |call| {
+    on(&call)?;
+    call.answer("utf-8")
+  })?;
+  methods(
+    &prototype,
+    true,
+    &[("encode", 0, ENCODE), ("encodeInto", 2, ENCODE_INTO)],
+  )?;
+  let made = class(ctx, NAME, 0, &prototype, &[], |call| {
+    call.needs_new(NAME)?;
+    call.instance(NAME, TextEncoder {})
+  })?;
+  super::publish(ctx, NAME, &prototype, &made)
 }

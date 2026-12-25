@@ -6,6 +6,7 @@ use rquickjs::{Array, Class, Ctx, IntoJs as _, JsLifetime, Object, Result, Value
 use super::fault::Fault;
 use super::given::{self, encoded, length_option, output_encoding, with_bytes};
 use super::{crypto, new_target, objects};
+use crate::buffer::coding::Coding;
 use crate::crypto::digest::{Digest, Kind, Mac, NAMES, NotThatLong};
 use crate::node::render::text_of;
 use crate::node::{check, coded};
@@ -193,13 +194,13 @@ const DIGEST: Native = |call| {
   let ctx = call.ctx();
   let hashing = of_this(&call)?;
   if let Some(bytes) = hashing.borrow_mut().flushed.take() {
-    return encoded(ctx, bytes, output_encoding(ctx, &call.arg(0))?.as_ref());
+    return encoded(ctx, bytes, output_encoding(ctx, &call.arg(0))?);
   }
   if matches!(hashing.borrow().state, State::Over) {
     return Err(over(ctx));
   }
   let encoding = output_encoding(ctx, &call.arg(0))?;
-  encoded(ctx, finish(ctx, &hashing)?, encoding.as_ref())
+  encoded(ctx, finish(ctx, &hashing)?, encoding)
 };
 
 const DIGEST_MAC: Native = |call| {
@@ -207,10 +208,10 @@ const DIGEST_MAC: Native = |call| {
   let hashing = of_this(&call)?;
   if matches!(hashing.borrow().state, State::Over) {
     crate::node::util::warn_once(ctx, "DEP0206", "Calling Hmac.digest() more than once is deprecated.")?;
-    return encoded(ctx, Vec::new(), output_encoding(ctx, &call.arg(0))?.as_ref());
+    return encoded(ctx, Vec::new(), output_encoding(ctx, &call.arg(0))?);
   }
   let encoding = output_encoding(ctx, &call.arg(0))?;
-  encoded(ctx, finish(ctx, &hashing)?, encoding.as_ref())
+  encoded(ctx, finish(ctx, &hashing)?, encoding)
 };
 
 const COPY: Native = |call| {
@@ -290,7 +291,7 @@ pub(super) const ONE_SHOT: Native = |call| {
   if !input.is_string() && !given::is_view(&input) {
     return Err(check::invalid_type(ctx, "input", given::VIEW, &input));
   }
-  let mut encoding = Some(crate::encoding::Encoder::Hex);
+  let mut encoding = Some(Coding::Hex);
   let mut length = None;
   if !options.is_undefined() {
     let asked = if options.is_string() {
@@ -307,8 +308,8 @@ pub(super) const ONE_SHOT: Native = |call| {
       encoding = if name.eq_ignore_ascii_case("buffer") {
         None
       } else {
-        let wrong = |_| check::invalid_value(ctx, "TypeError", "outputEncoding", &asked, "is invalid");
-        Some(crate::encoding::Encoder::from_str(&name).map_err(wrong)?)
+        let wrong = || check::invalid_value(ctx, "TypeError", "outputEncoding", &asked, "is invalid");
+        Some(Coding::named(name.as_bytes()).ok_or_else(wrong)?)
       };
     }
   }
@@ -321,7 +322,7 @@ pub(super) const ONE_SHOT: Native = |call| {
     digest.update(input);
   })?;
   digest.finish(&mut bytes);
-  encoded(ctx, bytes, encoding.as_ref())
+  encoded(ctx, bytes, encoding)
 };
 
 pub(super) const GET_HASHES: Native = |call| {

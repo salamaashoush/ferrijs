@@ -126,10 +126,7 @@ fn make<'js>(ctx: &Ctx<'js>, file: std::fs::File) -> Result<Value<'js>> {
 fn on_fd<'js>(call: &Call<'_, 'js>, name: &str) -> Result<(Value<'js>, Vec<Value<'js>>)> {
   let ctx = call.ctx();
   let this = call.this();
-  let fd = fd_of(&this).ok_or_else(|| {
-    let message = "Value of \"this\" must be of type FileHandle";
-    coded(ctx, "TypeError", "ERR_INVALID_THIS", message)
-  })?;
+  let fd = fd_of(&this).ok_or_else(|| check::invalid_this(ctx, "FileHandle"))?;
   if fd == CLOSED {
     return Err(ctx.throw(closed(ctx, name)?));
   }

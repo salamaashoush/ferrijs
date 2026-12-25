@@ -1,37 +1,28 @@
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0
-//! `TextEncoder` / `TextDecoder` and their stream forms. `format`, `inherits`,
-//! `styleText` and `inspect` are `crate::node::util`'s.
+//! `TextEncoder`, `TextDecoder` and their stream forms.
 
-pub mod text_decoder;
-pub mod text_decoder_stream;
-pub mod text_encoder;
-pub mod text_encoder_stream;
+mod text_decoder;
+mod text_decoder_stream;
+mod text_encoder;
+mod text_encoder_stream;
 
-use crate::stream_web::show;
-use rquickjs::{Class, Ctx, Result};
-
-pub use self::text_decoder::TextDecoder;
-pub use self::text_decoder_stream::TextDecoderStream;
-pub use self::text_encoder::TextEncoder;
-pub use self::text_encoder_stream::TextEncoderStream;
+use rquickjs::object::Property;
+use rquickjs::{Ctx, Function, Object, Result};
 
 pub(crate) use text_decoder::is_buffer_source;
 
+/// # Errors
+///
+/// When the engine is out of memory.
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
-  let globals = ctx.globals();
+  text_encoder::install(ctx)?;
+  text_decoder::install(ctx)?;
+  text_encoder_stream::install(ctx)?;
+  text_decoder_stream::install(ctx)
+}
 
-  Class::<TextEncoder>::define(&globals)?;
-  Class::<TextDecoder>::define(&globals)?;
-  Class::<TextEncoderStream<'_>>::define(&globals)?;
-  Class::<TextDecoderStream<'_>>::define(&globals)?;
-  show::wrapper::<TextEncoderStream<'_>>(ctx, |call| {
-    show::members(&call, "TextEncoderStream", &["encoding", "readable", "writable"])
-  })?;
-  show::wrapper::<TextDecoderStream<'_>>(ctx, |call| {
-    let members = ["encoding", "fatal", "ignoreBOM", "readable", "writable"];
-    show::members(&call, "TextDecoderStream", &members)
-  })?;
-
-  Ok(())
+/// Name the prototype, and make the class a global.
+fn publish<'js>(ctx: &Ctx<'js>, name: &str, prototype: &Object<'js>, class: &Function<'js>) -> Result<()> {
+  crate::events::extended::tag(prototype, name)?;
+  let class = Property::from(class.clone()).writable().configurable();
+  ctx.globals().prop(name, class)
 }

@@ -442,10 +442,7 @@ pub(super) fn check_forms<'js>(ctx: &Ctx<'js>, options: &Value<'js>, of: &str) -
 }
 
 fn of_this(call: &Call<'_, '_>) -> Result<Key> {
-  key_of(&call.this()).ok_or_else(|| {
-    let message = "Value of \"this\" must be of type KeyObject";
-    coded(call.ctx(), "TypeError", "ERR_INVALID_THIS", message)
-  })
+  key_of(&call.this()).ok_or_else(|| check::invalid_this(call.ctx(), "KeyObject"))
 }
 
 /// Nobody has a handle to pass, so this only ever says what is wrong. `Held`: the

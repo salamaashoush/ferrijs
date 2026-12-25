@@ -1,229 +1,307 @@
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0
-use crate::encoding::Encoder;
-use crate::node::{
-  check::{self, truthy},
-  coded,
-};
-use crate::utils::{bytes::ObjectBytes, object::ObjectExt, result::ResultExt};
-use rquickjs::{Coerced, Ctx, FromJs as _, Result, Value, atom::PredefinedAtom, function::Opt};
-use std::cell::{Cell, RefCell};
+//! `TextDecoder`, after the Encoding Standard and Node 27.
 
-#[rquickjs::class]
-#[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
-pub struct TextDecoder {
-  #[qjs(skip_trace)]
-  encoder: Encoder,
-  fatal: bool,
-  ignore_bom: bool,
-  #[qjs(skip_trace)]
-  pending: RefCell<Vec<u8>>,
-  #[qjs(skip_trace)]
-  bom_seen: Cell<bool>,
+use std::cell::RefCell;
+
+use rquickjs::{Class, Coerced, Ctx, FromJs as _, Object, Result, Value};
+
+use crate::node::check::{self, truthy};
+use crate::node::coded;
+use crate::utils::instance::instance;
+use crate::utils::literal::Literal as _;
+use crate::utils::native::{Call, Native, class, getter, methods};
+use crate::utils::raw::{Engine, Own};
+
+const NAME: &str = "TextDecoder";
+
+/// What a label stands for. The other encodings of the standard are tables of hundreds of
+/// kilobytes, which no host has asked for.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+  Utf8,
+  Utf16Le,
+  Utf16Be,
+  /// Latin-1, but for punctuation from 0x80 to 0x9F.
+  Windows1252,
 }
 
-/// For UTF-8: returns the number of trailing bytes that form an incomplete
-/// multi-byte sequence at the end of `bytes`. Returns 0 if the sequence is
-/// complete or invalid.
-fn utf8_incomplete_tail(bytes: &[u8]) -> usize {
-  let len = bytes.len();
-  for i in 1..=4.min(len) {
-    let b = bytes[len - i];
-    if b < 0x80 {
-      return 0;
-    }
-    if b >= 0xC0 {
-      let expected = match b {
-        0xC2..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        0xF0..=0xF4 => 4,
-        _ => return 0,
-      };
-      if i >= expected {
-        return 0;
-      }
-      // Validate continuation bytes have correct ranges
-      let tail = &bytes[len - i + 1..];
-      for (j, &c) in tail.iter().enumerate() {
-        if j == 0 {
-          // First continuation byte has restricted ranges for some leads
-          let valid = match b {
-            0xE0 => (0xA0..=0xBF).contains(&c),
-            0xED => (0x80..=0x9F).contains(&c),
-            0xF0 => (0x90..=0xBF).contains(&c),
-            0xF4 => (0x80..=0x8F).contains(&c),
-            _ => (0x80..=0xBF).contains(&c),
-          };
-          if !valid {
-            return 0;
-          }
-        } else if c & 0xC0 != 0x80 {
-          return 0;
-        }
-      }
-      return i;
-    }
-  }
-  0
-}
+/// What `windows-1252` has from 0x80 on. A byte that has nothing there stands for itself.
+const PUNCTUATION: [char; 32] = [
+  '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}', '\u{02C6}',
+  '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}', '\u{0090}', '\u{2018}',
+  '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}',
+  '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+];
 
-#[rquickjs::methods]
-impl<'js> TextDecoder {
-  #[qjs(constructor)]
-  pub fn new(ctx: Ctx<'js>, label: Opt<Value<'js>>, options: Opt<Value<'js>>) -> Result<Self> {
-    let mut fatal = false;
-    let mut ignore_bom = false;
-
-    let encoder = match label.0.filter(|label| !label.is_undefined()) {
-      Some(label) => Encoder::from_web_label(&Coerced::<String>::from_js(&ctx, label)?.0)
-        .map_err(|message| coded(&ctx, "RangeError", "ERR_ENCODING_NOT_SUPPORTED", &message))?,
-      None => Encoder::Utf8,
-    };
-
-    if let Some(options) = options
-      .0
-      .filter(|options| !options.is_undefined() && !options.is_null())
-    {
-      let Some(options) = options.as_object() else {
-        return Err(check::invalid_type(&ctx, "options", "of type object", &options));
-      };
-      fatal = truthy(&options.get("fatal")?)?;
-      ignore_bom = truthy(&options.get("ignoreBOM")?)?;
-    }
-
-    Ok(TextDecoder {
-      encoder,
-      fatal,
-      ignore_bom,
-      pending: RefCell::new(Vec::new()),
-      bom_seen: Cell::new(false),
+impl Kind {
+  fn labelled(label: &str) -> Option<Self> {
+    let label = label.trim_matches(['\t', '\n', '\x0C', '\r', ' ']);
+    Some(match label.to_ascii_lowercase().as_str() {
+      "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8" | "utf-8" | "utf8" | "x-unicode20utf8" => Self::Utf8,
+      "ansi_x3.4-1968" | "ascii" | "cp1252" | "cp819" | "csisolatin1" | "ibm819" | "iso-8859-1" | "iso-ir-100"
+      | "iso8859-1" | "iso88591" | "iso_8859-1" | "iso_8859-1:1987" | "l1" | "latin1" | "us-ascii" | "windows-1252"
+      | "x-cp1252" => Self::Windows1252,
+      "csunicode" | "iso-10646-ucs-2" | "ucs-2" | "unicode" | "unicodefeff" | "utf-16" | "utf-16le" => Self::Utf16Le,
+      "unicodefffe" | "utf-16be" => Self::Utf16Be,
+      _ => return None,
     })
   }
 
-  #[qjs(get)]
-  pub(crate) fn encoding(&self) -> &str {
-    self.encoder.as_label()
-  }
-
-  #[qjs(get)]
-  pub(crate) fn fatal(&self) -> bool {
-    self.fatal
-  }
-
-  #[qjs(get, rename = "ignoreBOM")]
-  pub(crate) fn ignore_bom(&self) -> bool {
-    self.ignore_bom
-  }
-
-  #[qjs(prop, rename = PredefinedAtom::SymbolToStringTag, configurable)]
-  #[must_use]
-  pub fn to_string_tag() -> &'static str {
-    stringify!(TextDecoder)
-  }
-
-  pub fn decode(&self, ctx: Ctx<'js>, input: Opt<Value<'js>>, options: Opt<Value<'js>>) -> Result<String> {
-    let bytes = match input.0.filter(|input| !input.is_undefined()) {
-      Some(input) if is_buffer_source(&input) => Some(ObjectBytes::from(&ctx, &input)?),
-      Some(input) => {
-        let expected = "an instance of ArrayBuffer or ArrayBufferView";
-        return Err(check::invalid_type(&ctx, "input", expected, &input));
-      },
-      None => None,
-    };
-    let mut stream = false;
-    if let Some(opts) = options.0.as_ref().and_then(|v| v.as_object())
-      && let Some(s) = opts.get_optional("stream")?
-    {
-      stream = s;
+  fn name(self) -> &'static str {
+    match self {
+      Self::Utf8 => "utf-8",
+      Self::Utf16Le => "utf-16le",
+      Self::Utf16Be => "utf-16be",
+      Self::Windows1252 => "windows-1252",
     }
+  }
 
-    // Per the Encoding spec, the BufferSource is copied at the decode
-    // step. If the underlying buffer has been detached by the `options`
-    // getter (WPT `textdecoder-arguments` "detached during arg
-    // conversion" test), treat it as an empty byte sequence rather
-    // than throwing.
-    let input_bytes: &[u8] = bytes.as_ref().and_then(ObjectBytes::as_bytes_opt).unwrap_or(&[]);
+  /// The bytes that say which of them a text is in.
+  fn mark(self) -> &'static [u8] {
+    match self {
+      Self::Utf8 => &[0xEF, 0xBB, 0xBF],
+      Self::Utf16Le => &[0xFF, 0xFE],
+      Self::Utf16Be => &[0xFE, 0xFF],
+      Self::Windows1252 => &[],
+    }
+  }
 
-    let mut pending = self.pending.borrow_mut();
-
-    // Combine pending bytes with new input
-    let combined: Vec<u8>;
-    let mut data: &[u8] = if pending.is_empty() {
-      input_bytes
+  fn unit(self, bytes: [u8; 2]) -> u16 {
+    if self == Self::Utf16Be {
+      u16::from_be_bytes(bytes)
     } else {
-      pending.extend_from_slice(input_bytes);
-      combined = std::mem::take(&mut *pending);
-      &combined
-    };
-
-    if !stream {
-      self.bom_seen.set(false);
+      u16::from_le_bytes(bytes)
     }
-
-    // Strip BOM if needed (only on first chunk of a decode sequence)
-    if !self.ignore_bom && !self.bom_seen.get() {
-      let skip = match self.encoder {
-        Encoder::Utf8 if data.starts_with(&[0xEF, 0xBB, 0xBF]) => 3,
-        Encoder::Utf16le if data.starts_with(&[0xFF, 0xFE]) => 2,
-        Encoder::Utf16be if data.starts_with(&[0xFE, 0xFF]) => 2,
-        _ => 0,
-      };
-
-      if skip > 0 {
-        self.bom_seen.set(true);
-        data = &data[skip..];
-      } else if stream
-        && match self.encoder {
-          Encoder::Utf8 => data == [0xEF] || data == [0xEF, 0xBB],
-          Encoder::Utf16le => data == [0xFF],
-          Encoder::Utf16be => data == [0xFE],
-          _ => false,
-        }
-      {
-        // Sequence is a fragmented prefix of a BOM: hold the bytes back until the next chunk
-        *pending = data.to_vec();
-        return Ok(String::new());
-      } else if !data.is_empty() {
-        self.bom_seen.set(true); // Chunk had content but no BOM, block future checks
-      }
-    }
-
-    let mut decode_end = data.len();
-
-    if stream {
-      match self.encoder {
-        Encoder::Utf8 => {
-          decode_end -= utf8_incomplete_tail(data);
-        },
-        Encoder::Utf16le | Encoder::Utf16be => {
-          // Hold back odd trailing byte
-          let odd = data.len() % 2;
-          decode_end -= odd;
-          // Also hold back trailing high surrogate (needs low surrogate)
-          if decode_end >= 2 {
-            let last_u16 = if matches!(self.encoder, Encoder::Utf16le) {
-              u16::from_le_bytes([data[decode_end - 2], data[decode_end - 1]])
-            } else {
-              u16::from_be_bytes([data[decode_end - 2], data[decode_end - 1]])
-            };
-            if (0xD800..=0xDBFF).contains(&last_u16) {
-              decode_end -= 2;
-            }
-          }
-        },
-        _ => {},
-      }
-
-      if decode_end < data.len() {
-        *pending = data[decode_end..].to_vec();
-      }
-    }
-
-    self
-      .encoder
-      .encode_to_string(&data[..decode_end], !self.fatal)
-      .or_throw_type(&ctx, "")
   }
+
+  /// How many bytes at the end are the beginning of a character.
+  fn unfinished(self, bytes: &[u8]) -> usize {
+    match self {
+      Self::Windows1252 => 0,
+      Self::Utf8 => {
+        let from = bytes.len().saturating_sub(3);
+        let Some(back) = bytes[from..].iter().rposition(|byte| byte & 0xC0 != 0x80) else {
+          return 0;
+        };
+        let tail = &bytes[from + back..];
+        // Without a length, what is wrong is that it stops there.
+        let is_open = std::str::from_utf8(tail).is_err_and(|error| error.error_len().is_none());
+        if is_open { tail.len() } else { 0 }
+      },
+      Self::Utf16Le | Self::Utf16Be => {
+        let odd = bytes.len() % 2;
+        let is_half = bytes[..bytes.len() - odd]
+          .last_chunk::<2>()
+          .is_some_and(|last| self.unit(*last) & 0xFC00 == 0xD800);
+        odd + 2 * usize::from(is_half)
+      },
+    }
+  }
+}
+
+/// Bytes that come in pieces, on their way to text.
+pub(super) struct Decoding {
+  kind: Kind,
+  pub fatal: bool,
+  pub ignores_mark: bool,
+  held: Vec<u8>,
+  /// Whether the text has begun, and what it begins with was looked at.
+  has_begun: bool,
+}
+
+impl Decoding {
+  /// Of the arguments of `new TextDecoder(label, options)`.
+  pub fn asked<'js>(call: &Call<'_, 'js>) -> Result<Self> {
+    let ctx = call.ctx();
+    let label = call.arg(0);
+    let kind = if label.is_undefined() {
+      Kind::Utf8
+    } else {
+      let label = Coerced::<String>::from_js(ctx, label)?.0;
+      Kind::labelled(&label).ok_or_else(|| {
+        let message = format!("The \"{label}\" encoding is not supported");
+        coded(ctx, "RangeError", "ERR_ENCODING_NOT_SUPPORTED", &message)
+      })?
+    };
+    let options = options(ctx, &call.arg(1))?;
+    let flag = |name| match &options {
+      Some(options) => truthy(&options.read::<Value<'js>>(name)?),
+      None => Ok(false),
+    };
+    Ok(Self {
+      kind,
+      fatal: flag("fatal")?,
+      ignores_mark: flag("ignoreBOM")?,
+      held: Vec::new(),
+      has_begun: false,
+    })
+  }
+
+  pub fn encoding(&self) -> &'static str {
+    self.kind.name()
+  }
+
+  pub fn decode<'c>(&mut self, ctx: &Ctx<'_>, engine: Engine<'c>, bytes: &[u8], goes_on: bool) -> Result<Own<'c>> {
+    let joined;
+    let mut bytes = if self.held.is_empty() {
+      bytes
+    } else {
+      joined = [std::mem::take(&mut self.held).as_slice(), bytes].concat();
+      &joined
+    };
+    if !self.has_begun && !self.ignores_mark {
+      let mark = self.kind.mark();
+      if goes_on && bytes.len() < mark.len() && mark.starts_with(bytes) {
+        self.held = bytes.to_vec();
+        return engine.text(b"");
+      }
+      bytes = bytes.strip_prefix(mark).unwrap_or(bytes);
+    }
+    self.has_begun = goes_on;
+    if goes_on {
+      let (ready, rest) = bytes.split_at(bytes.len() - self.kind.unfinished(bytes));
+      self.held.extend_from_slice(rest);
+      bytes = ready;
+    }
+    if let Some(text) = self.text(engine, bytes)? {
+      return Ok(text);
+    }
+    self.held.clear();
+    let message = format!("The encoded data was not valid for encoding {}", self.encoding());
+    Err(coded(ctx, "TypeError", "ERR_ENCODING_INVALID_ENCODED_DATA", &message))
+  }
+
+  /// `None` for what is no text, where that matters.
+  fn text<'c>(&self, engine: Engine<'c>, bytes: &[u8]) -> Result<Option<Own<'c>>> {
+    match self.kind {
+      Kind::Utf8 => {
+        if self.fatal && std::str::from_utf8(bytes).is_err() {
+          return Ok(None);
+        }
+        engine.text(String::from_utf8_lossy(bytes).as_bytes()).map(Some)
+      },
+      Kind::Windows1252 => {
+        if bytes.is_ascii() {
+          return engine.text(bytes).map(Some);
+        }
+        let character = |byte: &u8| match byte {
+          0x80..=0x9F => PUNCTUATION[usize::from(byte - 0x80)],
+          byte => char::from(*byte),
+        };
+        let text: String = bytes.iter().map(character).collect();
+        engine.text(text.as_bytes()).map(Some)
+      },
+      Kind::Utf16Le | Kind::Utf16Be => {
+        let (pairs, rest) = bytes.as_chunks::<2>();
+        let units = pairs.iter().map(|pair| self.kind.unit(*pair));
+        let mut text = Vec::with_capacity(pairs.len() + rest.len());
+        for character in char::decode_utf16(units) {
+          match character {
+            Ok(character) => text.extend_from_slice(character.encode_utf16(&mut [0; 2])),
+            Err(_) if self.fatal => return Ok(None),
+            Err(_) => text.push(0xFFFD),
+          }
+        }
+        if !rest.is_empty() {
+          if self.fatal {
+            return Ok(None);
+          }
+          text.push(0xFFFD);
+        }
+        engine.units(&text).map(Some)
+      },
+    }
+  }
+}
+
+/// Of both the constructor and `decode`: an object, or nothing.
+fn options<'js>(ctx: &Ctx<'js>, options: &Value<'js>) -> Result<Option<Object<'js>>> {
+  if options.is_undefined() || options.is_null() {
+    return Ok(None);
+  }
+  match options.as_object() {
+    Some(options) => Ok(Some(options.clone())),
+    None => Err(check::invalid_type(ctx, "options", "of type object", options)),
+  }
+}
+
+/// The text of `input`, in the engine's own memory while it is read.
+fn decode_input<'c>(
+  call: &'c Call<'_, '_>,
+  decoding: &RefCell<Decoding>,
+  input: &Value<'_>,
+  goes_on: bool,
+) -> Result<Own<'c>> {
+  let mut decoding = decoding.borrow_mut();
+  read(call.ctx(), input, "input", |bytes| {
+    decoding.decode(call.ctx(), call.engine(), bytes, goes_on)
+  })
+}
+
+/// Do something with the bytes of an argument, which must not run a script.
+#[allow(unsafe_code)]
+pub(super) fn read<T>(
+  ctx: &Ctx<'_>,
+  input: &Value<'_>,
+  name: &str,
+  body: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
+  let Some(found) = crate::buffer::any_bytes(input)? else {
+    let expected = "an instance of ArrayBuffer or ArrayBufferView";
+    return Err(check::invalid_type(ctx, name, expected, input));
+  };
+  // SAFETY: the body runs no script, which alone could give the memory away.
+  body(unsafe { crate::buffer::coding::memory(found) })
+}
+
+/// What a `TextDecoder` is, below its prototype.
+#[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
+#[rquickjs::class]
+struct TextDecoder {
+  #[qjs(skip_trace)]
+  decoding: RefCell<Decoding>,
+}
+
+fn on<T>(call: &Call<'_, '_>, body: impl FnOnce(&RefCell<Decoding>) -> Result<T>) -> Result<T> {
+  let this = instance::<TextDecoder>(&call.this()).ok_or_else(|| check::invalid_this(call.ctx(), NAME))?;
+  body(&this.borrow().decoding)
+}
+
+const NEW: Native = |call| {
+  call.needs_new(NAME)?;
+  let decoding = RefCell::new(Decoding::asked(&call)?);
+  call.instance(NAME, TextDecoder { decoding })
+};
+
+const DECODE: Native = |call| {
+  let text = on(&call, |decoding| {
+    let (input, goes_on) = (call.arg(0), options(call.ctx(), &call.arg(1))?);
+    let goes_on = match goes_on {
+      Some(options) => truthy(&options.read::<Value<'_>>("stream")?)?,
+      None => false,
+    };
+    if input.is_undefined() {
+      return decoding.borrow_mut().decode(call.ctx(), call.engine(), &[], goes_on);
+    }
+    decode_input(&call, decoding, &input, goes_on)
+  })?;
+  Ok(call.give(text))
+};
+
+pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
+  let Some(prototype) = Class::<TextDecoder>::prototype(ctx)? else {
+    return Ok(());
+  };
+  getter(&prototype, true, "encoding", |call| {
+    on(&call, |decoding| call.answer(decoding.borrow().encoding()))
+  })?;
+  getter(&prototype, true, "fatal", |call| {
+    on(&call, |decoding| call.answer(decoding.borrow().fatal))
+  })?;
+  getter(&prototype, true, "ignoreBOM", |call| {
+    on(&call, |decoding| call.answer(decoding.borrow().ignores_mark))
+  })?;
+  methods(&prototype, true, &[("decode", 0, DECODE)])?;
+  super::publish(ctx, NAME, &prototype, &class(ctx, NAME, 0, &prototype, &[], NEW)?)
 }
 
 /// An `ArrayBuffer`, a shared one, or a view of either.

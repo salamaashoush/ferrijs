@@ -427,8 +427,7 @@ pub(super) fn define(fs: &Object<'_>) -> Result<()> {
     let this = call.this();
     let dir = this.as_object().and_then(Class::<Dir>::from_object);
     let Some(dir) = dir else {
-      let message = "Value of \"this\" must be of type Dir";
-      return Err(coded(call.ctx(), "TypeError", "ERR_INVALID_THIS", message));
+      return Err(check::invalid_this(call.ctx(), "Dir"));
     };
     let root = dir.borrow().root.clone();
     answer_name(call.ctx(), root.as_os_str(), None)

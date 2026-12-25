@@ -1,16 +1,12 @@
 //! `Buffer`, `Blob` and `File`.
 
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0
-use crate::utils::native::{Call, native};
-use crate::utils::{
-  object::define_subclass,
-  primordials::{BasePrimordials, Primordial},
-};
+use self::search::LONGEST;
+use crate::utils::native::{Call, Native, accessor, native};
+use crate::utils::primordials::{BasePrimordials, Primordial};
 use rquickjs::{
-  Ctx, Function, Object, Result, Value,
-  function::{Args, Constructor, Rest},
+  Ctx, Object, Result, Value,
   module::{Declarations, Exports, ModuleDef},
+  object::Property,
 };
 
 pub use self::array_buffer_view::*;
@@ -21,7 +17,10 @@ pub use self::file::*;
 mod array_buffer_view;
 mod blob;
 mod class;
+pub(crate) mod coding;
 mod file;
+mod numbers;
+mod search;
 mod transcode;
 
 pub struct BufferModule;
@@ -74,8 +73,12 @@ pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     }
   }
   let constants = Object::new(ctx.clone())?;
-  constants.set("MAX_LENGTH", u32::MAX)?;
-  constants.set("MAX_STRING_LENGTH", LONGEST_STRING)?;
+  for (name, value) in [
+    ("MAX_LENGTH", LONGEST),
+    ("MAX_STRING_LENGTH", f64::from(LONGEST_STRING)),
+  ] {
+    constants.prop(name, Property::from(value).enumerable())?;
+  }
   namespace.set("constants", constants)?;
   let is_ascii = native(ctx, "isAscii", 1, &[], |call| is_text(&call, <[u8]>::is_ascii))?;
   let is_utf8 = native(ctx, "isUtf8", 1, &[], |call| {
@@ -98,9 +101,21 @@ pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   })?;
   namespace.set("isLatin1", is_latin1)?;
   namespace.set("transcode", native(ctx, "transcode", 3, &[], transcode::TRANSCODE)?)?;
-  namespace.set("kMaxLength", u32::MAX)?;
+  namespace.set("kMaxLength", LONGEST)?;
   namespace.set("kStringMaxLength", LONGEST_STRING)?;
-  namespace.set("INSPECT_MAX_BYTES", 50)?;
+  let get: Native = |call| call.answer(crate::node::render::buffer_bytes_shown(call.ctx()));
+  accessor(
+    &namespace,
+    true,
+    "INSPECT_MAX_BYTES",
+    &[],
+    get,
+    Some(|call| {
+      let most = crate::node::check::number(call.ctx(), &call.arg(0), "INSPECT_MAX_BYTES", 0.0)?;
+      crate::node::render::show_buffer_bytes(call.ctx(), most);
+      call.undefined()
+    }),
+  )?;
   Ok(namespace)
 }
 
@@ -110,29 +125,12 @@ pub(crate) fn reserve_primordials(ctx: &Ctx<'_>) {
   BufferPrimordials::reserve(ctx);
 }
 
-pub fn init<'js>(ctx: &Ctx<'js>) -> Result<()> {
+pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   BasePrimordials::init(ctx)?;
 
-  // Buffer extends the native Uint8Array: it forwards construction to the
-  // Uint8Array constructor and inherits its static and prototype members.
   let uint8array = BasePrimordials::get(ctx)?.constructor_uint8array.clone();
-  let buffer_ctor = define_subclass(
-    ctx,
-    stringify!(Buffer),
-    &uint8array,
-    |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-      let uint8array = &BasePrimordials::get(&ctx)?.constructor_uint8array;
-      let mut ctor_args = Args::new(ctx.clone(), args.0.len());
-      ctor_args.push_args(args.0)?;
-      ctor_args.construct::<Value<'_>>(uint8array)
-    },
-  )?;
-  let buffer: Object<'_> = Object::from_value(buffer_ctor.into_value())?;
-  set_prototype(ctx, buffer)?;
-
+  class::install(ctx, &uint8array)?;
   BufferPrimordials::init(ctx)?;
-
-  add_missing_prototype_methods(ctx)?;
 
   // Blob
   rquickjs::Class::<Blob<'_>>::define(&ctx.globals())?;
@@ -149,52 +147,6 @@ pub fn init<'js>(ctx: &Ctx<'js>) -> Result<()> {
   let _ = BufferPrimordials::get(ctx)?;
 
   Ok(())
-}
-
-/// Node `Buffer` prototype methods the class macro cannot put there.
-fn add_missing_prototype_methods<'js>(ctx: &Ctx<'js>) -> Result<()> {
-  let buffer: Constructor<'js> = ctx.globals().get(stringify!(Buffer))?;
-  let prototype: Object<'js> = buffer.get(rquickjs::atom::PredefinedAtom::Prototype)?;
-
-  class::define(
-    &prototype,
-    "equals",
-    Function::new(
-      ctx.clone(),
-      |this: rquickjs::function::This<Object<'js>>, other: Object<'js>| -> Result<bool> {
-        let (a, b) = (bytes_of(&this.0)?, bytes_of(&other)?);
-        Ok(a == b)
-      },
-    )?,
-  )?;
-
-  class::define(
-    &prototype,
-    "toJSON",
-    Function::new(
-      ctx.clone(),
-      |ctx: Ctx<'js>, this: rquickjs::function::This<Object<'js>>| -> Result<Object<'js>> {
-        let json = Object::new(ctx.clone())?;
-        json.set("type", "Buffer")?;
-        json.set("data", bytes_of(&this.0)?)?;
-        Ok(json)
-      },
-    )?,
-  )?;
-
-  // The string-aware search and fill, `compare` and the
-  // byte swaps. Ours, in `node/buffer.rs`.
-  crate::node::buffer::install(ctx, &buffer, &prototype)?;
-
-  Ok(())
-}
-
-/// The bytes behind a `Buffer` (or any `Uint8Array` view).
-fn bytes_of(object: &Object<'_>) -> Result<Vec<u8>> {
-  match crate::utils::bytes::ObjectBytes::from_array_buffer(object)? {
-    Some(bytes) => Ok(bytes.as_bytes(object.ctx())?.to_vec()),
-    None => Ok(Vec::new()),
-  }
 }
 
 /// Point `File.prototype` at `Blob.prototype`, which is what makes a

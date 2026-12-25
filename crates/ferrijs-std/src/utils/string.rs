@@ -1,13 +1,4 @@
-use rquickjs::{Coerced, Result, Value};
-
-#[inline]
-pub fn get_string(value: &Value<'_>) -> Result<Option<String>> {
-  if let Some(val) = value.as_string() {
-    let string = val.to_string()?;
-    return Ok(Some(string));
-  }
-  Ok(None)
-}
+use rquickjs::{Coerced, Value};
 
 #[must_use]
 pub fn get_coerced_string(value: &Value<'_>) -> Option<String> {

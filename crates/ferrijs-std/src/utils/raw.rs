@@ -251,6 +251,23 @@ impl<'c> Engine<'c> {
     self.own(unsafe { qjs::JS_NewStringLen(self.ctx, text.as_ptr().cast(), text.len() as _) })
   }
 
+  /// An array of these bytes, as numbers.
+  pub fn bytes_list(self, bytes: &[u8]) -> Result<Own<'c>> {
+    let numbers: Vec<_> = bytes
+      .iter()
+      .map(|byte| qjs::JS_MKVAL(qjs::JS_TAG_INT, i32::from(*byte)))
+      .collect();
+    let count = i32::try_from(numbers.len()).unwrap_or(i32::MAX);
+    // SAFETY: numbers are references to nothing.
+    self.own(unsafe { qjs::JS_NewArrayFrom(self.ctx, count, numbers.as_ptr()) })
+  }
+
+  /// A string of these units of UTF-16.
+  pub fn units(self, units: &[u16]) -> Result<Own<'c>> {
+    // SAFETY: the units are read for the call.
+    self.own(unsafe { qjs::JS_NewStringUTF16(self.ctx, units.as_ptr(), units.len() as _) })
+  }
+
   #[must_use]
   pub fn undefined(self) -> Own<'c> {
     self.plain(qjs::JS_UNDEFINED)
@@ -479,6 +496,12 @@ impl<'a, 'c> Ref<'a, 'c> {
   #[must_use]
   pub fn is_string(self) -> bool {
     unsafe { qjs::JS_IsString(self.value) }
+  }
+
+  #[must_use]
+  pub fn is_big_int(self) -> bool {
+    let tag = unsafe { qjs::JS_VALUE_GET_TAG(self.value) };
+    tag == qjs::JS_TAG_BIG_INT || tag == qjs::JS_TAG_SHORT_BIG_INT
   }
 
   /// Whether it is a whole number that [`Self::int`] answers.

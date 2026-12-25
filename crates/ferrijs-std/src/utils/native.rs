@@ -11,8 +11,9 @@ use std::ptr::NonNull;
 
 use super::raw::{Engine, Own, Ref};
 use rquickjs::atom::PredefinedAtom;
+use rquickjs::class::JsClass;
 use rquickjs::object::Property;
-use rquickjs::{Ctx, FromJs, Function, IntoJs, Object, Result, Value, qjs};
+use rquickjs::{Class, Ctx, FromJs, Function, IntoJs, Object, Result, Value, qjs};
 
 /// A call of a [`Native`].
 pub struct Call<'a, 'js> {
@@ -248,6 +249,30 @@ impl<'js> Call<'_, 'js> {
     let asked: Value<'js> = asked.get(PredefinedAtom::Prototype)?;
     let asked = Ref::of(&asked);
     Ok(asked.is_same(self.held_ref(0)) || asked.inherits(self.held_ref(0))?)
+  }
+
+  /// Refuse a call of a [`class`] without `new`.
+  pub fn needs_new(&self, name: &str) -> Result<()> {
+    if self.is_new()? {
+      return Ok(());
+    }
+    let message = format!("Class constructor {name} cannot be invoked without 'new'");
+    Err(rquickjs::Exception::throw_type(&self.ctx, &message))
+  }
+
+  /// What a [`class`] of `C`'s prototype answers `new` with, whichever class of its line
+  /// that was for.
+  pub fn instance<C: JsClass<'js>>(&self, name: &str, value: C) -> Result<Value<'js>> {
+    let this = self.this();
+    let Some(asked) = this.as_function() else {
+      return self.needs_new(name).and_then(|()| self.undefined());
+    };
+    let made = Class::instance(self.ctx.clone(), value)?;
+    let asked: Value<'js> = asked.get(PredefinedAtom::Prototype)?;
+    if !Ref::of(&asked).is_same(self.held_ref(0)) {
+      made.set_prototype(asked.as_object())?;
+    }
+    Ok(made.into_value())
   }
 
   /// The object a constructor is to fill in: a new one under `new`, whichever

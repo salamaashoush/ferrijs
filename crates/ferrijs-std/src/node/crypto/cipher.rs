@@ -1,60 +1,19 @@
 //! `Cipheriv` and `Decipheriv`, after Node 27's `lib/internal/crypto/cipher.js`.
 
 use rquickjs::class::Trace;
-use rquickjs::{Class, Ctx, IntoJs as _, JsLifetime, Object, Result, Value};
+use rquickjs::{Class, Ctx, JsLifetime, Object, Result, Value};
 
 use super::fault::{Fault, PROVIDER};
 use super::given::{self, bytes_as, encoded, member, output_encoding, with_bytes};
 use super::hash::{whole_text, with_options};
 use super::{crypto, new_target, objects};
 use crate::crypto::running::{LIST, Listed, Running, Wrong};
-use crate::encoding::Encoder;
 use crate::node::net::args::invoke;
 use crate::node::render::text_of;
 use crate::node::{check, coded};
+use crate::string_decoder::Pieces;
 use crate::utils::native::{Call, Native, class, methods};
-
-/// Bytes on their way out as text, of which only whole characters go.
-struct Writer {
-  name: String,
-  encoder: Encoder,
-  held: Vec<u8>,
-}
-
-impl Writer {
-  fn write(&mut self, bytes: Vec<u8>, last: bool) -> std::result::Result<String, String> {
-    self.held.extend(bytes);
-    let whole = if last {
-      self.held.len()
-    } else {
-      match &self.encoder {
-        Encoder::Base64 | Encoder::Base64Url => self.held.len() / 3 * 3,
-        Encoder::Utf16le | Encoder::Utf16be => self.held.len() / 2 * 2,
-        Encoder::Utf8 => whole_characters(&self.held),
-        _ => self.held.len(),
-      }
-    };
-    let rest = self.held.split_off(whole);
-    let out = std::mem::replace(&mut self.held, rest);
-    self.encoder.encode_to_string(&out, true)
-  }
-}
-
-/// How much of some UTF-8 there is without the character it may stop in.
-fn whole_characters(bytes: &[u8]) -> usize {
-  for back in 1..=bytes.len().min(3) {
-    let at = bytes.len() - back;
-    let long = match bytes[at] {
-      0xc2..=0xdf => 2,
-      0xe0..=0xef => 3,
-      0xf0..=0xf4 => 4,
-      0x80..=0xbf => continue,
-      _ => break,
-    };
-    return if back < long { at } else { bytes.len() };
-  }
-  bytes.len()
-}
+use crate::utils::raw::Engine;
 
 /// What a `Cipheriv` or a `Decipheriv` is, below its prototype.
 #[rquickjs::class]
@@ -72,7 +31,7 @@ pub struct Ciphering {
   #[qjs(skip_trace)]
   tag: Option<Vec<u8>>,
   #[qjs(skip_trace)]
-  writer: Option<Writer>,
+  pieces: Option<Pieces>,
 }
 
 fn of_this<'js>(call: &Call<'_, 'js>) -> Result<Class<'js, Ciphering>> {
@@ -148,7 +107,7 @@ fn new_cipher<'js>(call: &Call<'_, 'js>, prototype: Object<'js>, encrypts: bool)
       sealed,
       tag_length,
       tag: None,
-      writer: None,
+      pieces: None,
     },
     prototype,
   )?;
@@ -186,15 +145,13 @@ fn given_out<'js>(
   encoding: &Value<'js>,
   last: bool,
 ) -> Result<Value<'js>> {
-  let Some(encoder) = output_encoding(ctx, encoding)? else {
+  let Some(coding) = output_encoding(ctx, encoding)? else {
     return encoded(ctx, bytes, None);
   };
   let mut ciphering = ciphering.borrow_mut();
-  let name = text_of(encoding)?;
-  if let Some(writer) = &ciphering.writer
-    && std::mem::discriminant(&writer.encoder) != std::mem::discriminant(&encoder)
-  {
-    let reason = format!("cannot be changed from '{}'", writer.name);
+  let pieces = ciphering.pieces.get_or_insert_with(|| Pieces::new(coding));
+  if pieces.coding != coding {
+    let reason = format!("cannot be changed from '{}'", pieces.coding.name());
     return Err(check::invalid_value(
       ctx,
       "TypeError",
@@ -203,15 +160,12 @@ fn given_out<'js>(
       &reason,
     ));
   }
-  let writer = ciphering.writer.get_or_insert_with(|| Writer {
-    name,
-    encoder,
-    held: Vec::new(),
-  });
-  let text = writer.write(bytes, last);
-  text
-    .map_err(|message| rquickjs::Exception::throw_message(ctx, &message))?
-    .into_js(ctx)
+  let text = if last {
+    pieces.end(Engine::new(ctx), &bytes)
+  } else {
+    pieces.write(Engine::new(ctx), &bytes)
+  };
+  Ok(text?.into_value(ctx))
 }
 
 fn pass<'js>(ctx: &Ctx<'js>, ciphering: &Class<'js, Ciphering>, data: &[u8]) -> Result<Vec<u8>> {
@@ -417,16 +371,4 @@ pub(super) fn define<'js>(
   module.set("Decipheriv", class(ctx, "Decipheriv", 4, decipher, &[], DECIPHER)?)?;
   methods(decipher, true, BOTH)?;
   methods(decipher, true, &[("setAuthTag", 2, SET_AUTH_TAG)])
-}
-
-#[cfg(test)]
-mod tests {
-  use super::whole_characters;
-
-  #[test]
-  fn a_character_is_not_cut() {
-    let text = "a\u{e9}\u{20ac}\u{1f600}".as_bytes();
-    let whole: Vec<usize> = (0..=text.len()).map(|end| whole_characters(&text[..end])).collect();
-    assert_eq!(whole, [0, 1, 1, 3, 3, 3, 6, 6, 6, 6, 10]);
-  }
 }

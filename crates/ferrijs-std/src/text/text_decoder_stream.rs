@@ -1,102 +1,98 @@
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0
+//! `TextDecoderStream`, after the Encoding Standard and Node 27.
+
 use std::cell::RefCell;
 
-use crate::stream_web::{Outlet, Transformer, transform_stream};
-use rquickjs::{Ctx, Object, Result, Value, atom::PredefinedAtom, function::Opt};
+use rquickjs::{Class, Ctx, Result, Value};
 
-use crate::text::text_decoder::TextDecoder;
+use super::text_decoder::{Decoding, read};
+use crate::node::check;
+use crate::stream_web::{Outlet, Transformer, show, transform_stream};
+use crate::utils::instance::instance;
+use crate::utils::native::{Call, class, getter};
+use crate::utils::raw::{Engine, Own};
 
-#[rquickjs::class]
+const NAME: &str = "TextDecoderStream";
+
+/// What a `TextDecoderStream` is, below its prototype.
 #[derive(rquickjs::class::Trace, rquickjs::JsLifetime)]
-pub struct TextDecoderStream<'js> {
+#[rquickjs::class]
+struct TextDecoderStream<'js> {
   #[qjs(skip_trace)]
-  encoding: String,
+  encoding: &'static str,
   #[qjs(skip_trace)]
   fatal: bool,
   #[qjs(skip_trace)]
-  ignore_bom: bool,
+  ignores_mark: bool,
   readable: Value<'js>,
   writable: Value<'js>,
 }
 
-#[rquickjs::methods(rename_all = "camelCase")]
-impl<'js> TextDecoderStream<'js> {
-  #[qjs(constructor)]
-  pub fn new(ctx: Ctx<'js>, label: Opt<Value<'js>>, options: Opt<Value<'js>>) -> Result<Self> {
-    let decoder = TextDecoder::new(ctx.clone(), label, options)?;
-    let encoding = decoder.encoding().to_owned();
-    let fatal = decoder.fatal();
-    let ignore_bom = decoder.ignore_bom();
-    let (readable, writable) = transform_stream(&ctx, Decoding(RefCell::new(decoder)))?;
-
-    Ok(Self {
-      encoding,
-      fatal,
-      ignore_bom,
-      readable,
-      writable,
-    })
-  }
-
-  #[qjs(get)]
-  fn encoding(&self) -> &str {
-    &self.encoding
-  }
-
-  #[qjs(get, rename = "fatal")]
-  fn fatal(&self) -> bool {
-    self.fatal
-  }
-
-  #[qjs(get, rename = "ignoreBOM")]
-  fn ignore_bom(&self) -> bool {
-    self.ignore_bom
-  }
-
-  #[qjs(get)]
-  fn readable(&self) -> Value<'js> {
-    self.readable.clone()
-  }
-
-  #[qjs(get)]
-  fn writable(&self) -> Value<'js> {
-    self.writable.clone()
-  }
-
-  #[qjs(prop, rename = PredefinedAtom::SymbolToStringTag, configurable)]
-  #[must_use]
-  pub fn to_string_tag() -> &'static str {
-    stringify!(TextDecoderStream)
-  }
+fn on<'js>(call: &Call<'_, 'js>) -> Result<Class<'js, TextDecoderStream<'js>>> {
+  instance(&call.this()).ok_or_else(|| check::invalid_this(call.ctx(), NAME))
 }
 
-struct Decoding(RefCell<TextDecoder>);
+pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
+  let Some(prototype) = Class::<TextDecoderStream<'_>>::prototype(ctx)? else {
+    return Ok(());
+  };
+  getter(&prototype, true, "encoding", |call| {
+    let encoding = on(&call)?.borrow().encoding;
+    call.answer(encoding)
+  })?;
+  getter(&prototype, true, "fatal", |call| {
+    let fatal = on(&call)?.borrow().fatal;
+    call.answer(fatal)
+  })?;
+  getter(&prototype, true, "ignoreBOM", |call| {
+    let ignores_mark = on(&call)?.borrow().ignores_mark;
+    call.answer(ignores_mark)
+  })?;
+  getter(&prototype, true, "readable", |call| {
+    Ok(on(&call)?.borrow().readable.clone())
+  })?;
+  getter(&prototype, true, "writable", |call| {
+    Ok(on(&call)?.borrow().writable.clone())
+  })?;
+  show::wrapper::<TextDecoderStream<'_>>(ctx, |call| {
+    let members = ["encoding", "fatal", "ignoreBOM", "readable", "writable"];
+    show::members(&call, NAME, &members)
+  })?;
+  let made = class(ctx, NAME, 0, &prototype, &[], |call| {
+    call.needs_new(NAME)?;
+    let decoding = Decoding::asked(&call)?;
+    let (encoding, fatal, ignores_mark) = (decoding.encoding(), decoding.fatal, decoding.ignores_mark);
+    let (readable, writable) = transform_stream(call.ctx(), Pieces(RefCell::new(decoding)))?;
+    let stream = TextDecoderStream {
+      encoding,
+      fatal,
+      ignores_mark,
+      readable,
+      writable,
+    };
+    call.instance(NAME, stream)
+  })?;
+  super::publish(ctx, NAME, &prototype, &made)
+}
 
-impl Transformer for Decoding {
+struct Pieces(RefCell<Decoding>);
+
+impl Transformer for Pieces {
   fn transform<'js>(&self, ctx: &Ctx<'js>, chunk: Value<'js>, out: &Outlet<'js>) -> Result<()> {
-    if chunk.is_undefined() {
-      let expected = "an instance of ArrayBuffer or ArrayBufferView";
-      return Err(crate::node::check::invalid_type(ctx, "chunk", expected, &chunk));
-    }
-    let options = Object::new(ctx.clone())?;
-    options.set("stream", true)?;
-    let text = self
-      .0
-      .borrow_mut()
-      .decode(ctx.clone(), Opt(Some(chunk)), Opt(Some(options.into_value())))?;
-    give(ctx, &text, out)
+    let text = read(ctx, &chunk, "chunk", |bytes| {
+      self.0.borrow_mut().decode(ctx, Engine::new(ctx), bytes, true)
+    })?;
+    give(ctx, text, out)
   }
 
   fn flush<'js>(&self, ctx: &Ctx<'js>, out: &Outlet<'js>) -> Result<()> {
-    let text = self.0.borrow_mut().decode(ctx.clone(), Opt(None), Opt(None))?;
-    give(ctx, &text, out)
+    let text = self.0.borrow_mut().decode(ctx, Engine::new(ctx), &[], false)?;
+    give(ctx, text, out)
   }
 }
 
-fn give<'js>(ctx: &Ctx<'js>, text: &str, out: &Outlet<'js>) -> Result<()> {
-  if text.is_empty() {
+fn give<'js>(ctx: &Ctx<'js>, text: Own<'_>, out: &Outlet<'js>) -> Result<()> {
+  if text.by_ref().is_empty_text() {
     return Ok(());
   }
-  out.chunk(&rquickjs::String::from_str(ctx.clone(), text)?.into_value())
+  out.chunk(&text.into_value(ctx))
 }

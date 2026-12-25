@@ -93,7 +93,7 @@ fn public_key<'js>(call: &Call<'_, 'js>) -> Result<Value<'js>> {
     Some(own) => written(&own.public, form),
     None => return Err(failed(ctx, "Failed to get ECDH public key")),
   };
-  encoded(ctx, point, output_encoding(ctx, &call.arg(0))?.as_ref())
+  encoded(ctx, point, output_encoding(ctx, &call.arg(0))?)
 }
 
 const GENERATE_KEYS: Native = |call| {
@@ -113,7 +113,7 @@ const GET_PRIVATE_KEY: Native = |call| {
   let own = own.ok_or_else(|| failed(ctx, "Failed to get ECDH private key"))?;
   // A number, so without zeros before it.
   let start = own.iter().position(|byte| *byte != 0).unwrap_or(0);
-  encoded(ctx, own[start..].to_vec(), output_encoding(ctx, &call.arg(0))?.as_ref())
+  encoded(ctx, own[start..].to_vec(), output_encoding(ctx, &call.arg(0))?)
 };
 
 const SET_PRIVATE_KEY: Native = |call| {
@@ -160,7 +160,7 @@ const COMPUTE_SECRET: Native = |call| {
   let own = agreeing.own.as_ref().filter(|own| own.is_private());
   let secret = own.and_then(|own| own.agree(&other).ok());
   let secret = secret.ok_or_else(|| failed(ctx, "Failed to compute ECDH key"))?;
-  encoded(ctx, secret, output_encoding(ctx, &call.arg(2))?.as_ref())
+  encoded(ctx, secret, output_encoding(ctx, &call.arg(2))?)
 };
 
 const CONVERT_KEY: Native = |call| {
@@ -169,13 +169,13 @@ const CONVERT_KEY: Native = |call| {
   let key = bytes_as(ctx, &call.arg(0), &call.arg(2), "key", given::BYTES)?;
   let form = form_of(ctx, &call.arg(4))?;
   if key.is_empty() {
-    return encoded(ctx, key, output_encoding(ctx, &call.arg(3))?.as_ref());
+    return encoded(ctx, key, output_encoding(ctx, &call.arg(3))?);
   }
   let curve = curve_of(ctx, &call.arg(1))?;
   let pair =
     Pair::from_public(Algorithm::Ec(curve), &key).map_err(|_| failed(ctx, "Failed to convert Buffer to EC_POINT"))?;
   let point = written(&pair.public, form);
-  encoded(ctx, point, output_encoding(ctx, &call.arg(3))?.as_ref())
+  encoded(ctx, point, output_encoding(ctx, &call.arg(3))?)
 };
 
 fn pair_of(key: Key) -> Outcome<Arc<Pair>> {

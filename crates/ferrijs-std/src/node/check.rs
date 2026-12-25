@@ -175,6 +175,12 @@ pub(crate) fn truthy(value: &Value<'_>) -> Result<bool> {
   }
 }
 
+/// `ERR_INVALID_THIS`.
+pub(crate) fn invalid_this(ctx: &Ctx<'_>, class: &str) -> rquickjs::Error {
+  let message = format!("Value of \"this\" must be of type {class}");
+  super::coded(ctx, "TypeError", "ERR_INVALID_THIS", &message)
+}
+
 /// `ERR_MISSING_ARGS`.
 pub(crate) fn missing(ctx: &Ctx<'_>, names: &[&str]) -> rquickjs::Error {
   let quoted: Vec<String> = names.iter().map(|name| format!("\"{name}\"")).collect();

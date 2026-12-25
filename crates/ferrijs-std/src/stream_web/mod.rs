@@ -293,8 +293,7 @@ impl<'a, 'js> W<'a, 'js> {
   }
 
   fn invalid_this(self, class: &str) -> rquickjs::Error {
-    let message = format!("Value of \"this\" must be of type {class}");
-    coded(self.ctx, "TypeError", "ERR_INVALID_THIS", &message)
+    crate::node::check::invalid_this(self.ctx, class)
   }
 
   /// `ERR_INVALID_ARG_VALUE`

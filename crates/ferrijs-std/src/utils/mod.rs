@@ -2,6 +2,7 @@ pub(crate) mod alloc;
 pub(crate) mod any_of;
 pub(crate) mod array_buffer;
 pub mod bytes;
+pub(crate) mod chars;
 pub(crate) mod error_messages;
 pub(crate) mod macros;
 pub(crate) mod mc_oneshot;
@@ -13,7 +14,6 @@ pub(crate) mod result;
 pub(crate) mod string;
 pub(crate) mod sysinfo;
 
-pub(crate) mod given;
 #[doc(hidden)]
 pub mod harden;
 #[doc(hidden)]

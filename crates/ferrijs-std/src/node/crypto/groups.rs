@@ -7,9 +7,9 @@ use rquickjs::{ArrayBuffer, Class, Ctx, JsLifetime, Object, Result, Value};
 use super::fault::{Fault, Library, Outcome};
 use super::given::{self, bytes_as, encoded, member, output_encoding};
 use super::{crypto, job, new_target};
+use crate::buffer::coding::Coding;
 use crate::crypto::own::number::{Modulus, is_below, is_prime, less, minus, remainder, stripped, sum};
 use crate::crypto::random;
-use crate::encoding::Encoder;
 use crate::node::render::text_of;
 use crate::node::{check, coded};
 use crate::utils::native::{Call, Native, class, methods};
@@ -200,7 +200,7 @@ fn new_field<'js>(call: &Call<'_, 'js>, prototype: Object<'js>) -> Result<Value<
   }
   let is_encoding = encoding.is_string() && {
     let name = text_of(&encoding)?;
-    name == "buffer" || Encoder::from_str(&name).is_ok()
+    name == "buffer" || Coding::named(name.as_bytes()).is_some()
   };
   if check::truthy(&encoding)? && !is_encoding {
     (generator, generator_encoding) = (encoding, generator);
@@ -289,7 +289,7 @@ fn power(ctx: &Ctx<'_>, prime: &[u8], base: &[u8], exponent: &[u8]) -> Result<Ve
 
 fn answer<'js>(call: &Call<'_, 'js>, bytes: &[u8], at: usize) -> Result<Value<'js>> {
   let ctx = call.ctx();
-  encoded(ctx, bytes.to_vec(), output_encoding(ctx, &call.arg(at))?.as_ref())
+  encoded(ctx, bytes.to_vec(), output_encoding(ctx, &call.arg(at))?)
 }
 
 const GENERATE_KEYS: Native = |call| {
