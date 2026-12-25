@@ -147,6 +147,7 @@ async fn a_write_just_before_a_destroy_still_arrives() {
   assert_eq!(out, json!(true));
 }
 
+/// Windows takes two seconds to say that nobody listens, so an attempt is given longer.
 #[tokio::test]
 async fn several_addresses_are_tried_until_one_answers() {
   let out = eval(
@@ -154,7 +155,7 @@ async fn several_addresses_are_tried_until_one_answers() {
     "const server = await serve({}, (socket) => socket.end('hello'));
      const lookup = (host, options, done) => done(null, options.all ? [{ address: '::1', family: 6 }, { address: '127.0.0.1', family: 4 }] : '::1', 6);
      const { port } = server.address(); const events = [];
-     const socket = net.connect({ host: 'named.test', port, lookup });
+     const socket = net.connect({ host: 'named.test', port, lookup, autoSelectFamilyAttemptTimeout: 10000 });
      socket.on('connectionAttempt', (address) => events.push(address)).on('connectionAttemptFailed', (...of) => events.push(of[3].code));
      const answer = await text(socket); const tried = socket.autoSelectFamilyAttemptedAddresses.length; server.close();
      const gone = net.connect({ host: 'named.test', port, lookup }); const [error] = await once(gone, 'error');
