@@ -174,3 +174,30 @@ async fn a_value_without_end_is_cut_short() {
   .await;
   assert_eq!(out, json!([true, true]));
 }
+
+/// What inherits from `Error` is shown as one, also where the engine has it for
+/// an ordinary object.
+#[tokio::test]
+async fn a_dom_exception_is_shown_as_the_error_it_is() {
+  let realm = ferrijs::Runtime::builder().build().await.expect("runtime");
+  let run = realm
+    .eval_script(
+      "const { inspect } = require('util'); const first = (value) => inspect(value).split('\\n')[0];
+       const written = Object.assign(Object.create(Error.prototype), { stack: 'written\\n    at one' });
+       return [first(new DOMException('gone', 'AbortError')), first(new DOMException('gone')),
+         inspect({ e: new DOMException('gone', 'Own') }).includes('e: Own: gone'), inspect(Object.create(Error.prototype)),
+         inspect(written), inspect(new (class A { x = 1 })())]",
+      &[],
+      ferrijs::RunOptions::default(),
+    )
+    .await;
+  let expected = serde_json::json!([
+    "DOMException [AbortError]: gone",
+    "DOMException [Error]: gone",
+    true,
+    "[Error]",
+    "written\n    at one",
+    "A { x: 1 }"
+  ]);
+  assert_eq!(run.result.expect("run"), expected);
+}

@@ -407,6 +407,18 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   Ok(module)
 }
 
+/// Another of a `KeyObject` or a `CryptoKey`, for the same key; `None` for what is
+/// neither.
+pub(crate) fn cloned_key<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Option<Value<'js>>> {
+  if let Some(key) = objects::key_of(value) {
+    return objects::wrap(ctx, key).map(Some);
+  }
+  match rquickjs::Class::<crate::crypto::web::CryptoKey<'js>>::from_value(value) {
+    Ok(key) => key.borrow().made().into_js(ctx).map(Some),
+    Err(_) => Ok(None),
+  }
+}
+
 /// `require('crypto')`.
 pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   match loaded(ctx) {

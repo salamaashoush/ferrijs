@@ -734,8 +734,15 @@ impl<'js> Printer<'js> {
       return Ok(self.style(SPECIAL, format!("[Circular *{}]", index + 1)));
     }
 
-    let class = self.class_of(object);
+    let mut class = self.class_of(object);
     let constructor = self.constructor_of(object, &class)?;
+    // Node asks whether it is an instance of `Error`, which a `DOMException` is too.
+    if matches!(&*class, "Object" | "RustClass")
+      && !matches!(constructor.as_deref(), None | Some("Object"))
+      && self.is_error(object)?
+    {
+      class = "Error".into();
+    }
     let constructor = constructor.as_deref();
     let tag = self.tag_of(object, constructor)?;
     self.seen.push(address);
@@ -1031,7 +1038,9 @@ impl<'js> Printer<'js> {
               return Ok(Err(self.style(SPECIAL, named(fallback))));
             }
             for (name, value) in shown {
-              let value = self.indented(2, |printer| printer.print(&value, level + 1))?;
+              // A key takes a level for itself when it prints what it has.
+              let own = level + if constructor == Some("CryptoKey") { 2 } else { 1 };
+              let value = self.indented(2, |printer| printer.print(&value, own))?;
               let between = if constructor == Some("URLSearchParams") {
                 " =>"
               } else {
@@ -1264,6 +1273,7 @@ impl<'js> Printer<'js> {
       Some("AbortSignal") => &["aborted"],
       Some("AbortController") => &["signal"],
       Some("Blob") => &["size", "type"],
+      Some("CryptoKey") => &["type", "extractable", "algorithm", "usages"],
       Some("File") => &["size", "type", "name", "lastModified"],
       Some("Headers" | "URLSearchParams" | "FormData") => {
         let quoted = constructor == Some("URLSearchParams");
@@ -1351,6 +1361,19 @@ impl<'js> Printer<'js> {
     Ok(if tag == kind { base } else { tagged(base) })
   }
 
+  fn is_error(&self, object: &Object<'js>) -> Result<bool> {
+    let class: Object<'js> = self.ctx.globals().get("Error")?;
+    let wanted: Value<'js> = class.get(PredefinedAtom::Prototype)?;
+    let mut line = object.get_prototype();
+    while let Some(one) = line {
+      if one.as_value() == &wanted {
+        return Ok(true);
+      }
+      line = one.get_prototype();
+    }
+    Ok(false)
+  }
+
   /// An error as its stack, which the engine keeps without the first line.
   fn error(&self, object: &Object<'js>, constructor: Option<&str>, tag: &str, keys: &mut Keys<'js>) -> Result<String> {
     let text = |name: PredefinedAtom| -> Result<Option<String>> {
@@ -1402,7 +1425,7 @@ impl<'js> Printer<'js> {
     let stack = stack.trim_end();
     let mut printed = if stack.is_empty() {
       format!("[{title}]")
-    } else if stack.starts_with(&name) && !stack.trim_start().starts_with("at ") {
+    } else if !stack.trim_start().starts_with("at ") {
       stack.to_owned()
     } else {
       format!("{title}\n{stack}")

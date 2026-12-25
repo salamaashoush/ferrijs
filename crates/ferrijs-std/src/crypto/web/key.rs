@@ -190,6 +190,18 @@ impl Made {
 }
 
 impl CryptoKey<'_> {
+  /// What it takes to make another just like it.
+  pub(crate) fn made(&self) -> Made {
+    Made {
+      name: self.name,
+      stuff: self.stuff.clone(),
+      extractable: self.extractable,
+      usages: self.usages,
+      hash: self.hash,
+      length: self.length,
+    }
+  }
+
   pub(crate) fn pair(&self) -> Option<&Arc<Pair>> {
     match &self.stuff {
       Stuff::Pair(pair) => Some(pair),

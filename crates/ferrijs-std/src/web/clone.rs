@@ -295,6 +295,10 @@ impl<'c, 'js> Cloning<'c, 'js> {
       let copy = blob.borrow().clone();
       return Ok(self.own(Class::instance(self.ctx.clone(), copy)?.into_value()));
     }
+    #[cfg(feature = "crypto")]
+    if let Some(key) = crate::node::crypto::cloned_key(self.ctx, &given)? {
+      return Ok(self.own(key));
+    }
     Err(refuse(self.ctx, &self.shown(value)))
   }
 }
