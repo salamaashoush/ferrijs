@@ -365,7 +365,7 @@ impl<'a, 'js> K<'a, 'js> {
   }
 
   /// `Buffer.from(text, encoding)`
-  fn buffer_from(self, text: Ref<'_, '_>, encoding: Ref<'_, '_>) -> Result<Own<'a>> {
+  pub fn buffer_from(self, text: Ref<'_, '_>, encoding: Ref<'_, '_>) -> Result<Own<'a>> {
     let utf8 = encoding.is_undefined() || encoding.is(Ref::of(self.s.n.utf8.value()));
     if utf8 && text.is_string() {
       let whole = super::render::with_text(&text.to_value(self.ctx), |bytes| {
@@ -412,7 +412,7 @@ impl<'a, 'js> K<'a, 'js> {
   }
 
   /// Whether `encoding` is one a `Buffer` knows.
-  fn is_encoding(self, encoding: Ref<'_, '_>) -> Result<bool> {
+  pub fn is_encoding(self, encoding: Ref<'_, '_>) -> Result<bool> {
     if encoding.is(Ref::of(self.s.n.utf8.value())) {
       return Ok(true);
     }
@@ -446,6 +446,25 @@ impl<'a, 'js> K<'a, 'js> {
 pub(crate) fn user_high_water_mark(ctx: &Ctx<'_>) -> Result<Option<f64>> {
   let streams = streams(ctx)?;
   Ok(streams.told_bytes.get().then(|| streams.mark_bytes.get()))
+}
+
+/// Whether a stream has nothing to write and nothing in the way of its next
+/// write, which would go through `write` of ours.
+#[cfg(feature = "net")]
+pub(crate) fn writes_nothing<'js>(ctx: &Ctx<'js>, stream: &Object<'js>) -> Result<bool> {
+  let streams = streams(ctx)?;
+  let k = K { ctx, s: &streams };
+  let of = Ref::of(stream.as_value());
+  let Some(state) = k.w(of)? else {
+    return Ok(false);
+  };
+  Ok(
+    state.is_at_rest()
+      && of
+        .get(streams.n.write.id())?
+        .by_ref()
+        .is_same(Ref::of(&streams.ours.write)),
+  )
 }
 
 /// Fail a stream as its own code would, for code outside of here.

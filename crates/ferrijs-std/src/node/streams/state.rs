@@ -158,6 +158,13 @@ impl Held for State {
 }
 
 impl State {
+  /// Whether nothing is being written, waits to be, or keeps the next from it.
+  #[cfg(feature = "net")]
+  pub(super) fn is_at_rest(&self) -> bool {
+    const BUSY: u32 = writing::ENDING | writing::ENDED | writing::WRITING | writing::CORKED | writing::NEED_DRAIN;
+    self.length.get() == 0 && self.corked.get() == 0 && !self.has(BUSY) && !self.has(DESTROYED)
+  }
+
   pub fn has(&self, bits: u32) -> bool {
     self.bits.get() & bits != 0
   }

@@ -214,6 +214,21 @@ impl<'c> Engine<'c> {
     Own { engine: self, value }
   }
 
+  /// The name that `text` spells.
+  #[allow(unsafe_code)]
+  pub fn key(self, text: &str) -> Result<Key<'c>> {
+    // SAFETY: the bytes are read for the call, and the atom that is made is the
+    // key's to let go of.
+    let atom = unsafe { qjs::JS_NewAtomLen(self.raw(), text.as_ptr().cast(), text.len() as _) };
+    if atom == qjs::JS_ATOM_NULL {
+      return Err(rquickjs::Error::Exception);
+    }
+    Ok(Key {
+      id: Id(atom),
+      engine: self,
+    })
+  }
+
   pub fn undefined(self) -> Own<'c> {
     self.plain(qjs::JS_UNDEFINED)
   }

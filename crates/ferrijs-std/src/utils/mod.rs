@@ -15,6 +15,8 @@ pub(crate) mod string;
 pub(crate) mod sysinfo;
 
 pub(crate) mod given;
+#[cfg(feature = "net")]
+pub(crate) mod instance;
 pub(crate) mod iterate;
 pub(crate) mod kept;
 pub(crate) mod native;

@@ -52,7 +52,7 @@ impl<'js> URL<'js> {
       if let Ok(input) = input {
         let mut joined = base_url
           .join(input.as_str())
-          .map_err(|_| Exception::throw_type(&ctx, "Invalid URL"))?;
+          .map_err(|_| invalid(&ctx, input.as_str(), Some(&base)))?;
         super::restore_file_url_host(&base_url, &mut joined);
         return Self::from_url(ctx, joined);
       }
@@ -279,9 +279,25 @@ impl<'js> URL<'js> {
   }
 }
 
+/// `ERR_INVALID_URL`, with what was given.
+fn invalid(ctx: &Ctx<'_>, input: &str, base: Option<&str>) -> rquickjs::Error {
+  let made = crate::node::make_error(ctx, "TypeError", Some("ERR_INVALID_URL"), "Invalid URL").and_then(|error| {
+    let object: Object<'_> = error.get()?;
+    object.set("input", input)?;
+    if let Some(base) = base {
+      object.set("base", base)?;
+    }
+    Ok(error)
+  });
+  match made {
+    Ok(error) => ctx.throw(error),
+    Err(error) => error,
+  }
+}
+
 impl<'js> URL<'js> {
   pub fn from_str(ctx: Ctx<'js>, input: &str) -> Result<Self> {
-    let mut url: Url = input.parse().map_err(|_| Exception::throw_type(&ctx, "Invalid URL"))?;
+    let mut url: Url = input.parse().map_err(|_| invalid(&ctx, input, None))?;
     super::normalize_windows_drive_letter(&mut url);
     super::convert_trailing_space(&mut url);
     Self::build(ctx, url)

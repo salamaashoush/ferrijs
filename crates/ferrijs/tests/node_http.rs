@@ -199,3 +199,59 @@ async fn a_client_that_leaves_aborts_its_request() {
   .await;
   assert_eq!(out, json!(["aborted", "close"]));
 }
+
+/// The module of `fixtures/http_wire.mjs`, against what Node 27 made of it:
+///
+/// ```sh
+/// node --input-type=module -e "import r from './http_wire.mjs'; console.log(JSON.stringify(r)); process.exit()" > http_wire.node.json
+/// ```
+#[tokio::test]
+async fn the_bytes_and_the_order_of_events_are_those_of_node() {
+  let realm = Runtime::builder().permissions(loopback()).build().await.expect("realm");
+  let source = include_str!("fixtures/http_wire.mjs");
+  let run = realm
+    .eval_module_source("entry.mjs", source, &[], RunOptions::default())
+    .await;
+  let ours: serde_json::Value = run.result.unwrap_or_else(|error| panic!("{error}\n{:?}", error.stack));
+  let node: serde_json::Value = serde_json::from_str(include_str!("fixtures/http_wire.node.json")).expect("json");
+  let (ours, node) = (ours.as_object().expect("cases"), node.as_object().expect("cases"));
+  assert_eq!(ours.len(), node.len());
+  for (name, node) in node {
+    assert_eq!(&ours[name], node, "{name}");
+  }
+}
+
+#[tokio::test]
+async fn an_object_that_looks_like_a_url_brings_no_options_along() {
+  let out = eval(
+    loopback(),
+    "const server = await serve((request, response) => response.end(`${request.method} ${request.url} ${request.headers['x-own']}`));
+     const { port } = server.address();
+     const like = { href: 'http://127.0.0.1/', protocol: 'http:', hostname: '127.0.0.1', pathname: '/seen', search: '', hash: '', username: '',
+       password: '', port: String(port), socketPath: '/nowhere.sock', method: 'POST', headers: { 'x-own': 'smuggled' } };
+     const fetched = (url) => new Promise((resolve, reject) => http.get(url, async (answer) => resolve(await text(answer))).on('error', reject));
+     const own = Object.assign(new URL(`http://127.0.0.1:${port}/own`), { headers: { 'x-own': 'added' } });
+     const heard = [await fetched(like), await fetched(own)]; http.globalAgent.destroy(); server.close(); return heard",
+  )
+  .await;
+  assert_eq!(out, json!(["GET /seen undefined", "GET /own added"]));
+}
+
+/// Wherever the network cuts it, a request is the same one: also in the middle of
+/// a body whose handler has yet to answer, where what is left of it is not the
+/// next request.
+#[tokio::test]
+async fn a_request_may_arrive_in_any_two_pieces() {
+  let out = eval(
+    loopback(),
+    r"const server = await serve(async (request, response) => { await new Promise(setImmediate); response.end(`${request.headers.a}:${await text(request)}`) });
+     const whole = 'POST / HTTP/1.1\r\nHost: acme\r\nA: b\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n2;x=y\r\nde\r\n0\r\nT: u\r\n\r\n';
+     const inPieces = (at) => new Promise((resolve) => { const socket = net.connect(server.address().port, '127.0.0.1'); let all = '';
+       socket.setNoDelay(true).on('data', (part) => (all += part)).on('close', () => resolve(all.split('\r\n\r\n')[1])).on('error', () => {});
+       socket.write(whole.slice(0, at)); setTimeout(() => socket.write(whole.slice(at)), 3) });
+     const heard = new Set(await Promise.all(Array.from({ length: whole.length - 1 }, (_, at) => inPieces(at + 1))));
+     server.close(); return [...heard]",
+  )
+  .await;
+  assert_eq!(out, json!(["b:abcde"]));
+}

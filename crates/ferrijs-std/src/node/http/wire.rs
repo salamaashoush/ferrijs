@@ -9,12 +9,10 @@ use std::fmt::Write as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rquickjs::class::Trace;
-use rquickjs::{Array, Class, Ctx, IntoJs as _, JsLifetime, Object, Result, Value};
+use rquickjs::{Array, Ctx, IntoJs as _, JsLifetime, Object, Result, Value};
 
-use crate::buffer::Buffer;
 use crate::node::coded;
 use crate::utils::bytes::ObjectBytes;
-use crate::utils::given::Given;
 
 pub(super) const METHODS: &[&str] = &[
   "ACL",
@@ -147,7 +145,7 @@ const fn token_table() -> [bool; 256] {
 }
 static TOKEN: [bool; 256] = token_table();
 
-fn is_token(name: &[u8]) -> bool {
+pub(super) fn is_token(name: &[u8]) -> bool {
   !name.is_empty() && name.iter().all(|byte| TOKEN[usize::from(*byte)])
 }
 
@@ -192,6 +190,8 @@ pub(super) struct Reading {
   state: State,
   /// Whether the next response has no body whatever its head says.
   bodiless: bool,
+  /// How much of what came was well-formed, once something was not.
+  parsed: usize,
 }
 
 /// A head taken apart. The fields are places in `text`.
@@ -252,81 +252,6 @@ pub(super) trait Sink {
   fn end(&mut self, trailers: &[(&[u8], &[u8])]) -> Result<Flow>;
 }
 
-/// One connection's messages, in the direction they arrive.
-#[derive(Trace, JsLifetime)]
-#[rquickjs::class]
-pub struct HttpReader {
-  #[qjs(skip_trace)]
-  reading: RefCell<(Reading, Unread)>,
-}
-
-/// What came of a line or a head that is not all there.
-#[derive(Default)]
-struct Unread {
-  bytes: Vec<u8>,
-  failed: bool,
-}
-
-// What `feed` answers with: a list of these, each before what it is about.
-const HEAD: i32 = 1;
-const BODY: i32 = 2;
-const END: i32 = 3;
-const TAKEN_OVER: i32 = 4;
-const FAULT: i32 = 5;
-
-/// Collects what is heard, for `http.js` to go through.
-struct Events<'js> {
-  ctx: Ctx<'js>,
-  list: Array<'js>,
-  count: usize,
-}
-
-impl<'js> Events<'js> {
-  fn push(&mut self, kind: i32, about: Value<'js>) -> Result<()> {
-    self.list.set(self.count, kind)?;
-    self.list.set(self.count + 1, about)?;
-    self.count += 2;
-    Ok(())
-  }
-}
-
-impl Sink for Events<'_> {
-  fn head(&mut self, head: Head<'_>) -> Result<Flow> {
-    let ctx = self.ctx.clone();
-    let object = Object::new(ctx.clone())?;
-    if head.method.is_empty() {
-      object.set("status", head.status)?;
-      object.set("reason", latin1(&ctx, head.reason)?)?;
-    } else {
-      object.set("method", head.method)?;
-      object.set("url", latin1(&ctx, head.url)?)?;
-    }
-    object.set("minor", head.minor)?;
-    object.set("raw", raw_fields(&ctx, head.text, &head.fields)?)?;
-    object.set("keepAlive", head.keep_alive)?;
-    object.set("upgrade", head.upgrade)?;
-    object.set("closes", head.closes)?;
-    object.set("host", head.host)?;
-    if let Some(expect) = head.expect {
-      object.set("expect", latin1(&ctx, expect)?)?;
-    }
-    self.push(HEAD, object.into_value())?;
-    // If nobody takes it over, it goes on from here as it was.
-    Ok(if head.upgrade { Flow::Stop } else { Flow::Go })
-  }
-
-  fn body(&mut self, bytes: &[u8]) -> Result<()> {
-    let bytes = Buffer(bytes.to_vec()).into_js(&self.ctx)?;
-    self.push(BODY, bytes)
-  }
-
-  fn end(&mut self, trailers: &[(&[u8], &[u8])]) -> Result<Flow> {
-    let about = trailers_of(&self.ctx, trailers)?;
-    self.push(END, about)?;
-    Ok(Flow::Go)
-  }
-}
-
 /// `rawTrailers`, or `undefined` for a message that had none.
 pub(super) fn trailers_of<'js>(ctx: &Ctx<'js>, trailers: &[(&[u8], &[u8])]) -> Result<Value<'js>> {
   if trailers.is_empty() {
@@ -350,69 +275,6 @@ pub(super) fn raw_fields<'js>(ctx: &Ctx<'js>, text: &[u8], fields: &[Place]) -> 
   Ok(raw)
 }
 
-#[rquickjs::methods]
-impl HttpReader {
-  #[qjs(constructor)]
-  fn new(request: bool, most: usize) -> Self {
-    Self {
-      reading: RefCell::new((Reading::new(request, most), Unread::default())),
-    }
-  }
-
-  /// The response to come answers this method.
-  fn expect(&self, method: String) {
-    self.reading.borrow_mut().0.bodiless = method == "HEAD";
-  }
-
-  /// Take in what arrived, and answer what it amounts to.
-  fn feed<'js>(&self, ctx: Ctx<'js>, chunk: Value<'js>) -> Result<Array<'js>> {
-    let chunk = ObjectBytes::from(&ctx, &chunk)?;
-    let chunk = chunk.as_bytes(&ctx)?;
-    let mut events = Events {
-      ctx: ctx.clone(),
-      list: Array::new(ctx.clone())?,
-      count: 0,
-    };
-    let (reading, unread) = &mut *self.reading.borrow_mut();
-    if unread.failed {
-      return Ok(events.list);
-    }
-    let mut joined = std::mem::take(&mut unread.bytes);
-    let bytes = if joined.is_empty() {
-      chunk
-    } else {
-      joined.extend_from_slice(chunk);
-      &joined
-    };
-    match reading.read(bytes, &mut events)? {
-      Ok((read, Flow::Stop)) => events.push(TAKEN_OVER, Buffer(bytes[read..].to_vec()).into_js(&ctx)?)?,
-      Ok((read, _)) => unread.bytes = bytes[read..].to_vec(),
-      Err((code, reason)) => {
-        unread.failed = true;
-        let fault = Array::new(ctx.clone())?;
-        fault.set(0, code)?;
-        fault.set(1, reason)?;
-        events.push(FAULT, fault.into_value())?;
-      },
-    }
-    Ok(events.list)
-  }
-
-  /// The other side has finished: `0` between messages, `1` when that is what
-  /// ends the one in progress, `2` when it is cut short.
-  fn finish(&self) -> i32 {
-    let (reading, unread) = &mut *self.reading.borrow_mut();
-    match reading.state {
-      State::Rest => {
-        reading.state = State::Head;
-        1
-      },
-      State::Head if unread.bytes.is_empty() => 0,
-      _ => 2,
-    }
-  }
-}
-
 /// How a body is framed.
 struct Framing {
   next: State,
@@ -426,7 +288,27 @@ impl Reading {
       most,
       state: State::Head,
       bodiless: false,
+      parsed: 0,
     }
+  }
+
+  /// The answer to come has no body, whatever its head says.
+  pub(super) fn expect(&mut self, bodiless: bool) {
+    self.bodiless = bodiless;
+  }
+
+  /// The other side has finished. Answers whether that is what ends the message
+  /// in progress.
+  pub(super) fn ends(&mut self) -> bool {
+    let ends = self.state == State::Rest;
+    if ends {
+      self.state = State::Head;
+    }
+    ends
+  }
+
+  pub(super) fn parsed(&self) -> usize {
+    self.parsed
   }
 
   /// Whether a message has begun and not ended.
@@ -444,9 +326,14 @@ impl Reading {
   ) -> Result<std::result::Result<(usize, Flow), Fault>> {
     let mut at = 0;
     macro_rules! fail {
-      ($code:literal, $reason:literal) => {
-        return Ok(Err(($code, $reason)))
-      };
+      ($code:literal, $reason:literal) => {{
+        self.parsed = if $code == "HPE_HEADER_OVERFLOW" {
+          bytes.len()
+        } else {
+          at
+        };
+        return Ok(Err(($code, $reason)));
+      }};
     }
     macro_rules! hold {
       ($most:expr, $code:literal, $reason:literal) => {{
@@ -476,6 +363,10 @@ impl Reading {
           }
           let rest = &bytes[at..];
           let Some(end) = memchr::memmem::find(rest, b"\r\n\r\n").filter(|end| *end <= self.most) else {
+            if self.request && !may_be_method(rest) {
+              self.parsed = at + method_part(rest);
+              return Ok(Err(("HPE_INVALID_METHOD", "Invalid method encountered")));
+            }
             // A line without its carriage return would be waited on for good,
             // and read otherwise by whatever passed it on.
             if memchr::memchr_iter(b'\n', rest).any(|feed| feed == 0 || rest[feed - 1] != b'\r') {
@@ -485,7 +376,15 @@ impl Reading {
           };
           let (head, next) = match self.head(&rest[..end]) {
             Ok(head) => head,
-            Err(fault) => return Ok(Err(fault)),
+            Err(fault) => {
+              self.parsed = at
+                + if fault.0 == "HPE_INVALID_METHOD" {
+                  method_part(rest)
+                } else {
+                  0
+                };
+              return Ok(Err(fault));
+            },
           };
           let whole = head.whole;
           self.state = next;
@@ -720,6 +619,47 @@ impl Reading {
   }
 }
 
+/// Whether what there is of a request may yet turn out to have a method.
+fn may_be_method(text: &[u8]) -> bool {
+  let end = memchr::memchr(b' ', text);
+  let verb = &text[..end.unwrap_or(text.len())];
+  METHODS.iter().any(|known| {
+    let known = known.as_bytes();
+    if end.is_some() {
+      known == verb
+    } else {
+      known.starts_with(verb)
+    }
+  })
+}
+
+/// How much of `text` is the beginning of a method, of HTTP's or of those of RTSP
+/// that Node's parser knows.
+fn method_part(text: &[u8]) -> usize {
+  const RTSP: &[&str] = &[
+    "ANNOUNCE",
+    "DESCRIBE",
+    "FLUSH",
+    "GET_PARAMETER",
+    "PAUSE",
+    "PLAY",
+    "PRI",
+    "RECORD",
+    "REDIRECT",
+    "SETUP",
+    "SET_PARAMETER",
+    "TEARDOWN",
+  ];
+  let same = |known: &&str| {
+    text
+      .iter()
+      .zip(known.as_bytes())
+      .take_while(|(byte, known)| byte == known)
+      .count()
+  };
+  METHODS.iter().chain(RTSP).map(same).max().unwrap_or(0)
+}
+
 fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
   let mut rest = Some(text);
   std::iter::from_fn(move || {
@@ -756,17 +696,18 @@ fn chunk_size(line: &[u8]) -> Option<u64> {
   u64::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
 }
 
-/// Headers received, as `message.headers` has them, from `rawHeaders`.
-pub(super) fn gather<'js>(ctx: Ctx<'js>, raw: Array<'js>, join: bool) -> Result<Object<'js>> {
-  let mut pairs = Vec::with_capacity(raw.len() / 2);
-  for index in (0..raw.len()).step_by(2) {
+/// Headers received, as `message.headers` has them, from the first `most` of
+/// `rawHeaders`.
+pub(super) fn gather<'js>(ctx: &Ctx<'js>, raw: &Array<'js>, most: usize, join: bool) -> Result<Object<'js>> {
+  let mut pairs = Vec::with_capacity(most / 2);
+  for index in (0..most).step_by(2) {
     pairs.push((raw.get::<String>(index)?, raw.get::<Value<'js>>(index + 1)?));
   }
-  gathered(&ctx, pairs.into_iter(), join)
+  gathered(ctx, pairs.into_iter(), join)
 }
 
 /// The same from a head nothing has been made of yet.
-pub(super) fn gather_fields<'js>(ctx: &Ctx<'js>, text: &[u8], fields: &[Place]) -> Result<Object<'js>> {
+pub(super) fn gather_fields<'js>(ctx: &Ctx<'js>, text: &[u8], fields: &[Place], join: bool) -> Result<Object<'js>> {
   let pairs = fields
     .iter()
     .map(|place| {
@@ -775,14 +716,11 @@ pub(super) fn gather_fields<'js>(ctx: &Ctx<'js>, text: &[u8], fields: &[Place]) 
       Ok((name, latin1(ctx, place.value(text))?))
     })
     .collect::<Result<Vec<_>>>()?;
-  gathered(ctx, pairs.into_iter(), false)
+  gathered(ctx, pairs.into_iter(), join)
 }
 
-fn gathered<'js>(
-  ctx: &Ctx<'js>,
-  pairs: impl ExactSizeIterator<Item = (String, Value<'js>)>,
-  join: bool,
-) -> Result<Object<'js>> {
+/// Whether only the first of several counts.
+pub(super) fn is_single(name: &str) -> bool {
   const SINGLE: &[&str] = &[
     "age",
     "authorization",
@@ -803,6 +741,14 @@ fn gathered<'js>(
     "server",
     "user-agent",
   ];
+  SINGLE.contains(&name)
+}
+
+fn gathered<'js>(
+  ctx: &Ctx<'js>,
+  pairs: impl ExactSizeIterator<Item = (String, Value<'js>)>,
+  join: bool,
+) -> Result<Object<'js>> {
   // Few enough to look through in order.
   let mut found: Vec<(String, Value<'js>, Vec<Value<'js>>)> = Vec::with_capacity(pairs.len());
   for (mut name, value) in pairs {
@@ -812,7 +758,7 @@ fn gathered<'js>(
       None => found.push((name, value, Vec::new())),
     }
   }
-  let headers = Object::new(ctx.clone())?;
+  let headers = Object::new_proto(ctx.clone(), None)?;
   for (name, first, more) in found {
     let value = if name == "set-cookie" {
       let list = Array::new(ctx.clone())?;
@@ -820,7 +766,7 @@ fn gathered<'js>(
         list.set(index, value)?;
       }
       list.into_value()
-    } else if more.is_empty() || (!join && SINGLE.contains(&name.as_str())) {
+    } else if more.is_empty() || (!join && is_single(&name)) {
       first
     } else {
       let texts = std::iter::once(&first)
@@ -829,18 +775,7 @@ fn gathered<'js>(
         .collect::<Result<Vec<_>>>()?;
       texts.join(if name == "cookie" { "; " } else { ", " }).into_js(ctx)?
     };
-    if name == "__proto__" {
-      // A legal name, and a setter if assigned to.
-      headers.prop(
-        name.as_str(),
-        rquickjs::object::Property::from(value)
-          .enumerable()
-          .configurable()
-          .writable(),
-      )?;
-    } else {
-      headers.set(name, value)?;
-    }
+    headers.set(name, value)?;
   }
   Ok(headers)
 }
@@ -890,178 +825,32 @@ pub(super) fn check_name(ctx: &Ctx<'_>, name: &Value<'_>, label: &str) -> Result
   Err(bad_name(ctx, &text, label))
 }
 
-/// The text of one value, checked. A head is read as Latin-1, so nothing past
-/// it can be said.
-pub(super) fn check_value(ctx: &Ctx<'_>, name: &str, value: &Value<'_>) -> Result<String> {
-  if value.is_undefined() {
-    return Err(coded(
-      ctx,
-      "TypeError",
-      "ERR_HTTP_INVALID_HEADER_VALUE",
-      &format!("Invalid value \"undefined\" for header \"{name}\""),
-    ));
-  }
-  let text = value.get::<rquickjs::Coerced<String>>()?.0;
-  let legal = text
-    .chars()
-    .all(|c| matches!(c, '\t' | '\u{20}'..='\u{7e}' | '\u{80}'..='\u{ff}'));
-  if legal {
-    return Ok(text);
-  }
-  Err(coded(
-    ctx,
-    "TypeError",
-    "ERR_INVALID_CHAR",
-    &format!("Invalid character in header content [\"{name}\"]"),
-  ))
+/// `ERR_HTTP_INVALID_HEADER_VALUE`, for a field that was given nothing.
+pub(super) fn no_value(ctx: &Ctx<'_>, name: &str) -> rquickjs::Error {
+  let message = format!("Invalid value \"undefined\" for header \"{name}\"");
+  coded(ctx, "TypeError", "ERR_HTTP_INVALID_HEADER_VALUE", &message)
 }
 
-/// Each of a value that is a list, or the one it is.
-fn each<'js>(value: &Value<'js>, mut with: impl FnMut(&Value<'js>) -> Result<()>) -> Result<()> {
-  match value.as_array() {
-    Some(list) => list.iter::<Value<'js>>().try_for_each(|value| with(&value?)),
-    None => with(value),
-  }
+/// Whether a value can be sent. A head is Latin-1, so nothing past it can. What
+/// is `lenient` lets every control character by but those that end a line.
+pub(super) fn legal(text: &str, lenient: bool) -> bool {
+  text.chars().all(|c| {
+    if lenient {
+      !matches!(c, '\0' | '\n' | '\r' | '\u{100}'..)
+    } else {
+      matches!(c, '\t' | '\u{20}'..='\u{7e}' | '\u{80}'..='\u{ff}')
+    }
+  })
 }
 
-/// What a head is to say beside its fields.
-#[allow(clippy::struct_excessive_bools)] // Each a question of its own.
-pub(super) struct Wanted {
-  pub body: bool,
-  /// The body's length, where it is known.
-  pub length: Option<u64>,
-  /// Whether a body of unknown length may go in chunks.
-  pub chunks: bool,
-  pub date: bool,
-  pub keep_alive: bool,
-  /// How long the connection may idle, in milliseconds.
-  pub idle: f64,
-  /// Whether closing the connection may end the body.
-  pub closes: bool,
-}
-
-/// How a message is framed, and what its head came to.
+/// What the fields of an ordinary answer say of it.
 #[derive(Default)]
-pub(super) struct Rendered {
-  chunked: bool,
-  pub keep_alive: bool,
-  upgrades: bool,
-  announced: Option<String>,
+pub(super) struct Plain {
+  pub date: bool,
+  pub length: bool,
 }
 
 impl<'js> HttpHeaders<'js> {
-  /// Write a head to `bytes`, and all of the content behind it if given.
-  pub(super) fn compose(
-    &self,
-    ctx: &Ctx<'js>,
-    first: &str,
-    wanted: &Wanted,
-    content: Option<&[u8]>,
-    bytes: &mut Vec<u8>,
-  ) -> Result<Rendered> {
-    let mut head = String::with_capacity(256);
-    head.push_str(first);
-    let (mut date, mut coding, mut connection, mut idle) = (false, None::<String>, None::<String>, false);
-    let mut done = Rendered::default();
-    for field in self.fields.borrow().iter() {
-      let mut whole = String::new();
-      let cookies = field.key == "cookie" && field.value.is_array();
-      each(&field.value, |value| {
-        let text = check_value(ctx, &field.name, value)?;
-        if cookies {
-          let _ = write!(whole, "{}{text}", if whole.is_empty() { "" } else { "; " });
-          return Ok(());
-        }
-        let _ = write!(head, "{}: {text}\r\n", field.name);
-        if matches!(
-          field.key.as_str(),
-          "connection" | "transfer-encoding" | "content-length"
-        ) {
-          let _ = write!(whole, "{}{text}", if whole.is_empty() { "" } else { "," });
-        }
-        Ok(())
-      })?;
-      if cookies {
-        let _ = write!(head, "{}: {whole}\r\n", field.name);
-      }
-      match field.key.as_str() {
-        "date" => date = true,
-        "keep-alive" => idle = true,
-        "connection" => connection = Some(whole),
-        "transfer-encoding" => coding = Some(whole),
-        "content-length" => done.announced = Some(whole),
-        _ => {},
-      }
-    }
-    if !date && wanted.date {
-      with_date(|now| {
-        let _ = write!(head, "Date: {now}\r\n");
-      });
-    }
-
-    let last = coding.as_deref().and_then(|coding| coding.rsplit(',').next());
-    done.chunked = last.is_some_and(|last| last.trim().eq_ignore_ascii_case("chunked"));
-    if done.chunked && done.announced.is_some() {
-      return Err(coded(
-        ctx,
-        "Error",
-        "ERR_HTTP_CONTENT_LENGTH_MISMATCH",
-        "Content-Length and Transfer-Encoding cannot both be set",
-      ));
-    }
-    done.keep_alive = wanted.keep_alive;
-    let mut framing = String::new();
-    if !wanted.body {
-      done.chunked = false;
-    } else if done.announced.is_none() && coding.is_none() {
-      if let Some(length) = wanted.length {
-        done.announced = Some(length.to_string());
-        let _ = write!(framing, "Content-Length: {length}\r\n");
-      } else if wanted.chunks {
-        done.chunked = true;
-        framing.push_str("Transfer-Encoding: chunked\r\n");
-      } else if wanted.closes {
-        done.keep_alive = false;
-      }
-    }
-    match connection {
-      Some(connection) => {
-        for option in connection.split(',').map(str::trim) {
-          if option.eq_ignore_ascii_case("close") {
-            done.keep_alive = false;
-          }
-          done.upgrades |= option.eq_ignore_ascii_case("upgrade");
-        }
-      },
-      None if done.keep_alive => {
-        head.push_str("Connection: keep-alive\r\n");
-        let seconds = wanted.idle / 1000.0;
-        if seconds >= 1.0 && !idle {
-          let _ = write!(head, "Keep-Alive: timeout={}\r\n", seconds.floor());
-        }
-      },
-      None => head.push_str("Connection: close\r\n"),
-    }
-    head.push_str(&framing);
-    head.push_str("\r\n");
-
-    if head.is_ascii() {
-      bytes.extend_from_slice(head.as_bytes());
-    } else {
-      // Every character was checked to be one byte.
-      bytes.extend(head.chars().map(|c| u8::try_from(c).unwrap_or(b'?')));
-    }
-    if let Some(content) = content
-      && wanted.body
-    {
-      append(bytes, content, done.chunked);
-      if done.chunked {
-        bytes.extend_from_slice(b"0\r\n\r\n");
-      }
-    }
-    Ok(done)
-  }
-
   /// One with nothing in it.
   pub(super) fn empty() -> Self {
     Self {
@@ -1069,101 +858,88 @@ impl<'js> HttpHeaders<'js> {
     }
   }
 
-  pub(super) fn put(&self, ctx: &Ctx<'js>, name: &Value<'js>, value: Value<'js>) -> Result<()> {
-    let name = check_name(ctx, name, "Header name")?;
-    each(&value, |value| check_value(ctx, &name, value).map(drop))?;
+  /// Write the fields to `head`, of an answer with `length` bytes of body.
+  /// `None` where one of them changes how the message goes, and it takes more
+  /// than this to send it.
+  pub(super) fn plain(&self, head: &mut String, length: usize) -> Result<Option<Plain>> {
+    let mut plain = Plain::default();
+    for field in self.fields.borrow().iter() {
+      let key = field.key.as_str();
+      if matches!(
+        key,
+        "connection" | "transfer-encoding" | "trailer" | "expect" | "keep-alive" | "cookie"
+      ) || index_of(key).is_some()
+        || !field.value.is_string() && !field.value.is_number()
+      {
+        return Ok(None);
+      }
+      let text = crate::node::render::text_of(&field.value)?;
+      if !legal(&text, false) {
+        return Ok(None);
+      }
+      match key {
+        "date" => plain.date = true,
+        "content-length" if text.parse() == Ok(length) => plain.length = true,
+        "content-length" => return Ok(None),
+        _ => {},
+      }
+      let _ = write!(head, "{}: {text}\r\n", field.name);
+    }
+    Ok(Some(plain))
+  }
+
+  /// Set a field, where it stood if there is one of that name.
+  pub(super) fn put(&self, name: String, value: Value<'js>) {
     let key = name.to_ascii_lowercase();
     let mut fields = self.fields.borrow_mut();
     match fields.iter_mut().find(|field| field.key == key) {
       Some(field) => (field.name, field.value) = (name, value),
       None => fields.push(Field { key, name, value }),
     }
-    Ok(())
+  }
+
+  pub(super) fn find(&self, name: &str) -> Option<Value<'js>> {
+    let fields = self.fields.borrow();
+    let found = fields.iter().find(|field| field.key.eq_ignore_ascii_case(name));
+    found.map(|field| field.value.clone())
+  }
+
+  /// Change the value of a field that there is.
+  pub(super) fn replace(&self, name: &str, value: Value<'js>) {
+    let mut fields = self.fields.borrow_mut();
+    if let Some(field) = fields.iter_mut().find(|field| field.key.eq_ignore_ascii_case(name)) {
+      field.value = value;
+    }
+  }
+
+  pub(super) fn remove(&self, name: &str) {
+    let mut fields = self.fields.borrow_mut();
+    fields.retain(|field| !field.key.eq_ignore_ascii_case(name));
+  }
+
+  /// Every field, by its name as it was given or in lower case.
+  pub(super) fn list(&self, raw: bool) -> Vec<(String, Value<'js>)> {
+    let fields = self.fields.borrow();
+    let name = |field: &Field<'js>| if raw { field.name.clone() } else { field.key.clone() };
+    let mut list: Vec<_> = fields.iter().map(|field| (name(field), field.value.clone())).collect();
+    if fields.iter().any(|field| index_of(&field.key).is_some()) {
+      // Node keeps them in an object, whose integer names come first and in order.
+      list.sort_by_key(|(name, _)| index_of(name).unwrap_or(u32::MAX));
+    }
+    list
   }
 }
 
-#[rquickjs::methods]
-impl<'js> HttpHeaders<'js> {
-  #[qjs(constructor)]
-  fn new() -> Self {
-    Self::empty()
-  }
-
-  fn set(&self, ctx: Ctx<'js>, name: Value<'js>, value: Value<'js>) -> Result<()> {
-    self.put(&ctx, &name, value)
-  }
-
-  fn get(&self, ctx: Ctx<'js>, name: String) -> Value<'js> {
-    let fields = self.fields.borrow();
-    let found = fields.iter().find(|field| field.key.eq_ignore_ascii_case(&name));
-    found.map_or_else(|| Value::new_undefined(ctx), |field| field.value.clone())
-  }
-
-  fn has(&self, name: String) -> bool {
-    self
-      .fields
-      .borrow()
-      .iter()
-      .any(|field| field.key.eq_ignore_ascii_case(&name))
-  }
-
-  fn remove(&self, name: String) {
-    self
-      .fields
-      .borrow_mut()
-      .retain(|field| !field.key.eq_ignore_ascii_case(&name));
-  }
-
-  fn names(&self, raw: bool) -> Vec<String> {
-    let fields = self.fields.borrow();
-    fields
-      .iter()
-      .map(|field| if raw { field.name.clone() } else { field.key.clone() })
-      .collect()
-  }
-
-  /// `render(firstLine, { body, length, chunks, date, keepAlive, idle, closes },
-  /// content)`: the head, settling how the message is framed, with the whole
-  /// content behind it when there is one. Answers `[bytes, chunked, keepAlive,
-  /// upgrades, announcedLength]`.
-  fn render(
-    &self,
-    ctx: Ctx<'js>,
-    first: String,
-    options: Object<'js>,
-    content: Given<Value<'js>>,
-  ) -> Result<Array<'js>> {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // A length.
-    let wanted = Wanted {
-      body: options.get("body")?,
-      length: options.get::<_, Option<f64>>("length")?.map(|length| length as u64),
-      chunks: options.get("chunks")?,
-      date: options.get("date")?,
-      keep_alive: options.get("keepAlive")?,
-      idle: options.get::<_, Option<f64>>("idle")?.unwrap_or(0.0),
-      closes: options.get("closes")?,
-    };
-    let mut bytes = Vec::new();
-    let done = match content.0 {
-      Some(content) => with_content(&ctx, &content, |content| {
-        self.compose(&ctx, &first, &wanted, Some(content), &mut bytes)
-      })??,
-      None => self.compose(&ctx, &first, &wanted, None, &mut bytes)?,
-    };
-    let answer = Array::new(ctx.clone())?;
-    answer.set(0, Buffer(bytes).into_js(&ctx)?)?;
-    answer.set(1, done.chunked)?;
-    answer.set(2, done.keep_alive)?;
-    answer.set(3, done.upgrades)?;
-    answer.set(4, done.announced)?;
-    Ok(answer)
-  }
+/// The number that a name spells, where an object would keep it as one.
+fn index_of(name: &str) -> Option<u32> {
+  let index = name.parse::<u32>().ok()?;
+  (index != u32::MAX && index.to_string() == name).then_some(index)
 }
 
 /// The bytes of a string or a view, for as long as `with` runs.
 pub(super) fn with_content<'js, R>(ctx: &Ctx<'js>, content: &Value<'js>, with: impl FnOnce(&[u8]) -> R) -> Result<R> {
   if content.is_string() {
-    return super::render::with_text(content, |text| match std::str::from_utf8(text) {
+    return crate::node::render::with_text(content, |text| match std::str::from_utf8(text) {
       Ok(_) => with(text),
       // A surrogate with no partner, which UTF-8 has no form for.
       Err(_) => with(String::from_utf8_lossy(text).as_bytes()),
@@ -1172,7 +948,8 @@ pub(super) fn with_content<'js, R>(ctx: &Ctx<'js>, content: &Value<'js>, with: i
   Ok(with(ObjectBytes::from(ctx, content)?.as_bytes(ctx)?))
 }
 
-fn append(bytes: &mut Vec<u8>, content: &[u8], chunked: bool) {
+/// Put some of a body behind `bytes`, as a chunk where it goes in chunks.
+pub(super) fn append(bytes: &mut Vec<u8>, content: &[u8], chunked: bool) {
   if content.is_empty() {
     return;
   }
@@ -1185,20 +962,12 @@ fn append(bytes: &mut Vec<u8>, content: &[u8], chunked: bool) {
   }
 }
 
-/// One chunk of a body, framed.
-pub(super) fn frame<'js>(ctx: Ctx<'js>, content: Value<'js>) -> Result<Value<'js>> {
-  let mut bytes = Vec::new();
-  with_content(&ctx, &content, |content| append(&mut bytes, content, true))?;
-  Buffer(bytes).into_js(&ctx)
-}
-
 thread_local! {
   static DATE: RefCell<(u64, String)> = const { RefCell::new((0, String::new())) };
-
 }
 
 /// The time as a `Date` header gives it, made once a second.
-fn with_date(with: impl FnOnce(&str)) {
+pub(super) fn with_date(with: impl FnOnce(&str)) {
   let now = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .unwrap_or(Duration::ZERO)
@@ -1240,12 +1009,6 @@ fn date(seconds: u64) -> String {
     clock / 60 % 60,
     clock % 60
   )
-}
-
-/// The constructors `http.js` makes readers and headers with.
-pub(super) fn natives<'js>(native: &Object<'js>) -> Result<()> {
-  Class::<HttpReader>::define(native)?;
-  Class::<HttpHeaders<'js>>::define(native)
 }
 
 #[cfg(test)]

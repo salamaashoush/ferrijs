@@ -1494,10 +1494,9 @@ fn accept<'js>(ctx: &Ctx<'js>, stream: Stream, on_event: &Function<'js>, awaited
     // `node:http` has the connection to itself.
     shared.exclusive.set(true);
     keep_busy(ctx, &shared);
-    let handle: Object<'js> = handle.into_value().get()?;
     #[cfg(feature = "net")]
     {
-      let talk = crate::node::http_server::Talk::open(ctx, plan, handle, &shared)?;
+      let talk = crate::node::http::Talk::open(ctx, plan, handle, &shared)?;
       crate::background::spawn(ctx, talk.go_on(shared, orders));
     }
     #[cfg(not(feature = "net"))]

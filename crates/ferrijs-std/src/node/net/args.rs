@@ -5,18 +5,18 @@ use rquickjs::{Ctx, Function, IntoJs, Object, Result, Value};
 
 use crate::node::check;
 use crate::node::render::text_of;
-pub(in crate::node) use crate::utils::native::spread;
+pub(crate) use crate::utils::native::spread;
 use crate::utils::native::{Call, apply};
 use crate::utils::raw::Ref;
 
 /// What was asked for, and who is to be called back.
-pub(in crate::node) struct Asked<'js> {
+pub(crate) struct Asked<'js> {
   pub options: Object<'js>,
   pub callback: Option<Value<'js>>,
 }
 
 /// The number a string spells, where it is one that a port could be.
-pub(in crate::node) fn whole(value: &Value<'_>) -> Option<f64> {
+pub(crate) fn whole(value: &Value<'_>) -> Option<f64> {
   if let Some(number) = value.as_number() {
     return Some(number).filter(|number| *number >= 0.0);
   }
@@ -68,13 +68,13 @@ impl<'js> Asked<'js> {
 }
 
 /// A property as a script would test it.
-pub(in crate::node) fn is(object: &Object<'_>, name: &str) -> Result<bool> {
+pub(crate) fn is(object: &Object<'_>, name: &str) -> Result<bool> {
   check::truthy(&object.get(name)?)
 }
 
 /// The object a class is to fill in, unless it was called as a function or as
 /// some other object's method.
-pub(in crate::node) fn made<'js>(call: &Call<'_, 'js>, prototype: &Object<'js>) -> Result<Option<Object<'js>>> {
+pub(crate) fn made<'js>(call: &Call<'_, 'js>, prototype: &Object<'js>) -> Result<Option<Object<'js>>> {
   let this = call.this_ref();
   if this.is_function() || (this.is_object() && this.inherits(Ref::of(prototype.as_value()))?) {
     return call.made(prototype);
@@ -84,7 +84,7 @@ pub(in crate::node) fn made<'js>(call: &Call<'_, 'js>, prototype: &Object<'js>) 
 
 /// Do `body(object, detail)` once the loop has been round: what is closed is
 /// heard of after whatever else had already come.
-pub(in crate::node) fn after_a_turn<'js>(
+pub(crate) fn after_a_turn<'js>(
   object: &Object<'js>,
   detail: Value<'js>,
   body: for<'a> fn(&'a Object<'js>, Value<'js>) -> Result<()>,
@@ -99,7 +99,7 @@ pub(in crate::node) fn after_a_turn<'js>(
   });
 }
 
-pub(in crate::node) fn this<'js>(call: &Call<'_, 'js>) -> Result<Object<'js>> {
+pub(crate) fn this<'js>(call: &Call<'_, 'js>) -> Result<Object<'js>> {
   call
     .this()
     .into_object()
@@ -107,11 +107,24 @@ pub(in crate::node) fn this<'js>(call: &Call<'_, 'js>) -> Result<Object<'js>> {
 }
 
 /// `object[name](...args)`
-pub(in crate::node) fn invoke<'js>(object: &Object<'js>, name: &str, args: &[Value<'js>]) -> Result<Value<'js>> {
-  apply(&object.get(name)?, object.as_value(), args)
+pub(crate) fn invoke<'js>(object: &Object<'js>, name: &str, args: &[Value<'js>]) -> Result<Value<'js>> {
+  const FEW: usize = 6;
+  let ctx = object.ctx();
+  let of = Ref::of(object.as_value());
+  let engine = of.engine();
+  let method = of.get(engine.key(name)?.id())?;
+  if args.len() > FEW {
+    return apply(&method.into_value(ctx), object.as_value(), args);
+  }
+  let undefined = engine.undefined();
+  let mut all = [undefined.by_ref(); FEW];
+  for (place, arg) in all.iter_mut().zip(args) {
+    *place = Ref::of(arg);
+  }
+  Ok(method.by_ref().call(of, &all[..args.len()])?.into_value(ctx))
 }
 
-pub(in crate::node) fn emit<'js>(object: &Object<'js>, args: impl rquickjs::function::IntoArgs<'js>) -> Result<()> {
+pub(crate) fn emit<'js>(object: &Object<'js>, args: impl rquickjs::function::IntoArgs<'js>) -> Result<()> {
   let send: Function<'js> = object.get("emit")?;
   let mut all = rquickjs::function::Args::new(object.ctx().clone(), args.num_args());
   all.this(object.clone())?;
@@ -120,17 +133,17 @@ pub(in crate::node) fn emit<'js>(object: &Object<'js>, args: impl rquickjs::func
 }
 
 /// `object.once(event, listener)`
-pub(in crate::node) fn once<'js>(object: &Object<'js>, event: &str, listener: impl IntoJs<'js>) -> Result<()> {
+pub(crate) fn once<'js>(object: &Object<'js>, event: &str, listener: impl IntoJs<'js>) -> Result<()> {
   let once: Function<'js> = object.get("once")?;
   once
     .call::<_, Value<'js>>((This(object.clone()), event, listener))
     .map(drop)
 }
 
-pub(in crate::node) fn flag<'js>(ctx: &Ctx<'js>, on: bool) -> Value<'js> {
+pub(crate) fn flag<'js>(ctx: &Ctx<'js>, on: bool) -> Value<'js> {
   Value::new_bool(ctx.clone(), on)
 }
 
-pub(in crate::node) fn number<'js>(ctx: &Ctx<'js>, number: f64) -> Value<'js> {
+pub(crate) fn number<'js>(ctx: &Ctx<'js>, number: f64) -> Value<'js> {
   Value::new_number(ctx.clone(), number)
 }

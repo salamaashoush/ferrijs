@@ -536,13 +536,21 @@ pub(crate) fn no_names<'js>(ctx: &Ctx<'js>) -> Result<Vec<rquickjs::class::Prope
 /// `{ ...value }`
 pub(crate) fn spread<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Object<'js>> {
   let copy = Object::new(ctx.clone())?;
-  if let Some(from) = value.as_object() {
-    for name in from.keys::<rquickjs::Atom<'js>>() {
-      let name = name?;
-      copy.set(name.clone(), from.get::<_, Value<'js>>(name)?)?;
-    }
-  }
+  assign(&copy, value)?;
   Ok(copy)
+}
+
+/// `Object.assign(object, value)`
+pub(crate) fn assign<'js>(object: &Object<'js>, value: &Value<'js>) -> Result<()> {
+  let Some(from) = value.as_object() else {
+    return Ok(());
+  };
+  let every = rquickjs::Filter::new().string().symbol().enum_only();
+  for name in from.own_keys::<rquickjs::Atom<'js>>(every) {
+    let name = name?;
+    object.set(name.clone(), from.get::<_, Value<'js>>(name)?)?;
+  }
+  Ok(())
 }
 
 /// What a `catch` would have in hand. An error that ends the script passes a

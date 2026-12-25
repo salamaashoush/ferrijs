@@ -5,7 +5,7 @@
 //! function that `socket::hears` makes.
 
 mod address;
-pub(super) mod args;
+pub(crate) mod args;
 mod server;
 mod socket;
 mod wire;
@@ -23,6 +23,8 @@ use crate::utils::raw::Name;
 pub(super) use address::parse_ip;
 use args::{Asked, invoke};
 pub(super) use socket::{adopt, hears};
+#[cfg(feature = "net")]
+pub(super) use socket::{now as time, send_past_stream};
 pub(super) use wire::{Handle, Shared, Stream, over};
 #[cfg(feature = "net")]
 pub(super) use wire::{Order, Orders, relay, resolve};
@@ -78,6 +80,12 @@ fn other_lookup<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
   return super::dns::other_lookup(ctx);
   #[cfg(not(feature = "net"))]
   Ok(Value::new_undefined(ctx.clone()))
+}
+
+/// Whether a text is an address rather than a name.
+#[cfg(feature = "net")]
+pub(super) fn is_ip(text: &str) -> bool {
+  address::parse_ip(text).is_some()
 }
 
 /// Which family of address a text is, or 0.
@@ -167,43 +175,6 @@ pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     return Ok(loaded.module.clone());
   }
   build(ctx)
-}
-
-#[cfg(feature = "net")]
-/// What `tls.js` and `http.js` build on and no script sees.
-pub(super) fn inner<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-  namespace(ctx)?;
-  let inner = Object::new(ctx.clone())?;
-  methods(
-    &inner,
-    true,
-    &[
-      ("adopt", 2, |call| {
-        let socket: Object<'_> = call.arg(0).get()?;
-        socket::adopt(&*net(call.ctx())?, &socket, &call.arg(1))?;
-        call.undefined()
-      }),
-      ("hears", 1, |call| {
-        let socket: Object<'_> = call.arg(0).get()?;
-        call.answer(socket::hears(call.ctx(), &socket)?)
-      }),
-      ("coded", 3, |call| {
-        let class: rquickjs::function::Constructor<'_> = call.arg(0).get()?;
-        let error: Object<'_> = class.construct((call.arg(2),))?;
-        error.set("code", call.arg(1))?;
-        call.answer(error)
-      }),
-      ("normalize", 1, |call| {
-        let args: Vec<Value<'_>> = call.arg(0).get()?;
-        let Asked { options, callback } = Asked::read(call.ctx(), &args)?;
-        let answer = rquickjs::Array::new(call.ctx().clone())?;
-        answer.set(0, args::spread(call.ctx(), options.as_value())?)?;
-        answer.set(1, callback.unwrap_or_else(|| Value::new_null(call.ctx().clone())))?;
-        call.answer(answer)
-      }),
-    ],
-  )?;
-  Ok(inner)
 }
 
 const EXPORTS: &[&str] = &[

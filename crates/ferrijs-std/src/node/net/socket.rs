@@ -350,11 +350,31 @@ fn write_into(buffer: &Value<'_>, bytes: &[u8]) -> usize {
 
 // ---- time
 
-fn now() -> f64 {
+/// The clock that `_last` is read off, in milliseconds.
+pub(in crate::node) fn now() -> f64 {
   thread_local! {
     static START: Instant = Instant::now();
   }
   START.with(|start| start.elapsed().as_secs_f64() * 1000.0)
+}
+
+/// Send what the system takes of `bytes` at once, past what a stream does for its
+/// writes, where the socket has nothing else to do. Answers how much that was.
+#[cfg(feature = "net")]
+pub(in crate::node) fn send_past_stream<'js>(socket: &Object<'js>, bytes: &[u8]) -> Result<usize> {
+  let ctx = socket.ctx();
+  let net = net(ctx)?;
+  let handle: Value<'js> = socket.get(net.handle.atom())?;
+  let Some(handle) = crate::utils::instance::instance::<Handle<'js>>(&handle) else {
+    return Ok(0);
+  };
+  let connecting: Value<'js> = socket.get(net.connecting.atom())?;
+  if connecting.as_bool() == Some(true) || !crate::node::streams::writes_nothing(ctx, socket)? {
+    return Ok(0);
+  }
+  active(&net, socket)?;
+  let sent = handle.borrow().send_now(bytes);
+  Ok(sent)
 }
 
 /// Note that something happened. The timer is left as it is: moving one for

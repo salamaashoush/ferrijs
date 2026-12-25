@@ -1,19 +1,19 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 #![allow(clippy::inherent_to_string)]
+mod legacy;
 pub mod url_class;
 pub mod url_search_params;
 
 use std::{path::PathBuf, str::FromStr};
 
 use crate::utils::{
-  module::export_default,
   primordials::{BasePrimordials, Primordial},
   result::ResultExt,
 };
 use rquickjs::{
   Class, Coerced, Ctx, Exception, Result, Value,
-  function::{Constructor, Func},
+  function::Func,
   module::{Declarations, Exports, ModuleDef},
   prelude::Opt,
 };
@@ -134,6 +134,19 @@ fn decode_file_url_path(ctx: &Ctx<'_>, path: &str) -> Result<String> {
     i += 1;
   }
   String::from_utf8(out).map_err(|_| Exception::throw_type(ctx, "File URL path is not valid UTF-8"))
+}
+
+/// `url.format(url, options)`, of either kind of URL.
+fn format<'js>(ctx: Ctx<'js>, url: Value<'js>, options: Opt<Value<'js>>) -> Result<String> {
+  let Ok(standard) = Class::<URL<'js>>::from_value(&url) else {
+    return legacy::format(&ctx, &url);
+  };
+  if let Some(options) = &options.0
+    && crate::node::check::truthy(options)?
+  {
+    crate::node::check::object(&ctx, options, "options")?;
+  }
+  url_format(standard, options)
 }
 
 pub fn url_format<'js>(url: Class<'js, URL<'js>>, options: Opt<Value<'js>>) -> Result<String> {
@@ -371,43 +384,63 @@ pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   Ok(())
 }
 
+/// What a realm that loaded the module keeps.
+#[derive(rquickjs::JsLifetime)]
+struct Loaded<'js>(rquickjs::Object<'js>);
+
+/// `require('node:url')`
+pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<rquickjs::Object<'js>> {
+  if let Some(loaded) = ctx.userdata::<Loaded<'js>>() {
+    return Ok(loaded.0.clone());
+  }
+  BasePrimordials::init(ctx)?;
+  let module = rquickjs::Object::new(ctx.clone())?;
+  legacy::install(ctx, &module)?;
+  for name in ["URL", "URLSearchParams"] {
+    module.set(name, ctx.globals().get::<_, Value<'js>>(name)?)?;
+  }
+  module.set("urlToHttpOptions", Func::from(url_to_http_options))?;
+  module.set(
+    "domainToUnicode",
+    Func::from(|domain: String| domain_to_unicode(&domain)),
+  )?;
+  module.set("domainToASCII", Func::from(|domain: String| domain_to_ascii(&domain)))?;
+  module.set("fileURLToPath", Func::from(file_url_to_path))?;
+  module.set("pathToFileURL", Func::from(path_to_file_url))?;
+  module.set("format", Func::from(format))?;
+  let _ = ctx.store_userdata(Loaded(module.clone()));
+  Ok(module)
+}
+
+const EXPORTS: &[&str] = &[
+  "URL",
+  "URLSearchParams",
+  "Url",
+  "domainToASCII",
+  "domainToUnicode",
+  "fileURLToPath",
+  "format",
+  "parse",
+  "pathToFileURL",
+  "resolve",
+  "resolveObject",
+  "urlToHttpOptions",
+];
+
 pub struct UrlModule;
 
 impl ModuleDef for UrlModule {
   fn declare(declare: &Declarations<'_>) -> Result<()> {
-    declare.declare(stringify!(URL))?;
-    declare.declare(stringify!(URLSearchParams))?;
-    declare.declare("urlToHttpOptions")?;
-    declare.declare("domainToUnicode")?;
-    declare.declare("domainToASCII")?;
-    declare.declare("fileURLToPath")?;
-    declare.declare("pathToFileURL")?;
-    declare.declare("format")?;
     declare.declare("default")?;
-    Ok(())
+    EXPORTS.iter().try_for_each(|name| declare.declare(*name).map(drop))
   }
 
   fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-    let globals = ctx.globals();
-    BasePrimordials::init(ctx)?;
-    let url: Constructor<'_> = globals.get(stringify!(URL))?;
-    let url_search_params: Constructor<'_> = globals.get(stringify!(URLSearchParams))?;
-
-    export_default(ctx, exports, |default| {
-      default.set(stringify!(URL), url)?;
-      default.set(stringify!(URLSearchParams), url_search_params)?;
-      default.set("urlToHttpOptions", Func::from(url_to_http_options))?;
-      default.set(
-        "domainToUnicode",
-        Func::from(|domain: String| domain_to_unicode(&domain)),
-      )?;
-      default.set("domainToASCII", Func::from(|domain: String| domain_to_ascii(&domain)))?;
-      default.set("fileURLToPath", Func::from(file_url_to_path))?;
-      default.set("pathToFileURL", Func::from(path_to_file_url))?;
-      default.set("format", Func::from(url_format))?;
-      Ok(())
-    })?;
-
+    let module = namespace(ctx)?;
+    for name in EXPORTS {
+      exports.export(*name, module.get::<_, Value<'js>>(*name)?)?;
+    }
+    exports.export("default", module)?;
     Ok(())
   }
 }
