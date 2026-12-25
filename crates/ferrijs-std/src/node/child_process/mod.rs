@@ -92,10 +92,13 @@ pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   exports.set("ChildProcess", child::define(ctx, &loaded)?)?;
   exec::define(ctx, &exports)?;
   methods(&exports, true, FUNCTIONS)?;
-  let _ = ctx.store_userdata(Instance {
-    loaded,
-    exports: exports.clone(),
-  });
+  crate::utils::userdata::keep(
+    ctx,
+    Instance {
+      loaded,
+      exports: exports.clone(),
+    },
+  );
   Ok(exports)
 }
 

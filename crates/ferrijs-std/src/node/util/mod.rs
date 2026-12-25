@@ -152,7 +152,7 @@ pub fn util_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     return Ok(instance.0.clone());
   }
   let util = build(ctx)?;
-  let _ = ctx.store_userdata(Instance(util.clone()));
+  crate::utils::userdata::keep(ctx, Instance(util.clone()));
   Ok(util)
 }
 

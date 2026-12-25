@@ -36,7 +36,7 @@ unsafe impl JsLifetime<'_> for HandlerUd {
 
 /// Set the realm's handler, replacing any earlier one.
 pub fn set_handler(ctx: &Ctx<'_>, handler: Handler) {
-  let _ = ctx.store_userdata(HandlerUd(Rc::new(handler)));
+  crate::utils::userdata::keep(ctx, HandlerUd(Rc::new(handler)));
 }
 
 /// Whether the script took an exception itself, as Node lets
@@ -134,7 +134,7 @@ unsafe impl rquickjs::JsLifetime<'_> for Failed {
 #[must_use]
 pub fn failed_job(ctx: &Ctx<'_>) -> FailedJob {
   let failed = FailedJob::default();
-  let _ = ctx.store_userdata(Failed(failed.clone()));
+  crate::utils::userdata::keep(ctx, Failed(failed.clone()));
   failed
 }
 

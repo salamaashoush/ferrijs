@@ -344,7 +344,7 @@ pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<rquickjs::Object<'js>> {
     ],
   )?;
   module.set("format", Func::from(format))?;
-  let _ = ctx.store_userdata(Loaded(module.clone()));
+  crate::utils::userdata::keep(ctx, Loaded(module.clone()));
   Ok(module)
 }
 

@@ -45,7 +45,7 @@ fn is_wanted(ctx: &Ctx<'_>, section: &str) -> Result<bool> {
         wanted = text_of(&named)?.to_uppercase().split(',').map(str::to_owned).collect();
       }
     }
-    let _ = ctx.store_userdata(Wanted(wanted));
+    crate::utils::userdata::keep(ctx, Wanted(wanted));
   }
   let wanted = ctx.userdata::<Wanted>();
   Ok(wanted.is_some_and(|wanted| wanted.0.iter().any(|pattern| matches(pattern, section))))

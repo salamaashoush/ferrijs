@@ -76,11 +76,14 @@ pub fn install(ctx: &Ctx<'_>, limit: usize) {
   if limit == 0 {
     return;
   }
-  let _ = ctx.store_userdata(ScriptCacheUd(RefCell::new(ScriptCache {
-    limit,
-    entries: FxHashMap::default(),
-    clock: Cell::new(0),
-  })));
+  ferrijs_std::utils::userdata::keep(
+    ctx,
+    ScriptCacheUd(RefCell::new(ScriptCache {
+      limit,
+      entries: FxHashMap::default(),
+      clock: Cell::new(0),
+    })),
+  );
 }
 
 /// The compiled arrow for `source`, if this realm has one.

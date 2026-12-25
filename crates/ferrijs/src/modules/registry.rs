@@ -122,7 +122,7 @@ fn built<'js, T: ObjectModule>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> 
     return Ok(found.0.clone());
   }
   let object = T::build(ctx)?;
-  let _ = ctx.store_userdata(Built::<'js, T>(object.clone(), std::marker::PhantomData));
+  ferrijs_std::utils::userdata::keep(ctx, Built::<'js, T>(object.clone(), std::marker::PhantomData));
   Ok(object)
 }
 

@@ -51,7 +51,7 @@ pub fn track(ctx: &Ctx<'_>, fail: bool) {
     fail,
     ..Rejections::default()
   };
-  let _ = ctx.store_userdata(Kept(Rc::new(rejections)));
+  crate::utils::userdata::keep(ctx, Kept(Rc::new(rejections)));
   // SAFETY: a live runtime; the function takes nothing but what it is given.
   unsafe {
     let runtime = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());

@@ -32,7 +32,7 @@ unsafe impl JsLifetime<'_> for ContainerUd {
 
 /// Install the realm's container. A second call replaces the first.
 pub fn install(ctx: &Ctx<'_>, container: Arc<Container>) {
-  let _ = ctx.store_userdata(ContainerUd(container));
+  crate::utils::userdata::keep(ctx, ContainerUd(container));
 }
 
 /// The realm's container, if a host installed one.

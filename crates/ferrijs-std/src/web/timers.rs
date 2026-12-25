@@ -594,7 +594,7 @@ pub fn install<P: CallbackPolicy>(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   // One set per realm, shared by both arming functions: a `setInterval`
   // armed inside a `setTimeout` callback is nested too, and takes its turn
   // among the timeouts.
-  let _ = ctx.store_userdata(Timers::default());
+  crate::utils::userdata::keep(ctx, Timers::default());
   globals.set("setTimeout", Func::from(set_timeout::<P>))?;
   globals.set("clearTimeout", Func::from(clear_timeout))?;
   globals.set("setInterval", Func::from(set_interval::<P>))?;

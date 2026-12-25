@@ -59,7 +59,7 @@ pub(crate) fn resolved_as(windows: bool, base: &str, path: &str) -> String {
 
 /// Record what `process.cwd()` answers for this realm.
 pub fn set_cwd(ctx: &Ctx<'_>, cwd: &str) {
-  let _ = ctx.store_userdata(Cwd(Arc::from(cwd)));
+  crate::utils::userdata::keep(ctx, Cwd(Arc::from(cwd)));
 }
 
 /// The realm's working directory, falling back to the JS `process.cwd()`
@@ -958,7 +958,7 @@ pub fn path_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
     flavour.set("_makeLong", flavour.get::<_, Value<'_>>("toNamespacedPath")?)?;
   }
   let path = if cfg!(windows) { win32 } else { posix };
-  let _ = ctx.store_userdata(PathNamespace(rquickjs::Persistent::save(ctx, path.clone())));
+  crate::utils::userdata::keep(ctx, PathNamespace(rquickjs::Persistent::save(ctx, path.clone())));
   Ok(path)
 }
 

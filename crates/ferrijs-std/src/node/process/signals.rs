@@ -27,7 +27,7 @@ unsafe impl JsLifetime<'_> for Watched {
 }
 
 pub(super) fn install<'js>(ctx: &Ctx<'js>, process: &Object<'js>) -> Result<()> {
-  let _ = ctx.store_userdata(Watched::default());
+  crate::utils::userdata::keep(ctx, Watched::default());
   let started = native(ctx, "startListeningIfSignal", 1, &[], |call| {
     let kind = call.arg(0);
     if kind.is_string() {

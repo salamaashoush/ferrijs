@@ -264,11 +264,14 @@ fn cached<'js>(ctx: &Ctx<'js>, promises: bool) -> Result<Object<'js>> {
     .map(|name| Ok((name, fs.get(name)?)))
     .collect::<Result<_>>()?;
   let answer = if promises { promised.clone() } else { fs.clone() };
-  let _ = ctx.store_userdata(Namespaces {
-    fs,
-    promises: promised,
-    originals,
-  });
+  crate::utils::userdata::keep(
+    ctx,
+    Namespaces {
+      fs,
+      promises: promised,
+      originals,
+    },
+  );
   Ok(answer)
 }
 

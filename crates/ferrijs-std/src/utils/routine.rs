@@ -49,7 +49,7 @@ fn routines<'js>(ctx: &Ctx<'js>) -> Rc<Routines<'js>> {
     next: Cell::new(1),
     current: Cell::new(0),
   });
-  let _ = ctx.store_userdata(Loaded(Rc::clone(&made)));
+  crate::utils::userdata::keep(ctx, Loaded(Rc::clone(&made)));
   made
 }
 
@@ -131,7 +131,7 @@ fn waits<'js>(ctx: &Ctx<'js>) -> Rc<Awaited<'js>> {
     open: RefCell::default(),
     next: Cell::new(1),
   });
-  let _ = ctx.store_userdata(Waits(Rc::clone(&made)));
+  crate::utils::userdata::keep(ctx, Waits(Rc::clone(&made)));
   made
 }
 

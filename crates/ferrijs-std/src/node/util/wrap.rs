@@ -112,7 +112,7 @@ fn deprecated<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
 
 fn is_first(ctx: &Ctx<'_>, code: String) -> bool {
   if ctx.userdata::<Warned>().is_none() {
-    let _ = ctx.store_userdata(Warned::default());
+    crate::utils::userdata::keep(ctx, Warned::default());
   }
   ctx
     .userdata::<Warned>()

@@ -219,7 +219,7 @@ pub fn os_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   }
   let obj = Object::new(ctx.clone())?;
   fill(&obj)?;
-  let _ = ctx.store_userdata(OsInstance(obj.clone()));
+  crate::utils::userdata::keep(ctx, OsInstance(obj.clone()));
   Ok(obj)
 }
 

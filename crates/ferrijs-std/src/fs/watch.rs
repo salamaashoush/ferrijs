@@ -74,7 +74,7 @@ fn watchers<'js>(ctx: &Ctx<'js>) -> Rc<Watchers<'js>> {
     return Rc::clone(&loaded.0);
   }
   let made = Rc::new(Watchers::default());
-  let _ = ctx.store_userdata(Loaded(Rc::clone(&made)));
+  crate::utils::userdata::keep(ctx, Loaded(Rc::clone(&made)));
   made
 }
 

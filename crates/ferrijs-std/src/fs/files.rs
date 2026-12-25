@@ -38,7 +38,7 @@ pub(super) fn get(ctx: &Ctx<'_>, fd: i32) -> Option<Arc<File>> {
 
 pub(super) fn add(ctx: &Ctx<'_>, file: File) -> Result<i32> {
   if ctx.userdata::<Table>().is_none() {
-    let _ = ctx.store_userdata(Table::default());
+    crate::utils::userdata::keep(ctx, Table::default());
   }
   let table = ctx.userdata::<Table>().ok_or(rquickjs::Error::Unknown)?;
   let mut files = table.0.borrow_mut();

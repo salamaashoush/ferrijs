@@ -82,7 +82,7 @@ unsafe impl JsLifetime<'_> for Hardened {
 ///
 /// When the engine is out of memory.
 pub fn harden_classes(ctx: &Ctx<'_>) -> Result<()> {
-  let _ = ctx.store_userdata(Hardened);
+  crate::utils::userdata::keep(ctx, Hardened);
   let names = rquickjs::Filter::new().string();
   let names: Vec<String> = ctx.globals().own_keys(names).collect::<Result<_>>()?;
   classes(ctx, names.iter().map(String::as_str))

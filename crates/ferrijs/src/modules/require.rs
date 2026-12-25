@@ -206,10 +206,13 @@ pub(crate) fn require_cache_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Obje
     return ud.cache_obj.clone().restore(ctx);
   }
   let obj = Object::new(ctx.clone())?;
-  let _ = ctx.store_userdata(RequireCacheUd {
-    cache_obj: Persistent::save(ctx, obj.clone()),
-    resolved: RefCell::new(FxHashMap::default()),
-  });
+  ferrijs_std::utils::userdata::keep(
+    ctx,
+    RequireCacheUd {
+      cache_obj: Persistent::save(ctx, obj.clone()),
+      resolved: RefCell::new(FxHashMap::default()),
+    },
+  );
   Ok(obj)
 }
 
@@ -663,7 +666,7 @@ pub(crate) fn install_with_policy(
     #[cfg(feature = "napi")]
     napi_enabled,
   };
-  let _ = ctx.store_userdata(state.clone());
+  ferrijs_std::utils::userdata::keep(ctx, state.clone());
   let _ = require_cache_object(ctx)?;
   let require = build_require_fn(ctx, state, None, true)?;
   ctx.globals().set("require", require)

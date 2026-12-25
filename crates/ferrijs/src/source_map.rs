@@ -352,7 +352,7 @@ unsafe impl JsLifetime<'_> for SourceMapsUd {
 /// one entry.
 pub fn register_bundle(ctx: &Ctx<'_>, mapper: SourceMapper) {
   if ctx.userdata::<SourceMapsUd>().is_none() {
-    let _ = ctx.store_userdata(SourceMapsUd(RefCell::new(Vec::new())));
+    ferrijs_std::utils::userdata::keep(ctx, SourceMapsUd(RefCell::new(Vec::new())));
   }
   let Some(ud) = ctx.userdata::<SourceMapsUd>() else {
     return;

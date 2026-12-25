@@ -74,7 +74,7 @@ unsafe extern "C" fn set_prepare(
   {
     let ctx = unsafe { Ctx::from_raw(live) };
     if ctx.userdata::<Extended>().is_none() {
-      let _ = ctx.store_userdata(Extended);
+      crate::utils::userdata::keep(&ctx, Extended);
       // SAFETY: borrowed for the call, so each takes a reference of its own.
       let error = unsafe { Value::from_raw(ctx.clone(), qjs::JS_DupValue(raw, this)) };
       let engine = unsafe { Value::from_raw(ctx.clone(), qjs::JS_DupValue(raw, engine)) };

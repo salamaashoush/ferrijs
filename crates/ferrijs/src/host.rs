@@ -20,12 +20,15 @@
 //! (`vm_with!`, `vm_try!`), a [`SendCallback`], or by sending into a
 //! [`Pump`].
 
+use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::hash::Hash;
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::sync::Arc;
 
+use ferrijs_std::utils::userdata::keep;
 use rquickjs::class::JsClass;
 use rquickjs::function::{Constructor, IntoArgs};
 use rquickjs::{Ctx, FromJs, Function, JsLifetime, Object, Persistent, Value, qjs};
@@ -34,23 +37,60 @@ use rustc_hash::FxHashMap;
 use crate::error::ScriptError;
 use crate::vm::VmHandle;
 
-/// One host value in a realm's userdata.
-struct Slot<T>(RefCell<T>);
+/// Every value a host keeps, by its type. The engine's own store takes nothing new while
+/// anyone looks at what is in it, so this is one thing in there from the start.
+#[derive(Default)]
+struct Slots {
+  shared: RefCell<FxHashMap<TypeId, Rc<dyn Any>>>,
+  local: RefCell<FxHashMap<(usize, TypeId), Rc<dyn Any>>>,
+}
 
-// SAFETY: `T: 'static` holds no `'js` value, so the context lifetime it
-// is stored under can be restated to any other.
+// SAFETY: every stored value is `'static` and holds no `'js` value, so the context
+// lifetime it is stored under can be restated to any other.
 #[allow(unsafe_code)]
-unsafe impl<T: 'static> JsLifetime<'_> for Slot<T> {
-  type Changed<'to> = Slot<T>;
+unsafe impl JsLifetime<'_> for Slots {
+  type Changed<'to> = Slots;
+}
+
+/// One value, empty once it was taken.
+type Slot<T> = RefCell<Option<T>>;
+
+/// Make room for what a host keeps, before anything can hold on to the engine's store.
+pub(crate) fn prepare(ctx: &Ctx<'_>) {
+  if ctx.userdata::<Slots>().is_none() {
+    keep(ctx, Slots::default());
+  }
+}
+
+fn slots<R>(ctx: &Ctx<'_>, f: impl FnOnce(&Slots) -> R) -> R {
+  prepare(ctx);
+  let slots = ctx.userdata::<Slots>();
+  // One is there unless the realm is not of this crate's making and its store is in use.
+  f(slots.as_deref().unwrap_or(&Slots::default()))
+}
+
+fn slot_of<T: 'static>(ctx: &Ctx<'_>) -> Option<Rc<Slot<T>>> {
+  let found = slots(ctx, |slots| slots.shared.borrow().get(&TypeId::of::<T>()).cloned())?;
+  found.downcast().ok()
+}
+
+fn slot_or_new<T: 'static>(ctx: &Ctx<'_>) -> Rc<Slot<T>> {
+  slot_of(ctx).unwrap_or_else(|| {
+    let slot = Rc::new(Slot::<T>::new(None));
+    let kept = Rc::clone(&slot);
+    slots(ctx, |slots| slots.shared.borrow_mut().insert(TypeId::of::<T>(), kept));
+    slot
+  })
 }
 
 /// Store `value`, replacing the one of its type already there.
+///
+/// # Panics
+///
+/// Inside [`with`] of the same type.
 pub fn set<T: 'static>(ctx: &Ctx<'_>, value: T) {
-  if let Some(slot) = ctx.userdata::<Slot<T>>() {
-    *slot.0.borrow_mut() = value;
-    return;
-  }
-  let _ = ctx.store_userdata(Slot(RefCell::new(value)));
+  let old = slot_or_new(ctx).borrow_mut().replace(value);
+  drop(old);
 }
 
 /// Run `f` with the stored `T`, or answer `None` when there is none.
@@ -58,23 +98,21 @@ pub fn set<T: 'static>(ctx: &Ctx<'_>, value: T) {
 /// `f` must not run script: script may call a binding that reaches the
 /// same `T`, which is borrowed. Take what a call needs out first, with
 /// [`get`] or inside `f`.
+///
+/// # Panics
+///
+/// Inside another [`with`] of the same type.
 pub fn with<T: 'static, R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut T) -> R) -> Option<R> {
-  let slot = ctx.userdata::<Slot<T>>()?;
-  let mut value = slot.0.borrow_mut();
-  Some(f(&mut value))
+  slot_of(ctx)?.borrow_mut().as_mut().map(f)
 }
 
 /// [`with`], storing `T::default()` first when there is none.
+///
+/// # Panics
+///
+/// As [`with`].
 pub fn with_or_default<T: Default + 'static, R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut T) -> R) -> R {
-  if ctx.userdata::<Slot<T>>().is_none() {
-    let _ = ctx.store_userdata(Slot(RefCell::new(T::default())));
-  }
-  match ctx.userdata::<Slot<T>>() {
-    Some(slot) => f(&mut slot.0.borrow_mut()),
-    // Storing fails only while another userdata guard is held; `f` then
-    // sees a default that is not kept.
-    None => f(&mut T::default()),
-  }
+  f(slot_or_new(ctx).borrow_mut().get_or_insert_with(T::default))
 }
 
 /// A clone of the stored `T`: the way to reach host state from code that
@@ -83,13 +121,9 @@ pub fn get<T: Clone + 'static>(ctx: &Ctx<'_>) -> Option<T> {
   with(ctx, |value: &mut T| value.clone())
 }
 
-/// Remove the stored `T` and hand it back.
+/// Remove the stored `T` and hand it back. `None` as well inside [`with`] of it.
 pub fn take<T: 'static>(ctx: &Ctx<'_>) -> Option<T> {
-  ctx
-    .remove_userdata::<Slot<T>>()
-    .ok()
-    .flatten()
-    .map(|slot| slot.0.into_inner())
+  slot_of(ctx)?.try_borrow_mut().ok()?.take()
 }
 
 /// Context-keyed host state for runtimes hosting multiple `JSContext`s.
@@ -103,67 +137,58 @@ pub fn take<T: 'static>(ctx: &Ctx<'_>) -> Option<T> {
 /// freed promptly and cannot collide if a later context reuses the same
 /// allocator address.
 pub mod local {
-  use std::any::{Any, TypeId};
-  use std::cell::RefCell;
+  use std::any::TypeId;
+  use std::rc::Rc;
 
-  use rquickjs::{Ctx, JsLifetime};
-  use rustc_hash::FxHashMap;
+  use rquickjs::Ctx;
 
-  struct ContextSlots(RefCell<FxHashMap<(usize, TypeId), Box<dyn Any>>>);
+  use super::{Slot, slots};
 
-  // SAFETY: every stored value is `Box<dyn Any>` (`'static`, no `'js`
-  // borrows), so restating the unused `'js` lifetime is sound.
-  #[allow(unsafe_code)]
-  unsafe impl JsLifetime<'_> for ContextSlots {
-    type Changed<'to> = ContextSlots;
+  fn key<T: 'static>(ctx: &Ctx<'_>) -> (usize, TypeId) {
+    (ctx.as_raw().as_ptr() as usize, TypeId::of::<T>())
   }
 
-  #[inline]
-  fn ctx_key(ctx: &Ctx<'_>) -> usize {
-    ctx.as_raw().as_ptr() as usize
+  fn slot_of<T: 'static>(ctx: &Ctx<'_>) -> Option<Rc<Slot<T>>> {
+    let found = slots(ctx, |slots| slots.local.borrow().get(&key::<T>(ctx)).cloned())?;
+    found.downcast().ok()
   }
 
-  fn ensure_table(ctx: &Ctx<'_>) {
-    if ctx.userdata::<ContextSlots>().is_none() {
-      let _ = ctx.store_userdata(ContextSlots(RefCell::new(FxHashMap::default())));
-    }
+  fn slot_or_new<T: 'static>(ctx: &Ctx<'_>) -> Rc<Slot<T>> {
+    slot_of(ctx).unwrap_or_else(|| {
+      let slot = Rc::new(Slot::<T>::new(None));
+      let kept = Rc::clone(&slot);
+      slots(ctx, |slots| slots.local.borrow_mut().insert(key::<T>(ctx), kept));
+      slot
+    })
   }
 
   /// Store `value` scoped to `ctx`, replacing any previous `T` on that
   /// context without touching other contexts in the same runtime.
+  ///
+  /// # Panics
+  ///
+  /// Inside [`with`] of the same type.
   pub fn set<T: 'static>(ctx: &Ctx<'_>, value: T) {
-    ensure_table(ctx);
-    if let Some(slots) = ctx.userdata::<ContextSlots>() {
-      slots
-        .0
-        .borrow_mut()
-        .insert((ctx_key(ctx), TypeId::of::<T>()), Box::new(value));
-    }
+    let old = slot_or_new(ctx).borrow_mut().replace(value);
+    drop(old);
   }
 
   /// Run `f` with the `T` stored on `ctx`, or answer `None`.
+  ///
+  /// # Panics
+  ///
+  /// Inside another [`with`] of the same type.
   pub fn with<T: 'static, R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut T) -> R) -> Option<R> {
-    let slots = ctx.userdata::<ContextSlots>()?;
-    let mut map = slots.0.borrow_mut();
-    let entry = map.get_mut(&(ctx_key(ctx), TypeId::of::<T>()))?;
-    let value = entry.downcast_mut::<T>()?;
-    Some(f(value))
+    slot_of(ctx)?.borrow_mut().as_mut().map(f)
   }
 
   /// [`with`], inserting `T::default()` for `ctx` first when absent.
+  ///
+  /// # Panics
+  ///
+  /// As [`with`].
   pub fn with_or_default<T: Default + 'static, R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut T) -> R) -> R {
-    ensure_table(ctx);
-    let Some(slots) = ctx.userdata::<ContextSlots>() else {
-      return f(&mut T::default());
-    };
-    let mut map = slots.0.borrow_mut();
-    let entry = map
-      .entry((ctx_key(ctx), TypeId::of::<T>()))
-      .or_insert_with(|| Box::new(T::default()));
-    match entry.downcast_mut::<T>() {
-      Some(value) => f(value),
-      None => f(&mut T::default()),
-    }
+    f(slot_or_new(ctx).borrow_mut().get_or_insert_with(T::default))
   }
 
   /// Clone the `T` stored on `ctx`.
@@ -171,24 +196,24 @@ pub mod local {
     with(ctx, |value: &mut T| value.clone())
   }
 
-  /// Remove and return the `T` stored on `ctx`.
+  /// Remove and return the `T` stored on `ctx`. `None` as well inside [`with`] of it.
   pub fn take<T: 'static>(ctx: &Ctx<'_>) -> Option<T> {
-    let slots = ctx.userdata::<ContextSlots>()?;
-    let removed = slots.0.borrow_mut().remove(&(ctx_key(ctx), TypeId::of::<T>()))?;
-    removed.downcast::<T>().ok().map(|b| *b)
+    slot_of(ctx)?.try_borrow_mut().ok()?.take()
   }
 
   /// Remove every context-scoped slot belonging to `ctx`, returning how many
   /// entries were removed.
   pub fn clear(ctx: &Ctx<'_>) -> usize {
-    let Some(slots) = ctx.userdata::<ContextSlots>() else {
-      return 0;
-    };
-    let key = ctx_key(ctx);
-    let mut map = slots.0.borrow_mut();
-    let before = map.len();
-    map.retain(|(c, _), _| *c != key);
-    before - map.len()
+    let (own, _) = key::<()>(ctx);
+    // Dropped after the table is let go of: a value may reach for another.
+    let removed: Vec<_> = slots(ctx, |slots| {
+      slots
+        .local
+        .borrow_mut()
+        .extract_if(|(context, _), _| *context == own)
+        .collect()
+    });
+    removed.len()
   }
 }
 

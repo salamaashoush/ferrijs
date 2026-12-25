@@ -473,7 +473,7 @@ fn keep_shape(ctx: &Ctx<'_>) -> Result<()> {
   if ctx.userdata::<PromiseShape<'_>>().is_none() {
     let engine = Engine::new(ctx);
     let promise = engine.settled(engine.undefined().by_ref(), true)?.into_value(ctx);
-    let _ = ctx.store_userdata(PromiseShape(promise));
+    crate::utils::userdata::keep(ctx, PromiseShape(promise));
   }
   Ok(())
 }

@@ -50,10 +50,13 @@ fn instance<'js>(ctx: &Ctx<'js>) -> Result<(Object<'js>, Object<'js>)> {
   }
   let stream = super::streams::build(ctx)?;
   let promises: Object<'js> = stream.get("promises")?;
-  let _ = ctx.store_userdata(Instance {
-    stream: stream.clone(),
-    promises: promises.clone(),
-  });
+  crate::utils::userdata::keep(
+    ctx,
+    Instance {
+      stream: stream.clone(),
+      promises: promises.clone(),
+    },
+  );
   #[cfg(feature = "crypto")]
   super::crypto::streams_are_made(ctx)?;
   Ok((stream, promises))

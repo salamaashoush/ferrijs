@@ -66,7 +66,7 @@ pub fn error_class<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Constructor<'js>> 
   made.set_prototype(Some(&base))?;
   let made: Constructor<'js> = made.into_value().get()?;
   if ctx.userdata::<Classes<'js>>().is_none() {
-    let _ = ctx.store_userdata(Classes::default());
+    crate::utils::userdata::keep(ctx, Classes::default());
   }
   if let Some(classes) = ctx.userdata::<Classes<'js>>() {
     classes.0.borrow_mut().push((name.to_owned(), made.clone()));

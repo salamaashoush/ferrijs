@@ -43,7 +43,7 @@ impl<'js> Background<'js> {
   #[must_use]
   pub fn install(ctx: &Ctx<'js>) -> Self {
     let background = Self::default();
-    let _ = ctx.store_userdata(background.clone());
+    crate::utils::userdata::keep(ctx, background.clone());
     background
   }
 
@@ -101,7 +101,7 @@ pub(crate) async fn turn(ctx: &Ctx<'_>) {
     // Woken by a job behind those there are: the engine would poll one that wakes
     // itself again and again, and never come to its jobs.
     if ctx.userdata::<Waiting>().is_none() {
-      let _ = ctx.store_userdata(Waiting::default());
+      crate::utils::userdata::keep(ctx, Waiting::default());
     }
     let Some(waiting) = ctx.userdata::<Waiting>() else {
       return Poll::Ready(());

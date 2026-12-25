@@ -963,7 +963,7 @@ fn subtle<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
     return Ok(subtle.0.clone());
   }
   let made = Class::instance(ctx.clone(), SubtleCrypto {})?.into_js(ctx)?;
-  let _ = ctx.store_userdata(Subtle(made.clone()));
+  crate::utils::userdata::keep(ctx, Subtle(made.clone()));
   Ok(made)
 }
 

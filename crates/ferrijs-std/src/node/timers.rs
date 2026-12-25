@@ -49,6 +49,6 @@ pub fn timers_promises_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     return Ok(instance.0.clone());
   }
   let promises = super::timers_promises::build(ctx)?;
-  let _ = ctx.store_userdata(Instance(promises.clone()));
+  crate::utils::userdata::keep(ctx, Instance(promises.clone()));
   Ok(promises)
 }

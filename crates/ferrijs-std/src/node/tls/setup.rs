@@ -727,7 +727,7 @@ fn kept<T>(
 ) -> Result<Arc<T>> {
   const MOST: usize = 64;
   if ctx.userdata::<Made>().is_none() {
-    let _ = ctx.store_userdata(Made::default());
+    crate::utils::userdata::keep(ctx, Made::default());
   }
   let name = wanted.name();
   let known = ctx

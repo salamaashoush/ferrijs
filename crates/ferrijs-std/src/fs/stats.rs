@@ -161,7 +161,7 @@ fn classes<'js>(ctx: &Ctx<'js>) -> Result<std::rc::Rc<Classes<'js>>> {
     statfs,
     names,
   });
-  let _ = ctx.store_userdata(Loaded(std::rc::Rc::clone(&made)));
+  crate::utils::userdata::keep(ctx, Loaded(std::rc::Rc::clone(&made)));
   Ok(made)
 }
 

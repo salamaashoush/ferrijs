@@ -163,10 +163,13 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   module.set("Stream", class)?;
   module.set("Server", server::define(&net, &net.server)?)?;
   module.set("createConnection", module.get::<_, Value<'js>>("connect")?)?;
-  let _ = ctx.store_userdata(Loaded {
-    net,
-    module: module.clone(),
-  });
+  crate::utils::userdata::keep(
+    ctx,
+    Loaded {
+      net,
+      module: module.clone(),
+    },
+  );
   Ok(module)
 }
 

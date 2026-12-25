@@ -1,6 +1,7 @@
 //! The signal among the arguments of a call, without the method having to look for it.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use rquickjs::class::JsClass;
 use rquickjs::function::{FromParam, ParamRequirement, ParamsAccessor};
@@ -13,7 +14,10 @@ use crate::utils::native::{Native, native};
 use crate::utils::raw::{Name, Ref};
 
 /// What is on its way from the arguments to the parameter.
-struct Passing<'js> {
+#[derive(Clone)]
+struct Passing<'js>(Rc<Slot<'js>>);
+
+struct Slot<'js> {
   signal: Name<'js>,
   found: RefCell<Signal<'js>>,
 }
@@ -42,10 +46,13 @@ impl<'js> CallSignal<'js> {
   /// When the engine is out of memory.
   pub fn prepare<C: JsClass<'js>>(ctx: &Ctx<'js>) -> Result<()> {
     if ctx.userdata::<Passing<'js>>().is_none() {
-      let _ = ctx.store_userdata(Passing {
-        signal: Name::new(ctx, "signal")?,
-        found: RefCell::default(),
-      });
+      crate::utils::userdata::keep(
+        ctx,
+        Passing(Rc::new(Slot {
+          signal: Name::new(ctx, "signal")?,
+          found: RefCell::default(),
+        })),
+      );
     }
     match Class::<C>::prototype(ctx)? {
       Some(prototype) => prepare(ctx, &prototype),
@@ -62,7 +69,7 @@ impl<'js> FromParam<'js> for CallSignal<'js> {
   fn from_param<'a>(params: &mut ParamsAccessor<'a, 'js>) -> Result<Self> {
     let passing = params.ctx().userdata::<Passing<'js>>();
     Ok(Self(
-      passing.map_or_else(Signal::default, |passing| passing.found.take()),
+      passing.map_or_else(Signal::default, |passing| passing.0.found.take()),
     ))
   }
 }
@@ -93,7 +100,10 @@ fn prepare<'js>(ctx: &Ctx<'js>, prototype: &Object<'js>) -> Result<()> {
 const LOOK: Native = |call| {
   let ctx = call.ctx();
   let method = call.held_ref(0);
-  let Some(passing) = ctx.userdata::<Passing<'_>>() else {
+  // Not the realm's store itself, which would take nothing new for as long as the method
+  // runs.
+  let passing = ctx.userdata::<Passing<'_>>().map(|passing| Rc::clone(&passing.0));
+  let Some(passing) = passing else {
     return Ok(call.give(call.pass_on(method, call.this_ref(), 0)?));
   };
   let mut found = Signal::default();

@@ -47,7 +47,7 @@ impl Weight {
 
   /// Have buffers of this realm counted.
   pub fn install(self: &Arc<Self>, ctx: &Ctx<'_>) {
-    let _ = ctx.store_userdata(Held(Arc::clone(self)));
+    crate::utils::userdata::keep(ctx, Held(Arc::clone(self)));
   }
 
   /// Say what the limit is from now on. Answers with the engine's part of it.

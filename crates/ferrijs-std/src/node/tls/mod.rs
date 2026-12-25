@@ -208,10 +208,13 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let freeze: rquickjs::Function<'js> = ctx.globals().get::<_, Object<'js>>("Object")?.get("freeze")?;
   let none: Value<'js> = freeze.call((Array::new(ctx.clone())?,))?;
   module.set("rootCertificates", none)?;
-  let _ = ctx.store_userdata(Loaded {
-    tls,
-    module: module.clone(),
-  });
+  crate::utils::userdata::keep(
+    ctx,
+    Loaded {
+      tls,
+      module: module.clone(),
+    },
+  );
   Ok(module)
 }
 

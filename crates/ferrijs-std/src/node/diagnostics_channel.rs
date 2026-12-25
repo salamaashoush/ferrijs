@@ -858,26 +858,29 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     .get::<_, Constructor<'js>>("FinalizationRegistry")?
     .construct((drop_name,))?;
   let symbol: Function<'js> = globals.get("Symbol")?;
-  let _ = ctx.store_userdata(Loaded(Rc::new(Realm {
-    names,
-    kept: map.construct(())?,
-    map,
-    get: map_part.get("get")?,
-    set: map_part.get("set")?,
-    delete: map_part.get("delete")?,
-    each: map_part.get("forEach")?,
-    weak: globals.get("WeakRef")?,
-    deref: intrinsic("WeakRef")?.get("deref")?,
-    register: registry.get("register")?,
-    registry,
-    queue: globals.get("queueMicrotask")?,
-    promise: intrinsic("Promise")?,
-    dispose: symbol.get("dispose")?,
-    windows: symbol.call(("windows",))?,
-    idle,
-    active,
-    channel: channel_class.clone(),
-  })));
+  crate::utils::userdata::keep(
+    ctx,
+    Loaded(Rc::new(Realm {
+      names,
+      kept: map.construct(())?,
+      map,
+      get: map_part.get("get")?,
+      set: map_part.get("set")?,
+      delete: map_part.get("delete")?,
+      each: map_part.get("forEach")?,
+      weak: globals.get("WeakRef")?,
+      deref: intrinsic("WeakRef")?.get("deref")?,
+      register: registry.get("register")?,
+      registry,
+      queue: globals.get("queueMicrotask")?,
+      promise: intrinsic("Promise")?,
+      dispose: symbol.get("dispose")?,
+      windows: symbol.call(("windows",))?,
+      idle,
+      active,
+      channel: channel_class.clone(),
+    })),
+  );
 
   let exports = object()?;
   let make: &[(&str, &Function<'js>)] = &[("tracingChannel", &tracing_class), ("boundedChannel", &bounded_class)];

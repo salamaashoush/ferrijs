@@ -411,6 +411,12 @@ async fn a_key_has_one_object_for_as_long_as_a_script_holds_it() {
   assert_eq!(made.load(std::sync::atomic::Ordering::Relaxed), 3);
 }
 
+/// What a method keeps, which the realm has nothing of before the first call.
+#[derive(Default)]
+struct Seen(usize);
+
+struct Last(usize);
+
 #[ferrijs::class]
 struct Waiter {}
 
@@ -430,6 +436,15 @@ impl Waiter {
   }
 
   pub fn ignores(&self, _options: Value<'_>) {}
+
+  pub fn count(&self, ctx: Ctx<'_>) -> usize {
+    ferrijs::host::with_or_default(&ctx, |seen: &mut Seen| {
+      // Another type in the middle of this one.
+      ferrijs::host::set(&ctx, Last(seen.0));
+      seen.0 += 1;
+      seen.0
+    })
+  }
 
   pub fn is_given(&self, signal: CallSignal<'_>) -> bool {
     signal.0.ctx().is_some()
@@ -477,4 +492,24 @@ async fn a_call_knows_the_signal_it_was_given() {
       []
     ])
   );
+}
+
+#[tokio::test]
+async fn a_method_that_looks_for_a_signal_can_keep_state() {
+  fn install(ctx: &Ctx<'_>) -> Result<()> {
+    let waiter = Class::instance(ctx.clone(), Waiter {})?;
+    CallSignal::prepare::<Waiter>(ctx)?;
+    let last = |ctx: Ctx<'_>| ferrijs::host::take::<Last>(&ctx).map(|last| last.0);
+    ctx.globals().set("last", Function::new(ctx.clone(), last)?)?;
+    ctx.globals().set("waiter", waiter)
+  }
+
+  let realm = Runtime::builder()
+    .extension(FnExtension::new("waiter", install))
+    .build()
+    .await
+    .expect("a realm");
+  let source = "return [waiter.count(), waiter.count(), waiter.count(), last(), last() ?? null]";
+  let run = realm.eval_script(source, &[], RunOptions::default()).await;
+  assert_eq!(run.result.expect("runs"), json!([1, 2, 3, 2, null]));
 }

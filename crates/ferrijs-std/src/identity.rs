@@ -83,7 +83,7 @@ unsafe impl JsLifetime<'_> for IdentityUd {
 /// [`crate::init`] or [`crate::node::process::install`]; a second call
 /// replaces the first.
 pub fn set(ctx: &Ctx<'_>, identity: Identity) {
-  let _ = ctx.store_userdata(IdentityUd(identity));
+  crate::utils::userdata::keep(ctx, IdentityUd(identity));
 }
 
 /// The realm's identity, or the crate default when the host set none.

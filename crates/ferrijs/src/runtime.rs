@@ -1055,19 +1055,20 @@ impl Runtime {
     let install_weight = Arc::clone(&weight);
 
     let installed: Result<Result<(), ScriptError>, ScriptError> = vm_with!(vm => |ctx| {
-      let _ = ctx.store_userdata(VmHandleUd(ud_vm));
+      ferrijs_std::utils::userdata::keep(&ctx, VmHandleUd(ud_vm));
       install_weight.install(&ctx);
-      let _ = ctx.store_userdata(RegistryUd(Arc::clone(&install_registry)));
+      ferrijs_std::utils::userdata::keep(&ctx, RegistryUd(Arc::clone(&install_registry)));
       #[allow(unsafe_code)]
       {
         let raw_ctx = ctx.as_raw().as_ptr();
         let atom = unsafe { rquickjs::qjs::JS_NewAtomLen(raw_ctx, c"args".as_ptr(), 4) };
         if atom != rquickjs::qjs::JS_ATOM_NULL {
           let rt = unsafe { rquickjs::qjs::JS_GetRuntime(raw_ctx) };
-          let _ = ctx.store_userdata(ArgsAtomUd { rt, atom });
+          ferrijs_std::utils::userdata::keep(&ctx, ArgsAtomUd { rt, atom });
         }
       }
       let language = realm.only_globals.is_some().then(|| crate::realm::own_names(&ctx)).transpose();
+      crate::host::prepare(&ctx);
       ferrijs_std::permissions::install(&ctx, permissions);
       ferrijs_std::identity::set(&ctx, identity);
       crate::script_cache::install(&ctx, script_cache);

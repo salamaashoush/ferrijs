@@ -548,10 +548,13 @@ pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let freeze: rquickjs::Function<'js> = ctx.globals().get::<_, Object<'js>>("Object")?.get("freeze")?;
   freeze.call::<_, Value<'js>>((codes.clone(),))?;
   module.prop("codes", Property::from(codes).enumerable())?;
-  let _ = ctx.store_userdata(Loaded {
-    module: module.clone(),
-    idle: RefCell::default(),
-  });
+  crate::utils::userdata::keep(
+    ctx,
+    Loaded {
+      module: module.clone(),
+      idle: RefCell::default(),
+    },
+  );
   Ok(module)
 }
 

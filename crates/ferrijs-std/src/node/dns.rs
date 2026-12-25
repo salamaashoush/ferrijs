@@ -1229,7 +1229,7 @@ pub(super) fn other_lookup<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
 }
 
 fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-  let _ = ctx.store_userdata(Default(Cell::new(Order::Verbatim)));
+  crate::utils::userdata::keep(ctx, Default(Cell::new(Order::Verbatim)));
   let class: Constructor<'js> = resolver_class(ctx, false)?.into_value().get()?;
   let usual: Object<'js> = class.construct(())?;
   let exports = common(ctx, &usual, false)?;
@@ -1253,10 +1253,13 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     Property::from(native(ctx, "lookup", 2, &[], LOOK_UP_LATER)?),
   )?;
   exports.set("lookup", lookup.clone())?;
-  let _ = ctx.store_userdata(Exported {
-    module: exports.clone(),
-    ours: lookup.into_value(),
-  });
+  crate::utils::userdata::keep(
+    ctx,
+    Exported {
+      module: exports.clone(),
+      ours: lookup.into_value(),
+    },
+  );
   let promises = common(ctx, &usual, true)?;
   promises.set("lookup", native(ctx, "lookup", 2, &[], LOOK_UP_LATER)?)?;
   exports.set("promises", promises)?;

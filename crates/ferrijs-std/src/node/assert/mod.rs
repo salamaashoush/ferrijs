@@ -995,7 +995,7 @@ fn load<'js>(ctx: &Ctx<'js>) -> Result<Rc<Kept<'js>>> {
     loose,
     strict,
   });
-  let _ = ctx.store_userdata(Loaded(Rc::clone(&kept)));
+  crate::utils::userdata::keep(ctx, Loaded(Rc::clone(&kept)));
   Ok(kept)
 }
 

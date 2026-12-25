@@ -46,7 +46,7 @@ fn hoisted<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
   }
   let object = Object::new(ctx.clone())?;
   object.set_prototype(None)?;
-  let _ = ctx.store_userdata(HoistedUd(Persistent::save(ctx, object.clone())));
+  ferrijs_std::utils::userdata::keep(ctx, HoistedUd(Persistent::save(ctx, object.clone())));
   Ok(object)
 }
 

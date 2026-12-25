@@ -400,7 +400,7 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let web: Object<'js> = ctx.globals().get("crypto")?;
   module.set("subtle", web.get::<_, Value<'js>>("subtle")?)?;
   module.set("webcrypto", web)?;
-  let _ = ctx.store_userdata(Loaded(Rc::clone(&kept)));
+  crate::utils::userdata::keep(ctx, Loaded(Rc::clone(&kept)));
   for (base, prototypes) in kept.streams() {
     lazy::are_streams(ctx, base, &prototypes)?;
   }

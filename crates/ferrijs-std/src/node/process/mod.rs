@@ -506,13 +506,13 @@ fn build(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
   })?;
 
   if options.stdin {
-    let _ = ctx.store_userdata(OwnInput);
+    crate::utils::userdata::keep(ctx, OwnInput);
   }
   if let Some(output) = &options.output {
     for (name, is_terminal) in ["stdout", "stderr"].into_iter().zip(output.terminals) {
       p.get::<_, Object<'_>>(name)?.set("isTTY", is_terminal)?;
     }
-    let _ = ctx.store_userdata(output.clone());
+    crate::utils::userdata::keep(ctx, output.clone());
   }
   #[cfg(unix)]
   if options.signals {
@@ -802,7 +802,7 @@ fn exit<'js>(ctx: Ctx<'js>, code: Opt<Value<'js>>, hook: &ExitHook) -> rquickjs:
 
 /// `process.exitCode`, which takes only what a process can end with.
 fn exit_code_of(process: &Object<'_>) -> Result<()> {
-  let _ = process.ctx().store_userdata(ExitCode::default());
+  crate::utils::userdata::keep(process.ctx(), ExitCode::default());
   accessor(
     process,
     true,
@@ -952,7 +952,7 @@ fn uncatchable_exit(ctx: &Ctx<'_>, code: i32) -> rquickjs::Error {
   // SAFETY: `error` is a live `Error` object of this context, and the
   // call only sets a flag on it.
   unsafe { rquickjs::qjs::JS_SetUncatchableError(ctx.as_raw().as_ptr(), error.as_raw()) };
-  let _ = ctx.store_userdata(Exiting);
+  crate::utils::userdata::keep(ctx, Exiting);
   crate::uncaught::report(ctx, error.clone());
   ctx.throw(error)
 }

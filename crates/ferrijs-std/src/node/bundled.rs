@@ -15,7 +15,7 @@ macro_rules! bundled_module {
         return Ok(instance.0.clone());
       }
       let object = $build(ctx)?;
-      let _ = ctx.store_userdata(Instance(object.clone()));
+      crate::utils::userdata::keep(ctx, Instance(object.clone()));
       Ok(object)
     }
 

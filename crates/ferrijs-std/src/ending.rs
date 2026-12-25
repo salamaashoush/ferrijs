@@ -33,7 +33,7 @@ impl<'js> Ending<'js> {
 impl Drop for Ending<'_> {
   fn drop(&mut self) {
     let ctx = &self.0;
-    let _ = ctx.store_userdata(Ended);
+    crate::utils::userdata::keep(ctx, Ended);
     crate::uncaught::rejections::stop(ctx);
     crate::utils::routine::stop(ctx);
     crate::background::stop(ctx);

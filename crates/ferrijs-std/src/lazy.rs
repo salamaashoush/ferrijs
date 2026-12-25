@@ -224,7 +224,7 @@ where
   F: for<'a> FnOnce(&Ctx<'a>) -> Result<()> + 'static,
 {
   if ctx.userdata::<Lazy<'js>>().is_none() {
-    let _ = ctx.store_userdata(Lazy::default());
+    crate::utils::userdata::keep(ctx, Lazy::default());
   }
   let globals = ctx.globals();
   let index = lazy(ctx)?.groups.borrow().len();

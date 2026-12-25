@@ -136,7 +136,7 @@ unsafe impl JsLifetime<'_> for StagedTable {
 /// remapping can resolve frames from any staged dependency on error.
 pub fn stage_graph(ctx: &Ctx<'_>, graph: &Arc<ModuleGraph>) {
   if ctx.userdata::<StagedTable>().is_none() {
-    let _ = ctx.store_userdata(StagedTable::default());
+    ferrijs_std::utils::userdata::keep(ctx, StagedTable::default());
   }
   if let Some(table) = ctx.userdata::<StagedTable>() {
     let mut graphs = table.graphs.borrow_mut();

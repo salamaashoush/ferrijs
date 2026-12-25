@@ -480,21 +480,24 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     })],
   )?;
 
-  let _ = ctx.store_userdata(Current {
-    frame: RefCell::new(Value::new_undefined(ctx.clone())),
-    following: Cell::new(false),
-    last_id: Cell::new(1),
-    running: RefCell::new((Value::new_int(ctx.clone(), 1), Value::new_int(ctx.clone(), 0))),
-    keys: Keys {
-      frame: key("context_frame")?,
-      id: key("async_id_symbol")?,
-      trigger: key("trigger_async_id_symbol")?,
-      name: key("name")?,
-      fallback: key("defaultValue")?,
-      dispose: symbol.get("dispose")?,
-      resource: resource.as_object().ok_or(rquickjs::Error::Unknown)?.clone(),
+  crate::utils::userdata::keep(
+    ctx,
+    Current {
+      frame: RefCell::new(Value::new_undefined(ctx.clone())),
+      following: Cell::new(false),
+      last_id: Cell::new(1),
+      running: RefCell::new((Value::new_int(ctx.clone(), 1), Value::new_int(ctx.clone(), 0))),
+      keys: Keys {
+        frame: key("context_frame")?,
+        id: key("async_id_symbol")?,
+        trigger: key("trigger_async_id_symbol")?,
+        name: key("name")?,
+        fallback: key("defaultValue")?,
+        dispose: symbol.get("dispose")?,
+        resource: resource.as_object().ok_or(rquickjs::Error::Unknown)?.clone(),
+      },
     },
-  });
+  );
 
   let storage_prototype = Object::new(ctx.clone())?;
   methods(&storage_prototype, false, STORAGE)?;

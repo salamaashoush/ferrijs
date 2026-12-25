@@ -122,7 +122,7 @@ where
   /// before anything can hold a userdata borrow.
   fn reserve(ctx: &Ctx<'js>) {
     if ctx.userdata::<Self>().is_none() && ctx.userdata::<Reserved<Self>>().is_none() {
-      let _ = ctx.store_userdata(Reserved::<Self>(OnceCell::new()));
+      crate::utils::userdata::keep(ctx, Reserved::<Self>(OnceCell::new()));
     }
   }
 
@@ -136,7 +136,7 @@ where
         let _ = reserved.0.set(primordials);
       },
       None => {
-        let _ = ctx.store_userdata(primordials);
+        crate::utils::userdata::keep(ctx, primordials);
       },
     }
     Ok(())

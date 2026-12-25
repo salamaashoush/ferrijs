@@ -771,6 +771,6 @@ pub(super) fn build<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
   // One function under two names, as libraries compare them.
   prototype.set("on", prototype.get::<_, Value<'js>>("addListener")?)?;
   prototype.set("off", prototype.get::<_, Value<'js>>("removeListener")?)?;
-  let _ = ctx.store_userdata(Loaded(Rc::new(emitters)));
+  crate::utils::userdata::keep(ctx, Loaded(Rc::new(emitters)));
   Ok(made)
 }

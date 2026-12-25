@@ -637,7 +637,7 @@ fn prototype<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let made = Object::new(ctx.clone())?;
   methods(&made, true, METHODS)?;
   class(ctx, "Url", 0, &made, &[], URL)?;
-  let _ = ctx.store_userdata(Legacy(made.clone()));
+  crate::utils::userdata::keep(ctx, Legacy(made.clone()));
   Ok(made)
 }
 

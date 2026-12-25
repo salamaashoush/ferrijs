@@ -24,7 +24,7 @@ unsafe impl<'js> JsLifetime<'js> for Captures<'js> {
 
 fn with<'js, T>(ctx: &Ctx<'js>, body: impl FnOnce(&Captures<'js>) -> T) -> T {
   if ctx.userdata::<Captures<'js>>().is_none() {
-    let _ = ctx.store_userdata(Captures::default());
+    crate::utils::userdata::keep(ctx, Captures::default());
   }
   match ctx.userdata::<Captures<'js>>() {
     Some(captures) => body(&captures),

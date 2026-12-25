@@ -46,7 +46,7 @@ fn hidden<'js>(ctx: &Ctx<'js>) -> Result<std::rc::Rc<Hidden<'js>>> {
     busy: symbol("kIsPerformingIO")?,
     idle: symbol("kIoDone")?,
   });
-  let _ = ctx.store_userdata(Loaded(std::rc::Rc::clone(&made)));
+  crate::utils::userdata::keep(ctx, Loaded(std::rc::Rc::clone(&made)));
   Ok(made)
 }
 

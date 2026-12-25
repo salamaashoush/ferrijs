@@ -435,7 +435,7 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   module.set("Server", server::define(ctx, &http)?)?;
   http.write_head = http.response.get("writeHead")?;
   let http = Rc::new(http);
-  let _ = ctx.store_userdata(Loaded(Rc::clone(&http)));
+  crate::utils::userdata::keep(ctx, Loaded(Rc::clone(&http)));
   http.global.replace(usual_agent(ctx, &http.agent)?);
 
   module.set("METHODS", wire::METHODS.to_vec())?;

@@ -469,7 +469,7 @@ unsafe extern "C" fn console_log_cfunc(
 /// changes.
 #[allow(unsafe_code)]
 pub fn install_console_slot(ctx: &Ctx<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
-  let _ = ctx.store_userdata(ConsoleSlotUd(Arc::clone(slot)));
+  ferrijs_std::utils::userdata::keep(ctx, ConsoleSlotUd(Arc::clone(slot)));
   let styled = |level| slot.with_capture(|c| c.styled_for(level)).unwrap_or(false);
   // `log` and `error` land on different streams, so whether ANSI styling is
   // safe is decided per level, not once for the whole console.
