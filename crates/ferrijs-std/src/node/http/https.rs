@@ -12,6 +12,7 @@ use crate::node::check;
 use crate::node::net::args::{invoke, is, made, spread, this};
 use crate::node::net::is_ip;
 use crate::node::render::text_of;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Native, accessor, apply, class, methods};
 use crate::utils::raw::Ref;
 
@@ -67,7 +68,7 @@ fn key_of<'js>(http: &Http<'js>, value: &Value<'js>) -> Result<String> {
 /// The key of a certificate's key, with what opens it, each of which may come on
 /// its own or in a list.
 fn material<'js>(http: &Http<'js>, options: &Object<'js>, name: &str, inside: &str) -> Result<String> {
-  let (value, pass): (Value<'js>, Value<'js>) = (options.get(name)?, options.get("passphrase")?);
+  let (value, pass): (Value<'js>, Value<'js>) = (options.get(name)?, options.read("passphrase")?);
   let pair = |value: &Value<'js>, pass: &Value<'js>| -> Result<String> {
     Ok(format!("{}:{}", key_of(http, value)?, key_of(http, pass)?))
   };
@@ -79,7 +80,7 @@ fn material<'js>(http: &Http<'js>, options: &Object<'js>, name: &str, inside: &s
     let one = one?;
     let (mut raw, mut own) = (one.clone(), pass.clone());
     if let Some(object) = one.as_object().filter(|_| Ref::of(&one).bytes().is_none()) {
-      let (inner, opens): (Value<'js>, Value<'js>) = (object.get(inside)?, object.get("passphrase")?);
+      let (inner, opens): (Value<'js>, Value<'js>) = (object.get(inside)?, object.read("passphrase")?);
       if !inner.is_undefined() {
         raw = inner;
       }
@@ -140,14 +141,14 @@ const GET_NAME: Native = |call| {
   let ctx = call.ctx();
   let http = http(ctx)?;
   let options = spread(ctx, &call.arg(0))?;
-  let base: Value<'_> = http.agent.get("getName")?;
+  let base: Value<'_> = http.agent.read("getName")?;
   let mut name = text_of(&apply(&base, &call.this(), &[options.clone().into_value()])?)?;
   for (option, counts) in IDENTITY {
     name.push(':');
     let value: Value<'_> = options.get(*option)?;
     let given = match counts {
       Counts::Given => !value.is_undefined(),
-      Counts::Server => !value.is_undefined() && !value.is_null() && value != options.get("host")?,
+      Counts::Server => !value.is_undefined() && !value.is_null() && value != options.read("host")?,
       _ => check::truthy(&value)?,
     };
     if given {
@@ -159,9 +160,9 @@ const GET_NAME: Native = |call| {
     }
   }
   // Whom one request would refuse, another must not have let in for it.
-  let checks: Value<'_> = options.get("checkServerIdentity")?;
+  let checks: Value<'_> = options.read("checkServerIdentity")?;
   if checks.is_function() {
-    let usual: Value<'_> = crate::node::tls::namespace(ctx)?.get("checkServerIdentity")?;
+    let usual: Value<'_> = crate::node::tls::namespace(ctx)?.read("checkServerIdentity")?;
     if checks != usual {
       name.push(':');
       name.push_str(&key_of(&http, &checks)?);
@@ -176,7 +177,7 @@ const AGENT: Native = |call| {
   let ctx = call.ctx();
   let http = http(ctx)?;
   let Some(agent) = made(&call, &http.secure_agent)? else {
-    let class: Constructor<'_> = http.secure_agent.get("constructor")?;
+    let class: Constructor<'_> = http.secure_agent.read("constructor")?;
     return class.construct((call.arg(0),));
   };
   let options = http.bare(&call.arg(0))?;
@@ -186,10 +187,10 @@ const AGENT: Native = |call| {
       options.set(name, usual)?;
     }
   }
-  let most: Value<'_> = options.get("maxCachedSessions")?;
-  let base: Value<'_> = http.agent.get("constructor")?;
+  let most: Value<'_> = options.read("maxCachedSessions")?;
+  let base: Value<'_> = http.agent.read("constructor")?;
   apply(&base, agent.as_value(), &[options.into_value()])?;
-  agent.set(
+  agent.write(
     "maxCachedSessions",
     if most.is_undefined() { 100.into_js(ctx)? } else { most },
   )?;
@@ -206,20 +207,20 @@ const CREATE_CONNECTION: Native = |call| {
     None => Object::new(ctx.clone())?,
   };
   if first.is_number() {
-    options.set("port", first)?;
+    options.write("port", first)?;
   }
   if second.is_string() {
-    options.set("host", second)?;
+    options.write("host", second)?;
   }
-  let named: Value<'_> = options.get("servername")?;
+  let named: Value<'_> = options.read("servername")?;
   if named.is_undefined() || named.is_null() {
-    let host: Value<'_> = options.get("host")?;
+    let host: Value<'_> = options.read("host")?;
     if host.is_string() {
       let is_address = is_ip(&text_of(&host)?);
-      options.set("servername", if is_address { "".into_js(ctx)? } else { host })?;
+      options.write("servername", if is_address { "".into_js(ctx)? } else { host })?;
     }
   }
-  let connect: Value<'_> = crate::node::tls::namespace(ctx)?.get("connect")?;
+  let connect: Value<'_> = crate::node::tls::namespace(ctx)?.read("connect")?;
   apply(&connect, &call.undefined()?, &[options.into_value()])
 };
 
@@ -230,7 +231,7 @@ const SERVER: Native = |call| {
   let http = http(ctx)?;
   let (mut given, mut listener) = (call.arg(0), call.arg(1));
   let Some(server) = made(&call, &http.secure_server)? else {
-    let class: Constructor<'_> = http.secure_server.get("constructor")?;
+    let class: Constructor<'_> = http.secure_server.read("constructor")?;
     return class.construct((given, listener));
   };
   if given.is_function() {
@@ -241,16 +242,16 @@ const SERVER: Native = |call| {
   let given = spread(ctx, &given)?;
   server::configure(ctx, &server, &given)?;
   let options = Object::new(ctx.clone())?;
-  options.set("noDelay", true)?;
+  options.write("noDelay", true)?;
   if !is(&given, "ALPNProtocols")? && !is(&given, "ALPNCallback")? {
-    options.set("ALPNProtocols", vec!["http/1.1"])?;
+    options.write("ALPNProtocols", vec!["http/1.1"])?;
   }
   for pair in given.props::<rquickjs::Atom<'_>, Value<'_>>() {
     let (name, value) = pair?;
     options.set(name, value)?;
   }
-  options.set("allowHalfOpen", true)?;
-  let base: Value<'_> = crate::node::tls::namespace(ctx)?.get("Server")?;
+  options.write("allowHalfOpen", true)?;
+  let base: Value<'_> = crate::node::tls::namespace(ctx)?.read("Server")?;
   apply(
     &base,
     server.as_value(),
@@ -276,14 +277,14 @@ fn send<'js>(ctx: &Ctx<'js>, args: [Value<'js>; 3]) -> Result<Object<'js>> {
   let asked = wanted(ctx, args)?;
   asked
     .options
-    .set("_defaultAgent", http.secure_global.borrow().clone())?;
-  let class: Constructor<'js> = http.request.get("constructor")?;
+    .write("_defaultAgent", http.secure_global.borrow().clone())?;
+  let class: Constructor<'js> = http.request.read("constructor")?;
   class.construct((asked.options, asked.callback))
 }
 
 const FUNCTIONS: &[(&str, i32, Native)] = &[
   ("createServer", 2, |call| {
-    let class: Constructor<'_> = http(call.ctx())?.secure_server.get("constructor")?;
+    let class: Constructor<'_> = http(call.ctx())?.secure_server.read("constructor")?;
     class.construct((call.arg(0), call.arg(1)))
   }),
   ("get", 3, |call| {
@@ -307,7 +308,7 @@ pub(super) fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   super::namespace(ctx)?;
   let tls = crate::node::tls::namespace(ctx)?;
   let http = http(ctx)?;
-  let base: Object<'js> = tls.get("Server")?;
+  let base: Object<'js> = tls.read("Server")?;
 
   let prototype = &http.secure_agent;
   methods(
@@ -315,19 +316,19 @@ pub(super) fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     true,
     &[("getName", 0, GET_NAME), ("createConnection", 0, CREATE_CONNECTION)],
   )?;
-  http.secure_get_name.replace(prototype.get("getName")?);
+  http.secure_get_name.replace(prototype.read("getName")?);
   let agent: Function<'js> = class(ctx, "Agent", 1, prototype, &[], AGENT)?;
-  agent.set_prototype(Some(&http.agent.get::<_, Object<'js>>("constructor")?))?;
+  agent.set_prototype(Some(&http.agent.read::<Object<'js>>("constructor")?))?;
 
   let prototype = &http.secure_server;
-  prototype.set_prototype(Some(&base.get::<_, Object<'js>>("prototype")?))?;
+  prototype.set_prototype(Some(&base.read::<Object<'js>>("prototype")?))?;
   methods(prototype, true, server::SHARED)?;
   methods(
     prototype,
     true,
     &[("close", 2, |call| {
-      let base: Object<'_> = crate::node::tls::namespace(call.ctx())?.get("Server")?;
-      server::close(&this(&call)?, &base.get("prototype")?, call.arg(0), call.arg(1))?;
+      let base: Object<'_> = crate::node::tls::namespace(call.ctx())?.read("Server")?;
+      server::close(&this(&call)?, &base.read("prototype")?, call.arg(0), call.arg(1))?;
       Ok(call.this())
     })],
   )?;
@@ -336,8 +337,8 @@ pub(super) fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 
   http.secure_global.replace(super::usual_agent(ctx, &http.secure_agent)?);
   let module = Object::new(ctx.clone())?;
-  module.set("Agent", agent)?;
-  module.set("Server", server)?;
+  module.write("Agent", agent)?;
+  module.write("Server", server)?;
   methods(&module, true, FUNCTIONS)?;
   accessor(&module, true, "globalAgent", &[], GLOBAL, Some(PUT_GLOBAL))?;
   Ok(module)

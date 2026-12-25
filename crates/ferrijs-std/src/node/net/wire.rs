@@ -35,6 +35,7 @@ use crate::buffer::Buffer;
 use crate::node::system_error;
 use crate::permissions::{check_net, check_read, check_write};
 use crate::utils::bytes::ObjectBytes;
+use crate::utils::literal::Literal as _;
 
 const CHUNK: usize = 64 * 1024;
 
@@ -179,9 +180,9 @@ pub(in crate::node) fn tell<'js>(on_event: &Function<'js>, name: &str, detail: i
 
 fn address<'js>(ctx: &Ctx<'js>, address: SocketAddr) -> Result<Object<'js>> {
   let object = Object::new(ctx.clone())?;
-  object.set("address", address.ip().to_string())?;
-  object.set("family", if address.is_ipv4() { "IPv4" } else { "IPv6" })?;
-  object.set("port", address.port())?;
+  object.write("address", address.ip().to_string())?;
+  object.write("family", if address.is_ipv4() { "IPv4" } else { "IPv6" })?;
+  object.write("port", address.port())?;
   Ok(object)
 }
 
@@ -476,10 +477,10 @@ fn failed<'js>(ctx: &Ctx<'js>, dial: &Dial, failures: Vec<Failure>) -> Result<Va
     return Ok(errors.remove(0));
   }
   let first = errors.first().and_then(Value::as_object).cloned();
-  let class: rquickjs::function::Constructor<'js> = ctx.globals().get("AggregateError")?;
+  let class: rquickjs::function::Constructor<'js> = ctx.globals().read("AggregateError")?;
   let error: Object<'js> = class.construct((errors,))?;
   if let Some(first) = first {
-    error.set("code", first.get::<_, Value<'js>>("code")?)?;
+    error.write("code", first.read::<Value<'js>>("code")?)?;
   }
   Ok(error.into_value())
 }

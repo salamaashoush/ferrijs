@@ -18,6 +18,7 @@ use crate::node::render::text_of;
 use crate::node::{check, coded};
 use crate::uncaught::{report_error, tick};
 use crate::utils::instance::instance;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Native, accessor, apply, assign, caught, class, methods, native};
 use crate::utils::raw::Ref;
 
@@ -48,21 +49,21 @@ fn url_options<'js>(http: &Http<'js>, url: &Object<'js>) -> Result<Object<'js>> 
   let host = part("hostname")?;
   let bare = host.strip_prefix('[').and_then(|host| host.strip_suffix(']'));
   let (path, search) = (part("pathname")?, part("search")?);
-  options.set("protocol", url.get::<_, Value<'js>>("protocol")?)?;
-  options.set("hostname", bare.unwrap_or(&host))?;
-  options.set("hash", url.get::<_, Value<'js>>("hash")?)?;
-  options.set("path", format!("{path}{search}"))?;
-  options.set("search", search)?;
-  options.set("pathname", path)?;
-  options.set("href", part("href")?)?;
+  options.write("protocol", url.read::<Value<'js>>("protocol")?)?;
+  options.write("hostname", bare.unwrap_or(&host))?;
+  options.write("hash", url.read::<Value<'js>>("hash")?)?;
+  options.write("path", format!("{path}{search}"))?;
+  options.write("search", search)?;
+  options.write("pathname", path)?;
+  options.write("href", part("href")?)?;
   if let Ok(port) = part("port")?.parse::<u16>() {
-    options.set("port", port)?;
+    options.write("port", port)?;
   }
   let (user, password) = (part("username")?, part("password")?);
   if !user.is_empty() || !password.is_empty() {
-    let decode: Function<'js> = ctx.globals().get("decodeURIComponent")?;
+    let decode: Function<'js> = ctx.globals().read("decodeURIComponent")?;
     let (user, password): (String, String) = (decode.call((user,))?, decode.call((password,))?);
-    options.set("auth", format!("{user}:{password}"))?;
+    options.write("auth", format!("{user}:{password}"))?;
   }
   Ok(options)
 }
@@ -74,8 +75,8 @@ fn is_url(value: &Value<'_>) -> Result<bool> {
   Ok(
     is(object, "href")?
       && is(object, "protocol")?
-      && object.get::<_, Value<'_>>("auth")?.is_undefined()
-      && object.get::<_, Value<'_>>("path")?.is_undefined(),
+      && object.read::<Value<'_>>("auth")?.is_undefined()
+      && object.read::<Value<'_>>("path")?.is_undefined(),
   )
 }
 
@@ -92,7 +93,7 @@ pub(super) fn wanted<'js>(ctx: &Ctx<'js>, args: [Value<'js>; 3]) -> Result<Wante
   let [input, mut options, mut callback] = args;
   let mut from = None;
   if input.is_string() {
-    let class: Constructor<'js> = ctx.globals().get("URL")?;
+    let class: Constructor<'js> = ctx.globals().read("URL")?;
     from = Some(url_options(&http, &class.construct::<_, Object<'js>>((input,))?)?);
   } else if is_url(&input)? {
     from = Some(url_options(&http, &input.get()?)?);
@@ -164,17 +165,17 @@ fn host_of<'js>(ctx: &Ctx<'js>, options: &Object<'js>, name: &str) -> Result<Opt
 
 /// The agent of a request, where it has one.
 fn agent_of<'js>(ctx: &Ctx<'js>, options: &Object<'js>, usual: &Object<'js>) -> Result<Option<Object<'js>>> {
-  let agent: Value<'js> = options.get("agent")?;
+  let agent: Value<'js> = options.read("agent")?;
   if agent.as_bool() == Some(false) {
-    let class: Constructor<'js> = usual.get("constructor")?;
+    let class: Constructor<'js> = usual.read("constructor")?;
     return class.construct(()).map(Some);
   }
   if agent.is_undefined() || agent.is_null() {
-    let connect: Value<'js> = options.get("createConnection")?;
+    let connect: Value<'js> = options.read("createConnection")?;
     return Ok((!connect.is_function()).then(|| usual.clone()));
   }
   if let Some(agent) = agent.as_object()
-    && agent.get::<_, Value<'js>>("addRequest")?.is_function()
+    && agent.read::<Value<'js>>("addRequest")?.is_function()
   {
     return Ok(Some(agent.clone()));
   }
@@ -188,7 +189,7 @@ const REQUEST: Native = |call| {
   let args = [call.arg(0), call.arg(1), call.arg(2)];
   let Some(object) = made(&call, &http.request)? else {
     instance_warning(ctx, "ClientRequest")?;
-    let class: Constructor<'_> = http.request.get("constructor")?;
+    let class: Constructor<'_> = http.request.read("constructor")?;
     let [input, options, callback] = args;
     return class.construct((input, options, callback));
   };
@@ -224,7 +225,7 @@ fn prepare<'js>(m: &Message<'_, 'js>, asked: Wanted<'js>) -> Result<()> {
     None => m.set(&n.agent, m.undefined())?,
   }
 
-  let of_usual: Value<'js> = usual.get("protocol")?;
+  let of_usual: Value<'js> = usual.read("protocol")?;
   let given = get("protocol")?;
   let protocol = if check::truthy(&given)? {
     given
@@ -233,7 +234,7 @@ fn prepare<'js>(m: &Message<'_, 'js>, asked: Wanted<'js>) -> Result<()> {
   };
   let mut expected = of_usual;
   if let Some(agent) = &agent {
-    let own: Value<'js> = agent.get("protocol")?;
+    let own: Value<'js> = agent.read("protocol")?;
     if check::truthy(&own)? {
       expected = own;
     }
@@ -254,7 +255,7 @@ fn prepare<'js>(m: &Message<'_, 'js>, asked: Wanted<'js>) -> Result<()> {
   if !check::truthy(&usual_port)?
     && let Some(agent) = &agent
   {
-    usual_port = agent.get("defaultPort")?;
+    usual_port = agent.read("defaultPort")?;
   }
   let mut port = get("port")?;
   if !check::truthy(&port)? {
@@ -281,19 +282,19 @@ fn prepare<'js>(m: &Message<'_, 'js>, asked: Wanted<'js>) -> Result<()> {
       m.set(name, true)?;
     }
   }
-  m.object.set("socketPath", get("socketPath")?)?;
+  m.object.write("socketPath", get("socketPath")?)?;
   let timeout = get("timeout")?;
   if !timeout.is_undefined() {
-    m.object.set("timeout", duration(ctx, &timeout, "timeout")?)?;
+    m.object.write("timeout", duration(ctx, &timeout, "timeout")?)?;
   }
   let signal = get("signal")?;
   if check::truthy(&signal)? {
-    let add: Value<'js> = crate::node::stream::stream_namespace(ctx)?.get("addAbortSignal")?;
+    let add: Value<'js> = crate::node::stream::stream_namespace(ctx)?.read("addAbortSignal")?;
     apply(&add, &m.undefined(), &[signal, m.object.clone().into_value()])?;
     options.remove("signal")?;
   }
-  options.set("port", port.clone())?;
-  options.set("host", host.as_str())?;
+  options.write("port", port.clone())?;
+  options.write("host", host.as_str())?;
 
   let method = get("method")?;
   if !method.is_undefined() && !method.is_null() {
@@ -312,13 +313,13 @@ fn prepare<'js>(m: &Message<'_, 'js>, asked: Wanted<'js>) -> Result<()> {
   let most = get("maxHeaderSize")?;
   if !most.is_undefined() {
     check::integer(ctx, &most, "maxHeaderSize", 0.0)?;
-    m.object.set("maxHeaderSize", most)?;
+    m.object.write("maxHeaderSize", most)?;
   }
   super::server::parser_options(ctx, m.object, &options)?;
   let join = get("joinDuplicateHeaders")?;
   if !join.is_undefined() {
     check::boolean(ctx, &join, "options.joinDuplicateHeaders")?;
-    m.object.set("joinDuplicateHeaders", join)?;
+    m.object.write("joinDuplicateHeaders", join)?;
   }
   let has_path = !path.is_empty();
   let mut path = if has_path { path } else { "/".to_owned() };
@@ -339,11 +340,11 @@ fn prepare<'js>(m: &Message<'_, 'js>, asked: Wanted<'js>) -> Result<()> {
   ) {
     m.set(&n.by_default, false)?;
   }
-  m.object.set("host", host.as_str())?;
-  m.object.set("protocol", protocol)?;
+  m.object.write("host", host.as_str())?;
+  m.object.write("protocol", protocol)?;
   if let Some(agent) = &agent {
     let bounded = agent
-      .get::<_, Value<'js>>("maxSockets")?
+      .read::<Value<'js>>("maxSockets")?
       .as_number()
       .is_some_and(f64::is_finite);
     if !is(agent, "keepAlive")? && !bounded {
@@ -404,16 +405,16 @@ fn prepare<'js>(m: &Message<'_, 'js>, asked: Wanted<'js>) -> Result<()> {
   m.set(&n.last, true)?;
   m.set(&n.keep_alive, false)?;
   // The path of a socket, and not of the request.
-  options.set("path", get("socketPath")?)?;
+  options.write("path", get("socketPath")?)?;
   connect(m, &options)
 }
 
 /// Without an agent, a request has a connection of its own.
 fn connect<'js>(m: &Message<'_, 'js>, options: &Object<'js>) -> Result<()> {
   let ctx = m.ctx;
-  let connect: Value<'js> = options.get("createConnection")?;
+  let connect: Value<'js> = options.read("createConnection")?;
   if !connect.is_function() {
-    let connect: Value<'js> = m.http.net.get("createConnection")?;
+    let connect: Value<'js> = m.http.net.read("createConnection")?;
     let socket = apply(&connect, &m.undefined(), &[options.clone().into_value()])?;
     return invoke(m.object, "onSocket", &[socket]).map(drop);
   }
@@ -522,7 +523,7 @@ pub(super) fn listeners<'js>(ctx: &Ctx<'js>) -> Result<Listeners<'js>> {
     answer_late: make("responseOnTimeout", |call| {
       let http = http(call.ctx())?;
       if let Some(request) = request_of(&http, &this(&call)?)?
-        && let Some(answer) = request.get::<_, Value<'_>>("res")?.as_object()
+        && let Some(answer) = request.read::<Value<'_>>("res")?.as_object()
       {
         emit(answer, ("timeout",))?;
       }
@@ -544,7 +545,7 @@ fn request_of<'js>(http: &Http<'js>, socket: &Object<'js>) -> Result<Option<Obje
 }
 
 fn answering<'js>(socket: &Object<'js>) -> Result<Option<Held<'js>>> {
-  Ok(Class::from_value(&socket.get::<_, Value<'js>>("parser")?).ok())
+  Ok(Class::from_value(&socket.read::<Value<'js>>("parser")?).ok())
 }
 
 /// Nothing more is read for this request.
@@ -562,8 +563,8 @@ fn free<'js>(ctx: &Ctx<'js>, answering: &Held<'js>) -> Result<()> {
     unhear(ctx, &socket, &data)?;
   }
   let null = Value::new_null(ctx.clone());
-  request.set("parser", null.clone())?;
-  socket.set("parser", null)
+  request.write("parser", null.clone())?;
+  socket.write("parser", null)
 }
 
 /// The connection is done with sending, which is the end of some answers.
@@ -587,7 +588,7 @@ fn hang_up<'js>(ctx: &Ctx<'js>, request: &Object<'js>, socket: &Object<'js>) -> 
   if is(socket, "_hadError")? {
     return Ok(());
   }
-  socket.set("_hadError", true)?;
+  socket.write("_hadError", true)?;
   emit(request, ("error", reset(ctx, "socket hang up")?))
 }
 
@@ -596,7 +597,7 @@ const SOCKET_ERROR: Native = |call| {
   let http = http(ctx)?;
   let (socket, error) = (this(&call)?, call.arg(0));
   if let Some(request) = request_of(&http, &socket)? {
-    socket.set("_hadError", true)?;
+    socket.write("_hadError", true)?;
     emit(&request, ("error", error.clone()))?;
     if !is(&request, "_reason")? {
       hide(&request, "_reason", error)?;
@@ -637,11 +638,11 @@ const SOCKET_CLOSE: Native = |call| {
   let n = &http.n;
   let reader = answering(&socket)?;
   request.set(n.destroyed.atom(), true)?;
-  let answer: Value<'_> = request.get("res")?;
+  let answer: Value<'_> = request.read("res")?;
   if let Some(answer) = answer.as_object() {
     if !is(answer, "complete")? {
       let error = reset(ctx, "aborted")?;
-      let reason: Value<'_> = request.get("_reason")?;
+      let reason: Value<'_> = request.read("_reason")?;
       if check::truthy(&reason)? {
         hide(&error.clone().get()?, "cause", reason)?;
       }
@@ -669,10 +670,10 @@ const ANSWER_ENDED: Native = |call| {
   let ctx = call.ctx();
   let http = http(ctx)?;
   let answer = this(&call)?;
-  let request: Object<'_> = answer.get("req")?;
-  let socket: Value<'_> = request.get("socket")?;
+  let request: Object<'_> = answer.read("req")?;
+  let socket: Value<'_> = request.read("socket")?;
   incoming::drop_signal(&answer)?;
-  request.set("_ended", true)?;
+  request.write("_ended", true)?;
   if let Some(socket) = socket.as_object() {
     if is(&request, "timeoutCb")? {
       http.listen(socket, false, &http.n.on_timeout, &http.client.late)?;
@@ -683,7 +684,7 @@ const ANSWER_ENDED: Native = |call| {
     if let Some(socket) = socket.as_object()
       && is(socket, "writable")?
     {
-      let soon = socket.get::<_, Value<'_>>("destroySoon")?.is_function();
+      let soon = socket.read::<Value<'_>>("destroySoon")?.is_function();
       invoke(socket, if soon { "destroySoon" } else { "end" }, &[])?;
     }
   } else if is(&request, "writableFinished")? && !is(&answer, "aborted")? {
@@ -707,10 +708,10 @@ fn let_go(ctx: &Ctx<'_>, args: &[Ref<'_, '_>]) -> Result<()> {
 /// Both halves are done: the connection can serve another request.
 fn keep<'js>(ctx: &Ctx<'js>, request: &Object<'js>) -> Result<()> {
   let http = http(ctx)?;
-  let socket: Object<'js> = request.get("socket")?;
+  let socket: Object<'js> = request.read("socket")?;
   if is(request, "timeoutCb")? {
     invoke(&socket, "setTimeout", &[number(ctx, 0.0), http.client.late.clone()])?;
-    request.set("timeoutCb", Value::new_null(ctx.clone()))?;
+    request.write("timeoutCb", Value::new_null(ctx.clone()))?;
   }
   let own = &http.client;
   for (event, listener) in [
@@ -723,7 +724,7 @@ fn keep<'js>(ctx: &Ctx<'js>, request: &Object<'js>) -> Result<()> {
   }
   tick(ctx, let_go, &[Ref::of(request.as_value())])?;
   request.set(http.n.destroyed.atom(), true)?;
-  if let Some(answer) = request.get::<_, Value<'js>>("res")?.as_object() {
+  if let Some(answer) = request.read::<Value<'js>>("res")?.as_object() {
     // Whoever still has the answer is not to reach what comes next.
     answer.set(http.n.socket.atom(), Value::new_null(ctx.clone()))?;
   }
@@ -751,16 +752,16 @@ impl<'js> Turn<'_, 'js> {
       invoke(socket, "destroy", &[])?;
       return Ok(Flow::Stop);
     }
-    let class: Constructor<'js> = self.http.incoming.get("constructor")?;
+    let class: Constructor<'js> = self.http.incoming.read("constructor")?;
     let answer: Object<'js> = class.construct((socket.clone(),))?;
     if is(request, "joinDuplicateHeaders")? {
-      answer.set("joinDuplicateHeaders", true)?;
+      answer.write("joinDuplicateHeaders", true)?;
     }
     incoming::describe(&answer, head)?;
     let method = text_of(&request.get(self.http.n.method.atom())?)?;
     if head.upgrade || (method == "CONNECT" && head.status >= 200) {
-      answer.set("upgrade", true)?;
-      request.set("res", answer)?;
+      answer.write("upgrade", true)?;
+      request.write("res", answer)?;
       self.upgrades = true;
       return Ok(Flow::Stop);
     }
@@ -772,8 +773,8 @@ impl<'js> Turn<'_, 'js> {
       request.set(self.http.n.keep_alive.atom(), false)?;
     }
     self.answering.borrow().incoming.replace(Some(answer.clone()));
-    request.set("res", answer.clone())?;
-    answer.set("req", request.clone())?;
+    request.write("res", answer.clone())?;
+    answer.write("req", request.clone())?;
     let own = &self.http.client;
     self
       .http
@@ -909,7 +910,7 @@ fn go_through<'js>(ctx: &Ctx<'js>, answering: &Held<'js>, chunk: &[u8]) -> Resul
         free(ctx, answering)?;
         http.listen(&socket, false, &http.n.on_end, &own.end)?;
         invoke(&socket, "destroy", &[])?;
-        socket.set("_hadError", true)?;
+        socket.write("_hadError", true)?;
         return emit(&request, ("error", faulty(ctx, fault, chunk, parsed)?));
       },
     };
@@ -941,7 +942,7 @@ fn go_through<'js>(ctx: &Ctx<'js>, answering: &Held<'js>, chunk: &[u8]) -> Resul
       };
       let parsed = read.saturating_sub(bytes.len().saturating_sub(chunk.len()));
       invoke(&socket, "destroy", &[])?;
-      socket.set("_hadError", true)?;
+      socket.write("_hadError", true)?;
       return emit(&request, ("error", faulty(ctx, fault, chunk, parsed)?));
     }
     if flow == Flow::Stop {
@@ -975,19 +976,19 @@ fn hand_over<'js>(ctx: &Ctx<'js>, http: &Http<'js>, answering: &Held<'js>, rest:
   if !check::truthy(&count)? {
     return invoke(&socket, "destroy", &[]).map(drop);
   }
-  request.set("upgradeOrConnect", true)?;
+  request.write("upgradeOrConnect", true)?;
   // The agent is not to have it back.
   emit(&socket, ("agentRemove",))?;
   http.listen(&socket, false, &http.n.on_close, &own.close)?;
   http.listen(&socket, false, &http.n.on_error, &own.error)?;
   socket.set(http.n.message.atom(), Value::new_null(ctx.clone()))?;
   invoke(&socket, "pause", &[])?;
-  if let Some(state) = socket.get::<_, Value<'js>>("_readableState")?.as_object() {
+  if let Some(state) = socket.read::<Value<'js>>("_readableState")?.as_object() {
     // Neither asked for nor held back: it flows once there is a listener.
-    state.set("flowing", Value::new_null(ctx.clone()))?;
+    state.write("flowing", Value::new_null(ctx.clone()))?;
   }
-  let answer: Object<'js> = request.get("res")?;
-  answer.set("complete", true)?;
+  let answer: Object<'js> = request.read("res")?;
+  answer.write("complete", true)?;
   emit(&request, (event, answer, socket, Buffer(rest.to_vec())))?;
   request.set(http.n.destroyed.atom(), true)?;
   request.set(http.n.closed.atom(), true)?;
@@ -999,7 +1000,7 @@ fn hand_over<'js>(ctx: &Ctx<'js>, http: &Http<'js>, answering: &Held<'js>, rest:
 /// The request has its socket: read what comes for it, and send what waited.
 fn begin<'js>(ctx: &Ctx<'js>, request: &Object<'js>, socket: &Object<'js>) -> Result<()> {
   let http = http(ctx)?;
-  request.set("socket", socket.clone())?;
+  request.write("socket", socket.clone())?;
   let most = max_header(request).unwrap_or(MAX_HEADER);
   let mut reading = Reading::new(false, most);
   allow_fields(request, &mut reading)?;
@@ -1018,8 +1019,8 @@ fn begin<'js>(ctx: &Ctx<'js>, request: &Object<'js>, socket: &Object<'js>) -> Re
       data: RefCell::default(),
     },
   )?;
-  request.set("parser", answering.clone())?;
-  socket.set("parser", answering.clone())?;
+  request.write("parser", answering.clone())?;
+  socket.write("parser", answering.clone())?;
   socket.set(http.n.message.atom(), request.clone())?;
   let own = &http.client;
   let data = native(ctx, "socketOnData", 1, &[answering.clone().into_value()], |call| {
@@ -1033,10 +1034,10 @@ fn begin<'js>(ctx: &Ctx<'js>, request: &Object<'js>, socket: &Object<'js>) -> Re
   http.listen(socket, true, &http.n.on_end, &own.end)?;
   http.listen(socket, true, &http.n.on_close, &own.close)?;
   http.listen(socket, true, &http.n.on_drain, &own.drain)?;
-  let limit: Value<'js> = request.get("timeout")?;
-  let agent: Value<'js> = request.get("agent")?;
+  let limit: Value<'js> = request.read("timeout")?;
+  let agent: Value<'js> = request.read("agent")?;
   let of_agent = match agent.as_object() {
-    Some(agent) => match agent.get::<_, Value<'js>>("options")?.as_object() {
+    Some(agent) => match agent.read::<Value<'js>>("options")?.as_object() {
       Some(options) => is(options, "timeout")?,
       None => false,
     },
@@ -1055,8 +1056,8 @@ fn follow_timeout<'js>(http: &Http<'js>, request: &Object<'js>) -> Result<()> {
   if is(request, "timeoutCb")? {
     return Ok(());
   }
-  request.set("timeoutCb", http.client.late.clone())?;
-  if let Some(socket) = request.get::<_, Value<'js>>("socket")?.as_object() {
+  request.write("timeoutCb", http.client.late.clone())?;
+  if let Some(socket) = request.read::<Value<'js>>("socket")?.as_object() {
     return once(socket, "timeout", http.client.late.clone());
   }
   let given = native(request.ctx(), "", 1, std::slice::from_ref(&http.client.late), |call| {
@@ -1074,7 +1075,7 @@ fn give_up<'js>(ctx: &Ctx<'js>, request: &Object<'js>, error: &Value<'js>, told:
   if !told && check::truthy(&error)? {
     emit(request, ("error", error))?;
   }
-  request.set("_closed", true)?;
+  request.write("_closed", true)?;
   emit(request, ("close",))
 }
 
@@ -1083,8 +1084,12 @@ fn on_socket<'js>(ctx: &Ctx<'js>, request: &Object<'js>, socket: &Value<'js>, er
   if !failed && !is(request, "destroyed")? {
     return begin(ctx, request, &socket.get()?);
   }
-  request.set("destroyed", true)?;
-  let reason: Value<'js> = if failed { error.clone() } else { request.get("_reason")? };
+  request.write("destroyed", true)?;
+  let reason: Value<'js> = if failed {
+    error.clone()
+  } else {
+    request.read("_reason")?
+  };
   let Some(socket) = socket.as_object() else {
     return give_up(ctx, request, &reason, false);
   };
@@ -1099,7 +1104,7 @@ fn on_socket<'js>(ctx: &Ctx<'js>, request: &Object<'js>, socket: &Value<'js>, er
   let held = [request.clone().into_value(), reason, socket.clone().into_value()];
   let closed = native(ctx, "", 0, &held, |call| {
     let socket: Object<'_> = call.held_as(2)?;
-    let mut error: Value<'_> = socket.get("errored")?;
+    let mut error: Value<'_> = socket.read("errored")?;
     if !check::truthy(&error)? {
       error = call.held(1);
     }
@@ -1114,6 +1119,11 @@ fn on_socket<'js>(ctx: &Ctx<'js>, request: &Object<'js>, socket: &Value<'js>, er
   once(socket, "close", closed)
 }
 
+/// `invoke` for a name that is no literal by now.
+fn invoke_named<'js>(object: &Object<'js>, method: &str, args: &[Value<'js>]) -> Result<Value<'js>> {
+  apply(&object.get(method)?, object.as_value(), args)
+}
+
 /// `method` on the socket, as soon as there is one that is connected.
 fn when_connected<'js>(request: &Object<'js>, method: &str, args: Vec<Value<'js>>) -> Result<()> {
   let ctx = request.ctx();
@@ -1125,14 +1135,14 @@ fn when_connected<'js>(request: &Object<'js>, method: &str, args: Vec<Value<'js>
       let held = [call.arg(0), call.held(0), call.held(1)];
       let later = native(call.ctx(), "", 0, &held, |call| {
         let args: Vec<Value<'_>> = call.held_as(2)?;
-        invoke(&call.held_as(0)?, &call.held_as::<String>(1)?, &args)
+        invoke_named(&call.held_as(0)?, &call.held_as::<String>(1)?, &args)
       })?;
       once(&socket, "connect", later)?;
       return call.undefined();
     }
-    invoke(&socket, &method, &args)
+    invoke_named(&socket, &method, &args)
   })?;
-  let socket: Value<'js> = request.get("socket")?;
+  let socket: Value<'js> = request.read("socket")?;
   if socket.is_object() {
     return apply(given.as_value(), &Value::new_undefined(ctx.clone()), &[socket]).map(drop);
   }
@@ -1147,7 +1157,7 @@ const METHODS: &[(&str, i32, Native)] = &[
         return Err(coded(m.ctx, "Error", "ERR_HTTP_HEADERS_SENT", message));
       }
       let method = text_of(&m.get(&m.http.n.method)?)?;
-      let path = text_of(&m.object.get("path")?)?;
+      let path = text_of(&m.object.read("path")?)?;
       outgoing::store_head(&m, &format!("{method} {path} HTTP/1.1\r\n"), None)?;
       call.undefined()
     })
@@ -1157,7 +1167,7 @@ const METHODS: &[(&str, i32, Native)] = &[
     if is(&request, "aborted")? {
       return call.undefined();
     }
-    request.set("aborted", true)?;
+    request.write("aborted", true)?;
     tick(
       call.ctx(),
       |ctx, args| emit(&args[0].to_value(ctx).get()?, ("abort",)),
@@ -1171,8 +1181,8 @@ const METHODS: &[(&str, i32, Native)] = &[
     if is(&request, "destroyed")? {
       return Ok(call.this());
     }
-    request.set("destroyed", true)?;
-    let answer: Value<'_> = request.get("res")?;
+    request.write("destroyed", true)?;
+    let answer: Value<'_> = request.read("res")?;
     if let Some(answer) = answer.as_object() {
       invoke(answer, "_dump", &[])?;
       if is(&request, "writableFinished")? && is(answer, "complete")? {
@@ -1180,7 +1190,7 @@ const METHODS: &[(&str, i32, Native)] = &[
       }
     }
     hide(&request, "_reason", call.arg(0))?;
-    if let Some(socket) = request.get::<_, Value<'_>>("socket")?.as_object() {
+    if let Some(socket) = request.read::<Value<'_>>("socket")?.as_object() {
       invoke(socket, "destroy", &[call.arg(0)])?;
     }
     Ok(call.this())
@@ -1254,13 +1264,13 @@ pub(super) fn define<'js>(ctx: &Ctx<'js>, http: &Http<'js>) -> Result<Function<'
     true,
     "path",
     &[],
-    |call| this(&call)?.get("_path"),
+    |call| this(&call)?.read("_path"),
     Some(|call| {
       hide(&this(&call)?, "_path", path_of(call.ctx(), &call.arg(0))?)?;
       call.undefined()
     }),
   )?;
   let request = class(ctx, "ClientRequest", 3, prototype, &[], REQUEST)?;
-  request.set_prototype(Some(&http.outgoing.get::<_, Object<'js>>("constructor")?))?;
+  request.set_prototype(Some(&http.outgoing.read::<Object<'js>>("constructor")?))?;
   Ok(request)
 }

@@ -12,6 +12,7 @@ use super::{Http, http, incoming, instance_warning};
 use crate::node::net::args::{emit, invoke, made, this};
 use crate::node::render::text_of;
 use crate::node::{check, coded};
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Native, class, methods};
 
 const RESPONSE: Native = |call| {
@@ -19,7 +20,7 @@ const RESPONSE: Native = |call| {
   let http = http(ctx)?;
   let Some(object) = made(&call, &http.response)? else {
     instance_warning(ctx, "ServerResponse")?;
-    let class: Constructor<'_> = http.response.get("constructor")?;
+    let class: Constructor<'_> = http.response.read("constructor")?;
     return class.construct((call.arg(0), call.arg(1)));
   };
   let n = &http.n;
@@ -111,7 +112,7 @@ fn write_head<'js>(m: &Message<'_, 'js>, status: &Value<'js>, reason: Value<'js>
       }
     }
   }
-  let told = hears && !check::truthy(&m.object.get("_sendingHeaders")?)?;
+  let told = hears && !check::truthy(&m.object.read("_sendingHeaders")?)?;
   if told {
     if !explicit && text_is_empty(&m.get(&n.reason)?) {
       m.set(&n.reason, m.undefined())?;
@@ -131,7 +132,7 @@ fn write_head<'js>(m: &Message<'_, 'js>, status: &Value<'js>, reason: Value<'js>
   }
   let usual = wire::reason(code);
   let said = m.get(&n.reason)?;
-  let keeps_empty = text_is_empty(&said) && check::truthy(&m.object.get("_sendingHeaders")?)?;
+  let keeps_empty = text_is_empty(&said) && check::truthy(&m.object.read("_sendingHeaders")?)?;
   if !explicit && !check::truthy(&said)? && !keeps_empty {
     m.set(&n.reason, usual.unwrap_or("unknown"))?;
   }
@@ -144,7 +145,7 @@ fn write_head<'js>(m: &Message<'_, 'js>, status: &Value<'js>, reason: Value<'js>
     m.set(&n.has_body, false)?;
   }
   // The client may have sent the body it was waiting to be asked for.
-  if check::truthy(&m.object.get("_expect_continue")?)? && !check::truthy(&m.object.get("_sent100")?)? {
+  if check::truthy(&m.object.read("_expect_continue")?)? && !check::truthy(&m.object.read("_sent100")?)? {
     m.set(&n.keep_alive, false)?;
   }
   let first = format!("HTTP/1.1 {code} {reason}\r\n");
@@ -259,7 +260,7 @@ const METHODS: &[(&str, i32, Native)] = &[
   ("writeContinue", 1, |call| {
     message!(call, m, {
       information(&m, &100.into_js(m.ctx)?, &m.undefined(), call.arg(0))?;
-      m.object.set("_sent100", true)?;
+      m.object.write("_sent100", true)?;
       call.undefined()
     })
   }),
@@ -272,7 +273,7 @@ const METHODS: &[(&str, i32, Native)] = &[
   ("writeEarlyHints", 2, |call| {
     message!(call, m, {
       let hints = check::object(m.ctx, &call.arg(0), "hints")?;
-      let link: Value<'_> = hints.get("link")?;
+      let link: Value<'_> = hints.read("link")?;
       if link.is_undefined() || link.is_null() {
         return call.undefined();
       }
@@ -281,7 +282,7 @@ const METHODS: &[(&str, i32, Native)] = &[
         return call.undefined();
       }
       let headers = Object::new_proto(m.ctx.clone(), None)?;
-      headers.set("Link", link)?;
+      headers.write("Link", link)?;
       for pair in hints.props::<String, Value<'_>>() {
         let (name, value) = pair?;
         if name != "link" {
@@ -302,7 +303,7 @@ const METHODS: &[(&str, i32, Native)] = &[
       }
       socket.set(n.message.atom(), m.object.clone())?;
       invoke(&socket, "on", &["close".into_js(m.ctx)?, m.http.lost.clone()])?;
-      m.object.set("socket", socket.clone())?;
+      m.object.write("socket", socket.clone())?;
       if m.is_heard()? {
         emit(m.object, ("socket", socket))?;
       }
@@ -320,7 +321,7 @@ const METHODS: &[(&str, i32, Native)] = &[
       )?;
       let null = Value::new_null(m.ctx.clone());
       socket.set(m.http.n.message.atom(), null.clone())?;
-      m.object.set("socket", null)?;
+      m.object.write("socket", null)?;
       call.undefined()
     })
   }),
@@ -328,7 +329,7 @@ const METHODS: &[(&str, i32, Native)] = &[
 
 /// `socket.on("close")`: whoever was answering on it is told.
 pub(super) const LOST: Native = |call| {
-  let answer: Value<'_> = this(&call)?.get("_httpMessage")?;
+  let answer: Value<'_> = this(&call)?.read("_httpMessage")?;
   if let Some(answer) = answer.as_object() {
     outgoing::close(call.ctx(), answer)?;
   }
@@ -347,9 +348,9 @@ pub(super) fn define<'js>(ctx: &Ctx<'js>, http: &Http<'js>) -> Result<Function<'
     prototype.prop(name.atom(), own)?;
   }
   methods(prototype, true, METHODS)?;
-  prototype.set("writeHeader", prototype.get::<_, Value<'js>>("writeHead")?)?;
+  prototype.write("writeHeader", prototype.read::<Value<'js>>("writeHead")?)?;
   let response = class(ctx, "ServerResponse", 2, prototype, &[], RESPONSE)?;
-  response.set_prototype(Some(&http.outgoing.get::<_, Object<'js>>("constructor")?))?;
+  response.set_prototype(Some(&http.outgoing.read::<Object<'js>>("constructor")?))?;
   Ok(response)
 }
 

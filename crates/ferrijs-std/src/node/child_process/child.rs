@@ -758,7 +758,7 @@ const DISPOSE: Native = |call| {
   call.undefined()
 };
 
-fn refer<'js>(call: &Call<'_, 'js>, name: &str) -> Result<Value<'js>> {
+fn refer<'js>(call: &Call<'_, 'js>, name: &'static str) -> Result<Value<'js>> {
   let handle: Value<'js> = this(call)?.get("_handle")?;
   if let Some(handle) = handle.as_object() {
     invoke(handle, name, &[])?;

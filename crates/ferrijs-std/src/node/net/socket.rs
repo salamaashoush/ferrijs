@@ -16,6 +16,7 @@ use crate::node::render::text_of;
 use crate::node::{check, coded, system_error};
 use crate::uncaught::tick;
 use crate::utils::bytes::ObjectBytes;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Call, Native, accessor, apply, class, methods, native};
 use crate::utils::raw::Ref;
 
@@ -51,12 +52,12 @@ const SOCKET: Native = |call| {
   let net = net(ctx)?;
   let given = call.arg(0);
   let Some(socket) = made(&call, &net.socket)? else {
-    let class: Constructor<'_> = net.socket.get("constructor")?;
+    let class: Constructor<'_> = net.socket.read("constructor")?;
     return class.construct((given,));
   };
   let options = if given.is_number() {
     let options = Object::new(ctx.clone())?;
-    options.set("fd", given)?;
+    options.write("fd", given)?;
     options
   } else {
     spread(ctx, &given)?
@@ -76,20 +77,20 @@ const SOCKET: Native = |call| {
   }
   let delay = delay_of(ctx, &options)?;
   let half_open = is(&options, "allowHalfOpen")?;
-  options.set("allowHalfOpen", half_open)?;
-  options.set("emitClose", false)?;
-  options.set("autoDestroy", true)?;
-  options.set("decodeStrings", true)?;
+  options.write("allowHalfOpen", half_open)?;
+  options.write("emitClose", false)?;
+  options.write("autoDestroy", true)?;
+  options.write("decodeStrings", true)?;
 
-  socket.set("connecting", false)?;
-  socket.set("_hadError", false)?;
+  socket.write("connecting", false)?;
+  socket.write("_hadError", false)?;
   for name in ["_handle", "_parent", "_host"] {
     socket.set(name, Value::new_null(ctx.clone()))?;
   }
   apply(&net.duplex, socket.as_value(), &[options.clone().into_value()])?;
 
-  let handle: Value<'_> = options.get("handle")?;
-  let fd: Value<'_> = options.get("fd")?;
+  let handle: Value<'_> = options.read("handle")?;
+  let fd: Value<'_> = options.read("fd")?;
   if handle.is_undefined() && !fd.is_undefined() {
     // The descriptors a script may name are files of this realm's.
     check::integer(ctx, &fd, "options.fd", 0.0)?;
@@ -100,26 +101,26 @@ const SOCKET: Native = |call| {
   let alive = is(&options, "keepAlive")?;
   let settings = [flag(ctx, alive), number(ctx, delay)];
   hide(&socket, "_keepAlive", settings.to_vec())?;
-  let service: Value<'_> = options.get("typeOfService")?;
+  let service: Value<'_> = options.read("typeOfService")?;
   if !service.is_undefined() {
     check::between(ctx, &service, "options.typeOfService", 0.0, 255.0)?;
   }
   hide(&socket, "_typeOfService", service)?;
-  let onread: Value<'_> = options.get("onread")?;
+  let onread: Value<'_> = options.read("onread")?;
   if let Some(onread) = onread.as_object() {
     hide(&socket, "_onread", own_buffer(ctx, onread)?)?;
   }
-  let on: Function<'_> = socket.get("on")?;
+  let on: Function<'_> = socket.read("on")?;
   on.call::<_, Value<'_>>((This(socket.clone()), "end", net.on_end.clone()))?;
-  socket.set("server", Value::new_null(ctx.clone()))?;
-  socket.set("_server", Value::new_null(ctx.clone()))?;
-  let block_list: Value<'_> = options.get("blockList")?;
+  socket.write("server", Value::new_null(ctx.clone()))?;
+  socket.write("_server", Value::new_null(ctx.clone()))?;
+  let block_list: Value<'_> = options.read("blockList")?;
   if Rules::of(ctx, &block_list)?.is_some() {
-    socket.set("blockList", block_list)?;
+    socket.write("blockList", block_list)?;
   }
   if check::truthy(&handle)? {
     adopt(&net, &socket, &handle)?;
-    let readable: Value<'_> = options.get("readable")?;
+    let readable: Value<'_> = options.read("readable")?;
     if readable.as_bool() != Some(false) {
       if is(&options, "pauseOnCreate")? {
         invoke(&socket, "pause", &[])?;
@@ -133,7 +134,7 @@ const SOCKET: Native = |call| {
 
 /// `keepAliveInitialDelay`, in whole seconds.
 pub(super) fn delay_of<'js>(ctx: &Ctx<'js>, options: &Object<'js>) -> Result<f64> {
-  let delay: Value<'js> = options.get("keepAliveInitialDelay")?;
+  let delay: Value<'js> = options.read("keepAliveInitialDelay")?;
   if delay.is_undefined() {
     return Ok(0.0);
   }
@@ -154,7 +155,7 @@ fn seconds(ms: f64) -> f64 {
 
 /// `onread`: `[buffer, make, callback]`, where the script brings the memory.
 fn own_buffer<'js>(ctx: &Ctx<'js>, onread: &Object<'js>) -> Result<Value<'js>> {
-  let (buffer, callback): (Value<'js>, Value<'js>) = (onread.get("buffer")?, onread.get("callback")?);
+  let (buffer, callback): (Value<'js>, Value<'js>) = (onread.read("buffer")?, onread.read("callback")?);
   let undefined = Value::new_undefined(ctx.clone());
   if !callback.is_function() {
     return Ok(undefined);
@@ -177,12 +178,12 @@ pub(in crate::node) fn adopt<'js>(net: &Net<'js>, socket: &Object<'js>, handle: 
   let Some(handle) = handle.as_object() else {
     return Ok(());
   };
-  let onread: Value<'js> = socket.get("_onread")?;
+  let onread: Value<'js> = socket.read("_onread")?;
   if let (Some(onread), Ok(ours)) = (onread.as_array(), Class::<Handle<'js>>::from_object(handle).ok_or(())) {
     ours.borrow().read_at_most(room_in(onread)?);
   }
   // Before anything is written, so that all of it goes in TLS.
-  let secure: Value<'js> = socket.get("_secure")?;
+  let secure: Value<'js> = socket.read("_secure")?;
   if secure.is_function()
     && let Err(error) = apply(&secure, socket.as_value(), &[handle.clone().into_value()])
   {
@@ -204,11 +205,11 @@ fn settle<'js>(net: &Net<'js>, socket: &Object<'js>) -> Result<()> {
   if is(socket, "_noDelay")? && has("setNoDelay")? {
     invoke(&handle, "setNoDelay", &[flag(ctx, true)])?;
   }
-  let alive: Vec<Value<'js>> = socket.get("_keepAlive")?;
+  let alive: Vec<Value<'js>> = socket.read("_keepAlive")?;
   if alive.first().is_some_and(|on| on.as_bool() == Some(true)) && has("setKeepAlive")? {
     invoke(&handle, "setKeepAlive", &alive)?;
   }
-  let service: Value<'js> = socket.get("_typeOfService")?;
+  let service: Value<'js> = socket.read("_typeOfService")?;
   if !service.is_undefined() && has("setTypeOfService")? {
     invoke(&handle, "setTypeOfService", &[service])?;
   }
@@ -221,14 +222,14 @@ fn settle<'js>(net: &Net<'js>, socket: &Object<'js>) -> Result<()> {
 /// socket that takes the connection over puts itself.
 pub(in crate::node) fn hears<'js>(ctx: &Ctx<'js>, socket: &Object<'js>) -> Result<Function<'js>> {
   let owner = Object::new(ctx.clone())?;
-  owner.set("socket", socket.clone())?;
+  owner.write("socket", socket.clone())?;
   hide(socket, "_owner", owner.clone())?;
   native(ctx, "", 2, &[owner.into_value()], |call| {
     let ctx = call.ctx();
     let net = net(ctx)?;
     let owner: Object<'_> = call.held_as(0)?;
-    let socket: Object<'_> = owner.get("socket")?;
-    if socket.get::<_, bool>("destroyed")? {
+    let socket: Object<'_> = owner.read("socket")?;
+    if socket.read::<bool>("destroyed")? {
       return call.undefined();
     }
     active(&net, &socket)?;
@@ -245,8 +246,8 @@ pub(in crate::node) fn hears<'js>(ctx: &Ctx<'js>, socket: &Object<'js>) -> Resul
         invoke(&socket, "_secured", &[detail])?;
       },
       "error" => {
-        socket.set("connecting", false)?;
-        if socket.get::<_, Value<'_>>("_failed")?.is_function() {
+        socket.write("connecting", false)?;
+        if socket.read::<Value<'_>>("_failed")?.is_function() {
           invoke(&socket, "_failed", std::slice::from_ref(&detail))?;
         }
         invoke(&socket, "destroy", &[detail])?;
@@ -257,7 +258,7 @@ pub(in crate::node) fn hears<'js>(ctx: &Ctx<'js>, socket: &Object<'js>) -> Resul
       },
       "attempt" => {
         let told: Vec<Value<'_>> = detail.get()?;
-        let tried: Value<'_> = socket.get("autoSelectFamilyAttemptedAddresses")?;
+        let tried: Value<'_> = socket.read("autoSelectFamilyAttemptedAddresses")?;
         if let (Some(tried), [ip, port, ..]) = (tried.as_array(), &told[..]) {
           tried.set(tried.len(), format!("{}:{}", text_of(ip)?, text_of(port)?))?;
         }
@@ -276,11 +277,11 @@ fn send<'js>(socket: &Object<'js>, event: &str, told: Vec<Value<'js>>) -> Result
 }
 
 fn connected<'js>(net: &Net<'js>, socket: &Object<'js>) -> Result<()> {
-  socket.set("connecting", false)?;
+  socket.write("connecting", false)?;
   settle(net, socket)?;
   emit(socket, ("connect",))?;
   emit(socket, ("ready",))?;
-  if !socket.get::<_, bool>("destroyed")? && !invoke(socket, "isPaused", &[])?.get::<bool>()? {
+  if !socket.read::<bool>("destroyed")? && !invoke(socket, "isPaused", &[])?.get::<bool>()? {
     invoke(socket, "read", &[number(socket.ctx(), 0.0)])?;
   }
   Ok(())
@@ -288,13 +289,13 @@ fn connected<'js>(net: &Net<'js>, socket: &Object<'js>) -> Result<()> {
 
 fn data<'js>(net: &Net<'js>, socket: &Object<'js>, chunk: Value<'js>) -> Result<()> {
   let undefined = Value::new_undefined(socket.ctx().clone());
-  let onread: Value<'js> = socket.get("_onread")?;
+  let onread: Value<'js> = socket.read("_onread")?;
   let more = if let Some(onread) = onread.as_array() {
     fill(net, socket, onread, &chunk)?
   } else {
     // `node:http` reads for itself, past what a stream does for others.
     let tap: Value<'js> = socket.get(net.tap.atom())?;
-    if tap.is_function() && socket.get::<_, f64>("readableLength")? <= 0.0 {
+    if tap.is_function() && socket.read::<f64>("readableLength")? <= 0.0 {
       return apply(&tap, &undefined, &[chunk]).map(drop);
     }
     invoke(socket, "push", &[chunk])?.as_bool() == Some(true)
@@ -387,7 +388,7 @@ pub(super) fn active<'js>(net: &Net<'js>, socket: &Object<'js>) -> Result<()> {
   }
   hide(socket, "_last", now())?;
   if timer.is_null() {
-    start_timer(socket, socket.get("timeout")?)?;
+    start_timer(socket, socket.read("timeout")?)?;
   }
   Ok(())
 }
@@ -396,7 +397,7 @@ fn start_timer<'js>(socket: &Object<'js>, ms: f64) -> Result<()> {
   let ctx = socket.ctx();
   let expired = native(ctx, "", 0, &[socket.clone().into_value()], |call| {
     let socket: Object<'_> = call.held_as(0)?;
-    let left = socket.get::<_, f64>("_last")? + socket.get::<_, f64>("timeout")? - now();
+    let left = socket.read::<f64>("_last")? + socket.read::<f64>("timeout")? - now();
     if left > 1.0 {
       start_timer(&socket, left)?;
       return call.undefined();
@@ -404,7 +405,7 @@ fn start_timer<'js>(socket: &Object<'js>, ms: f64) -> Result<()> {
     hide(&socket, "_timer", Value::new_null(call.ctx().clone()))?;
     invoke(&socket, "_onTimeout", &[])
   })?;
-  let set: Function<'js> = ctx.globals().get("setTimeout")?;
+  let set: Function<'js> = ctx.globals().read("setTimeout")?;
   let timer: Object<'js> = set.call((expired, ms))?;
   invoke(&timer, "unref", &[])?;
   hide(socket, "_timer", timer)
@@ -412,9 +413,9 @@ fn start_timer<'js>(socket: &Object<'js>, ms: f64) -> Result<()> {
 
 fn stop_timer(socket: &Object<'_>) -> Result<()> {
   let ctx = socket.ctx();
-  let timer: Value<'_> = socket.get("_timer")?;
+  let timer: Value<'_> = socket.read("_timer")?;
   if timer.is_object() {
-    let clear: Function<'_> = ctx.globals().get("clearTimeout")?;
+    let clear: Function<'_> = ctx.globals().read("clearTimeout")?;
     clear.call::<_, ()>((timer.clone(),))?;
   }
   if !timer.is_undefined() {
@@ -426,11 +427,11 @@ fn stop_timer(socket: &Object<'_>) -> Result<()> {
 const SET_TIMEOUT: Native = |call| {
   let ctx = call.ctx();
   let socket = this(&call)?;
-  if socket.get::<_, bool>("destroyed")? {
+  if socket.read::<bool>("destroyed")? {
     return Ok(call.this());
   }
   let (ms, callback) = (call.arg(0), call.arg(1));
-  socket.set("timeout", ms.clone())?;
+  socket.write("timeout", ms.clone())?;
   let Some(wanted) = ms.as_number() else {
     return Err(check::invalid_type(ctx, "msecs", "of type number", &ms));
   };
@@ -443,14 +444,14 @@ const SET_TIMEOUT: Native = |call| {
   }
   if wanted <= 0.0 {
     if callback.is_function() {
-      let off: Function<'_> = socket.get("removeListener")?;
+      let off: Function<'_> = socket.read("removeListener")?;
       off.call::<_, Value<'_>>((This(socket), "timeout", callback))?;
     }
     return Ok(call.this());
   }
   let kept = wanted.min(LONGEST);
   if kept < wanted {
-    socket.set("timeout", kept)?;
+    socket.write("timeout", kept)?;
   }
   hide(&socket, "_last", now())?;
   start_timer(&socket, kept)?;
@@ -499,7 +500,7 @@ fn looked_up<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
       return error_of(ctx, "TypeError", "ERR_INVALID_IP_ADDRESS", &message).map(Err);
     };
     if !matches!(crate::node::check::int(family), Some(4 | 6)) {
-      let (host, port): (Value<'js>, Value<'js>) = (options.get("host")?, options.get("port")?);
+      let (host, port): (Value<'js>, Value<'js>) = (options.read("host")?, options.read("port")?);
       let message = format!(
         "Invalid address family: {} {}:{}",
         text_of(family)?,
@@ -508,8 +509,8 @@ fn looked_up<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
       );
       let error = error_of(ctx, "RangeError", "ERR_INVALID_ADDRESS_FAMILY", &message)?;
       if let Some(error) = error.as_object() {
-        error.set("host", host)?;
-        error.set("port", port)?;
+        error.write("host", host)?;
+        error.write("port", port)?;
       }
       return Ok(Err(error));
     }
@@ -519,7 +520,7 @@ fn looked_up<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
   if let Some(list) = found.as_array() {
     for item in list.iter::<Object<'js>>() {
       let item = item?;
-      let (ip, family): (Value<'js>, Value<'js>) = (item.get("address")?, item.get("family")?);
+      let (ip, family): (Value<'js>, Value<'js>) = (item.read("address")?, item.read("family")?);
       send(
         &socket,
         "lookup",
@@ -579,9 +580,9 @@ fn destroy_later<'js>(socket: &Object<'js>, error: &Value<'js>) -> Result<()> {
 
 /// Read and check everything `connect` takes.
 fn dial_of<'js>(ctx: &Ctx<'js>, socket: &Object<'js>, options: &Object<'js>) -> Result<Dial> {
-  let blocked = Rules::of(ctx, &socket.get("blockList")?)?;
+  let blocked = Rules::of(ctx, &socket.read("blockList")?)?;
   if is(options, "path")? {
-    let path: Value<'js> = options.get("path")?;
+    let path: Value<'js> = options.read("path")?;
     check::string(ctx, &path, "options.path")?;
     return Ok(Dial {
       target: Target::File(text_of(&path)?.into()),
@@ -592,7 +593,7 @@ fn dial_of<'js>(ctx: &Ctx<'js>, socket: &Object<'js>, options: &Object<'js>) -> 
     });
   }
   let host = if is(options, "host")? {
-    let host: Value<'js> = options.get("host")?;
+    let host: Value<'js> = options.read("host")?;
     check::string(ctx, &host, "options.host")?;
     let text = text_of(&host)?;
     if text.contains('\0') {
@@ -605,7 +606,7 @@ fn dial_of<'js>(ctx: &Ctx<'js>, socket: &Object<'js>, options: &Object<'js>) -> 
   };
   let mut from = None;
   if is(options, "localAddress")? {
-    let address: Value<'js> = options.get("localAddress")?;
+    let address: Value<'js> = options.read("localAddress")?;
     let text = text_of(&address)?;
     from = Some(parse_ip(&text).ok_or_else(|| {
       let message = format!("Invalid IP address: {text}");
@@ -614,34 +615,34 @@ fn dial_of<'js>(ctx: &Ctx<'js>, socket: &Object<'js>, options: &Object<'js>) -> 
   }
   let mut from_port = 0;
   if is(options, "localPort")? {
-    let given: Value<'js> = options.get("localPort")?;
+    let given: Value<'js> = options.read("localPort")?;
     if !given.is_number() {
       return Err(check::invalid_type(ctx, "options.localPort", "of type number", &given));
     }
     from_port = port(ctx, &given, "options.localPort")?;
   }
-  let to: Value<'js> = options.get("port")?;
+  let to: Value<'js> = options.read("port")?;
   if !to.is_number() && !to.is_string() {
     let expected = "one of type number or string";
     return Err(check::invalid_type(ctx, "options.port", expected, &to));
   }
   let to = port(ctx, &to, "Port")?;
 
-  let selects: Value<'js> = options.get("autoSelectFamily")?;
+  let selects: Value<'js> = options.read("autoSelectFamily")?;
   let net = net(ctx)?;
   let selects = if selects.is_undefined() || selects.is_null() {
     net.auto_select.get()
   } else {
     check::boolean(ctx, &selects, "options.autoSelectFamily")?
   };
-  let patience: Value<'js> = options.get("autoSelectFamilyAttemptTimeout")?;
+  let patience: Value<'js> = options.read("autoSelectFamilyAttemptTimeout")?;
   let patience = if patience.is_undefined() || patience.is_null() {
     net.patience.get()
   } else {
     let name = "options.autoSelectFamilyAttemptTimeout";
     check::between(ctx, &patience, name, 1.0, LONGEST)?.max(10.0)
   };
-  let family: Value<'js> = options.get("family")?;
+  let family: Value<'js> = options.read("family")?;
   let family = match crate::node::check::int(&family) {
     Some(4) => 4,
     Some(6) => 6,
@@ -676,7 +677,7 @@ fn dial_of<'js>(ctx: &Ctx<'js>, socket: &Object<'js>, options: &Object<'js>) -> 
 
 /// `hints`, as `dns.lookup` checks them.
 fn hints<'js>(ctx: &Ctx<'js>, options: &Object<'js>) -> Result<Value<'js>> {
-  let hints: Value<'js> = options.get("hints")?;
+  let hints: Value<'js> = options.read("hints")?;
   if !check::truthy(&hints)? {
     return Ok(number(ctx, 0.0));
   }
@@ -701,14 +702,14 @@ const CONNECT: Native = |call| {
   if let Some(callback) = callback {
     once(&socket, "connect", callback)?;
   }
-  if let Some(parent) = socket.get::<_, Option<Object<'_>>>("_parent")?
+  if let Some(parent) = socket.read::<Option<Object<'_>>>("_parent")?
     && is(&parent, "connecting")?
   {
     return Ok(call.this());
   }
-  let path: Value<'_> = options.get("path")?;
+  let path: Value<'_> = options.read("path")?;
   let no_path = path.is_undefined() || path.is_null();
-  if options.get::<_, Value<'_>>("port")?.is_undefined() && no_path {
+  if options.read::<Value<'_>>("port")?.is_undefined() && no_path {
     let message = "The \"options\" or \"port\" or \"path\" argument must be specified";
     return Err(coded(ctx, "TypeError", "ERR_MISSING_ARGS", message));
   }
@@ -725,17 +726,17 @@ const CONNECT: Native = |call| {
   }
   invoke(&socket, "_undestroy", &[])?;
   active(&net, &socket)?;
-  socket.set("connecting", true)?;
+  socket.write("connecting", true)?;
   let dial = dial_of(ctx, &socket, &options)?;
   let hints = hints(ctx, &options)?;
-  if options.get::<_, Value<'_>>("noDelay")?.as_bool() == Some(true) {
+  if options.read::<Value<'_>>("noDelay")?.as_bool() == Some(true) {
     hide(&socket, "_noDelay", true)?;
   }
   if is(&options, "keepAlive")? {
     let settings = [flag(ctx, true), number(ctx, delay_of(ctx, &options)?)];
     hide(&socket, "_keepAlive", settings.to_vec())?;
   }
-  let limit: Value<'_> = options.get("timeout")?;
+  let limit: Value<'_> = options.read("timeout")?;
   if check::truthy(&limit)? {
     invoke(&socket, "setTimeout", &[limit])?;
   }
@@ -744,9 +745,9 @@ const CONNECT: Native = |call| {
     connect_now(&net, &socket, dial)?;
     return Ok(call.this());
   };
-  socket.set("_host", host.as_str())?;
+  socket.write("_host", host.as_str())?;
   let several = dial.patience.is_some() && parse_ip(host).is_none();
-  let mut lookup: Value<'_> = options.get("lookup")?;
+  let mut lookup: Value<'_> = options.read("lookup")?;
   if lookup.is_undefined() || lookup.is_null() {
     // What a library put in the place of `dns.lookup` is asked as well.
     lookup = super::other_lookup(ctx)?;
@@ -754,19 +755,19 @@ const CONNECT: Native = |call| {
   if parse_ip(host).is_none() && !lookup.is_undefined() && !lookup.is_null() {
     check::function(ctx, &lookup, "options.lookup")?;
     let asked = Object::new(ctx.clone())?;
-    asked.set("family", options.get::<_, Value<'_>>("family")?)?;
+    asked.write("family", options.read::<Value<'_>>("family")?)?;
     if dial.family != 0 {
-      asked.set("family", dial.family)?;
+      asked.write("family", dial.family)?;
     }
-    asked.set("hints", hints)?;
+    asked.write("hints", hints)?;
     if several {
-      asked.set("all", true)?;
-      socket.set("autoSelectFamilyAttemptedAddresses", rquickjs::Array::new(ctx.clone())?)?;
+      asked.write("all", true)?;
+      socket.write("autoSelectFamilyAttemptedAddresses", rquickjs::Array::new(ctx.clone())?)?;
     }
     let host = host.as_str().into_js(ctx)?;
     // As it is now: the defaults may have changed once there is an answer.
     let options = spread(ctx, options.as_value())?;
-    options.set("autoSelectFamily", several)?;
+    options.write("autoSelectFamily", several)?;
     let held = [socket.clone().into_value(), options.into_value(), host.clone()];
     let answer = native(ctx, "", 3, &held, looked_up)?;
     let undefined = call.undefined()?;
@@ -775,7 +776,7 @@ const CONNECT: Native = |call| {
   }
   wire::may_dial(ctx, &dial)?;
   if several {
-    socket.set("autoSelectFamilyAttemptedAddresses", rquickjs::Array::new(ctx.clone())?)?;
+    socket.write("autoSelectFamilyAttemptedAddresses", rquickjs::Array::new(ctx.clone())?)?;
   }
   connect_now(&net, &socket, dial)?;
   Ok(call.this())
@@ -814,7 +815,7 @@ fn once_connected<'js>(
 fn connected_one<'js>(call: &Call<'_, 'js>) -> Result<Object<'js>> {
   let socket: Object<'js> = call.held_as(0)?;
   if call.held_ref(1).is_function() {
-    let off: Function<'js> = socket.get("removeListener")?;
+    let off: Function<'js> = socket.read("removeListener")?;
     off.call::<_, Value<'js>>((This(socket.clone()), "close", call.held(1)))?;
   }
   Ok(socket)
@@ -856,7 +857,7 @@ fn write<'js>(net: &Net<'js>, socket: &Object<'js>, chunks: &Value<'js>, callbac
   let left = if let Some(list) = chunks.as_array() {
     let mut pieces = Vec::with_capacity(list.len());
     for item in list.iter::<Object<'js>>() {
-      pieces.push(bytes_of(&item?.get("chunk")?)?);
+      pieces.push(bytes_of(&item?.read("chunk")?)?);
     }
     let pieces: Vec<&[u8]> = pieces.iter().map(|piece| piece.as_bytes(ctx)).collect::<Result<_>>()?;
     let slices: Vec<IoSlice<'_>> = pieces.iter().map(|piece| IoSlice::new(piece)).collect();
@@ -940,7 +941,7 @@ const FINAL: Native = |call| {
     // The other side has gone, which is as finished as it can be.
     let error = call.arg(0);
     let gone = match error.as_object() {
-      Some(error) => error.get::<_, Option<String>>("code")?.as_deref() == Some("ENOTCONN"),
+      Some(error) => error.read::<Option<String>>("code")?.as_deref() == Some("ENOTCONN"),
       None => true,
     };
     let error = if gone { call.undefined()? } else { error };
@@ -955,14 +956,14 @@ const FINAL: Native = |call| {
 fn flow<'js>(call: &Call<'_, 'js>, name: &str, on: bool) -> Result<Value<'js>> {
   let net = net_of(call)?;
   let socket = this(call)?;
-  if socket.get::<_, Value<'js>>("_onread")?.is_array()
+  if socket.read::<Value<'js>>("_onread")?.is_array()
     && !is(&socket, "connecting")?
     && let Some(handle) = handle_of(&net, &socket)?
   {
     handle.borrow().read(call.ctx().clone(), on);
   }
   let duplex: Object<'js> = net.duplex.get()?;
-  let prototype: Object<'js> = duplex.get("prototype")?;
+  let prototype: Object<'js> = duplex.read("prototype")?;
   apply(&prototype.get(name)?, &call.this(), &call.args(0))
 }
 
@@ -973,8 +974,8 @@ const WRITE_AFTER_END: Native = |call| {
   let socket = this(&call)?;
   if !is(&socket, "writableEnded")? {
     let duplex: Object<'_> = net.duplex.get()?;
-    let prototype: Object<'_> = duplex.get("prototype")?;
-    return apply(&prototype.get("write")?, &call.this(), &call.args(0));
+    let prototype: Object<'_> = duplex.read("prototype")?;
+    return apply(&prototype.read("write")?, &call.this(), &call.args(0));
   }
   let callback = if call.arg(1).is_function() {
     call.arg(1)
@@ -1012,18 +1013,18 @@ const DESTROY: Native = |call| {
   let net = net_of(&call)?;
   let socket = this(&call)?;
   let (error, callback) = (call.arg(0), call.arg(1));
-  socket.set("connecting", false)?;
+  socket.write("connecting", false)?;
   stop_timer(&socket)?;
   if let Some(handle) = any_handle(&net, &socket)? {
     if let Some(handle) = Class::<Handle<'_>>::from_object(&handle) {
       let handle = handle.borrow();
       hide(&socket, "_came", handle.came())?;
       hide(&socket, "_sent", handle.sent())?;
-      if socket.get::<_, Value<'_>>("_names")?.is_undefined() {
+      if socket.read::<Value<'_>>("_names")?.is_undefined() {
         hide(&socket, "_names", handle.names(ctx.clone())?)?;
       }
       if is(&socket, "resetAndClosing")? {
-        socket.set("resetAndClosing", false)?;
+        socket.write("resetAndClosing", false)?;
         handle.reset();
       } else {
         handle.close();
@@ -1036,10 +1037,10 @@ const DESTROY: Native = |call| {
   apply(&callback, &call.undefined()?, std::slice::from_ref(&error))?;
   let failed = flag(ctx, check::truthy(&error)?);
   after_a_turn(&socket, failed, |socket, failed| emit(socket, ("close", failed)));
-  if let Some(server) = socket.get::<_, Option<Object<'_>>>("_server")? {
-    server.set("_connections", server.get::<_, f64>("_connections")? - 1.0)?;
+  if let Some(server) = socket.read::<Option<Object<'_>>>("_server")? {
+    server.write("_connections", server.read::<f64>("_connections")? - 1.0)?;
     invoke(&server, "_emitCloseIfDrained", &[])?;
-    socket.set("_server", Value::new_null(ctx.clone()))?;
+    socket.write("_server", Value::new_null(ctx.clone()))?;
   }
   call.undefined()
 };
@@ -1106,7 +1107,7 @@ const SET_NO_DELAY: Native = |call| {
   hide(&socket, "_noDelay", on)?;
   if on != was
     && let Some(handle) = any_handle(&net, &socket)?
-    && handle.get::<_, Value<'_>>("setNoDelay")?.is_function()
+    && handle.read::<Value<'_>>("setNoDelay")?.is_function()
   {
     invoke(&handle, "setNoDelay", &[flag(ctx, on)])?;
   }
@@ -1120,10 +1121,10 @@ const SET_KEEP_ALIVE: Native = |call| {
   let mut given = [call.arg(0), call.arg(1), call.arg(2), call.arg(3)];
   if let Some(options) = call.arg(0).as_object() {
     given = [
-      options.get("enable")?,
-      options.get("initialDelay")?,
-      options.get("interval")?,
-      options.get("count")?,
+      options.read("enable")?,
+      options.read("initialDelay")?,
+      options.read("interval")?,
+      options.read("count")?,
     ];
   }
   let [on, delay, interval, count] = given;
@@ -1138,7 +1139,7 @@ const SET_KEEP_ALIVE: Native = |call| {
     interval,
     count,
   ];
-  let was: Vec<Value<'_>> = socket.get("_keepAlive")?;
+  let was: Vec<Value<'_>> = socket.read("_keepAlive")?;
   hide(&socket, "_keepAlive", wanted.to_vec())?;
   let undefined = call.undefined()?;
   let changed = wanted.iter().enumerate().any(|(at, value)| {
@@ -1147,7 +1148,7 @@ const SET_KEEP_ALIVE: Native = |call| {
   });
   if changed
     && let Some(handle) = any_handle(&net, &socket)?
-    && handle.get::<_, Value<'_>>("setKeepAlive")?.is_function()
+    && handle.read::<Value<'_>>("setKeepAlive")?.is_function()
   {
     invoke(&handle, "setKeepAlive", &wanted)?;
   }
@@ -1163,11 +1164,11 @@ const SET_TYPE_OF_SERVICE: Native = |call| {
     return Err(check::invalid_type(ctx, "tos", "of type number", &to));
   }
   check::between(ctx, &to, "tos", 0.0, 255.0)?;
-  let was: Value<'_> = socket.get("_typeOfService")?;
+  let was: Value<'_> = socket.read("_typeOfService")?;
   hide(&socket, "_typeOfService", to.clone())?;
   if !Ref::of(&was).is(Ref::of(&to))
     && let Some(handle) = any_handle(&net, &socket)?
-    && handle.get::<_, Value<'_>>("setTypeOfService")?.is_function()
+    && handle.read::<Value<'_>>("setTypeOfService")?.is_function()
   {
     invoke(&handle, "setTypeOfService", &[to])?;
   }
@@ -1184,11 +1185,11 @@ const GET_TYPE_OF_SERVICE: Native = |call| {
       Err(error) => Err(system_error::throw_call(call.ctx(), &error, "getTypeOfService")),
     };
   }
-  let kept: Value<'_> = socket.get("_typeOfService")?;
+  let kept: Value<'_> = socket.read("_typeOfService")?;
   if kept.is_undefined() { call.answer(0) } else { Ok(kept) }
 };
 
-fn refer<'js>(call: &Call<'_, 'js>, name: &str, again: Native) -> Result<Value<'js>> {
+fn refer<'js>(call: &Call<'_, 'js>, name: &'static str, again: Native) -> Result<Value<'js>> {
   let net = net_of(call)?;
   let socket = this(call)?;
   match any_handle(&net, &socket)? {
@@ -1205,7 +1206,7 @@ fn refer<'js>(call: &Call<'_, 'js>, name: &str, again: Native) -> Result<Value<'
 
 fn names<'js>(socket: &Object<'js>, which: usize) -> Result<Option<Object<'js>>> {
   let net = net(socket.ctx())?;
-  let mut names: Option<Vec<Object<'js>>> = socket.get("_names")?;
+  let mut names: Option<Vec<Object<'js>>> = socket.read("_names")?;
   if names.is_none()
     && let Some(handle) = handle_of(&net, socket)?
   {
@@ -1245,7 +1246,7 @@ fn waiting<'js>(ctx: &Ctx<'js>, chunk: &Value<'js>) -> Result<f64> {
   if let Some(list) = chunk.as_array() {
     let mut total = 0.0;
     for item in list.iter::<Object<'js>>() {
-      total += waiting(ctx, &item?.get("chunk")?)?;
+      total += waiting(ctx, &item?.read("chunk")?)?;
     }
     return Ok(total);
   }
@@ -1257,7 +1258,7 @@ fn waiting<'js>(ctx: &Ctx<'js>, chunk: &Value<'js>) -> Result<f64> {
 }
 
 const GETTERS: &[(&str, bool, Native)] = &[
-  ("_connecting", false, |call| this(&call)?.get("connecting")),
+  ("_connecting", false, |call| this(&call)?.read("connecting")),
   ("pending", false, |call| {
     let socket = this(&call)?;
     let pending = !is(&socket, "_handle")? || is(&socket, "connecting")?;
@@ -1280,7 +1281,7 @@ const GETTERS: &[(&str, bool, Native)] = &[
   ("bufferSize", false, |call| {
     let socket = this(&call)?;
     if is(&socket, "_handle")? {
-      socket.get("writableLength")
+      socket.read("writableLength")
     } else {
       call.undefined()
     }
@@ -1291,11 +1292,11 @@ const GETTERS: &[(&str, bool, Native)] = &[
   }),
   ("bytesWritten", true, |call| {
     let socket = this(&call)?;
-    let buffered: Value<'_> = socket.get("writableBuffer")?;
+    let buffered: Value<'_> = socket.read("writableBuffer")?;
     if buffered.is_undefined() || buffered.is_null() {
       return call.undefined();
     }
-    let pending = waiting(call.ctx(), &socket.get("_pendingData")?)?;
+    let pending = waiting(call.ctx(), &socket.read("_pendingData")?)?;
     call.answer(count(&socket, false)? + waiting(call.ctx(), &buffered)? + pending)
   }),
 ];
@@ -1315,7 +1316,7 @@ const METHODS: &[(&str, i32, Native)] = &[
   ("_destroy", 2, DESTROY),
   ("_reset", 0, |call| {
     let socket = this(&call)?;
-    socket.set("resetAndClosing", true)?;
+    socket.write("resetAndClosing", true)?;
     invoke(&socket, "destroy", &[])
   }),
   ("pause", 0, |call| flow(&call, "pause", false)),
@@ -1349,15 +1350,15 @@ const METHODS: &[(&str, i32, Native)] = &[
   ("end", 3, |call| {
     let net = net_of(&call)?;
     let duplex: Object<'_> = net.duplex.get()?;
-    let prototype: Object<'_> = duplex.get("prototype")?;
-    apply(&prototype.get("end")?, &call.this(), &call.args(0))?;
+    let prototype: Object<'_> = duplex.read("prototype")?;
+    apply(&prototype.read("end")?, &call.this(), &call.args(0))?;
     Ok(call.this())
   }),
 ];
 
 pub(super) fn define<'js>(ctx: &Ctx<'js>, prototype: &Object<'js>, duplex: &Object<'js>) -> Result<Function<'js>> {
   methods(prototype, true, METHODS)?;
-  prototype.set("_active", prototype.get::<_, Value<'js>>("_unrefTimer")?)?;
+  prototype.write("_active", prototype.read::<Value<'js>>("_unrefTimer")?)?;
   for (name, enumerable, body) in GETTERS {
     accessor(prototype, *enumerable, name, &[], *body, None)?;
   }

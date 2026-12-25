@@ -20,6 +20,7 @@ use crate::node::streams::{K, streams};
 use crate::node::{check, coded, make_error};
 use crate::uncaught::tick;
 use crate::utils::instance::instance;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Call, Native, accessor, apply, class, getter, methods, native};
 use crate::utils::raw::{Name, Ref};
 
@@ -130,7 +131,7 @@ pub(super) fn is_lenient(m: &Message<'_, '_>) -> Result<bool> {
   if let Some(known) = known.as_bool() {
     return Ok(known);
   }
-  let request: Value<'_> = m.object.get("req")?;
+  let request: Value<'_> = m.object.read("req")?;
   let mut server = m.undefined();
   if let Some(socket) = request
     .as_object()
@@ -138,16 +139,16 @@ pub(super) fn is_lenient(m: &Message<'_, '_>) -> Result<bool> {
     .transpose()?
     && let Some(socket) = socket.as_object()
   {
-    server = socket.get("_server")?;
+    server = socket.read("_server")?;
   }
   let mut lenient = false;
   for of in [Some(m.object), server.as_object()].into_iter().flatten() {
-    let how: Value<'_> = of.get("httpValidation")?;
+    let how: Value<'_> = of.read("httpValidation")?;
     if !how.is_undefined() {
       lenient = text_of(&how)? != "strict";
       break;
     }
-    let insecure: Value<'_> = of.get("insecureHTTPParser")?;
+    let insecure: Value<'_> = of.read("insecureHTTPParser")?;
     if let Some(insecure) = insecure.as_bool() {
       lenient = insecure;
       break;
@@ -273,7 +274,7 @@ const SET_HEADERS: Native = |call| {
     }
     // `Headers` gives each cookie on its own, and to set one would drop the last.
     let cookies = Array::new(m.ctx.clone())?;
-    let from: Function<'_> = m.ctx.globals().get::<_, Object<'_>>("Array")?.get("from")?;
+    let from: Function<'_> = m.ctx.globals().read::<Object<'_>>("Array")?.read("from")?;
     for pair in from.call::<_, Array<'_>>((given,))?.iter::<Array<'_>>() {
       let pair = pair?;
       let (name, value): (Value<'_>, Value<'_>) = (pair.get(0)?, pair.get(1)?);
@@ -424,7 +425,7 @@ fn is_unique(m: &Message<'_, '_>, name: &str) -> Result<bool> {
 
 /// `uniqueHeaders`, where it is a list.
 pub(super) fn unique_of<'js>(options: &Object<'js>) -> Result<Value<'js>> {
-  let given: Value<'js> = options.get("uniqueHeaders")?;
+  let given: Value<'js> = options.read("uniqueHeaders")?;
   if given.is_array() {
     return Ok(given);
   }
@@ -677,15 +678,15 @@ pub(super) fn write_raw<'js>(
   let length: f64 = if data.is_string() {
     data.get::<Object<'js>>().map_or_else(
       |_| with_content(m.ctx, &data, <[u8]>::len).map(size),
-      |text| text.get("length"),
+      |text| text.read("length"),
     )?
   } else {
-    data.get::<Object<'js>>()?.get("length")?
+    data.get::<Object<'js>>()?.read("length")?
   };
   let entry = Object::new(m.ctx.clone())?;
-  entry.set("data", data)?;
-  entry.set("encoding", encoding)?;
-  entry.set("callback", callback)?;
+  entry.write("data", data)?;
+  entry.write("encoding", encoding)?;
+  entry.write("callback", callback)?;
   let output = output_of(m)?;
   output.set(output.len(), entry)?;
   let all = m.number(&n.output_size)? + length;
@@ -725,15 +726,15 @@ fn flush_output<'js>(m: &Message<'_, 'js>, socket: &Object<'js>) -> Result<Optio
   if link.is_none() && output.len() == 1 {
     // Most requests: all of one is here, and its connection does nothing else.
     let entry: Object<'js> = output.get(0)?;
-    let bytes = bytes_of(m, &entry.get("data")?, &entry.get("encoding")?)?;
+    let bytes = bytes_of(m, &entry.read("data")?, &entry.read("encoding")?)?;
     let sent = send_past_stream(socket, &bytes)?;
     if sent == bytes.len() {
-      later(m.ctx, &entry.get("callback")?, &Value::new_null(m.ctx.clone()))?;
+      later(m.ctx, &entry.read("callback")?, &Value::new_null(m.ctx.clone()))?;
       forget_output(m)?;
       return Ok(Some(true));
     }
     if sent > 0 {
-      entry.set("data", Buffer(bytes[sent..].to_vec()))?;
+      entry.write("data", Buffer(bytes[sent..].to_vec()))?;
     }
   }
   if link.is_none() {
@@ -743,7 +744,7 @@ fn flush_output<'js>(m: &Message<'_, 'js>, socket: &Object<'js>) -> Result<Optio
   for entry in output.iter::<Object<'js>>() {
     let entry = entry?;
     let (data, encoding, callback): (Value<'js>, Value<'js>, Value<'js>) =
-      (entry.get("data")?, entry.get("encoding")?, entry.get("callback")?);
+      (entry.read("data")?, entry.read("encoding")?, entry.read("callback")?);
     room = if let Some(link) = &link {
       super::link::write(m, link, bytes_of(m, &data, &encoding)?, callback)?
     } else {
@@ -808,7 +809,7 @@ fn pending(m: &Message<'_, '_>) -> Result<f64> {
     }
   }
   let socket = match m.socket()? {
-    Some(socket) => socket.get::<_, Value<'_>>("writableLength")?.as_number().unwrap_or(0.0),
+    Some(socket) => socket.read::<Value<'_>>("writableLength")?.as_number().unwrap_or(0.0),
     None => 0.0,
   };
   Ok(m.number(&n.output_size)? + parts + socket)
@@ -818,7 +819,7 @@ fn water_mark(m: &Message<'_, '_>) -> Result<f64> {
   match m.socket()? {
     Some(socket) => Ok(
       socket
-        .get::<_, Value<'_>>("writableHighWaterMark")?
+        .read::<Value<'_>>("writableHighWaterMark")?
         .as_number()
         .unwrap_or(65536.0),
     ),
@@ -905,7 +906,7 @@ fn send_parts<'js>(m: &Message<'_, 'js>, socket: Option<&Object<'js>>) -> Result
     if !check::truthy(&error)?
       && let Some(socket) = socket
     {
-      error = socket.get("errored")?;
+      error = socket.read("errored")?;
     }
     if !check::truthy(&error)? {
       error = m.error(DESTROYED, &after_destroy("write"))?;
@@ -978,7 +979,7 @@ fn refuse<'js>(m: &Message<'_, 'js>, error: &Value<'js>, callback: &Value<'js>) 
         )?;
       }
       let message: Object<'_> = message.get()?;
-      if !check::truthy(&message.get("destroyed")?)? {
+      if !check::truthy(&message.read("destroyed")?)? {
         emit(&message, ("error", error))?;
       }
       Ok(())
@@ -1087,7 +1088,7 @@ fn write<'js>(
   if !is_end
     && !m.is(&n.corked)?
     && let Some(socket) = m.socket()?
-    && !check::truthy(&socket.get("writableCorked")?)?
+    && !check::truthy(&socket.read("writableCorked")?)?
   {
     cork(m)?;
     tick(
@@ -1183,8 +1184,8 @@ pub(super) fn finished<'js>(m: &Message<'_, 'js>, error: &Value<'js>) -> Result<
     && let Some(socket) = m.socket()?
     && instance::<HttpLink<'js>>(socket.as_value()).is_none()
   {
-    failed = socket.get("errored")?;
-    if !check::truthy(&failed)? && check::truthy(&socket.get("_hadError")?)? {
+    failed = socket.read("errored")?;
+    if !check::truthy(&failed)? && check::truthy(&socket.read("_hadError")?)? {
       failed = m.error(DESTROYED, &after_destroy("end"))?;
     }
   }
@@ -1305,10 +1306,10 @@ pub(super) fn end<'js>(
     }
   }
   if let Some(socket) = m.socket()?
-    && let Some(state) = socket.get::<_, Value<'js>>("_writableState")?.as_object()
+    && let Some(state) = socket.read::<Value<'js>>("_writableState")?.as_object()
   {
     // Whoever corked it, it all goes now.
-    state.set("corked", 1)?;
+    state.write("corked", 1)?;
     invoke(&socket, "uncork", &[])?;
   }
   m.set(&n.corked, 1)?;
@@ -1378,7 +1379,7 @@ const OUTGOING: Native = |call| {
   let http = http(ctx)?;
   let Some(object) = made(&call, &http.outgoing)? else {
     instance_warning(ctx, "OutgoingMessage")?;
-    let class: Constructor<'_> = http.outgoing.get("constructor")?;
+    let class: Constructor<'_> = http.outgoing.read("constructor")?;
     return class.construct((call.arg(0),));
   };
   start(ctx, &http, &object, &call.arg(0))?;
@@ -1390,11 +1391,11 @@ pub(super) fn start<'js>(ctx: &Ctx<'js>, http: &Http<'js>, object: &Object<'js>,
   let m = Message { ctx, http, object };
   m.set(&http.n.socket, Value::new_null(ctx.clone()))?;
   if let Some(options) = options.as_object() {
-    let mark: Value<'js> = options.get("highWaterMark")?;
+    let mark: Value<'js> = options.read("highWaterMark")?;
     if mark.is_number() {
       m.set(&http.n.mark, mark)?;
     }
-    if check::truthy(&options.get("rejectNonStandardBodyWrites")?)? {
+    if check::truthy(&options.read("rejectNonStandardBodyWrites")?)? {
       m.set(&http.n.rejects, true)?;
     }
   }

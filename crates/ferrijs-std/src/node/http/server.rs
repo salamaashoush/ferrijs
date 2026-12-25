@@ -20,6 +20,7 @@ use crate::node::render::text_of;
 use crate::node::{check, make_error};
 use crate::uncaught::{report_error, tick};
 use crate::utils::instance::instance;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Native, apply, methods, native};
 use crate::utils::raw::Ref;
 
@@ -30,7 +31,7 @@ pub(super) const MAX_HEADER: usize = 16 * 1024;
 const LONGEST: f64 = 2_147_483_647.0;
 
 pub(super) fn max_header(options: &Object<'_>) -> Result<usize> {
-  let most: Value<'_> = options.get("maxHeaderSize")?;
+  let most: Value<'_> = options.read("maxHeaderSize")?;
   #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // It saturates.
   let most = most.as_number().map_or(0, |most| most as usize);
   Ok(if most == 0 { MAX_HEADER } else { most })
@@ -38,11 +39,11 @@ pub(super) fn max_header(options: &Object<'_>) -> Result<usize> {
 
 /// Read as a server or a request says: `maxHeadersCount`, and how strictly.
 pub(super) fn allow_fields(of: &Object<'_>, reading: &mut Reading) -> Result<()> {
-  let how: Value<'_> = of.get("httpValidation")?;
+  let how: Value<'_> = of.read("httpValidation")?;
   if is(of, "insecureHTTPParser")? || (how.is_string() && text_of(&how)? != "strict") {
     reading.is_lenient();
   }
-  let most: Value<'_> = of.get("maxHeadersCount")?;
+  let most: Value<'_> = of.read("maxHeadersCount")?;
   #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // It saturates.
   match most.as_number() {
     // Which is how a program says that it wants no limit.
@@ -88,7 +89,7 @@ impl<'js> Connections<'js> {
 }
 
 pub(super) fn connections<'js>(server: &Object<'js>) -> Result<Class<'js, Connections<'js>>> {
-  let known: Value<'js> = server.get("_http")?;
+  let known: Value<'js> = server.read("_http")?;
   if let Ok(known) = Class::from_value(&known) {
     return Ok(known);
   }
@@ -176,7 +177,7 @@ fn check_late<'js>(server: &Object<'js>) -> Result<()> {
 /// for itself.
 fn keep_checking<'js>(server: &Object<'js>) -> Result<()> {
   let ctx = server.ctx();
-  let known: Value<'js> = server.get("_checking")?;
+  let known: Value<'js> = server.read("_checking")?;
   if known.is_object() || !is(server, "listening")? {
     return Ok(());
   }
@@ -184,15 +185,15 @@ fn keep_checking<'js>(server: &Object<'js>) -> Result<()> {
     check_late(&call.held_as(0)?)?;
     call.undefined()
   })?;
-  let set: Function<'js> = ctx.globals().get("setInterval")?;
-  let every: Value<'js> = server.get("connectionsCheckingInterval")?;
+  let set: Function<'js> = ctx.globals().read("setInterval")?;
+  let every: Value<'js> = server.read("connectionsCheckingInterval")?;
   let timer: Object<'js> = set.call((look, every))?;
   invoke(&timer, "unref", &[])?;
   server.prop("_checking", Property::from(timer).writable().configurable())
 }
 
 fn stop_checking(server: &Object<'_>) -> Result<()> {
-  let known: Value<'_> = server.get("_checking")?;
+  let known: Value<'_> = server.read("_checking")?;
   if known.is_object() {
     clear(server.ctx(), "clearInterval", known)?;
     server.remove("_checking")?;
@@ -215,10 +216,10 @@ pub(super) fn late<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
 pub(super) fn faulty<'js>(ctx: &Ctx<'js>, (code, reason): Fault, raw: &[u8], parsed: usize) -> Result<Value<'js>> {
   let error = make_error(ctx, "Error", Some(code), &format!("Parse Error: {reason}"))?;
   let object: Object<'js> = error.get()?;
-  object.set("reason", reason)?;
+  object.write("reason", reason)?;
   #[allow(clippy::cast_precision_loss)] // The length of something in memory.
-  object.set("bytesParsed", parsed as f64)?;
-  object.set("rawPacket", Buffer(raw.to_vec()))?;
+  object.write("bytesParsed", parsed as f64)?;
+  object.write("rawPacket", Buffer(raw.to_vec()))?;
   Ok(error)
 }
 
@@ -228,7 +229,7 @@ pub(super) fn reset<'js>(ctx: &Ctx<'js>, message: &str) -> Result<Value<'js>> {
 
 /// Say that a socket has been quiet for too long. Answers whether it was heard.
 pub(super) fn tell_late<'js>(ctx: &Ctx<'js>, whom: &Object<'js>, socket: &Value<'js>) -> Result<bool> {
-  if whom.get::<_, Value<'js>>("_events")?.is_undefined() {
+  if whom.read::<Value<'js>>("_events")?.is_undefined() {
     return Ok(false);
   }
   check::truthy(&invoke(whom, "emit", &["timeout".into_js(ctx)?, socket.clone()])?)
@@ -250,7 +251,7 @@ pub(super) fn refuse<'js>(
   if !begun && is(socket, "writable")? {
     let code: Value<'js> = error
       .as_object()
-      .map_or_else(|| call_undefined(ctx), |error| error.get("code"))?;
+      .map_or_else(|| call_undefined(ctx), |error| error.read("code"))?;
     let status = match text_of(&code)?.as_str() {
       "HPE_HEADER_OVERFLOW" => "431 Request Header Fields Too Large",
       "HPE_CHUNK_EXTENSIONS_OVERFLOW" => "413 Payload Too Large",
@@ -435,12 +436,12 @@ pub(super) fn converse<'js>(
       on_pending: RefCell::default(),
     },
   )?;
-  socket.set("server", server.clone())?;
-  let limit: Value<'js> = server.get("timeout")?;
-  if check::truthy(&limit)? && socket.get::<_, Value<'js>>("setTimeout")?.is_function() {
+  socket.write("server", server.clone())?;
+  let limit: Value<'js> = server.read("timeout")?;
+  if check::truthy(&limit)? && socket.read::<Value<'js>>("setTimeout")?.is_function() {
     invoke(socket, "setTimeout", &[limit])?;
   }
-  socket.set("parser", conversation.clone())?;
+  socket.write("parser", conversation.clone())?;
   socket.prop(
     "setEncoding",
     Property::from(http(ctx)?.no_encoding.clone()).writable().configurable(),
@@ -491,9 +492,9 @@ pub(super) fn hear<'js>(ctx: &Ctx<'js>, socket: &Object<'js>, listener: &Value<'
     let held = [socket.clone().into_value(), listener.clone()];
     let tap = native(ctx, "", 1, &held, |call| {
       let socket: Object<'_> = call.held_as(0)?;
-      let events: Value<'_> = socket.get("_events")?;
+      let events: Value<'_> = socket.read("_events")?;
       let alone = match events.as_object() {
-        Some(events) => events.get::<_, Value<'_>>("data")? == call.held(1),
+        Some(events) => events.read::<Value<'_>>("data")? == call.held(1),
         None => false,
       };
       if alone {
@@ -501,7 +502,7 @@ pub(super) fn hear<'js>(ctx: &Ctx<'js>, socket: &Object<'js>, listener: &Value<'
       }
       invoke(&socket, "push", &[call.arg(0)])
     })?;
-    socket.set("_tap", tap)?;
+    socket.write("_tap", tap)?;
   }
   invoke(socket, "on", &["data".into_js(ctx)?, listener.clone()]).map(drop)
 }
@@ -509,16 +510,16 @@ pub(super) fn hear<'js>(ctx: &Ctx<'js>, socket: &Object<'js>, listener: &Value<'
 /// Stop telling it.
 pub(super) fn unhear<'js>(ctx: &Ctx<'js>, socket: &Object<'js>, listener: &Value<'js>) -> Result<()> {
   if taps(socket)? {
-    socket.set("_tap", Value::new_null(ctx.clone()))?;
+    socket.write("_tap", Value::new_null(ctx.clone()))?;
   }
   invoke(socket, "removeListener", &["data".into_js(ctx)?, listener.clone()]).map(drop)
 }
 
 fn taps<'js>(socket: &Object<'js>) -> Result<bool> {
-  if !socket.get::<_, Value<'js>>("_tap")?.is_undefined() {
+  if !socket.read::<Value<'js>>("_tap")?.is_undefined() {
     return Ok(true);
   }
-  let handle: Value<'js> = socket.get("_handle")?;
+  let handle: Value<'js> = socket.read("_handle")?;
   Ok(Class::<Handle<'js>>::from_value(&handle).is_ok())
 }
 
@@ -541,7 +542,7 @@ fn release(conversation: &Held<'_>) -> Result<()> {
   if let Some(data) = data {
     unhear(ctx, &socket, &data)?;
   }
-  socket.set("parser", Value::new_null(ctx.clone()))
+  socket.write("parser", Value::new_null(ctx.clone()))
 }
 
 fn fail<'js>(ctx: &Ctx<'js>, conversation: &Held<'js>, error: &Value<'js>) -> Result<()> {
@@ -599,9 +600,9 @@ fn drained<'js>(ctx: &Ctx<'js>, conversation: &Held<'js>) -> Result<()> {
     let conversation = conversation.borrow();
     (conversation.socket.clone(), conversation.held.get())
   };
-  let most: Value<'js> = socket.get("writableHighWaterMark")?;
+  let most: Value<'js> = socket.read("writableHighWaterMark")?;
   if is(&socket, "_paused")? && held <= most.as_number().unwrap_or(0.0) {
-    socket.set("_paused", false)?;
+    socket.write("_paused", false)?;
     incoming::read_on(&socket, true)?;
   }
   let answer: Value<'js> = socket.get(http.n.message.atom())?;
@@ -693,7 +694,7 @@ fn hand_over<'js>(ctx: &Ctx<'js>, conversation: &Held<'js>, request: &Object<'js
     let conversation = conversation.borrow();
     (conversation.server.clone(), conversation.socket.clone())
   };
-  let method: String = request.get("method")?;
+  let method: String = request.read("method")?;
   let event = if method == "CONNECT" { "connect" } else { "upgrade" };
   let count = invoke(&server, "listenerCount", &[event.into_js(ctx)?])?;
   if !check::truthy(&count)? {
@@ -701,9 +702,9 @@ fn hand_over<'js>(ctx: &Ctx<'js>, conversation: &Held<'js>, request: &Object<'js
   }
   release(conversation)?;
   invoke(&socket, "pause", &[])?;
-  if let Some(state) = socket.get::<_, Value<'js>>("_readableState")?.as_object() {
+  if let Some(state) = socket.read::<Value<'js>>("_readableState")?.as_object() {
     // Neither asked for nor held back: it flows once there is a listener.
-    state.set("flowing", Value::new_null(ctx.clone()))?;
+    state.write("flowing", Value::new_null(ctx.clone()))?;
   }
   emit(&server, (event, request.clone(), socket, Buffer(rest.to_vec())))
 }
@@ -751,15 +752,15 @@ impl<'js> Turn<'_, 'js> {
     if is(&socket, "destroyed")? {
       return Ok(Flow::Stop);
     }
-    let class: Constructor<'js> = server.get("_IncomingMessage")?;
+    let class: Constructor<'js> = server.read("_IncomingMessage")?;
     let request: Object<'js> = class.construct((socket.clone(),))?;
     if is(&server, "joinDuplicateHeaders")? {
-      request.set("joinDuplicateHeaders", true)?;
+      request.write("joinDuplicateHeaders", true)?;
     }
     incoming::describe(&request, head)?;
     self.conversation.borrow().incoming.replace(Some(request.clone()));
     if self.conversation.borrow().idles.replace(false) {
-      let limit: Value<'js> = server.get("timeout")?;
+      let limit: Value<'js> = server.read("timeout")?;
       invoke(&socket, "setTimeout", &[number(ctx, limit.as_number().unwrap_or(0.0))])?;
     }
     if head.upgrade {
@@ -769,27 +770,27 @@ impl<'js> Turn<'_, 'js> {
           "shouldUpgradeCallback",
           &[request.clone().into_value()],
         )?)?;
-      request.set("upgrade", takes)?;
+      request.write("upgrade", takes)?;
       if takes {
         self.upgrade = Some(request);
         return Ok(Flow::Stop);
       }
     }
     self.conversation.borrow().requests.borrow_mut().push(request.clone());
-    let mark: Value<'js> = socket.get("writableHighWaterMark")?;
+    let mark: Value<'js> = socket.read("writableHighWaterMark")?;
     if !is(&socket, "_paused")? {
       let full = self.conversation.borrow().held.get() >= mark.as_number().unwrap_or(f64::INFINITY);
       if full || is(&socket, "writableNeedDrain")? {
-        socket.set("_paused", true)?;
+        socket.write("_paused", true)?;
         incoming::read_on(&socket, false)?;
       }
     }
 
     let options = Object::new(ctx.clone())?;
-    options.set("highWaterMark", mark)?;
-    let rejects: Value<'js> = server.get("rejectNonStandardBodyWrites")?;
-    options.set("rejectNonStandardBodyWrites", rejects)?;
-    let class: Constructor<'js> = server.get("_ServerResponse")?;
+    options.write("highWaterMark", mark)?;
+    let rejects: Value<'js> = server.read("rejectNonStandardBodyWrites")?;
+    options.write("rejectNonStandardBodyWrites", rejects)?;
+    let class: Constructor<'js> = server.read("_ServerResponse")?;
     let response: Object<'js> = class.construct((request.clone(), options))?;
     if is(&server, "strictContentLength")? {
       response.set(n.strict.atom(), true)?;
@@ -840,7 +841,7 @@ impl<'js> Turn<'_, 'js> {
       if !head.host && is(server, "requireHostHeader")? {
         return answer(400, Some(vec!["Connection", "close"]));
       }
-      let most: Value<'js> = server.get("maxRequestsPerSocket")?;
+      let most: Value<'js> = server.read("maxRequestsPerSocket")?;
       if let Some(most) = most.as_number().filter(|most| *most > 0.0) {
         let count = self.conversation.borrow().count.get() + 1.0;
         self.conversation.borrow().count.set(count);
@@ -852,7 +853,7 @@ impl<'js> Turn<'_, 'js> {
       }
       if let Some(expect) = head.expect {
         if has_word(&String::from_utf8_lossy(expect), "100-continue") {
-          response.set("_expect_continue", true)?;
+          response.write("_expect_continue", true)?;
           if hears("checkContinue")? {
             return emit(server, ("checkContinue", request, response));
           }
@@ -909,7 +910,7 @@ pub(super) const ANSWERED: Native = |call| {
   let ctx = call.ctx();
   let http = http(ctx)?;
   let response = this(&call)?;
-  let conversation: Held<'_> = response.get("_conversation")?;
+  let conversation: Held<'_> = response.read("_conversation")?;
   let (server, socket) = {
     let conversation = conversation.borrow();
     (conversation.server.clone(), conversation.socket.clone())
@@ -938,7 +939,7 @@ pub(super) const ANSWERED: Native = |call| {
     (!waiting.is_empty()).then(|| waiting.remove(0))
   };
   if check::truthy(&response.get(http.n.last.atom())?)? {
-    let soon = socket.get::<_, Value<'_>>("destroySoon")?.is_function();
+    let soon = socket.read::<Value<'_>>("destroySoon")?.is_function();
     invoke(&socket, if soon { "destroySoon" } else { "end" }, &[])?;
   } else if let Some(next) = next {
     invoke(&next, "assignSocket", &[socket.into_value()])?;
@@ -953,7 +954,7 @@ pub(super) const ANSWERED: Native = |call| {
       )
     };
     let idle = limit("keepAliveTimeout", 0.0)?;
-    if idle > 0.0 && socket.get::<_, Value<'_>>("setTimeout")?.is_function() {
+    if idle > 0.0 && socket.read::<Value<'_>>("setTimeout")?.is_function() {
       let all = idle + limit("keepAliveTimeoutBuffer", 1000.0)?;
       invoke(&socket, "setTimeout", &[number(ctx, all)])?;
       conversation.borrow().idles.set(true);
@@ -972,7 +973,7 @@ pub(super) fn configure<'js>(ctx: &Ctx<'js>, server: &Object<'js>, options: &Obj
     if check::truthy(&given)? {
       Ok(given)
     } else {
-      usual.get("constructor")
+      usual.read("constructor")
     }
   };
   let hide = |name: &str, value: Value<'js>| server.prop(name, Property::from(value).writable().configurable());
@@ -998,13 +999,13 @@ pub(super) fn configure<'js>(ctx: &Ctx<'js>, server: &Object<'js>, options: &Obj
   if !most.is_undefined() {
     check::integer(ctx, &most, "maxHeaderSize", 0.0)?;
   }
-  server.set("maxHeaderSize", most)?;
+  server.write("maxHeaderSize", most)?;
   hide("_optimizesEmpty", flag(ctx, on("optimizeEmptyRequests", false)?))?;
   parser_options(ctx, server, options)?;
   let requests = count("requestTimeout", 300_000.0)?;
-  server.set("requestTimeout", requests)?;
+  server.write("requestTimeout", requests)?;
   let heads = count("headersTimeout", requests.min(60_000.0))?;
-  server.set("headersTimeout", heads)?;
+  server.write("headersTimeout", heads)?;
   if requests > 0.0 && heads > requests {
     return Err(check::out_of_range(
       ctx,
@@ -1013,21 +1014,21 @@ pub(super) fn configure<'js>(ctx: &Ctx<'js>, server: &Object<'js>, options: &Obj
       &get("headersTimeout")?,
     ));
   }
-  server.set("keepAliveTimeout", count("keepAliveTimeout", 65_000.0)?)?;
-  server.set("keepAliveTimeoutBuffer", count("keepAliveTimeoutBuffer", 1000.0)?)?;
-  server.set(
+  server.write("keepAliveTimeout", count("keepAliveTimeout", 65_000.0)?)?;
+  server.write("keepAliveTimeoutBuffer", count("keepAliveTimeoutBuffer", 1000.0)?)?;
+  server.write(
     "connectionsCheckingInterval",
     count("connectionsCheckingInterval", 30_000.0)?,
   )?;
-  server.set("requireHostHeader", on("requireHostHeader", true)?)?;
+  server.write("requireHostHeader", on("requireHostHeader", true)?)?;
   let join = get("joinDuplicateHeaders")?;
   if !join.is_undefined() {
     on("joinDuplicateHeaders", false)?;
   }
-  server.set("joinDuplicateHeaders", join)?;
-  server.set("rejectNonStandardBodyWrites", on("rejectNonStandardBodyWrites", false)?)?;
+  server.write("joinDuplicateHeaders", join)?;
+  server.write("rejectNonStandardBodyWrites", on("rejectNonStandardBodyWrites", false)?)?;
   if is(options, "strictContentLength")? {
-    server.set("strictContentLength", true)?;
+    server.write("strictContentLength", true)?;
   }
   let upgrades = get("shouldUpgradeCallback")?;
   if upgrades.is_undefined() {
@@ -1035,26 +1036,26 @@ pub(super) fn configure<'js>(ctx: &Ctx<'js>, server: &Object<'js>, options: &Obj
       let count = invoke(&this(&call)?, "listenerCount", &["upgrade".into_js(call.ctx())?])?;
       Ok(flag(call.ctx(), check::truthy(&count)?))
     })?;
-    server.set("shouldUpgradeCallback", usual)?;
+    server.write("shouldUpgradeCallback", usual)?;
   } else {
     check::function(ctx, &upgrades, "options.shouldUpgradeCallback")?;
-    server.set("shouldUpgradeCallback", upgrades)?;
+    server.write("shouldUpgradeCallback", upgrades)?;
   }
-  server.set("httpAllowHalfOpen", false)?;
-  server.set("timeout", 0)?;
-  server.set("maxHeadersCount", Value::new_null(ctx.clone()))?;
-  server.set("maxRequestsPerSocket", 0)?;
+  server.write("httpAllowHalfOpen", false)?;
+  server.write("timeout", 0)?;
+  server.write("maxHeadersCount", Value::new_null(ctx.clone()))?;
+  server.write("maxRequestsPerSocket", 0)?;
   hide("_uniqueHeaders", outgoing::unique_of(options)?)
 }
 
 /// `insecureHTTPParser` and `httpValidation`, of a server or of a request.
 pub(super) fn parser_options<'js>(ctx: &Ctx<'js>, of: &Object<'js>, options: &Object<'js>) -> Result<()> {
-  let insecure: Value<'js> = options.get("insecureHTTPParser")?;
+  let insecure: Value<'js> = options.read("insecureHTTPParser")?;
   if !insecure.is_undefined() {
     check::boolean(ctx, &insecure, "options.insecureHTTPParser")?;
-    of.set("insecureHTTPParser", insecure.clone())?;
+    of.write("insecureHTTPParser", insecure.clone())?;
   }
-  let how: Value<'js> = options.get("httpValidation")?;
+  let how: Value<'js> = options.read("httpValidation")?;
   if how.is_undefined() {
     return Ok(());
   }
@@ -1068,7 +1069,7 @@ pub(super) fn parser_options<'js>(ctx: &Ctx<'js>, of: &Object<'js>, options: &Ob
     let reason = "cannot be used together with options.insecureHTTPParser";
     return Err(check::invalid_value(ctx, "TypeError", name, &how, reason));
   }
-  of.set("httpValidation", how)
+  of.write("httpValidation", how)
 }
 
 const SERVER: Native = |call| {
@@ -1077,7 +1078,7 @@ const SERVER: Native = |call| {
   let (mut given, mut listener) = (call.arg(0), call.arg(1));
   let Some(server) = crate::node::net::args::made(&call, &http.server)? else {
     super::instance_warning(ctx, "Server")?;
-    let class: Constructor<'_> = http.server.get("constructor")?;
+    let class: Constructor<'_> = http.server.read("constructor")?;
     return class.construct((given, listener));
   };
   if given.is_function() {
@@ -1088,9 +1089,9 @@ const SERVER: Native = |call| {
   let options = spread(ctx, &given)?;
   configure(ctx, &server, &options)?;
   let under = Object::new(ctx.clone())?;
-  under.set("allowHalfOpen", true)?;
-  let delay: Value<'_> = options.get("noDelay")?;
-  under.set(
+  under.write("allowHalfOpen", true)?;
+  let delay: Value<'_> = options.read("noDelay")?;
+  under.write(
     "noDelay",
     if delay.is_undefined() || delay.is_null() {
       flag(ctx, true)
@@ -1101,7 +1102,7 @@ const SERVER: Native = |call| {
   for name in ["keepAlive", "keepAliveInitialDelay", "highWaterMark"] {
     under.set(name, options.get::<_, Value<'_>>(name)?)?;
   }
-  let base: Value<'_> = http.net.get("Server")?;
+  let base: Value<'_> = http.net.read("Server")?;
   apply(&base, server.as_value(), &[under.into_value()])?;
   if check::truthy(&listener)? {
     invoke(&server, "on", &["request".into_js(ctx)?, listener])?;
@@ -1131,13 +1132,13 @@ pub(super) const CONNECTED: Native = |call| {
 /// Whether the connections of a server need nothing that [`HttpLink`] has not.
 fn is_usual<'js>(http: &Http<'js>, server: &Object<'js>) -> Result<bool> {
   let ctx = server.ctx();
-  let has = |name: &str| is(server, name);
+  let has = |name: &'static str| is(server, name);
   let count = |event: &str| -> Result<f64> {
     let count = invoke(server, "listenerCount", &[event.into_js(ctx)?])?;
     Ok(count.as_number().unwrap_or(0.0))
   };
   let class = |name: &str, usual: &Object<'js>| -> Result<bool> {
-    Ok(server.get::<_, Value<'js>>(name)? == usual.get::<_, Value<'js>>("constructor")?)
+    Ok(server.get::<_, Value<'js>>(name)? == usual.read::<Value<'js>>("constructor")?)
   };
   #[allow(clippy::float_cmp)] // A count.
   let one = count("connection")? == 1.0;
@@ -1145,7 +1146,7 @@ fn is_usual<'js>(http: &Http<'js>, server: &Object<'js>) -> Result<bool> {
     one
       && !has("timeout")?
       && !has("maxRequestsPerSocket")?
-      && server.get::<_, Value<'js>>("maxConnections")?.is_undefined()
+      && server.read::<Value<'js>>("maxConnections")?.is_undefined()
       && class("_IncomingMessage", &http.incoming)?
       && class("_ServerResponse", &http.response)?
       && has("requireHostHeader")?
@@ -1160,14 +1161,14 @@ fn is_usual<'js>(http: &Http<'js>, server: &Object<'js>) -> Result<bool> {
       && !has("httpAllowHalfOpen")?
       && !has("blockList")?
       && !has("pauseOnConnect")?
-      && server.get::<_, Value<'js>>("highWaterMark")?.is_undefined()
+      && server.read::<Value<'js>>("highWaterMark")?.is_undefined()
       && count("timeout")? == 0.0,
   )
 }
 
 /// Forget how long a server had to close.
 fn keep_open(server: &Object<'_>) -> Result<()> {
-  if let Some(known) = server.get::<_, Value<'_>>("_closing")?.as_array() {
+  if let Some(known) = server.read::<Value<'_>>("_closing")?.as_array() {
     clear(server.ctx(), "clearTimeout", known.get(0)?)?;
     invoke(
       server,
@@ -1204,17 +1205,17 @@ pub(super) fn close<'js>(
   if options.is_function() {
     callback = std::mem::replace(&mut options, Value::new_undefined(ctx.clone()));
   } else if let Some(options) = options.as_object() {
-    let given: Value<'js> = options.get("timeout")?;
+    let given: Value<'js> = options.read("timeout")?;
     if !given.is_undefined() {
       limit = Some(check::between(ctx, &given, "options.timeout", 1.0, LONGEST)?);
     }
   }
   invoke(server, "closeIdleConnections", &[])?;
   stop_checking(server)?;
-  apply(&base.get("close")?, server.as_value(), &[callback])?;
+  apply(&base.read("close")?, server.as_value(), &[callback])?;
   let Some(limit) = limit else { return Ok(()) };
   let until = time() + limit;
-  let known: Value<'js> = server.get("_closing")?;
+  let known: Value<'js> = server.read("_closing")?;
   let listener: Value<'js>;
   if let Some(known) = known.as_array() {
     // The earliest wins.
@@ -1226,7 +1227,7 @@ pub(super) fn close<'js>(
   } else {
     let closed = native(ctx, "", 0, &[server.clone().into_value()], |call| {
       let server: Object<'_> = call.held_as(0)?;
-      if let Some(known) = server.get::<_, Value<'_>>("_closing")?.as_array() {
+      if let Some(known) = server.read::<Value<'_>>("_closing")?.as_array() {
         clear(call.ctx(), "clearTimeout", known.get(0)?)?;
         server.remove("_closing")?;
       }
@@ -1240,7 +1241,7 @@ pub(super) fn close<'js>(
     keep_open(&server)?;
     invoke(&server, "closeAllConnections", &[])
   })?;
-  let set: Function<'js> = ctx.globals().get("setTimeout")?;
+  let set: Function<'js> = ctx.globals().read("setTimeout")?;
   let timer: Object<'js> = set.call((late, limit))?;
   invoke(&timer, "unref", &[])?;
   let kept = Array::new(ctx.clone())?;
@@ -1256,7 +1257,7 @@ pub(super) const SHARED: &[(&str, i32, Native)] = &[
   ("closeIdleConnections", 0, CLOSE_IDLE),
   ("setTimeout", 2, |call| {
     let server = this(&call)?;
-    server.set("timeout", call.arg(0))?;
+    server.write("timeout", call.arg(0))?;
     if check::truthy(&call.arg(1))? {
       invoke(&server, "on", &["timeout".into_js(call.ctx())?, call.arg(1)])?;
     }
@@ -1267,7 +1268,7 @@ pub(super) const SHARED: &[(&str, i32, Native)] = &[
 const METHODS: &[(&str, i32, Native)] = &[
   ("close", 2, |call| {
     let http = http(call.ctx())?;
-    let base: Object<'_> = http.net.get::<_, Object<'_>>("Server")?.get("prototype")?;
+    let base: Object<'_> = http.net.read::<Object<'_>>("Server")?.read("prototype")?;
     close(&this(&call)?, &base, call.arg(0), call.arg(1))?;
     Ok(call.this())
   }),
@@ -1276,17 +1277,17 @@ const METHODS: &[(&str, i32, Native)] = &[
     let http = http(ctx)?;
     let server = this(&call)?;
     if !is_usual(&http, &server)? {
-      let base: Object<'_> = http.net.get::<_, Object<'_>>("Server")?.get("prototype")?;
-      return apply(&base.get("_accept")?, &call.this(), &[call.arg(0)]);
+      let base: Object<'_> = http.net.read::<Object<'_>>("Server")?.read("prototype")?;
+      return apply(&base.read("_accept")?, &call.this(), &[call.arg(0)]);
     }
-    let open: f64 = server.get("_connections")?;
-    server.set("_connections", open + 1.0)?;
+    let open: f64 = server.read("_connections")?;
+    server.write("_connections", open + 1.0)?;
     let handle: Object<'_> = call.arg(0).get()?;
     if is(&server, "noDelay")? {
       invoke(&handle, "setNoDelay", &[flag(ctx, true)])?;
     }
     if is(&server, "keepAlive")? {
-      let delay: Value<'_> = server.get("keepAliveInitialDelay")?;
+      let delay: Value<'_> = server.read("keepAliveInitialDelay")?;
       let ms = number(ctx, delay.as_number().unwrap_or(0.0) * 1000.0);
       invoke(&handle, "setKeepAlive", &[flag(ctx, true), ms])?;
     }
@@ -1302,8 +1303,8 @@ const REJECTED: Native = |call| {
   if !call.arg_ref(1).is_string() || text_of(&call.arg(1))? != "request" {
     let base = http(ctx)?
       .net
-      .get::<_, Object<'_>>("Server")?
-      .get::<_, Object<'_>>("prototype")?;
+      .read::<Object<'_>>("Server")?
+      .read::<Object<'_>>("prototype")?;
     let symbol = rquickjs::Symbol::new_global(ctx.clone(), "nodejs.rejection")?;
     return apply(&base.get(symbol)?, server.as_value(), &call.args(0));
   }
@@ -1316,7 +1317,7 @@ const REJECTED: Native = |call| {
   for name in names {
     invoke(&response, "removeHeader", &[name])?;
   }
-  response.set("statusCode", 500)?;
+  response.write("statusCode", 500)?;
   invoke(&response, "end", &["Internal Server Error".into_js(ctx)?])
 };
 
@@ -1328,6 +1329,6 @@ pub(super) fn define<'js>(ctx: &Ctx<'js>, http: &Http<'js>) -> Result<Function<'
   let rejected = native(ctx, "", 2, &[], REJECTED)?;
   prototype.prop(rejection, Property::from(rejected).writable().configurable())?;
   let server = crate::utils::native::class(ctx, "Server", 2, prototype, &[], SERVER)?;
-  server.set_prototype(Some(&http.net.get::<_, Object<'js>>("Server")?))?;
+  server.set_prototype(Some(&http.net.read::<Object<'js>>("Server")?))?;
   Ok(server)
 }

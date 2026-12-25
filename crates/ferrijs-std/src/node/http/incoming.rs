@@ -17,6 +17,7 @@ use crate::node::render::text_of;
 use crate::node::streams::streams;
 use crate::uncaught::tick;
 use crate::utils::instance::instance;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Call, Native, accessor, apply, class, methods, native};
 use crate::utils::raw::{Name, Ref};
 
@@ -39,15 +40,15 @@ fn start<'js>(http: &Http<'js>, message: &Object<'js>) -> Result<()> {
     return Ok(());
   }
   message.set(n.started.atom(), true)?;
-  let (events, count) = (get(message, &n.events)?, message.get::<_, Value<'js>>("_eventsCount")?);
+  let (events, count) = (get(message, &n.events)?, message.read::<Value<'js>>("_eventsCount")?);
   let options = Object::new(ctx.clone())?;
   if let Some(socket) = get(message, &n.socket)?.as_object() {
-    options.set("highWaterMark", socket.get::<_, Value<'js>>("readableHighWaterMark")?)?;
+    options.write("highWaterMark", socket.read::<Value<'js>>("readableHighWaterMark")?)?;
   }
   apply(&http.readable, message.as_value(), &[options.into_value()])?;
   if check::truthy(&count)? {
-    message.set("_events", events)?;
-    message.set("_eventsCount", count)?;
+    message.write("_events", events)?;
+    message.write("_eventsCount", count)?;
   }
   let early = get(message, &n.early)?;
   if let Some(early) = early.as_array() {
@@ -67,13 +68,13 @@ pub(super) fn read_on<'js>(socket: &Object<'js>, on: bool) -> Result<()> {
   if let Some(link) = instance::<HttpLink<'js>>(socket.as_value()) {
     return link.borrow().read(on);
   }
-  if on && (check::truthy(&socket.get("_paused")?)? || !check::truthy(&socket.get("readable")?)?) {
+  if on && (check::truthy(&socket.read("_paused")?)? || !check::truthy(&socket.read("readable")?)?) {
     return Ok(());
   }
   invoke(socket, if on { "resume" } else { "pause" }, &[])?;
-  let handle: Value<'js> = socket.get("_handle")?;
+  let handle: Value<'js> = socket.read("_handle")?;
   if let Some(handle) = handle.as_object()
-    && handle.get::<_, Value<'js>>("read")?.is_function()
+    && handle.read::<Value<'js>>("read")?.is_function()
   {
     invoke(handle, "read", &[flag(socket.ctx(), on)])?;
   }
@@ -149,7 +150,7 @@ pub(super) fn dump<'js>(http: &Http<'js>, message: &Object<'js>) -> Result<()> {
   }
   let data = "data".into_js(message.ctx())?;
   invoke(message, "removeAllListeners", &[data])?;
-  let left: Value<'js> = message.get("readableLength")?;
+  let left: Value<'js> = message.read("readableLength")?;
   if is(message, &n.complete)? && !is(message, &n.destroyed)? && left.as_number() == Some(0.0) {
     // There is only its end to be heard, and that is heard at once.
     return invoke(message, "read", &[number(message.ctx(), 0.0)]).map(drop);
@@ -163,15 +164,15 @@ pub(super) fn is_unread<'js>(http: &Http<'js>, message: &Object<'js>) -> Result<
     return Ok(true);
   }
   // Neither flowing nor paused by anybody, and not read from.
-  let flowing: Value<'js> = message.get("readableFlowing")?;
-  Ok(flowing.is_null() && !check::truthy(&message.get("readableDidRead")?)?)
+  let flowing: Value<'js> = message.read("readableFlowing")?;
+  Ok(flowing.is_null() && !check::truthy(&message.read("readableDidRead")?)?)
 }
 
 // ---- headers
 
 /// One of `rawHeaders`, joined with others of its name. `name` is in lower case.
 pub(super) fn raw_header<'js>(message: &Object<'js>, name: &str) -> Result<Option<String>> {
-  let raw: Value<'js> = message.get("rawHeaders")?;
+  let raw: Value<'js> = message.read("rawHeaders")?;
   let Some(raw) = raw.as_array() else { return Ok(None) };
   let mut found: Option<String> = None;
   for at in (0..raw.len()).step_by(2) {
@@ -245,7 +246,7 @@ fn view<'js>(call: &Call<'_, 'js>, view: View) -> Result<Value<'js>> {
   let http = http(ctx)?;
   // Unless a subclass adds them some other way.
   let ours = message.get::<_, Value<'js>>(view.add)? == http.add_line;
-  let join = check::truthy(&message.get("joinDuplicateHeaders")?)?;
+  let join = check::truthy(&message.read("joinDuplicateHeaders")?)?;
   let made = if let Some(held) = instance::<HttpMessage>(message.as_value()).filter(|_| ours && view.name == "headers")
   {
     held.borrow().headers(ctx, join)?
@@ -284,7 +285,7 @@ const ADD_LINE: Native = |call| {
     }
   } else if known.is_undefined() {
     into.set(name, value)?;
-  } else if !wire::is_single(&name) || check::truthy(&this(&call)?.get("joinDuplicateHeaders")?)? {
+  } else if !wire::is_single(&name) || check::truthy(&this(&call)?.read("joinDuplicateHeaders")?)? {
     let between = if name == "cookie" { "; " } else { ", " };
     let joined = format!("{}{between}{}", text_of(&known)?, text_of(&value)?);
     into.set(name, joined)?;
@@ -299,7 +300,7 @@ const ADD_LINES: Native = |call| {
   let Some(raw) = lines.as_array().filter(|lines| !lines.is_empty()) else {
     return call.undefined();
   };
-  let done = check::truthy(&message.get("complete")?)?;
+  let done = check::truthy(&message.read("complete")?)?;
   let of = VIEWS[if done { 2 } else { 0 }];
   message.set(of.raw, lines.clone())?;
   message.prop(of.count, Property::from(count.clone()).writable().configurable())?;
@@ -321,18 +322,18 @@ pub(super) fn describe(message: &Object<'_>, head: &wire::Head<'_>) -> Result<()
   let ctx = message.ctx();
   // What the prototype says already is left to it.
   if head.minor != 1 {
-    message.set("httpVersionMinor", head.minor)?;
-    message.set("httpVersion", "1.0")?;
+    message.write("httpVersionMinor", head.minor)?;
+    message.write("httpVersion", "1.0")?;
   }
   if head.upgrade {
-    message.set("upgrade", true)?;
+    message.write("upgrade", true)?;
   }
   if head.method.is_empty() {
-    message.set("statusCode", head.status)?;
-    message.set("statusMessage", latin1(ctx, head.reason)?)?;
+    message.write("statusCode", head.status)?;
+    message.write("statusMessage", latin1(ctx, head.reason)?)?;
   } else {
-    message.set("method", head.method)?;
-    message.set("url", latin1(ctx, head.url)?)?;
+    message.write("method", head.method)?;
+    message.write("url", latin1(ctx, head.url)?)?;
   }
   let raw = wire::raw_fields(ctx, head.text, &head.fields)?;
   #[allow(clippy::cast_precision_loss)] // The lines of one block.
@@ -371,20 +372,20 @@ const DESTROY: Native = |call| {
   let http = http(ctx)?;
   let message = this(&call)?;
   let (error, done) = (call.arg(0), call.arg(1));
-  if !check::truthy(&message.get("readableEnded")?)? || !is(&message, &http.n.complete)? {
-    message.set("aborted", true)?;
+  if !check::truthy(&message.read("readableEnded")?)? || !is(&message, &http.n.complete)? {
+    message.write("aborted", true)?;
     emit(&message, ("aborted",))?;
     abort_signal(&message)?;
   }
-  let aborted = check::truthy(&message.get("aborted")?)?;
+  let aborted = check::truthy(&message.read("aborted")?)?;
   let socket = socket_of(&http, &message)?;
   if aborted
     && let Some(socket) = socket
-    && !check::truthy(&socket.get("destroyed")?)?
+    && !check::truthy(&socket.read("destroyed")?)?
   {
     invoke(&socket, "destroy", std::slice::from_ref(&error))?;
     let is_link = instance::<HttpLink<'_>>(socket.as_value()).is_some();
-    if is_link || check::truthy(&socket.get("closed")?)? {
+    if is_link || check::truthy(&socket.read("closed")?)? {
       tell_later(ctx, &message, &error, &done)?;
       return call.undefined();
     }
@@ -396,7 +397,7 @@ const DESTROY: Native = |call| {
       &[message.into_value(), error, done, socket.clone().into_value()],
       |call| {
         let socket: Object<'_> = call.held_as(3)?;
-        let mut error: Value<'_> = socket.get("errored")?;
+        let mut error: Value<'_> = socket.read("errored")?;
         if !check::truthy(&error)? {
           error = call.held(1);
         }
@@ -418,8 +419,8 @@ const DESTROY: Native = |call| {
 /// Stop following the connection: what happens to it is no longer this
 /// message's business.
 pub(super) fn drop_signal(message: &Object<'_>) -> Result<()> {
-  let held: Value<'_> = message.get("_signalHeld")?;
-  message.set("_signalDone", true)?;
+  let held: Value<'_> = message.read("_signalHeld")?;
+  message.write("_signalDone", true)?;
   if let Some(held) = held.as_array() {
     let socket: Object<'_> = held.get(0)?;
     invoke(
@@ -433,7 +434,7 @@ pub(super) fn drop_signal(message: &Object<'_>) -> Result<()> {
 }
 
 fn abort_signal(message: &Object<'_>) -> Result<()> {
-  let controller: Value<'_> = message.get("_abortController")?;
+  let controller: Value<'_> = message.read("_abortController")?;
   let Some(controller) = controller.as_object() else {
     return Ok(());
   };
@@ -444,11 +445,11 @@ fn abort_signal(message: &Object<'_>) -> Result<()> {
 const SIGNAL: Native = |call| {
   let ctx = call.ctx();
   let message = this(&call)?;
-  let known: Value<'_> = message.get("_abortController")?;
+  let known: Value<'_> = message.read("_abortController")?;
   if let Some(controller) = known.as_object() {
-    return controller.get("signal");
+    return controller.read("signal");
   }
-  let class: Constructor<'_> = ctx.globals().get("AbortController")?;
+  let class: Constructor<'_> = ctx.globals().read("AbortController")?;
   let controller: Object<'_> = class.construct(())?;
   message.prop(
     "_abortController",
@@ -458,9 +459,9 @@ const SIGNAL: Native = |call| {
   if is("destroyed")? && !(is("readableEnded")? && is("complete")?) {
     invoke(&controller, "abort", &[])?;
   } else if !is("_signalDone")? {
-    let socket: Value<'_> = message.get("socket")?;
+    let socket: Value<'_> = message.read("socket")?;
     if let Some(socket) = socket.as_object() {
-      if check::truthy(&socket.get("destroyed")?)? {
+      if check::truthy(&socket.read("destroyed")?)? {
         abort_signal(&message)?;
       } else {
         let closed = native(ctx, "", 0, &[message.clone().into_value()], |call| {
@@ -473,7 +474,7 @@ const SIGNAL: Native = |call| {
       }
     }
   }
-  controller.get("signal")
+  controller.read("signal")
 };
 
 // ---- the class
@@ -483,13 +484,13 @@ const INCOMING: Native = |call| {
   let http = http(ctx)?;
   let Some(message) = made(&call, &http.incoming)? else {
     instance_warning(ctx, "IncomingMessage")?;
-    let class: Constructor<'_> = http.incoming.get("constructor")?;
+    let class: Constructor<'_> = http.incoming.read("constructor")?;
     return class.construct((call.arg(0),));
   };
   let socket = call.arg(0);
   message.set(http.n.socket.atom(), socket)?;
-  message.set("url", "")?;
-  message.set("method", Value::new_null(ctx.clone()))?;
+  message.write("url", "")?;
+  message.write("method", Value::new_null(ctx.clone()))?;
   Ok(message.into_value())
 };
 
@@ -497,7 +498,7 @@ const METHODS: &[(&str, i32, Native)] = &[
   ("_read", 0, |call| {
     let http = http(call.ctx())?;
     let message = this(&call)?;
-    message.set("_consuming", true)?;
+    message.write("_consuming", true)?;
     if let Some(socket) = socket_of(&http, &message)? {
       read_on(&socket, true)?;
     }
@@ -514,7 +515,7 @@ const METHODS: &[(&str, i32, Native)] = &[
       }
       start(&http, &message)?;
     }
-    let destroy: Value<'_> = streams(call.ctx())?.readable.get("destroy")?;
+    let destroy: Value<'_> = streams(call.ctx())?.readable.read("destroy")?;
     apply(&destroy, &call.this(), &[error])
   }),
   ("_destroy", 2, DESTROY),
@@ -527,7 +528,7 @@ const METHODS: &[(&str, i32, Native)] = &[
     let message = this(&call)?;
     message.set(http.n.dumped.atom(), true)?;
     start(&http, &message)?;
-    let state: Object<'_> = message.get("_readableState")?;
+    let state: Object<'_> = message.read("_readableState")?;
     for name in ["ended", "endEmitted", "destroyed", "closed", "closeEmitted"] {
       state.set(name, true)?;
     }
@@ -549,7 +550,7 @@ const METHODS: &[(&str, i32, Native)] = &[
     if check::truthy(&call.arg(1))? {
       invoke(&message, "on", &["timeout".into_js(call.ctx())?, call.arg(1)])?;
     }
-    let socket: Object<'_> = message.get("socket")?;
+    let socket: Object<'_> = message.read("socket")?;
     invoke(&socket, "setTimeout", &[call.arg(0)])?;
     Ok(call.this())
   }),
@@ -623,8 +624,8 @@ fn stream_methods<'js>(ctx: &Ctx<'js>, prototype: &Object<'js>, readable: &Objec
 
   let describe: Function<'js> = ctx
     .globals()
-    .get::<_, Object<'js>>("Object")?
-    .get("getOwnPropertyDescriptor")?;
+    .read::<Object<'js>>("Object")?
+    .read("getOwnPropertyDescriptor")?;
   for name in STREAMED_FIELDS {
     let own: Value<'js> = describe.call((readable.clone(), *name))?;
     let part = |part: &str| match own.as_object() {
@@ -725,7 +726,7 @@ pub(super) fn define<'js>(ctx: &Ctx<'js>, http: &Http<'js>) -> Result<Function<'
     &[],
     |call| {
       let message = this(&call)?;
-      let known: Value<'_> = message.get("_rawHeaders")?;
+      let known: Value<'_> = message.read("_rawHeaders")?;
       if known.is_object() {
         return Ok(known);
       }
@@ -750,7 +751,7 @@ pub(super) fn define<'js>(ctx: &Ctx<'js>, http: &Http<'js>) -> Result<Function<'
       &[],
       SOCKET,
       Some(|call| {
-        this(&call)?.set("_socket", call.arg(0))?;
+        this(&call)?.write("_socket", call.arg(0))?;
         call.undefined()
       }),
     )?;

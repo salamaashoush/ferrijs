@@ -28,6 +28,7 @@ use super::bundled::bundled_module;
 use super::check;
 use super::render::text_of;
 use crate::node::net::args::{invoke, number};
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Native, accessor, assign, getter, methods, native};
 use crate::utils::raw::{Name, Ref};
 
@@ -144,7 +145,7 @@ fn instance_warning(ctx: &Ctx<'_>, class: &str) -> Result<()> {
 
 /// `Object.freeze({ __proto__: null })`
 fn nothing<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-  let freeze: rquickjs::Function<'js> = ctx.globals().get::<_, Object<'js>>("Object")?.get("freeze")?;
+  let freeze: rquickjs::Function<'js> = ctx.globals().read::<Object<'js>>("Object")?.read("freeze")?;
   freeze.call((Object::new_proto(ctx.clone(), None)?,))
 }
 
@@ -190,10 +191,10 @@ impl<'js> Http<'js> {
 /// The agent of requests that name none.
 fn usual_agent<'js>(ctx: &Ctx<'js>, prototype: &Object<'js>) -> Result<Value<'js>> {
   let options = Object::new(ctx.clone())?;
-  options.set("keepAlive", true)?;
-  options.set("scheduling", "lifo")?;
-  options.set("timeout", 5000)?;
-  let class: Constructor<'js> = prototype.get("constructor")?;
+  options.write("keepAlive", true)?;
+  options.write("scheduling", "lifo")?;
+  options.write("timeout", 5000)?;
+  let class: Constructor<'js> = prototype.read("constructor")?;
   class.construct((options,))
 }
 
@@ -218,8 +219,8 @@ fn view<'js>(ctx: &Ctx<'js>, value: &Value<'js>, name: &str) -> Result<(*mut u8,
 
 /// Refuse to write to the memory of an immutable `ArrayBuffer`.
 fn may_write<'js>(ctx: &Ctx<'js>, view: &Value<'js>, name: &str) -> Result<()> {
-  let under: Object<'js> = view.get::<Object<'js>>()?.get("buffer")?;
-  if check::truthy(&under.get("immutable")?)? {
+  let under: Object<'js> = view.get::<Object<'js>>()?.read("buffer")?;
+  if check::truthy(&under.read("immutable")?)? {
     let reason = "must not be backed by an immutable ArrayBuffer";
     return Err(check::invalid_value(ctx, "TypeError", name, view, reason));
   }
@@ -271,17 +272,17 @@ fn mask_into(from: *const u8, to: *mut u8, length: usize, mask: [u8; 4]) {
 const FUNCTIONS: &[(&str, i32, Native)] = &[
   ("_connectionListener", 1, server::CONNECTED),
   ("createServer", 2, |call| {
-    let class: Constructor<'_> = http(call.ctx())?.server.get("constructor")?;
+    let class: Constructor<'_> = http(call.ctx())?.server.read("constructor")?;
     class.construct((call.arg(0), call.arg(1)))
   }),
   ("get", 3, |call| {
-    let class: Constructor<'_> = http(call.ctx())?.request.get("constructor")?;
+    let class: Constructor<'_> = http(call.ctx())?.request.read("constructor")?;
     let request: Object<'_> = class.construct((call.arg(0), call.arg(1), call.arg(2)))?;
     invoke(&request, "end", &[])?;
     Ok(request.into_value())
   }),
   ("request", 3, |call| {
-    let class: Constructor<'_> = http(call.ctx())?.request.get("constructor")?;
+    let class: Constructor<'_> = http(call.ctx())?.request.read("constructor")?;
     class.construct((call.arg(0), call.arg(1), call.arg(2)))
   }),
   ("isValidHeaderName", 1, |call| call.answer(is_name(&call.arg(0))?)),
@@ -289,7 +290,7 @@ const FUNCTIONS: &[(&str, i32, Native)] = &[
     let ctx = call.ctx();
     let mut lenient = false;
     if let Some(options) = check::options(ctx, &call.arg(1), "options")? {
-      let how: Value<'_> = options.get("httpValidation")?;
+      let how: Value<'_> = options.read("httpValidation")?;
       if !how.is_undefined() {
         let said = if how.is_string() { text_of(&how)? } else { String::new() };
         if !matches!(said.as_str(), "strict" | "relaxed") {
@@ -365,11 +366,11 @@ const FUNCTIONS: &[(&str, i32, Native)] = &[
 fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let net = super::net::namespace(ctx)?;
   let events = crate::modules::events_namespace(ctx)?;
-  let emitter: Object<'js> = events.get("EventEmitter")?;
-  let stream: Object<'js> = super::stream::stream_namespace(ctx)?.get("Stream")?;
+  let emitter: Object<'js> = events.read("EventEmitter")?;
+  let stream: Object<'js> = super::stream::stream_namespace(ctx)?.read("Stream")?;
   let readable = super::streams::streams(ctx)?.readable.clone();
   let under = |base: &Object<'js>| Object::new_proto(ctx.clone(), Some(base));
-  let prototype = |class: &Object<'js>| class.get::<_, Object<'js>>("prototype");
+  let prototype = |class: &Object<'js>| class.read::<Object<'js>>("prototype");
   let undefined = || Value::new_undefined(ctx.clone());
   let own = |body: Native| native(ctx, "", 1, &[], body).map(rquickjs::Function::into_value);
 
@@ -377,7 +378,7 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let agent = under(&prototype(&emitter)?)?;
   let outgoing = under(&prototype(&stream)?)?;
   let (response, request) = (under(&outgoing)?, under(&outgoing)?);
-  let plain_socket = prototype(&net.get("Socket")?)?;
+  let plain_socket = prototype(&net.read("Socket")?)?;
   let [link, linked] = link::define(ctx, &plain_socket)?;
   let mut http = Http {
     n: Names::new(ctx)?,
@@ -390,18 +391,18 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     outgoing,
     response,
     request,
-    server: under(&prototype(&net.get("Server")?)?)?,
+    server: under(&prototype(&net.read("Server")?)?)?,
     link,
     linked,
     plain_socket,
-    own_on: [prototype(&emitter)?.get("on")?, readable.get("on")?],
+    own_on: [prototype(&emitter)?.read("on")?, readable.read("on")?],
     own_off: [
-      prototype(&emitter)?.get("removeListener")?,
-      readable.get("removeListener")?,
+      prototype(&emitter)?.read("removeListener")?,
+      readable.read("removeListener")?,
     ],
     emitters: super::events::emitter::emitters(ctx)?,
     emitter: emitter.into_value(),
-    readable: readable.get("constructor")?,
+    readable: readable.read("constructor")?,
     freed,
     agent_listened,
     free_failed,
@@ -420,30 +421,30 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     #[cfg(feature = "tls")]
     secure_global: RefCell::new(undefined()),
     #[cfg(feature = "tls")]
-    numbered: ctx.globals().get::<_, Constructor<'js>>("WeakMap")?.construct(())?,
+    numbered: ctx.globals().read::<Constructor<'js>>("WeakMap")?.construct(())?,
     #[cfg(feature = "tls")]
     last_number: Cell::new(0.0),
     net: net.clone(),
   };
 
   let module = Object::new(ctx.clone())?;
-  module.set("Agent", agent::define(ctx, &http)?)?;
-  module.set("IncomingMessage", incoming::define(ctx, &http)?)?;
-  module.set("OutgoingMessage", outgoing::define(ctx, &http, &stream)?)?;
-  module.set("ServerResponse", response::define(ctx, &http)?)?;
-  module.set("ClientRequest", client::define(ctx, &http)?)?;
-  module.set("Server", server::define(ctx, &http)?)?;
-  http.write_head = http.response.get("writeHead")?;
+  module.write("Agent", agent::define(ctx, &http)?)?;
+  module.write("IncomingMessage", incoming::define(ctx, &http)?)?;
+  module.write("OutgoingMessage", outgoing::define(ctx, &http, &stream)?)?;
+  module.write("ServerResponse", response::define(ctx, &http)?)?;
+  module.write("ClientRequest", client::define(ctx, &http)?)?;
+  module.write("Server", server::define(ctx, &http)?)?;
+  http.write_head = http.response.read("writeHead")?;
   let http = Rc::new(http);
   crate::utils::userdata::keep(ctx, Loaded(Rc::clone(&http)));
   http.global.replace(usual_agent(ctx, &http.agent)?);
 
-  module.set("METHODS", wire::METHODS.to_vec())?;
+  module.write("METHODS", wire::METHODS.to_vec())?;
   let codes = Object::new(ctx.clone())?;
   for (code, reason) in wire::REASONS {
     codes.set(*code, *reason)?;
   }
-  module.set("STATUS_CODES", codes)?;
+  module.write("STATUS_CODES", codes)?;
   methods(&module, true, FUNCTIONS)?;
   #[allow(clippy::cast_precision_loss)] // 16384.
   getter(&module, true, "maxHeaderSize", |call| {
@@ -460,9 +461,11 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
       call.undefined()
     }),
   )?;
-  getter(&module, true, "WebSocket", |call| call.ctx().globals().get("WebSocket"))?;
+  getter(&module, true, "WebSocket", |call| {
+    call.ctx().globals().read("WebSocket")
+  })?;
   getter(&module, true, "CloseEvent", |call| {
-    call.ctx().globals().get("CloseEvent")
+    call.ctx().globals().read("CloseEvent")
   })?;
   Ok(module)
 }

@@ -17,6 +17,7 @@ use rquickjs::{Ctx, JsLifetime, Object, Result, Value};
 
 use crate::node::check;
 use crate::node::render::text_of;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Native, methods};
 use crate::utils::raw::Name;
 #[cfg(feature = "tls")]
@@ -104,14 +105,14 @@ const FUNCTIONS: &[(&str, i32, Native)] = &[
   ("connect", 0, |call| {
     let ctx = call.ctx();
     let Asked { options, callback } = Asked::read(ctx, &call.args(0))?;
-    let class: rquickjs::function::Constructor<'_> = net(ctx)?.socket.get("constructor")?;
+    let class: rquickjs::function::Constructor<'_> = net(ctx)?.socket.read("constructor")?;
     let socket: Object<'_> = class.construct((options.clone(),))?;
     let mut args = vec![options.into_value()];
     args.extend(callback);
     invoke(&socket, "connect", &args)
   }),
   ("createServer", 2, |call| {
-    let class: rquickjs::function::Constructor<'_> = net(call.ctx())?.server.get("constructor")?;
+    let class: rquickjs::function::Constructor<'_> = net(call.ctx())?.server.read("constructor")?;
     class.construct((call.arg(0), call.arg(1)))
   }),
   ("getDefaultAutoSelectFamily", 0, |call| {
@@ -137,10 +138,10 @@ const FUNCTIONS: &[(&str, i32, Native)] = &[
 
 fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let streams = super::stream::stream_namespace(ctx)?;
-  let duplex: Object<'js> = streams.get("Duplex")?;
+  let duplex: Object<'js> = streams.read("Duplex")?;
   let events = crate::modules::events_namespace(ctx)?;
-  let emitter: Object<'js> = events.get("EventEmitter")?;
-  let under = |base: &Object<'js>| Object::new_proto(ctx.clone(), Some(&base.get::<_, Object<'js>>("prototype")?));
+  let emitter: Object<'js> = events.read("EventEmitter")?;
+  let under = |base: &Object<'js>| Object::new_proto(ctx.clone(), Some(&base.read::<Object<'js>>("prototype")?));
   let net = Rc::new(Net {
     handle: Name::new(ctx, "_handle")?,
     tap: Name::new(ctx, "_tap")?,
@@ -159,10 +160,10 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   address::install(ctx, &module)?;
   methods(&module, true, FUNCTIONS)?;
   let class = socket::define(ctx, &net.socket, &duplex)?;
-  module.set("Socket", class.clone())?;
-  module.set("Stream", class)?;
-  module.set("Server", server::define(&net, &net.server)?)?;
-  module.set("createConnection", module.get::<_, Value<'js>>("connect")?)?;
+  module.write("Socket", class.clone())?;
+  module.write("Stream", class)?;
+  module.write("Server", server::define(&net, &net.server)?)?;
+  module.write("createConnection", module.read::<Value<'js>>("connect")?)?;
   crate::utils::userdata::keep(
     ctx,
     Loaded {

@@ -5,6 +5,7 @@ use rquickjs::{Ctx, Function, IntoJs, Object, Result, Value};
 
 use crate::node::check;
 use crate::node::render::text_of;
+use crate::utils::literal::{Literal as _, literal};
 pub(crate) use crate::utils::native::spread;
 use crate::utils::native::{Call, apply};
 use crate::utils::raw::Ref;
@@ -50,13 +51,13 @@ impl<'js> Asked<'js> {
       Some(first) => {
         let options = Object::new(ctx.clone())?;
         if first.is_string() && whole(first).is_none() {
-          options.set("path", first.clone())?;
+          options.write("path", first.clone())?;
         } else {
           if !first.is_function() {
-            options.set("port", first.clone())?;
+            options.write("port", first.clone())?;
           }
           if let Some(host) = args.get(1).filter(|host| host.is_string()) {
-            options.set("host", host.clone())?;
+            options.write("host", host.clone())?;
           }
         }
         options
@@ -68,8 +69,8 @@ impl<'js> Asked<'js> {
 }
 
 /// A property as a script would test it.
-pub(crate) fn is(object: &Object<'_>, name: &str) -> Result<bool> {
-  check::truthy(&object.get(name)?)
+pub(crate) fn is(object: &Object<'_>, name: &'static str) -> Result<bool> {
+  check::truthy(&object.read(name)?)
 }
 
 /// The object a class is to fill in, unless it was called as a function or as
@@ -107,12 +108,12 @@ pub(crate) fn this<'js>(call: &Call<'_, 'js>) -> Result<Object<'js>> {
 }
 
 /// `object[name](...args)`
-pub(crate) fn invoke<'js>(object: &Object<'js>, name: &str, args: &[Value<'js>]) -> Result<Value<'js>> {
+pub(crate) fn invoke<'js>(object: &Object<'js>, name: &'static str, args: &[Value<'js>]) -> Result<Value<'js>> {
   const FEW: usize = 6;
   let ctx = object.ctx();
   let of = Ref::of(object.as_value());
   let engine = of.engine();
-  let method = of.get(engine.key(name)?.id())?;
+  let method = of.get(literal(ctx, name)?)?;
   if args.len() > FEW {
     return apply(&method.into_value(ctx), object.as_value(), args);
   }
@@ -125,7 +126,7 @@ pub(crate) fn invoke<'js>(object: &Object<'js>, name: &str, args: &[Value<'js>])
 }
 
 pub(crate) fn emit<'js>(object: &Object<'js>, args: impl rquickjs::function::IntoArgs<'js>) -> Result<()> {
-  let send: Function<'js> = object.get("emit")?;
+  let send: Function<'js> = object.read("emit")?;
   let mut all = rquickjs::function::Args::new(object.ctx().clone(), args.num_args());
   all.this(object.clone())?;
   args.into_args(&mut all)?;
@@ -134,7 +135,7 @@ pub(crate) fn emit<'js>(object: &Object<'js>, args: impl rquickjs::function::Int
 
 /// `object.once(event, listener)`
 pub(crate) fn once<'js>(object: &Object<'js>, event: &str, listener: impl IntoJs<'js>) -> Result<()> {
-  let once: Function<'js> = object.get("once")?;
+  let once: Function<'js> = object.read("once")?;
   once
     .call::<_, Value<'js>>((This(object.clone()), event, listener))
     .map(drop)

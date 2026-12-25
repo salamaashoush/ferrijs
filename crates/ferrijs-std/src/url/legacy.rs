@@ -58,7 +58,7 @@ fn filled(text: Option<&String>) -> Option<&str> {
   text.map(String::as_str).filter(|text| !text.is_empty())
 }
 
-fn query_string<'js>(ctx: &Ctx<'js>, method: &str, about: Value<'js>) -> Result<Value<'js>> {
+fn query_string<'js>(ctx: &Ctx<'js>, method: &'static str, about: Value<'js>) -> Result<Value<'js>> {
   let module = crate::node::querystring::namespace(ctx)?;
   invoke(&module, method, &[about])
 }

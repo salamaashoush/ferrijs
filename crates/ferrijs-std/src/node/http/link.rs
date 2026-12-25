@@ -29,6 +29,7 @@ use crate::node::streams::{K, streams, writes_nothing};
 use crate::node::{check, system_error};
 use crate::uncaught::tick;
 use crate::utils::instance::instance;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Call, Native, getter, methods, native};
 use crate::utils::raw::Ref;
 
@@ -153,10 +154,10 @@ fn real<'js>(ctx: &Ctx<'js>, link: &Class<'js, HttpLink<'js>>) -> Result<Object<
     (link.server.clone(), link.handle.clone(), link.over.get())
   };
   let options = Object::new(ctx.clone())?;
-  options.set("handle", handle)?;
-  options.set("allowHalfOpen", true)?;
+  options.write("handle", handle)?;
+  options.write("allowHalfOpen", true)?;
   // What it would read is read here.
-  options.set("manualStart", true)?;
+  options.write("manualStart", true)?;
   let socket: Object<'js> = invoke(&server, "_socket", &[options.into_value()])?.get()?;
   let hearing = hears(ctx, &socket)?;
   {
@@ -168,8 +169,8 @@ fn real<'js>(ctx: &Ctx<'js>, link: &Class<'js, HttpLink<'js>>) -> Result<Object<
     invoke(&socket, "destroy", &[])?;
     return Ok(socket);
   }
-  socket.set("server", server.clone())?;
-  socket.set("_server", server)?;
+  socket.write("server", server.clone())?;
+  socket.write("_server", server)?;
   let deaf = Property::from(http(ctx)?.no_encoding.clone()).writable().configurable();
   socket.prop("setEncoding", deaf)?;
   let held = [link.clone().into_value(), socket.clone().into_value()];
@@ -231,7 +232,7 @@ fn take_over<'js>(ctx: &Ctx<'js>, link: &Class<'js, HttpLink<'js>>) -> Result<()
 /// The link of a socket that a script was given, by the socket.
 fn link_under<'js>(socket: &Value<'js>) -> Result<Option<Class<'js, HttpLink<'js>>>> {
   match socket.as_object() {
-    Some(socket) => Ok(instance(&socket.get("_link")?)),
+    Some(socket) => Ok(instance(&socket.read("_link")?)),
     None => Ok(None),
   }
 }
@@ -269,7 +270,7 @@ fn linked<'js>(ctx: &Ctx<'js>, plain: &Object<'js>) -> Result<Object<'js>> {
     let through = native(ctx, name, 0, &held, THROUGH)?;
     linked.prop(name, Property::from(through).writable().configurable())?;
   }
-  let emit = native(ctx, "emit", 1, &[plain.get("emit")?], |call| {
+  let emit = native(ctx, "emit", 1, &[plain.read("emit")?], |call| {
     // An error that a script makes up is dealt with as one of the connection's.
     let failed = match call.arg(0).as_string() {
       Some(event) => event.to_string()? == "error",
@@ -284,7 +285,7 @@ fn linked<'js>(ctx: &Ctx<'js>, plain: &Object<'js>) -> Result<Object<'js>> {
   getter(&linked, false, "parser", |call| {
     if let Some(link) = link_under(&call.this())? {
       take_over(call.ctx(), &link)?;
-      return call.this().get::<Object<'_>>()?.get("parser");
+      return call.this().get::<Object<'_>>()?.read("parser");
     }
     call.undefined()
   })?;
@@ -346,7 +347,7 @@ const LINK_READS: &[(&str, Native)] = &[
     call.answer(pending)
   }),
   ("writableCorked", |call| match known_of(&call.this()) {
-    Some(real) => real.get("writableCorked"),
+    Some(real) => real.read("writableCorked"),
     None => call.answer(0),
   }),
   ("writableHighWaterMark", |call| call.answer(65536)),
@@ -497,7 +498,7 @@ pub(super) fn answer<'js>(m: &Message<'_, 'js>, content: &Value<'js>) -> Result<
     || (m.is_heard()?
       && m
         .object
-        .get::<_, Object<'js>>("_events")?
+        .read::<Object<'js>>("_events")?
         .contains_key("sendingHeaders")?)
   {
     return Ok(false);
@@ -798,13 +799,13 @@ impl<'js> Talk<'js> {
         if self.reading.is_within() {
           self.report(incoming::dump(&self.http, request));
         }
-        let signal: Result<Value<'js>> = request.get("_abortController");
+        let signal: Result<Value<'js>> = request.read("_abortController");
         if signal.is_ok_and(|signal| signal.is_object()) {
           self.report(incoming::drop_signal(request));
         }
         let listening = self
           .server
-          .get::<_, Value<'js>>("_handle")
+          .read::<Value<'js>>("_handle")
           .is_ok_and(|handle| handle.is_object());
         if !self.link.borrow().keep.get() || !listening {
           let _ = shared.stream(crate::node::net::Stream::poll_shutdown).await;
@@ -984,8 +985,8 @@ impl<'js> Talk<'js> {
     if let Some(real) = real {
       return invoke(&real, "destroy", &[]).map(drop);
     }
-    let open: f64 = self.server.get("_connections")?;
-    self.server.set("_connections", open - 1.0)?;
+    let open: f64 = self.server.read("_connections")?;
+    self.server.write("_connections", open - 1.0)?;
     invoke(&self.server, "_emitCloseIfDrained", &[]).map(drop)
   }
 

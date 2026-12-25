@@ -10,6 +10,7 @@ use rquickjs::{Array, Class, Ctx, JsLifetime, Object, Result, Value};
 
 use crate::node::render::text_of;
 use crate::node::{check, coded};
+use crate::utils::literal::Literal as _;
 
 /// The text of an address, whose zone names an interface: `IpAddr` has no place
 /// for that.
@@ -140,10 +141,10 @@ impl SocketAddress {
   #[qjs(rename = "toJSON")]
   pub fn to_json<'js>(&self, ctx: Ctx<'js>) -> Result<Object<'js>> {
     let shown = Object::new(ctx)?;
-    shown.set("address", self.address())?;
-    shown.set("port", self.port)?;
-    shown.set("family", self.family())?;
-    shown.set("flowlabel", self.flowlabel)?;
+    shown.write("address", self.address())?;
+    shown.write("port", self.port)?;
+    shown.write("family", self.family())?;
+    shown.write("flowlabel", self.flowlabel)?;
     Ok(shown)
   }
 
@@ -538,7 +539,7 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, net: &Object<'js>) -> Result<()> {
   for (at, range) in PRIVATE.iter().enumerate() {
     ranges.set(at, *range)?;
   }
-  let freeze: rquickjs::Function<'js> = ctx.globals().get::<_, Object<'js>>("Object")?.get("freeze")?;
+  let freeze: rquickjs::Function<'js> = ctx.globals().read::<Object<'js>>("Object")?.read("freeze")?;
   let ranges: Value<'js> = freeze.call((ranges,))?;
-  net.get::<_, Object<'js>>("BlockList")?.set("PRIVATE_RANGES", ranges)
+  net.read::<Object<'js>>("BlockList")?.write("PRIVATE_RANGES", ranges)
 }

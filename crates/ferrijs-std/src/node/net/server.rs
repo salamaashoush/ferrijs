@@ -15,6 +15,7 @@ use crate::events::event_target::follow_abort;
 use crate::node::render::text_of;
 use crate::node::{check, coded};
 use crate::uncaught::{report_error, tick};
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Call, Native, accessor, apply, caught, class, methods, native};
 use crate::utils::raw::{Engine, Ref};
 
@@ -25,7 +26,7 @@ const SERVER: Native = |call| {
   let net = net(ctx)?;
   let (given, mut listener) = (call.arg(0), call.arg(1));
   let Some(server) = made(&call, &net.server)? else {
-    let class: Constructor<'_> = net.server.get("constructor")?;
+    let class: Constructor<'_> = net.server.read("constructor")?;
     return class.construct((given, listener));
   };
   let options = if given.is_function() {
@@ -49,7 +50,7 @@ const SERVER: Native = |call| {
     )?;
   }
   let delay = delay_of(ctx, &options)?;
-  let mark: Value<'_> = options.get("highWaterMark")?;
+  let mark: Value<'_> = options.read("highWaterMark")?;
   if !mark.is_undefined() && !mark.is_number() {
     return Err(check::invalid_type(
       ctx,
@@ -58,11 +59,11 @@ const SERVER: Native = |call| {
       &mark,
     ));
   }
-  server.set("_connections", 0)?;
-  server.set("_handle", Value::new_null(ctx.clone()))?;
-  server.set("_listening", false)?;
-  server.set("_unref", false)?;
-  server.set("_listeningId", 1)?;
+  server.write("_connections", 0)?;
+  server.write("_handle", Value::new_null(ctx.clone()))?;
+  server.write("_listening", false)?;
+  server.write("_unref", false)?;
+  server.write("_listeningId", 1)?;
   for (name, of) in [
     ("allowHalfOpen", "allowHalfOpen"),
     ("pauseOnConnect", "pauseOnConnect"),
@@ -71,13 +72,13 @@ const SERVER: Native = |call| {
   ] {
     server.set(name, is(&options, of)?)?;
   }
-  server.set("keepAliveInitialDelay", delay)?;
+  server.write("keepAliveInitialDelay", delay)?;
   if mark.as_number().is_some_and(|mark| mark >= 0.0) {
-    server.set("highWaterMark", mark)?;
+    server.write("highWaterMark", mark)?;
   }
-  let list: Value<'_> = options.get("blockList")?;
+  let list: Value<'_> = options.read("blockList")?;
   if Rules::of(ctx, &list)?.is_some() {
-    server.set("blockList", list)?;
+    server.write("blockList", list)?;
   }
   Ok(server.into_value())
 };
@@ -85,16 +86,16 @@ const SERVER: Native = |call| {
 // ---- listening
 
 fn id_of(server: &Object<'_>) -> Result<i32> {
-  server.get("_listeningId")
+  server.read("_listeningId")
 }
 
 fn no_longer_listening(server: &Object<'_>) -> Result<()> {
-  server.set("_listening", false)?;
+  server.write("_listening", false)?;
   drop_signal(server)
 }
 
 fn drop_signal(server: &Object<'_>) -> Result<()> {
-  let kept: Option<Vec<Value<'_>>> = server.get("_abort")?;
+  let kept: Option<Vec<Value<'_>>> = server.read("_abort")?;
   if let Some([signal, listener]) = kept.as_deref() {
     if let Some(signal) = signal.as_object() {
       follow_abort(signal, listener, false)?;
@@ -106,7 +107,7 @@ fn drop_signal(server: &Object<'_>) -> Result<()> {
 
 /// Close the server when `signal` is aborted.
 fn follow_signal<'js>(ctx: &Ctx<'js>, server: &Object<'js>, options: &Object<'js>) -> Result<()> {
-  let Some(signal) = check::abort_signal(ctx, &options.get("signal")?, "options.signal")? else {
+  let Some(signal) = check::abort_signal(ctx, &options.read("signal")?, "options.signal")? else {
     return Ok(());
   };
   if check::is_aborted(Some(&signal))? {
@@ -132,7 +133,7 @@ fn follow_signal<'js>(ctx: &Ctx<'js>, server: &Object<'js>, options: &Object<'js
 fn say_later<'js>(server: &Object<'js>, error: Option<&Value<'js>>) -> Result<()> {
   let ctx = server.ctx();
   if let Some(error) = error {
-    server.set("_listening", false)?;
+    server.write("_listening", false)?;
     drop_signal(server)?;
     return tick(
       ctx,
@@ -173,10 +174,10 @@ fn open<'js>(ctx: &Ctx<'js>, server: &Object<'js>, places: &[Place], backlog: f6
         if is(server, "_unref")? {
           listening.borrow().unref();
         }
-        server.set("_handle", listening)?;
+        server.write("_handle", listening)?;
         if let Place::Address { ip, port, .. } = place {
           let family = if ip.is_ipv4() { 4 } else { 6 };
-          server.set("_connectionKey", format!("{family}:{ip}:{port}"))?;
+          server.write("_connectionKey", format!("{family}:{ip}:{port}"))?;
         }
         return say_later(server, None);
       },
@@ -208,11 +209,11 @@ const LISTEN: Native = |call| {
   if let Some(callback) = callback {
     once(&server, "listening", callback)?;
   }
-  server.set("_listeningId", id_of(&server)? + 1)?;
+  server.write("_listeningId", id_of(&server)? + 1)?;
   follow_signal(ctx, &server, &options)?;
   if let Err(error) = listen_as_asked(ctx, &server, &options, &args) {
     let error = caught(ctx, error)?;
-    server.set("_listeningId", id_of(&server)? + 1)?;
+    server.write("_listeningId", id_of(&server)? + 1)?;
     no_longer_listening(&server)?;
     return Err(ctx.throw(error));
   }
@@ -226,21 +227,21 @@ fn listen_as_asked<'js>(
   args: &[Value<'js>],
 ) -> Result<()> {
   let given = |at: usize| args.get(at).and_then(whole).filter(|number| *number > 0.0);
-  let backlog: Value<'js> = options.get("backlog")?;
+  let backlog: Value<'js> = options.read("backlog")?;
   let backlog = backlog
     .as_number()
     .filter(|backlog| *backlog > 0.0)
     .or_else(|| given(1))
     .or_else(|| given(2))
     .unwrap_or(BACKLOG);
-  let fd: Value<'js> = options.get("fd")?;
+  let fd: Value<'js> = options.read("fd")?;
   if fd.as_number().is_some_and(|fd| fd >= 0.0) {
     // The descriptors a script may name are files of this realm's.
     let error = std::io::Error::from_raw_os_error(libc::EINVAL);
     let error = crate::node::system_error::call(ctx, &error, "listen")?;
     return say_later(server, Some(&error));
   }
-  let mut wanted: Value<'js> = options.get("port")?;
+  let mut wanted: Value<'js> = options.read("port")?;
   let none = args.is_empty()
     || args[0].is_function()
     || (wanted.is_undefined() && options.contains_key("port")?)
@@ -257,22 +258,22 @@ fn listen_as_asked<'js>(
       only_v6,
       share,
     };
-    server.set("_listening", true)?;
+    server.write("_listening", true)?;
     if !is(options, "host")? {
       // Every interface: IPv6's own takes IPv4 as well, where there is one.
       let every = [place(Ipv6Addr::UNSPECIFIED.into()), place(Ipv4Addr::UNSPECIFIED.into())];
       return open(ctx, server, &every, backlog);
     }
-    let host = text_of(&options.get("host")?)?;
+    let host = text_of(&options.read("host")?)?;
     if let Some(ip) = parse_ip(&host) {
       return open(ctx, server, &[place(ip)], backlog);
     }
     return listen_on_name(ctx, server, host, (port, only_v6, share), backlog);
   }
-  let path: Value<'js> = options.get("path")?;
+  let path: Value<'js> = options.read("path")?;
   if path.is_string() && whole(&path).is_none() {
-    server.set("_listening", true)?;
-    server.set("_pipeName", path.clone())?;
+    server.write("_listening", true)?;
+    server.write("_pipeName", path.clone())?;
     let mut everybody = 0;
     for (name, mode) in [("readableAll", 0o444), ("writableAll", 0o222)] {
       if options.get::<_, Value<'js>>(name)?.as_bool() == Some(true) {
@@ -328,7 +329,7 @@ fn listen_on_name<'js>(
   let lookup = super::other_lookup(ctx)?;
   let asked = if lookup.is_function() {
     let options = Object::new(ctx.clone())?;
-    options.set("all", true)?;
+    options.write("all", true)?;
     let (promise, resolve, reject) = Engine::new(ctx).promise()?;
     let held = [resolve.into_value(ctx), reject.into_value(ctx)];
     let answer = native(ctx, "", 2, &held, |call| {
@@ -349,7 +350,7 @@ fn listen_on_name<'js>(
   ctx.clone().spawn(async move {
     let found: Result<Vec<IpAddr>> = match asked {
       Some(asked) => asked.await.and_then(|found| {
-        let addresses = found.into_iter().map(|one| one.get::<_, String>("address"));
+        let addresses = found.into_iter().map(|one| one.read::<String>("address"));
         let addresses = addresses.collect::<Result<Vec<_>>>()?;
         Ok(addresses.iter().filter_map(|address| parse_ip(address)).collect())
       }),
@@ -401,28 +402,28 @@ const ACCEPT: Native = |call| {
   let ctx = call.ctx();
   let server = this(&call)?;
   let handle: Class<'_, Handle<'_>> = call.arg(0).get()?;
-  let (most, open): (Value<'_>, f64) = (server.get("maxConnections")?, server.get("_connections")?);
+  let (most, open): (Value<'_>, f64) = (server.read("maxConnections")?, server.read("_connections")?);
   if most.as_number().is_some_and(|most| open >= most) {
     return drop_connection(ctx, &server, &handle);
   }
-  if let Some(rules) = Rules::of(ctx, &server.get("blockList")?)?
+  if let Some(rules) = Rules::of(ctx, &server.read("blockList")?)?
     && let Some(names) = handle.borrow().names(ctx.clone())?
   {
     let remote: Object<'_> = names.get(1)?;
-    let ip = parse_ip(&remote.get::<_, String>("address")?);
+    let ip = parse_ip(&remote.read::<String>("address")?);
     if ip.is_none_or(|ip| rules.has(ip)) {
       handle.borrow().close();
       return Ok(Value::new_null(ctx.clone()));
     }
   }
   let options = Object::new(ctx.clone())?;
-  options.set("handle", handle)?;
-  options.set("allowHalfOpen", is(&server, "allowHalfOpen")?)?;
-  options.set("pauseOnCreate", is(&server, "pauseOnConnect")?)?;
-  options.set("noDelay", is(&server, "noDelay")?)?;
-  let mark: Value<'_> = server.get("highWaterMark")?;
+  options.write("handle", handle)?;
+  options.write("allowHalfOpen", is(&server, "allowHalfOpen")?)?;
+  options.write("pauseOnCreate", is(&server, "pauseOnConnect")?)?;
+  options.write("noDelay", is(&server, "noDelay")?)?;
+  let mark: Value<'_> = server.read("highWaterMark")?;
   if !mark.is_undefined() {
-    options.set("highWaterMark", mark)?;
+    options.write("highWaterMark", mark)?;
   }
   let socket: Object<'_> = invoke(&server, "_socket", &[options.into_value()])?.get()?;
   let hearing = hears(ctx, &socket)?;
@@ -431,13 +432,13 @@ const ACCEPT: Native = |call| {
     invoke(&handle, "setNoDelay", &[flag(ctx, true)])?;
   }
   if is(&server, "keepAlive")? {
-    let delay: Value<'_> = server.get("keepAliveInitialDelay")?;
+    let delay: Value<'_> = server.read("keepAliveInitialDelay")?;
     let ms = number(ctx, delay.as_number().unwrap_or(0.0) * 1000.0);
     invoke(&socket, "setKeepAlive", &[flag(ctx, true), ms])?;
   }
-  server.set("_connections", open + 1.0)?;
-  socket.set("server", server.clone())?;
-  socket.set("_server", server.clone())?;
+  server.write("_connections", open + 1.0)?;
+  socket.write("server", server.clone())?;
+  socket.write("_server", server.clone())?;
   // What a listener throws is not the connection's fault.
   if let Err(error) = invoke(&server, "_arrived", &[socket.into_value()]) {
     report_error(ctx, &error);
@@ -448,10 +449,10 @@ const ACCEPT: Native = |call| {
 const CLOSE: Native = |call| {
   let ctx = call.ctx();
   let server = this(&call)?;
-  server.set("_listeningId", id_of(&server)? + 1)?;
+  server.write("_listeningId", id_of(&server)? + 1)?;
   no_longer_listening(&server)?;
   let callback = call.arg(0);
-  let handle: Value<'_> = server.get("_handle")?;
+  let handle: Value<'_> = server.read("_handle")?;
   if callback.is_function() {
     if handle.is_object() {
       once(&server, "close", callback)?;
@@ -466,16 +467,16 @@ const CLOSE: Native = |call| {
   }
   if let Some(handle) = handle.as_object() {
     invoke(handle, "close", &[])?;
-    server.set("_handle", Value::new_null(ctx.clone()))?;
+    server.write("_handle", Value::new_null(ctx.clone()))?;
   }
   invoke(&server, "_emitCloseIfDrained", &[])?;
   Ok(server.into_value())
 };
 
-fn refer<'js>(call: &Call<'_, 'js>, name: &str, unref: bool) -> Result<Value<'js>> {
+fn refer<'js>(call: &Call<'_, 'js>, name: &'static str, unref: bool) -> Result<Value<'js>> {
   let server = this(call)?;
-  server.set("_unref", unref)?;
-  if let Some(handle) = server.get::<_, Value<'js>>("_handle")?.as_object() {
+  server.write("_unref", unref)?;
+  if let Some(handle) = server.read::<Value<'js>>("_handle")?.as_object() {
     invoke(handle, name, &[])?;
   }
   Ok(call.this())
@@ -486,7 +487,7 @@ const METHODS: &[(&str, i32, Native)] = &[
   ("_accept", 1, ACCEPT),
   ("_socket", 1, |call| {
     let net = net(call.ctx())?;
-    let class: Constructor<'_> = net.socket.get("constructor")?;
+    let class: Constructor<'_> = net.socket.read("constructor")?;
     class.construct((call.arg(0),))
   }),
   ("_arrived", 1, |call| {
@@ -495,11 +496,11 @@ const METHODS: &[(&str, i32, Native)] = &[
   }),
   ("address", 0, |call| {
     let server = this(&call)?;
-    let handle: Value<'_> = server.get("_handle")?;
+    let handle: Value<'_> = server.read("_handle")?;
     let Some(handle) = handle.as_object() else {
       return call.answer(rquickjs::Null);
     };
-    let name: Value<'_> = handle.get("name")?;
+    let name: Value<'_> = handle.read("name")?;
     if name.is_object() {
       return call.answer(spread(call.ctx(), &name)?);
     }
@@ -507,7 +508,7 @@ const METHODS: &[(&str, i32, Native)] = &[
   }),
   ("getConnections", 1, |call| {
     let server = this(&call)?;
-    let open: Value<'_> = server.get("_connections")?;
+    let open: Value<'_> = server.read("_connections")?;
     tick(
       call.ctx(),
       |ctx, args| {
@@ -573,7 +574,7 @@ pub(super) fn define<'js>(net: &Net<'js>, prototype: &Object<'js>) -> Result<Fun
   let connections = native(ctx, "[Symbol.asyncIterator]", 0, &[], |call| {
     let ctx = call.ctx();
     let options = Object::new(ctx.clone())?;
-    options.set("close", vec!["close"])?;
+    options.write("close", vec!["close"])?;
     let event = rquickjs::String::from_str(ctx.clone(), "connection")?.into_value();
     crate::node::events::waiting::iterate(ctx, call.this(), event, Some(options), true)
   })?;
@@ -596,7 +597,7 @@ pub(super) fn define<'js>(net: &Net<'js>, prototype: &Object<'js>) -> Result<Fun
 }
 
 fn async_dispose<'js>(ctx: &Ctx<'js>) -> Result<Option<rquickjs::Symbol<'js>>> {
-  let symbol: Object<'js> = ctx.globals().get("Symbol")?;
-  let name: Value<'js> = symbol.get("asyncDispose")?;
+  let symbol: Object<'js> = ctx.globals().read("Symbol")?;
+  let name: Value<'js> = symbol.read("asyncDispose")?;
   Ok(name.into_symbol())
 }

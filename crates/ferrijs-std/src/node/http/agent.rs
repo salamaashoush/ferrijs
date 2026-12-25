@@ -14,6 +14,7 @@ use crate::node::check;
 use crate::node::net::args::{emit, flag, invoke, is, made, number, this};
 use crate::node::net::{is_ip, time};
 use crate::node::render::text_of;
+use crate::utils::literal::Literal as _;
 use crate::utils::native::{Call, Native, apply, assign, class, methods, native};
 use crate::utils::raw::Ref;
 
@@ -21,7 +22,7 @@ fn text<'js>(ctx: &Ctx<'js>, text: &str) -> Result<Value<'js>> {
   text.into_js(ctx)
 }
 
-fn listen<'js>(object: &Object<'js>, how: &str, event: &str, listener: Value<'js>) -> Result<()> {
+fn listen<'js>(object: &Object<'js>, how: &'static str, event: &str, listener: Value<'js>) -> Result<()> {
   invoke(object, how, &[text(object.ctx(), event)?, listener]).map(drop)
 }
 
@@ -62,7 +63,7 @@ fn push<'js>(list: &Array<'js>, value: &Object<'js>) -> Result<()> {
   list.set(list.len(), value.clone())
 }
 
-fn take<'js>(list: &Array<'js>, method: &str) -> Result<Value<'js>> {
+fn take<'js>(list: &Array<'js>, method: &'static str) -> Result<Value<'js>> {
   invoke(list.as_object(), method, &[])
 }
 
@@ -71,11 +72,11 @@ fn name_of<'js>(agent: &Object<'js>, options: &Value<'js>) -> Result<String> {
   // The options that a socket was made with know it, unless the agent has a way
   // of its own to tell them apart.
   let http = http(agent.ctx())?;
-  let get: Value<'js> = agent.get("getName")?;
+  let get: Value<'js> = agent.read("getName")?;
   if let Some(options) = options.as_object()
     && (get == http.get_name || get == *http.secure_get_name.borrow())
   {
-    let known: Value<'js> = options.get("_agentKey")?;
+    let known: Value<'js> = options.read("_agentKey")?;
     if known.is_string() {
       return text_of(&known);
     }
@@ -99,23 +100,23 @@ const FREE_FAILED: Native = |call| {
 /// no request, and must not be read as the answer to the next.
 fn guard<'js>(socket: &Object<'js>) -> Result<()> {
   let ctx = socket.ctx();
-  if socket.get::<_, Option<f64>>("readableLength")?.unwrap_or(0.0) > 0.0 {
+  if socket.read::<Option<f64>>("readableLength")?.unwrap_or(0.0) > 0.0 {
     return invoke(socket, "destroy", &[]).map(drop);
   }
-  let handle: Value<'js> = socket.get("_handle")?;
+  let handle: Value<'js> = socket.read("_handle")?;
   let Some(handle) = handle.as_object() else {
     return Ok(());
   };
-  let mut refuse: Value<'js> = socket.get("_guard")?;
+  let mut refuse: Value<'js> = socket.read("_guard")?;
   if refuse.is_undefined() {
     refuse = native(ctx, "", 1, &[socket.clone().into_value()], |call| {
       invoke(&call.held_as(0)?, "destroy", &[])
     })?
     .into_value();
-    socket.set("_guard", refuse.clone())?;
+    socket.write("_guard", refuse.clone())?;
   }
-  socket.set("_tap", refuse)?;
-  if handle.get::<_, Value<'js>>("read")?.is_function() {
+  socket.write("_tap", refuse)?;
+  if handle.read::<Value<'js>>("read")?.is_function() {
     invoke(handle, "read", &[flag(ctx, true)])?;
   }
   Ok(())
@@ -136,7 +137,7 @@ const FREE: Native = |call| {
     && !requests.is_empty()
   {
     let request: Object<'_> = take(&requests, "shift")?.get()?;
-    let frame: Value<'_> = request.get("_frame")?;
+    let frame: Value<'_> = request.read("_frame")?;
     request.remove("_frame")?;
     async_context::within(ctx, frame, || give(&agent, &request, &socket))?;
     if requests.is_empty() {
@@ -144,7 +145,7 @@ const FREE: Native = |call| {
     }
     return call.undefined();
   }
-  let request: Value<'_> = socket.get("_httpMessage")?;
+  let request: Value<'_> = socket.read("_httpMessage")?;
   let lasts = match request.as_object() {
     Some(request) => is(request, "shouldKeepAlive")? && is(&agent, "keepAlive")?,
     None => false,
@@ -156,9 +157,9 @@ const FREE: Native = |call| {
   let used = list(&agent, "sockets", &name)?.map_or(0, |list| list.len());
   #[allow(clippy::cast_precision_loss)] // A count of sockets.
   let (idle, count) = (free.len() as f64, (free.len() + used) as f64);
-  if agent.get::<_, f64>("totalSocketCount")? > agent.get("maxTotalSockets")?
-    || count > agent.get("maxSockets")?
-    || idle >= agent.get("maxFreeSockets")?
+  if agent.read::<f64>("totalSocketCount")? > agent.read("maxTotalSockets")?
+    || count > agent.read("maxSockets")?
+    || idle >= agent.read("maxFreeSockets")?
     || !check::truthy(&invoke(
       &agent,
       "keepSocketAlive",
@@ -168,9 +169,9 @@ const FREE: Native = |call| {
     return destroy();
   }
   agent
-    .get::<_, Object<'_>>("freeSockets")?
+    .read::<Object<'_>>("freeSockets")?
     .set(name.as_str(), free.clone())?;
-  socket.set("_httpMessage", Value::new_null(ctx.clone()))?;
+  socket.write("_httpMessage", Value::new_null(ctx.clone()))?;
   invoke(&agent, "removeSocket", &[socket.clone().into_value(), options])?;
   let http = http(ctx)?;
   http.listen(&socket, true, &http.n.on_error, &http.free_failed)?;
@@ -192,11 +193,11 @@ const NEW_LISTENER: Native = |call| {
     call.undefined()
   })?
   .into_value();
-  let own: Value<'_> = agent.get("_onKeylog")?;
+  let own: Value<'_> = agent.read("_onKeylog")?;
   if !own.is_undefined() {
     return call.undefined();
   }
-  agent.set("_onKeylog", heard.clone())?;
+  agent.write("_onKeylog", heard.clone())?;
   for socket in every_socket(&agent)? {
     listen(&socket, "on", "keylog", heard.clone())?;
   }
@@ -208,38 +209,38 @@ const AGENT: Native = |call| {
   let http = http(ctx)?;
   let Some(agent) = made(&call, &http.agent)? else {
     instance_warning(ctx, "Agent")?;
-    let class: Constructor<'_> = http.agent.get("constructor")?;
+    let class: Constructor<'_> = http.agent.read("constructor")?;
     return class.construct((call.arg(0),));
   };
   apply(&http.emitter, agent.as_value(), &[])?;
   let options = http.bare(&call.arg(0))?;
   let get = |name: &str| options.get::<_, Value<'_>>(name);
-  agent.set("options", options.clone())?;
-  agent.set("defaultPort", or(ctx, get("defaultPort")?, 80)?)?;
-  agent.set("protocol", or(ctx, get("protocol")?, "http:")?)?;
+  agent.write("options", options.clone())?;
+  agent.write("defaultPort", or(ctx, get("defaultPort")?, 80)?)?;
+  agent.write("protocol", or(ctx, get("protocol")?, "http:")?)?;
   if get("noDelay")?.is_undefined() {
-    options.set("noDelay", true)?;
+    options.write("noDelay", true)?;
   }
   // So that a path for the socket is never taken for the request's.
-  options.set("path", Value::new_null(ctx.clone()))?;
+  options.write("path", Value::new_null(ctx.clone()))?;
   for lists in ["requests", "sockets", "freeSockets"] {
     agent.set(lists, table(ctx)?)?;
   }
-  agent.set("keepAliveMsecs", or(ctx, get("keepAliveMsecs")?, 1000)?)?;
-  agent.set("keepAlive", or(ctx, get("keepAlive")?, false)?)?;
+  agent.write("keepAliveMsecs", or(ctx, get("keepAliveMsecs")?, 1000)?)?;
+  agent.write("keepAlive", or(ctx, get("keepAlive")?, false)?)?;
   let most: Value<'_> = http
     .agent
-    .get::<_, Object<'_>>("constructor")?
-    .get("defaultMaxSockets")?;
-  agent.set("maxSockets", or(ctx, get("maxSockets")?, most)?)?;
-  agent.set("maxFreeSockets", or(ctx, get("maxFreeSockets")?, 256)?)?;
+    .read::<Object<'_>>("constructor")?
+    .read("defaultMaxSockets")?;
+  agent.write("maxSockets", or(ctx, get("maxSockets")?, most)?)?;
+  agent.write("maxFreeSockets", or(ctx, get("maxFreeSockets")?, 256)?)?;
   let scheduling = or(ctx, get("scheduling")?, "lifo")?;
-  agent.set("scheduling", scheduling.clone())?;
-  agent.set("totalSocketCount", 0)?;
+  agent.write("scheduling", scheduling.clone())?;
+  agent.write("totalSocketCount", 0)?;
   let buffer = get("agentKeepAliveTimeoutBuffer")?
     .as_number()
     .filter(|buffer| buffer.is_finite() && *buffer >= 0.0);
-  agent.set("agentKeepAliveTimeoutBuffer", buffer.unwrap_or(1000.0))?;
+  agent.write("agentKeepAliveTimeoutBuffer", buffer.unwrap_or(1000.0))?;
   let known = scheduling.is_string() && matches!(text_of(&scheduling)?.as_str(), "fifo" | "lifo");
   if !known {
     return Err(check::invalid_value(
@@ -252,9 +253,9 @@ const AGENT: Native = |call| {
   }
   let total = get("maxTotalSockets")?;
   if total.is_undefined() {
-    agent.set("maxTotalSockets", f64::INFINITY)?;
+    agent.write("maxTotalSockets", f64::INFINITY)?;
   } else {
-    agent.set("maxTotalSockets", check::number(ctx, &total, "maxTotalSockets", 1.0)?)?;
+    agent.write("maxTotalSockets", check::number(ctx, &total, "maxTotalSockets", 1.0)?)?;
   }
   listen(&agent, "on", "free", http.freed.clone())?;
   listen(&agent, "on", "newListener", http.agent_listened.clone())?;
@@ -277,11 +278,11 @@ fn every_socket<'js>(agent: &Object<'js>) -> Result<Vec<Object<'js>>> {
 
 /// The name a TLS server is asked for by.
 fn name_server<'js>(ctx: &Ctx<'js>, options: &Object<'js>, request: &Object<'js>) -> Result<()> {
-  let known: Value<'js> = options.get("servername")?;
+  let known: Value<'js> = options.read("servername")?;
   if check::truthy(&known)? || (known.is_string() && Ref::of(&known).is_empty_text()) {
     return Ok(());
   }
-  let mut name: Value<'js> = options.get("host")?;
+  let mut name: Value<'js> = options.read("host")?;
   let header = invoke(request, "getHeader", &[text(ctx, "host")?])?;
   if check::truthy(&header)? {
     check::string(ctx, &header, "options.headers.host")?;
@@ -295,16 +296,16 @@ fn name_server<'js>(ctx: &Ctx<'js>, options: &Object<'js>, request: &Object<'js>
   if name.is_string() && is_ip(&text_of(&name)?) {
     name = text(ctx, "")?;
   }
-  options.set("servername", name)
+  options.write("servername", name)
 }
 
 /// `{ ...options, ...agent.options }`, as a socket is named and made by.
 fn merged<'js>(agent: &Object<'js>, options: &Value<'js>, request: &Object<'js>) -> Result<Object<'js>> {
   let ctx = agent.ctx();
   let all = http(ctx)?.bare(options)?;
-  assign(&all, &agent.get("options")?)?;
+  assign(&all, &agent.read("options")?)?;
   if is(&all, "socketPath")? {
-    all.set("path", all.get::<_, Value<'js>>("socketPath")?)?;
+    all.write("path", all.read::<Value<'js>>("socketPath")?)?;
   }
   name_server(ctx, &all, request)?;
   Ok(all)
@@ -312,12 +313,12 @@ fn merged<'js>(agent: &Object<'js>, options: &Value<'js>, request: &Object<'js>)
 
 /// Whether the idle timer of a socket is due and has only not gone off yet.
 fn is_expired(socket: &Object<'_>) -> Result<bool> {
-  let limit: Value<'_> = socket.get("timeout")?;
-  let last: Value<'_> = socket.get("_last")?;
+  let limit: Value<'_> = socket.read("timeout")?;
+  let last: Value<'_> = socket.read("_last")?;
   let (Some(limit), Some(last)) = (limit.as_number(), last.as_number()) else {
     return Ok(false);
   };
-  Ok(limit > 0.0 && socket.get::<_, Value<'_>>("_timer")?.is_object() && time() - last >= limit)
+  Ok(limit > 0.0 && socket.read::<Value<'_>>("_timer")?.is_object() && time() - last >= limit)
 }
 
 /// One that is kept for `name` and still good.
@@ -328,7 +329,7 @@ fn find_free<'js>(agent: &Object<'js>, name: &str) -> Result<Option<Object<'js>>
   while !free.is_empty() && is(&free.get::<Object<'js>>(0)?, "destroyed")? {
     take(&free, "shift")?;
   }
-  let first = text_of(&agent.get("scheduling")?)? == "fifo";
+  let first = text_of(&agent.read("scheduling")?)? == "fifo";
   let mut found = None;
   while !free.is_empty() {
     let socket: Object<'js> = take(&free, if first { "shift" } else { "pop" })?.get()?;
@@ -352,20 +353,20 @@ const ADD_REQUEST: Native = |call| {
   let mut given = call.arg(1);
   if given.is_string() {
     let options = Object::new(ctx.clone())?;
-    options.set("host", given)?;
-    options.set("port", call.arg(2))?;
-    options.set("localAddress", call.arg(3))?;
+    options.write("host", given)?;
+    options.write("port", call.arg(2))?;
+    options.write("localAddress", call.arg(3))?;
     given = options.into_value();
   }
   let options = merged(&agent, &given, &request)?;
   let name = name_of(&agent, options.as_value())?;
   let used = some_list(&agent, "sockets", &name)?;
   if let Some(socket) = find_free(&agent, &name)? {
-    let mark: Value<'_> = options.get("highWaterMark")?;
+    let mark: Value<'_> = options.read("highWaterMark")?;
     if let Some(mark) = mark.as_number()
-      && let Some(state) = socket.get::<_, Value<'_>>("_writableState")?.as_object()
+      && let Some(state) = socket.read::<Value<'_>>("_writableState")?.as_object()
     {
-      state.set("highWaterMark", mark)?;
+      state.write("highWaterMark", mark)?;
     }
     invoke(
       &agent,
@@ -379,8 +380,8 @@ const ADD_REQUEST: Native = |call| {
   let free = list(&agent, "freeSockets", &name)?.map_or(0, |list| list.len());
   #[allow(clippy::cast_precision_loss)] // A count of sockets.
   let count = (free + used.len()) as f64;
-  let total: f64 = agent.get("totalSocketCount")?;
-  if count < agent.get("maxSockets")? && total < agent.get("maxTotalSockets")? {
+  let total: f64 = agent.read("totalSocketCount")?;
+  if count < agent.read("maxSockets")? && total < agent.read("maxTotalSockets")? {
     let done = native(
       ctx,
       "",
@@ -400,16 +401,16 @@ const ADD_REQUEST: Native = |call| {
     invoke(&agent, "createSocket", &args)?;
     return call.undefined();
   }
-  request.set("_wanted", options)?;
-  request.set("_frame", async_context::frame(ctx))?;
+  request.write("_wanted", options)?;
+  request.write("_frame", async_context::frame(ctx))?;
   push(&some_list(&agent, "requests", &name)?, &request)?;
   call.undefined()
 };
 
 fn give<'js>(agent: &Object<'js>, request: &Object<'js>, socket: &Object<'js>) -> Result<()> {
   invoke(request, "onSocket", std::slice::from_ref(socket.as_value()))?;
-  let wanted: Value<'js> = request.get("timeout")?;
-  let usual: Value<'js> = agent.get::<_, Object<'js>>("options")?.get("timeout")?;
+  let wanted: Value<'js> = request.read("timeout")?;
+  let usual: Value<'js> = agent.read::<Object<'js>>("options")?.read("timeout")?;
   if !wanted.is_undefined() && wanted.as_number() != Some(usual.as_number().unwrap_or(0.0)) {
     invoke(socket, "setTimeout", &[wanted])?;
   }
@@ -421,17 +422,17 @@ const CREATE_SOCKET: Native = |call| {
   let agent = this(&call)?;
   let request: Object<'_> = call.arg(0).get()?;
   let options = merged(&agent, &call.arg(1), &request)?;
-  let own: Object<'_> = agent.get("options")?;
-  let timeout = or(ctx, request.get("timeout")?, own.get::<_, Value<'_>>("timeout")?)?;
+  let own: Object<'_> = agent.read("options")?;
+  let timeout = or(ctx, request.read("timeout")?, own.read::<Value<'_>>("timeout")?)?;
   if check::truthy(&timeout)? {
-    options.set("timeout", timeout)?;
+    options.write("timeout", timeout)?;
   }
   let name = name_of(&agent, options.as_value())?;
-  options.set("_agentKey", name.as_str())?;
-  options.set("encoding", Value::new_null(ctx.clone()))?;
+  options.write("_agentKey", name.as_str())?;
+  options.write("encoding", Value::new_null(ctx.clone()))?;
   if is(&agent, "keepAlive")? {
-    options.set("keepAlive", agent.get::<_, Value<'_>>("keepAlive")?)?;
-    options.set("keepAliveInitialDelay", agent.get::<_, Value<'_>>("keepAliveMsecs")?)?;
+    options.write("keepAlive", agent.read::<Value<'_>>("keepAlive")?)?;
+    options.write("keepAliveInitialDelay", agent.read::<Value<'_>>("keepAliveMsecs")?)?;
   }
   let held = [
     agent.clone().into_value(),
@@ -453,7 +454,7 @@ const CREATE_SOCKET: Native = |call| {
     let agent: Object<'_> = call.held_as(0)?;
     let socket: Object<'_> = call.arg(1).get()?;
     push(&some_list(&agent, "sockets", &text_of(&call.held(2))?)?, &socket)?;
-    agent.set("totalSocketCount", agent.get::<_, f64>("totalSocketCount")? + 1.0)?;
+    agent.write("totalSocketCount", agent.read::<f64>("totalSocketCount")? + 1.0)?;
     follow(&agent, &socket, call.held(1))?;
     let null = Value::new_null(call.ctx().clone());
     apply(&answer, &call.undefined()?, &[null, socket.into_value()])
@@ -494,7 +495,7 @@ fn follow<'js>(agent: &Object<'js>, socket: &Object<'js>, options: Value<'js>) -
     ("close", |call| lose(&call)),
     ("timeout", |call| {
       let (agent, socket): (Object<'_>, Object<'_>) = (call.held_as(0)?, call.held_as(1)?);
-      for named in agent.get::<_, Object<'_>>("freeSockets")?.props::<String, Array<'_>>() {
+      for named in agent.read::<Object<'_>>("freeSockets")?.props::<String, Array<'_>>() {
         for free in named?.1.iter::<Object<'_>>() {
           if free? == socket {
             return invoke(&socket, "destroy", &[]);
@@ -518,7 +519,7 @@ fn follow<'js>(agent: &Object<'js>, socket: &Object<'js>, options: Value<'js>) -
     own.set(at, listener.clone())?;
     listen(socket, "on", event, listener)?;
   }
-  let keylog: Value<'js> = agent.get("_onKeylog")?;
+  let keylog: Value<'js> = agent.read("_onKeylog")?;
   if keylog.is_function() {
     listen(socket, "on", "keylog", keylog)?;
   }
@@ -527,7 +528,7 @@ fn follow<'js>(agent: &Object<'js>, socket: &Object<'js>, options: Value<'js>) -
 
 fn lose<'js>(call: &Call<'_, 'js>) -> Result<Value<'js>> {
   let agent: Object<'js> = call.held_as(0)?;
-  agent.set("totalSocketCount", agent.get::<_, f64>("totalSocketCount")? - 1.0)?;
+  agent.write("totalSocketCount", agent.read::<f64>("totalSocketCount")? - 1.0)?;
   invoke(&agent, "removeSocket", &[call.held(1), call.held(2)])
 }
 
@@ -564,13 +565,13 @@ const REMOVE_SOCKET: Native = |call| {
   if let Some(requests) = list(&agent, "requests", &name)?.filter(|list| !list.is_empty()) {
     next = Some(requests.get(0)?);
   } else {
-    let every: Object<'_> = agent.get("requests")?;
+    let every: Object<'_> = agent.read("requests")?;
     let first = every.props::<String, Array<'_>>().next().transpose()?;
     if let Some((name, requests)) = first
       && list(&agent, "sockets", &name)?.is_none_or(|sockets| sockets.is_empty())
     {
       let request: Object<'_> = requests.get(0)?;
-      options = request.get("_wanted")?;
+      options = request.read("_wanted")?;
       next = Some(request);
     }
   }
@@ -598,11 +599,11 @@ const REMOVE_SOCKET: Native = |call| {
 
 /// How long the server said it keeps an idle connection, in milliseconds.
 fn hint_of(socket: &Object<'_>) -> Result<Option<f64>> {
-  let request: Value<'_> = socket.get("_httpMessage")?;
+  let request: Value<'_> = socket.read("_httpMessage")?;
   let Some(request) = request.as_object() else {
     return Ok(None);
   };
-  let response: Value<'_> = request.get("res")?;
+  let response: Value<'_> = request.read("res")?;
   let Some(response) = response.as_object() else {
     return Ok(None);
   };
@@ -623,22 +624,22 @@ const KEEP_SOCKET_ALIVE: Native = |call| {
   invoke(
     &socket,
     "setKeepAlive",
-    &[flag(ctx, true), agent.get("keepAliveMsecs")?],
+    &[flag(ctx, true), agent.read("keepAliveMsecs")?],
   )?;
   invoke(&socket, "unref", &[])?;
-  let own: Value<'_> = agent.get::<_, Object<'_>>("options")?.get("timeout")?;
+  let own: Value<'_> = agent.read::<Object<'_>>("options")?.read("timeout")?;
   let mut limit = own.as_number().unwrap_or(0.0);
   let mut keeps = true;
   if let Some(hint) = hint_of(&socket)? {
     // Not to its last moment, when the server may be closing it already.
-    let hint = hint - agent.get::<_, f64>("agentKeepAliveTimeoutBuffer")?;
+    let hint = hint - agent.read::<f64>("agentKeepAliveTimeoutBuffer")?;
     if hint <= 0.0 {
       keeps = false;
     } else if hint < limit {
       limit = hint;
     }
   }
-  let now: Value<'_> = socket.get("timeout")?;
+  let now: Value<'_> = socket.read("timeout")?;
   if now.as_number() != Some(limit) {
     invoke(&socket, "setTimeout", &[number(ctx, limit)])?;
   }
@@ -666,7 +667,7 @@ fn usual_name(options: Option<&Object<'_>>) -> Result<String> {
     name.push(':');
     name.push_str(&part);
   }
-  let family: Value<'_> = options.get("family")?;
+  let family: Value<'_> = options.read("family")?;
   if let Some(family) = family.as_number().filter(|family| matches!(*family, 4.0 | 6.0)) {
     let _ = write!(name, ":{family}");
   }
@@ -688,7 +689,7 @@ pub(super) fn get_name<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
 
 const METHODS: &[(&str, i32, Native)] = &[
   ("createConnection", 0, |call| {
-    let connect: Value<'_> = http(call.ctx())?.net.get("createConnection")?;
+    let connect: Value<'_> = http(call.ctx())?.net.read("createConnection")?;
     apply(&connect, &call.undefined()?, &call.args(0))
   }),
   ("addRequest", 4, ADD_REQUEST),
@@ -699,10 +700,10 @@ const METHODS: &[(&str, i32, Native)] = &[
     let socket: Object<'_> = call.arg(0).get()?;
     let http = http(call.ctx())?;
     http.listen(&socket, false, &http.n.on_error, &http.free_failed)?;
-    if !socket.get::<_, Value<'_>>("_tap")?.is_undefined() {
-      socket.set("_tap", Value::new_null(call.ctx().clone()))?;
+    if !socket.read::<Value<'_>>("_tap")?.is_undefined() {
+      socket.write("_tap", Value::new_null(call.ctx().clone()))?;
     }
-    call.arg(1).get::<Object<'_>>()?.set("reusedSocket", true)?;
+    call.arg(1).get::<Object<'_>>()?.write("reusedSocket", true)?;
     invoke(&socket, "ref", &[])?;
     call.undefined()
   }),
@@ -726,9 +727,9 @@ pub(super) fn listeners<'js>(ctx: &Ctx<'js>) -> Result<[Value<'js>; 3]> {
 pub(super) fn define<'js>(ctx: &Ctx<'js>, http: &super::Http<'js>) -> Result<Function<'js>> {
   let prototype = &http.agent;
   methods(prototype, true, METHODS)?;
-  prototype.set("getName", http.get_name.clone())?;
+  prototype.write("getName", http.get_name.clone())?;
   let agent = class(ctx, "Agent", 1, prototype, &[], AGENT)?;
   agent.set_prototype(http.emitter.as_object())?;
-  agent.set("defaultMaxSockets", f64::INFINITY)?;
+  agent.write("defaultMaxSockets", f64::INFINITY)?;
   Ok(agent)
 }
