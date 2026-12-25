@@ -207,3 +207,98 @@ async fn a_failure_of_the_hosts_is_thrown_and_one_of_the_scripts_goes_on() {
     ])
   );
 }
+
+#[tokio::test]
+async fn an_error_of_the_hosts_has_a_class() {
+  use ferrijs::value::{error_class, named_error, throw_named};
+
+  fn install(ctx: &Ctx<'_>) -> ferrijs::js::Result<()> {
+    let globals = ctx.globals();
+    globals.set("LateError", error_class(ctx, "LateError")?)?;
+    let fail = |ctx: Ctx<'_>, name: String| Err::<(), _>(throw_named(&ctx, &name, "no"));
+    globals.set("fail", Function::new(ctx.clone(), fail)?)?;
+    globals.set(
+      "elsewhere",
+      named_error(ctx, "PageError", "there", Some("    at page.js:1:2"))?,
+    )
+  }
+
+  let realm = Runtime::builder()
+    .extension(FnExtension::new("named", install))
+    .build()
+    .await
+    .expect("runtime");
+  let source = "
+    const caught = (name) => { try { fail(name) } catch (error) { return error } };
+    const late = caught('LateError'), type = caught('TypeError'), other = caught('OtherError');
+    const own = new LateError('mine', { cause: 1 }); class Later extends LateError {}
+    return [late instanceof LateError, late.name, String(late), Object.keys(late), typeof late.stack,
+      type instanceof TypeError, other.constructor === Error, other.name, Object.keys(other),
+      own.message, own.cause, new Later('x') instanceof LateError, LateError.name, LateError.length,
+      (() => { try { LateError('x') } catch (error) { return error.name } })(),
+      elsewhere instanceof Error, elsewhere.name, elsewhere.message, elsewhere.stack]";
+  let run = realm.eval_script(source, &[], RunOptions::default()).await;
+  assert_eq!(
+    run.result.expect("runs"),
+    serde_json::json!([
+      true,
+      "LateError",
+      "LateError: no",
+      [],
+      "string",
+      true,
+      true,
+      "OtherError",
+      [],
+      "mine",
+      1,
+      true,
+      "LateError",
+      1,
+      "TypeError",
+      true,
+      "PageError",
+      "there",
+      "    at page.js:1:2"
+    ])
+  );
+}
+
+#[tokio::test]
+async fn a_pattern_can_be_anywhere_in_what_serde_reads() {
+  use ferrijs::js::{Options, Pattern, RegExp};
+
+  #[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
+  #[serde(rename_all = "camelCase", default)]
+  struct Config {
+    test_match: Vec<Pattern>,
+    only: Option<RegExp>,
+    name: Option<Pattern>,
+  }
+
+  fn install(ctx: &Ctx<'_>) -> ferrijs::js::Result<()> {
+    fn show(Options { value, .. }: Options<'_, Config>) -> String {
+      serde_json::to_string(&value).expect("json")
+    }
+    ctx.globals().set("show", Function::new(ctx.clone(), show)?)
+  }
+
+  let realm = Runtime::builder()
+    .extension(FnExtension::new("patterns", install))
+    .build()
+    .await
+    .expect("runtime");
+  let source = "
+    const said = (value) => { try { return show(value) } catch (error) { return error.message } };
+    return [said({ testMatch: [/a.b/gi, '*.ts'], only: /x/, name: 'n' }), said({ name: { source: 's' } }),
+      said({ only: 'text' }).includes('RegExp'), said({ name: 5 }).includes('string or a RegExp')]";
+  let run = realm.eval_script(source, &[], RunOptions::default()).await;
+  let shown = r#"{"testMatch":[{"source":"a.b","flags":"gi"},"*.ts"],"only":{"source":"x","flags":""},"name":"n"}"#;
+  let sparse = r#"{"testMatch":[],"only":null,"name":{"source":"s","flags":""}}"#;
+  assert_eq!(
+    run.result.expect("runs"),
+    serde_json::json!([shown, sparse, true, true])
+  );
+  let back: Config = serde_json::from_str(shown).expect("reads its own");
+  assert_eq!(back.test_match.len(), 2);
+}

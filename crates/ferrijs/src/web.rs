@@ -9,6 +9,7 @@ use rquickjs::{Class, Ctx, IntoJs, Object, Result, Value};
 /// Put `Headers`, `Request` and `Response` on `globalThis` where there is no `fetch`.
 pub use crate::fetch::define_classes;
 pub use ferrijs_fetch::{MultipartField, MultipartValue, multipart_boundary, serialize_multipart};
+pub use ferrijs_std::node::host_streams::web_readable as readable;
 pub use ferrijs_std::stream_web::{Feed, Pulled, ReadableStream, Reader, Source, Transformer, transform_stream};
 
 use crate::fetch::body_init::{BodySource, extract_body};

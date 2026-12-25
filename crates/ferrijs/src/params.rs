@@ -161,7 +161,10 @@ impl<'js> FromJs<'js> for Bytes {
 }
 
 /// A `RegExp` a script passed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// It can be a field of a type that serde reads, with a script's `RegExp` in that place.
+/// In a document it is `{ "source": "a", "flags": "i" }`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RegExp {
   pub source: String,
   pub flags: String,
@@ -194,7 +197,10 @@ impl<'js> FromJs<'js> for RegExp {
 }
 
 /// `string | RegExp`, as something to compare with.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// serde reads it too, as it does a [`RegExp`]; the text is a string there as well.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
 pub enum Pattern {
   Text(String),
   RegExp(RegExp),
@@ -217,5 +223,63 @@ impl Pattern {
 impl<'js> FromJs<'js> for Pattern {
   fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
     Self::of(&value)?.ok_or_else(|| crate::value::type_error(ctx, "expected a string or a RegExp"))
+  }
+}
+
+/// Reads either, and says which it was.
+struct PatternVisitor {
+  takes_text: bool,
+}
+
+impl<'de> serde::de::Visitor<'de> for PatternVisitor {
+  type Value = Pattern;
+
+  fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(if self.takes_text {
+      "a string or a RegExp"
+    } else {
+      "a RegExp"
+    })
+  }
+
+  fn visit_newtype_struct<D: serde::Deserializer<'de>>(self, inner: D) -> std::result::Result<Pattern, D::Error> {
+    inner.deserialize_any(self)
+  }
+
+  fn visit_str<E: serde::de::Error>(self, text: &str) -> std::result::Result<Pattern, E> {
+    if self.takes_text {
+      return Ok(Pattern::Text(text.to_owned()));
+    }
+    Err(E::invalid_type(serde::de::Unexpected::Str(text), &self))
+  }
+
+  fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> std::result::Result<Pattern, A::Error> {
+    #[derive(serde::Deserialize)]
+    struct Parts {
+      source: String,
+      #[serde(default)]
+      flags: String,
+    }
+    let parts = <Parts as serde::Deserialize>::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+    Ok(Pattern::RegExp(RegExp {
+      source: parts.source,
+      flags: parts.flags,
+    }))
+  }
+}
+
+impl<'de> serde::Deserialize<'de> for Pattern {
+  fn deserialize<D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
+    from.deserialize_newtype_struct(ferrijs_serde::REG_EXP, PatternVisitor { takes_text: true })
+  }
+}
+
+impl<'de> serde::Deserialize<'de> for RegExp {
+  fn deserialize<D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
+    let one = from.deserialize_newtype_struct(ferrijs_serde::REG_EXP, PatternVisitor { takes_text: false })?;
+    match one {
+      Pattern::RegExp(one) => Ok(one),
+      Pattern::Text(text) => Err(serde::de::Error::custom(format!("expected a RegExp, not {text:?}"))),
+    }
   }
 }

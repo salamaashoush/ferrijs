@@ -97,6 +97,10 @@ where
   value.serialize(&mut serializer)
 }
 
+/// The name of a newtype struct that asks for a `RegExp` as a map of its `source` and
+/// `flags`. Any other value comes to it as it would to another newtype.
+pub const REG_EXP: &str = "$ferrijs::RegExp";
+
 /// Interpret a `rquickjs::Value` as an instance of type `T`.
 ///
 /// An integer field takes a `number` or a `BigInt`, either checked

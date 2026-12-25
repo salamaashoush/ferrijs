@@ -2,8 +2,10 @@
 
 use ferrijs_std::utils::weight;
 #[cfg(test)]
+use rquickjs::Object;
+#[cfg(test)]
 use rquickjs::object::Property;
-use rquickjs::{ArrayBuffer, Ctx, Object, TypedArray, Value};
+use rquickjs::{ArrayBuffer, Ctx, TypedArray, Value};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -137,6 +139,7 @@ pub fn stream_to_channel<'js>(
   Ok(rx)
 }
 
+pub use ferrijs_std::node::named_error::{error as named_error, error_class};
 /// Throw a real JS `Error` with `name` set explicitly, so a script's
 /// `e.name === 'TimeoutError'` holds. `Error::new_from_js_message`
 /// cannot do this: it surfaces in scripts as a `TypeError` with a
@@ -287,18 +290,8 @@ pub async fn await_value<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Re
 /// host that re-attributes a failure to the frame that asked for the
 /// work.
 pub fn throw_named_with_stack(ctx: &Ctx<'_>, name: &str, message: String, stack: Option<String>) -> rquickjs::Error {
-  let Some(stack) = stack else {
-    return throw_named(ctx, name, message);
-  };
-  let built: rquickjs::Result<Value<'_>> = (|| {
-    let ctor: rquickjs::function::Constructor<'_> = ctx.globals().get("Error")?;
-    let err: Object<'_> = ctor.construct((message.as_str(),))?;
-    err.set("name", name)?;
-    err.set("stack", stack)?;
-    Ok(err.into_value())
-  })();
-  match built {
-    Ok(v) => ctx.throw(v),
+  match named_error(ctx, name, &message, stack.as_deref()) {
+    Ok(error) => ctx.throw(error),
     Err(_) => throw_named(ctx, name, message),
   }
 }

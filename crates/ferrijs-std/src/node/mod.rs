@@ -17,9 +17,11 @@ pub mod diagnostics_channel;
 pub mod dns;
 pub(crate) mod environment;
 pub mod events;
+pub mod host_streams;
 #[cfg(feature = "net")]
 pub mod http;
 pub mod inspect;
+pub mod named_error;
 pub mod net;
 pub mod path;
 pub mod process;
@@ -36,19 +38,11 @@ mod timers_promises;
 pub mod tls;
 pub mod util;
 
-/// Throw an `Error` carrying a specific `name` (`TypeError`,
-/// `RangeError`, ...). `QuickJS`'s own constructors are used so the thrown
-/// value is a real `Error` with a stack.
-pub fn throw_named<'js>(ctx: &Ctx<'js>, name: &str, message: impl Into<String>) -> rquickjs::Error {
+/// Throw the [`error`](named_error::error) of this name.
+pub fn throw_named(ctx: &Ctx<'_>, name: &str, message: impl Into<String>) -> rquickjs::Error {
   let message = message.into();
-  let built: rquickjs::Result<Value<'js>> = (|| {
-    let ctor: rquickjs::function::Constructor<'js> = ctx.globals().get("Error")?;
-    let err: Object<'js> = ctor.construct((message.as_str(),))?;
-    err.set("name", name)?;
-    Ok(err.into_value())
-  })();
-  match built {
-    Ok(v) => ctx.throw(v),
+  match named_error::error(ctx, name, &message, None) {
+    Ok(error) => ctx.throw(error),
     Err(_) => rquickjs::Exception::throw_message(ctx, &message),
   }
 }

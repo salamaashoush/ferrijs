@@ -381,10 +381,15 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
   }
 
-  fn deserialize_newtype_struct<V>(self, _name: &'static str, visitor: V) -> Result<V::Value>
+  fn deserialize_newtype_struct<V>(self, name: &'static str, visitor: V) -> Result<V::Value>
   where
     V: de::Visitor<'de>,
   {
+    if name == crate::REG_EXP
+      && let Some(parts) = reg_exp(&self.value)?
+    {
+      return visitor.visit_map(de::value::MapDeserializer::new(parts.into_iter()));
+    }
     visitor.visit_newtype_struct(self)
   }
 
@@ -458,6 +463,20 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
       unit unit_struct seq tuple
       tuple_struct map struct identifier ignored_any
   }
+}
+
+/// What a `RegExp` consists of, `None` for anything else. All of it is behind accessors,
+/// so for whoever does not ask for one it is an object with nothing in it, as in JSON.
+fn reg_exp(value: &Value<'_>) -> Result<Option<[(&'static str, String); 2]>> {
+  // SAFETY: a live value, only looked at.
+  #[allow(unsafe_code)]
+  let is_one = unsafe { rquickjs::qjs::JS_IsRegExp(value.as_raw()) };
+  let Some(object) = value.as_object().filter(|_| is_one) else {
+    return Ok(None);
+  };
+  let source = object.get("source").map_err(Error::new)?;
+  let flags = object.get("flags").map_err(Error::new)?;
+  Ok(Some([("source", source), ("flags", flags)]))
 }
 
 /// A helper struct for deserializing objects.

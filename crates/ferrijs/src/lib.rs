@@ -52,6 +52,7 @@ pub mod host;
 pub mod js;
 pub mod limits;
 pub mod modules;
+pub mod node;
 mod params;
 pub mod pool;
 pub mod realm;
