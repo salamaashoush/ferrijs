@@ -75,3 +75,35 @@ async fn a_stream_has_the_limit_of_listeners_that_its_class_says() {
   .await;
   assert_eq!(out, serde_json::json!([4, 4, 10, 10]));
 }
+
+/// The setting is for those made from then on, and one that was made before keeps its own.
+#[tokio::test]
+async fn capturing_rejections_by_default_changes_nothing_already_made() {
+  let out = module(
+    "import EventEmitter from 'node:events';
+     import { Readable } from 'node:stream';
+     const made = () => [new EventEmitter(), new Readable({ read() {} }), new EventEmitter({ captureRejections: true })];
+     const before = made();
+     EventEmitter.captureRejections = true;
+     const plain = () => { const one = Object.create(EventEmitter.prototype); one.on('error', () => said.push('heard')); one.on('x', async () => { throw new Error('no') }); return one };
+     const said = [];
+     const settled = () => new Promise((done) => setTimeout(done, 2));
+     plain().emit('x'); await settled();
+     plain().setMaxListeners(3).emit('x'); await settled();
+     const after = made();
+     EventEmitter.captureRejections = false;
+     process.on('unhandledRejection', () => said.push('lost'));
+     for (const emitter of [...before, ...after]) {
+       emitter.on('error', () => said.push('heard'));
+       emitter.on('x', async () => { throw new Error('no') });
+       emitter.emit('x');
+       await settled();
+     }
+     export default said;",
+  )
+  .await;
+  assert_eq!(
+    out,
+    serde_json::json!(["heard", "heard", "lost", "lost", "heard", "heard", "heard", "heard"])
+  );
+}

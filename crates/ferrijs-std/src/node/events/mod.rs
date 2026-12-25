@@ -155,14 +155,11 @@ fn settings<'js>(class: &Object<'js>) -> Result<()> {
   class.prop(
     "captureRejections",
     Accessor::new(
-      |ctx: Ctx<'js>| -> Result<Value<'js>> {
-        let emitters = emitters(&ctx)?;
-        emitters.prototype.get(emitters.capture.atom())
-      },
+      |ctx: Ctx<'js>| -> Result<bool> { Ok(emitters(&ctx)?.captures.get()) },
       |ctx: Ctx<'js>, value: Value<'js>| -> Result<()> {
         let capture = check::boolean(&ctx, &value, "EventEmitter.captureRejections")?;
-        let emitters = emitters(&ctx)?;
-        emitters.prototype.set(emitters.capture.atom(), capture)
+        emitters(&ctx)?.captures.set(capture);
+        Ok(())
       },
     )
     .enumerable(),

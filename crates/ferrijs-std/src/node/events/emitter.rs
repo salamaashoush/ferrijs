@@ -29,6 +29,9 @@ pub(crate) struct Emitters<'js> {
   on: Name<'js>,
   pub(super) capture: Name<'js>,
   shape: Name<'js>,
+  /// `EventEmitter.captureRejections`, for those made from now on. The prototype says
+  /// `false` for all that have nothing else of their own.
+  pub(super) captures: Cell<bool>,
   watched: Name<'js>,
   pub(super) monitor: Value<'js>,
   pub(crate) rejection: Value<'js>,
@@ -77,6 +80,16 @@ impl<'js> Emitters<'js> {
     Ok(table)
   }
 
+  /// Whether what a listener of it is rejected with becomes an `error`.
+  pub(crate) fn captures(&self, target: Ref<'_, '_>) -> Result<bool> {
+    if target.own(self.capture.id())?.is_some() {
+      return Ok(target.get(self.capture.id())?.by_ref().is_true());
+    }
+    // One that no constructor made goes by the setting as it is now. The others have a
+    // limit of their own, and say nothing where it was off as they were made.
+    Ok(self.captures.get() && target.own(self.most.id())?.is_none())
+  }
+
   /// Whether nothing it inherits has state of its own, for [`Self::init_fresh`].
   pub(crate) fn is_fresh(&self, target: Ref<'_, '_>) -> Result<bool> {
     Ok(target.get(self.events.id())?.by_ref().is_undefined() && target.get(self.most.id())?.by_ref().is_undefined())
@@ -88,10 +101,11 @@ impl<'js> Emitters<'js> {
     let engine = target.engine();
     target.define(self.events.id(), engine.table()?)?;
     target.define(self.count.id(), engine.int(0))?;
-    target.define(self.shape.id(), engine.bool(false))?;
     target.define(self.most.id(), engine.undefined())?;
-    let capture = Ref::of(self.prototype.as_value()).get(self.capture.id())?;
-    target.define(self.capture.id(), capture)
+    if self.captures.get() {
+      target.define(self.capture.id(), engine.bool(true))?;
+    }
+    Ok(())
   }
 
   /// What makes any object an emitter.
@@ -120,8 +134,7 @@ impl<'js> Emitters<'js> {
         return target.set(self.capture.atom(), capture);
       }
     }
-    let default: Value<'js> = self.prototype.get(self.capture.atom())?;
-    target.set(self.capture.atom(), default)
+    target.set(self.capture.atom(), self.captures.get())
   }
 
   pub(super) fn most(&self, target: &Object<'js>) -> Result<Value<'js>> {
@@ -464,7 +477,7 @@ fn tell_of_rejection(ctx: &Ctx<'_>, args: &[Ref<'_, '_>]) -> Result<()> {
     return Ok(());
   }
   // Or a listener for `error` that rejects would go round for ever.
-  let before: Value<'_> = target.get(emitters.capture.atom())?;
+  let before = emitters.captures(Ref::of(target.as_value()))?;
   target.set(emitters.capture.atom(), false)?;
   let told = emitters.tell(&target, "error", &[error]);
   finally(ctx, told, || target.set(emitters.capture.atom(), before))
@@ -542,7 +555,7 @@ impl<'js> Emitters<'js> {
     }
     let heard = |listener: Ref<'_, '_>| -> Result<()> {
       let answer = args.call(listener, this)?;
-      if answer.by_ref().is_nullish() || !this.get(self.capture.id())?.by_ref().is_true() {
+      if answer.by_ref().is_nullish() || !self.captures(this)? {
         return Ok(());
       }
       self.watch(ctx, this, &answer.into_value(ctx), kind, args)
@@ -662,7 +675,12 @@ const PROTOTYPE: &[(&str, i32, Native)] = &[
   ("setMaxListeners", 1, |call| {
     let this = instance(&call)?;
     check::number(call.ctx(), &call.arg(0), "setMaxListeners", 0.0)?;
-    this.set(emitters(call.ctx())?.most.atom(), call.arg(0))?;
+    let emitters = emitters(call.ctx())?;
+    // It would pass for one that a constructor made from here on.
+    if emitters.captures.get() && emitters.captures(call.this_ref())? {
+      this.set(emitters.capture.atom(), true)?;
+    }
+    this.set(emitters.most.atom(), call.arg(0))?;
     Ok(this.into_value())
   }),
   ("getMaxListeners", 0, |call| {
@@ -739,6 +757,7 @@ pub(super) fn build<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
     on: atom("on")?,
     capture: key("kCapture")?,
     shape: key("shapeMode")?,
+    captures: Cell::new(false),
     watched: Name::of(&monitor)?,
     monitor,
     rejection: global.call(("nodejs.rejection",))?,
