@@ -5,7 +5,7 @@
 //! the same wherever it is printed.
 
 mod debug;
-mod diff;
+pub(in crate::node) mod diff;
 pub(crate) mod env;
 mod mime;
 mod parse_args;

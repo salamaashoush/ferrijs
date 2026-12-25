@@ -13,10 +13,10 @@ const MOST_KEPT: usize = 32 * 1024 * 1024;
 
 /// An item that is only in the second, in both, or only in the first, and its
 /// place there.
-type Step = (i32, usize);
+pub(in crate::node) type Step = (i32, usize);
 
 /// Last to first. `None` when the two differ too much.
-fn steps(actual: usize, expected: usize, same: impl Fn(usize, usize) -> bool) -> Option<Vec<Step>> {
+pub(in crate::node) fn steps(actual: usize, expected: usize, same: impl Fn(usize, usize) -> bool) -> Option<Vec<Step>> {
   // `reached[d][at]` is how far into the first `d` changes get on the diagonal
   // `2 * at - d`.
   let mut reached: Vec<Vec<usize>> = Vec::new();

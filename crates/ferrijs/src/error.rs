@@ -67,6 +67,19 @@ fn shown(value: &rquickjs::Value<'_>) -> String {
   out
 }
 
+/// The frames of a stack that begins, as V8's do, with what the error says: a host
+/// has that already.
+fn frames(stack: String, message: &str) -> String {
+  let is_frame = |line: &str| line.trim_start().starts_with("at ");
+  if message.is_empty() || stack.lines().next().is_none_or(is_frame) {
+    return stack;
+  }
+  match stack.split_once(message) {
+    Some((_, rest)) if rest.starts_with('\n') => rest.trim_start_matches('\n').to_owned(),
+    _ => stack,
+  }
+}
+
 impl ScriptError {
   /// Replace redacted values everywhere this error carries text.
   ///
@@ -170,7 +183,7 @@ impl ScriptError {
     let (name, message, stack, line, column) = match caught {
       rquickjs::CaughtError::Exception(ex) => {
         let message = ex.message().unwrap_or_else(|| "exception".to_string());
-        let stack = ex.stack();
+        let stack = ex.stack().map(|stack| frames(stack, &message));
         // `lineNumber` / `columnNumber` are present on most QuickJS
         // exceptions; `name` is what every JS runtime prints ahead of
         // the message.
@@ -209,7 +222,9 @@ impl ScriptError {
         let text = |name: &str| v.as_object()?.get::<_, String>(name).ok();
         match text("message") {
           Some(message) => {
-            let stack = text("stack").filter(|stack| !stack.is_empty());
+            let stack = text("stack")
+              .filter(|stack| !stack.is_empty())
+              .map(|stack| frames(stack, &message));
             let at = stack.as_deref().and_then(crate::source_map::innermost_frame);
             let (line, column) = at.map(|(_, line, column)| (line, column)).unzip();
             (text("name"), message, stack, line, column)

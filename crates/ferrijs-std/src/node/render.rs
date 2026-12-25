@@ -905,7 +905,7 @@ impl<'js> Printer<'js> {
     let typed = class.ends_with("Array") && class != "Array";
     if class == "Array" || typed {
       let length: usize = object.get(PredefinedAtom::Length)?;
-      if typed && constructor == Some("Buffer") {
+      if typed && self.options.custom && constructor == Some("Buffer") {
         return Ok(Err(self.buffer(object, length)?));
       }
       let start = if typed || constructor != Some("Array") || !tag.is_empty() {

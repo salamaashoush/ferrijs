@@ -142,6 +142,19 @@ impl<'js> Call<'_, 'js> {
     function.call_raw(this, self.args.get(skip..).unwrap_or_default())
   }
 
+  /// The same call without the first `skip` arguments, for a function that passes
+  /// on what another was called with.
+  #[must_use]
+  pub fn after(&self, skip: usize) -> Call<'_, 'js> {
+    Call {
+      ctx: self.ctx.clone(),
+      this: self.this,
+      args: self.args.get(skip..).unwrap_or_default(),
+      held: self.held,
+      held_count: self.held_count,
+    }
+  }
+
   /// How many arguments were passed.
   #[must_use]
   pub fn count(&self) -> usize {
@@ -223,6 +236,18 @@ impl<'js> Call<'_, 'js> {
       Value::from_raw(self.ctx.clone(), made)
     };
     made.get()
+  }
+
+  /// Whether a [`class`] was called with `new`, and not as the method of a function
+  /// that it is a property of.
+  pub fn is_new(&self) -> Result<bool> {
+    let this = self.this();
+    let Some(asked) = this.as_function() else {
+      return Ok(false);
+    };
+    let asked: Value<'js> = asked.get(PredefinedAtom::Prototype)?;
+    let asked = Ref::of(&asked);
+    Ok(asked.is_same(self.held_ref(0)) || asked.inherits(self.held_ref(0))?)
   }
 
   /// The object a constructor is to fill in: a new one under `new`, whichever
