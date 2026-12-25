@@ -460,15 +460,14 @@ fn wrap_key<'js>(call: &Call<'_, 'js>) -> Result<Work<'js>> {
   let bytes = match export(ctx, format, &key.borrow())? {
     Exported::Bytes(bytes) => bytes,
     Exported::Jwk(jwk) => {
-      let text = ctx.json_stringify(jwk)?;
-      let mut text = text.map(|text| text.to_string()).transpose()?.unwrap_or_default();
+      let mut text = crate::json::stringify(ctx, &jwk.into_value())?.unwrap_or_default();
       // AES-KW takes whole blocks only, and spaces are nothing to JSON.
       if asked.name() == Name::AesKw {
         while !text.len().is_multiple_of(8) {
-          text.push(' ');
+          text.push(b' ');
         }
       }
-      text.into_bytes()
+      text
     },
   };
   let (hash, stuff) = (by.hash, by.stuff.clone());
@@ -496,7 +495,7 @@ fn unwrap_key<'js>(call: &Call<'_, 'js>) -> Result<Work<'js>> {
     };
     let data = if format == Format::Jwk {
       let invalid = || data_error(ctx, "Invalid wrapped JWK key");
-      let parsed = match ctx.json_parse(bytes) {
+      let parsed = match crate::json::parse(ctx, &bytes) {
         Ok(parsed) => parsed,
         Err(error) => {
           caught(ctx, error)?;

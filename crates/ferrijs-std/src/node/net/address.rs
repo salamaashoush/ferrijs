@@ -489,7 +489,7 @@ impl BlockList {
       check::invalid_type(&ctx, "data", expected, data)
     };
     let list = if data.is_string() {
-      ctx.json_parse(text_of(&data)?)?
+      crate::json::parse(&ctx, text_of(&data)?.as_bytes())?
     } else {
       data
     };

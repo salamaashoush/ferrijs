@@ -1,7 +1,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 //! What a realm's `JSON` must do, checked against what Node answers: every
 //! expectation is the literal output of Node 22 for the same input. The
-//! engine's own `JSON` passes, and a faster replacement would have to.
+//! engine's own `JSON` passed. Ours, which hands it what is unusual, has to.
 
 use ferrijs::{RunOptions, Runtime};
 
@@ -191,4 +191,43 @@ async fn top_level_primitives_round_trip() {
     run.result.expect("run"),
     serde_json::json!("1|\"s\"|null|true|undefined")
   );
+}
+
+/// What a script can bring about on purpose ends as an error of its own, and the realm
+/// goes on.
+#[tokio::test]
+async fn hostile_values_end_in_an_error() {
+  let limits = ferrijs::Limits {
+    memory: 64 << 20,
+    ..ferrijs::Limits::default()
+  };
+  let realm = Runtime::builder().limits(limits).build().await.expect("runtime");
+  let source = "
+    const said = (body) => { try { return typeof body() } catch (error) { return error.name } };
+    const itself = { a: [] }; itself.a.push(itself);
+    let deep = []; for (let level = 0; level < 1e5; level++) deep = [deep];
+    const grows = [1, 2]; grows[0] = { toJSON() { grows.length = 0; return 'gone' } };
+    const throws = { get a() { throw new RangeError('no') } };
+    return [said(() => JSON.stringify(itself)), said(() => JSON.stringify(deep)), said(() => JSON.parse('['.repeat(1e5))),
+      said(() => JSON.parse('['.repeat(1e5) + ']'.repeat(1e5))), said(() => JSON.stringify(throws)), said(() => JSON.stringify(1n)),
+      JSON.stringify(grows), JSON.stringify({ a: 1 })]";
+  let run = realm.eval_script(source, &[], RunOptions::default()).await;
+  let expected = serde_json::json!([
+    "TypeError",
+    "RangeError",
+    "RangeError",
+    "RangeError",
+    "RangeError",
+    "TypeError",
+    "[\"gone\",null]",
+    "{\"a\":1}"
+  ]);
+  assert_eq!(run.result.expect("runs"), expected);
+
+  // Sixteen billion characters out of a few objects: more than the realm may have.
+  let source = "let wide = ['x'.repeat(1000)]; for (let level = 0; level < 24; level++) wide = [wide, wide];
+    return JSON.stringify(wide).length";
+  let run = realm.eval_script(source, &[], RunOptions::default()).await;
+  let error = run.result.expect_err("there is no room for it");
+  assert!(error.message.contains("memory"), "{}", error.message);
 }

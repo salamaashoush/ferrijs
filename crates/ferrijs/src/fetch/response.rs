@@ -255,8 +255,8 @@ pub(crate) fn redirect_status(ctx: &Ctx<'_>, status: &Value<'_>) -> Result<u16> 
 
 /// What a value is as JSON, which is what a body of it has.
 pub(crate) fn json_bytes<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Bytes> {
-  match ctx.json_stringify(value)? {
-    Some(text) => Ok(text.to_string()?.into()),
+  match ferrijs_std::json::stringify(ctx, &value)? {
+    Some(text) => Ok(text.into()),
     None => Err(Exception::throw_type(ctx, "Value is not JSON serializable")),
   }
 }

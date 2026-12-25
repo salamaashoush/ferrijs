@@ -245,6 +245,12 @@ impl<'c> Engine<'c> {
     })
   }
 
+  /// A string.
+  pub fn text(self, text: &[u8]) -> Result<Own<'c>> {
+    // SAFETY: the bytes are read for the call.
+    self.own(unsafe { qjs::JS_NewStringLen(self.ctx, text.as_ptr().cast(), text.len() as _) })
+  }
+
   #[must_use]
   pub fn undefined(self) -> Own<'c> {
     self.plain(qjs::JS_UNDEFINED)
@@ -473,6 +479,20 @@ impl<'a, 'c> Ref<'a, 'c> {
   #[must_use]
   pub fn is_string(self) -> bool {
     unsafe { qjs::JS_IsString(self.value) }
+  }
+
+  /// Whether it is a whole number that [`Self::int`] answers.
+  #[must_use]
+  pub fn is_int(self) -> bool {
+    unsafe { qjs::JS_VALUE_GET_TAG(self.value) == qjs::JS_TAG_INT }
+  }
+
+  /// Whether it is an object of no class but `Object`'s own, whatever it inherits.
+  #[must_use]
+  pub fn is_plain(self) -> bool {
+    /// `JS_CLASS_OBJECT`, "must be first" in the engine's own list.
+    const PLAIN: qjs::JSClassID = 1;
+    unsafe { qjs::JS_GetClassID(self.value) == PLAIN }
   }
 
   #[must_use]

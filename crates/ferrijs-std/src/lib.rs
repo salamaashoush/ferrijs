@@ -48,6 +48,7 @@ pub mod events;
 pub mod exceptions;
 pub mod fs;
 pub mod identity;
+pub mod json;
 /// Globals installed on first touch, for the standard library's own
 /// groups and for a host's.
 pub mod lazy;
@@ -89,6 +90,7 @@ use rquickjs::{Ctx, Result};
 pub fn init(ctx: &Ctx<'_>) -> Result<()> {
   exceptions::init(ctx)?;
   call_site::install(ctx)?;
+  json::init(ctx)?;
   events::init(ctx)?;
   events::init_custom(ctx)?;
   abort::init(ctx)?;
@@ -204,6 +206,7 @@ pub const LAZY_GROUPS: &[LazyGroup] = &[
 pub fn init_lazy(ctx: &Ctx<'_>) -> Result<()> {
   exceptions::init(ctx)?;
   call_site::install(ctx)?;
+  json::init(ctx)?;
   events::init(ctx)?;
   abort::init(ctx)?;
   web::init_base(ctx)?;

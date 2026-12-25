@@ -79,7 +79,7 @@ async fn text<'js>(ctx: Ctx<'js>, stream: Value<'js>) -> Result<String> {
 
 async fn json<'js>(ctx: Ctx<'js>, stream: Value<'js>) -> Result<Value<'js>> {
   let text = text(ctx.clone(), stream).await?;
-  ctx.json_parse(text)
+  crate::json::parse(&ctx, text.as_bytes())
 }
 
 async fn array_buffer<'js>(ctx: Ctx<'js>, stream: Value<'js>) -> Result<ArrayBuffer<'js>> {

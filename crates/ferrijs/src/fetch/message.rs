@@ -275,7 +275,7 @@ fn decoded(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
 fn convert<'js>(ctx: &Ctx<'js>, kind: Kind, bytes: Bytes, content_type: Option<String>) -> Result<Value<'js>> {
   match kind {
     Kind::Text => decoded(&bytes).as_ref().into_js(ctx),
-    Kind::Json => ctx.json_parse(decoded(&bytes).as_ref()),
+    Kind::Json => ferrijs_std::json::parse(ctx, decoded(&bytes).as_bytes()),
     // Those of the message, unless another one shares them.
     Kind::ArrayBuffer => {
       ferrijs_std::utils::weight::buffer(ctx, Vec::from(bytes)).map(rquickjs::ArrayBuffer::into_value)

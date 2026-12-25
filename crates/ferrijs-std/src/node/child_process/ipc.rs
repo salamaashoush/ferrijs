@@ -106,7 +106,7 @@ fn came<'js>(target: &Object<'js>, own: &Own<'js>, bytes: &[u8]) -> Result<()> {
     }
   };
   for line in lines.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
-    let message: Value<'js> = ctx.json_parse(line.to_vec())?;
+    let message: Value<'js> = crate::json::parse(ctx, line)?;
     tick(
       ctx,
       |ctx, args| deliver(&args[0].to_value(ctx).get()?, args[1].to_value(ctx)),
@@ -189,19 +189,17 @@ fn send<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
     let message = "This handle type cannot be sent";
     return Err(coded(ctx, "TypeError", "ERR_INVALID_HANDLE_TYPE", message));
   }
-  let line = match ctx.json_stringify(message)? {
-    Some(line) => line.to_string()? + "\n",
-    None => "null\n".to_owned(),
-  };
+  let mut line = crate::json::stringify(ctx, &message)?.unwrap_or_else(|| b"null".to_vec());
+  line.push(b'\n');
   let channel = own.borrow().handle.clone();
-  let sent = channel.borrow().send_now(line.as_bytes());
+  let sent = channel.borrow().send_now(&line);
   if sent == line.len() {
     if let Some(callback) = callback.as_function() {
       queue(ctx, callback, &[Value::new_null(ctx.clone())])?;
     }
     return call.answer(true);
   }
-  let rest = line.as_bytes()[sent..].to_vec();
+  let rest = line.split_off(sent);
   let size = rest.len();
   own.borrow_mut().sending += size;
   needed(ctx, &own, true);
