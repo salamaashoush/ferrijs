@@ -10,12 +10,6 @@ pub trait ResultExt<T> {
   fn or_throw(self, ctx: &Ctx<'_>) -> Result<T>;
 }
 
-pub trait OptionExt<T> {
-  fn unwrap_or_else_ok<E, F>(self, f: F) -> StdResult<T, E>
-  where
-    F: FnOnce() -> StdResult<T, E>;
-}
-
 impl<T, E: std::fmt::Display> ResultExt<T> for StdResult<T, E> {
   fn or_throw_msg(self, ctx: &Ctx<'_>, msg: &str) -> Result<T> {
     self.map_err(|e| Exception::throw_message(ctx, &describe(msg, &e)))
@@ -47,17 +41,5 @@ impl<T> ResultExt<T> for Option<T> {
 
   fn or_throw(self, ctx: &Ctx<'_>) -> Result<T> {
     self.ok_or_else(|| Exception::throw_message(ctx, "Value is not present"))
-  }
-}
-
-impl<T> OptionExt<T> for Option<T> {
-  fn unwrap_or_else_ok<E, F>(self, f: F) -> StdResult<T, E>
-  where
-    F: FnOnce() -> StdResult<T, E>,
-  {
-    match self {
-      Some(v) => Ok(v),
-      None => f(),
-    }
   }
 }

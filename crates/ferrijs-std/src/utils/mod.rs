@@ -6,7 +6,6 @@ pub(crate) mod class;
 #[cfg(feature = "crypto")]
 pub(crate) mod error;
 pub(crate) mod error_messages;
-pub(crate) mod fs;
 pub(crate) mod macros;
 pub(crate) mod mc_oneshot;
 pub(crate) mod module;

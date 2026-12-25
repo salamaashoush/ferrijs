@@ -32,7 +32,7 @@ different runtime.
 | `events/`, `abort/`, `exceptions/`, `url/`, `text/` | the WHATWG classes |
 | `buffer/`, `encoding/`, `string_decoder/` | `Buffer`, `Blob`, `File` and the codecs they share |
 | `crypto/` | WebCrypto; `crypto/provider` is the cryptography underneath |
-| `fs/` | `fs` and `fs/promises`; `fs/guard.rs` holds the permission check in front of each function |
+| `fs/` | `fs` and `fs/promises`: each function is one operation in Rust, which checks its own permission and is called at once, with a callback or for a promise |
 | `permissions.rs` | the checks every capability calls at its entry |
 | `node/streams/`, `node/events/` | `node:stream` and `node:events`, after Node's own `lib`, with their state in Rust |
 | `utils/native.rs`, `utils/raw.rs`, `utils/routine.rs` | what built-ins are written with: functions the collector can follow, borrowed values, and `async` blocks on the engine's microtasks |
@@ -80,7 +80,7 @@ make aborts the process, which no script may do to its host.
 ## Origin
 
 WebCrypto, `Buffer`, `Blob`, the text codecs, `URL`,
-`AbortController`, `DOMException`, the `zlib` codecs, parts of `fs` and `os`,
+`AbortController`, `DOMException`, the `zlib` codecs, parts of `os`,
 `tty`, `perf_hooks` and `navigator` were taken from
 [awslabs/llrt](https://github.com/awslabs/llrt) (Apache-2.0) at `0a10758` and
 have been modified here since. `node:events`, `node:stream`, `node:path` and

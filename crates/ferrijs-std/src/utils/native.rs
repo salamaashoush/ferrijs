@@ -394,6 +394,13 @@ pub fn class<'js>(
   Ok(function)
 }
 
+/// Let `new` be used on a function of ours, which then answers with its object.
+#[allow(unsafe_code)]
+pub fn constructible(function: &Function<'_>) {
+  // SAFETY: a live function, of which one bit is set.
+  unsafe { qjs::JS_SetConstructorBit(function.ctx().as_raw().as_ptr(), function.as_raw(), true) };
+}
+
 /// Set functions that hold nothing, by name: `enumerable` as assigning to a
 /// prototype leaves them, or not, as a class body does.
 pub fn methods(object: &Object<'_>, enumerable: bool, list: &[(&str, i32, Native)]) -> Result<()> {

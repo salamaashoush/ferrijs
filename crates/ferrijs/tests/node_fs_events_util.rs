@@ -246,3 +246,82 @@ async fn call_sites_answer_what_libraries_ask_them() {
   .await;
   assert_eq!(out, json!(["here", false, true, true, true, "string"]));
 }
+
+#[tokio::test]
+async fn a_callback_comes_after_the_ticks_and_microtasks_before_it() {
+  let out = eval(&format!(
+    "{FS} const seen = []; fs.writeFileSync(at('f'), 'x');
+     await new Promise((resolve) => {{
+       fs.stat(at('f'), () => {{
+         seen.push('stat');
+         process.nextTick(() => seen.push('tick of stat'));
+         Promise.resolve().then(() => seen.push('microtask of stat'));
+       }});
+       // Long enough for the call to be done before this script is.
+       for (const end = Date.now() + 30; Date.now() < end;);
+       fs.stat(at('f'), () => {{ seen.push('second'); resolve(); }});
+       for (const end = Date.now() + 30; Date.now() < end;);
+       process.nextTick(() => seen.push('tick'));
+       Promise.resolve().then(() => seen.push('microtask'));
+     }});
+     return seen"
+  ))
+  .await;
+  assert_eq!(
+    out,
+    json!([
+      "tick",
+      "microtask",
+      "stat",
+      "tick of stat",
+      "microtask of stat",
+      "second"
+    ])
+  );
+}
+
+#[tokio::test]
+async fn every_function_has_the_forms_it_has_in_node() {
+  let out = eval(&format!(
+    "{FS} fs.mkdirSync(at('d')); fs.writeFileSync(at('d/a'), 'one'); fs.symlinkSync(at('d/a'), at('d/l'));
+     await fs.promises.cp(at('d'), at('e'), {{ recursive: true, filter: async (from) => !from.endsWith('l') }});
+     const handle = await fs.promises.open(at('e/a'), 'r+'); const closes = []; handle.on('close', () => closes.push('close'));
+     const {{ bytesRead, buffer }} = await handle.read(Buffer.alloc(3), 0, 3, 0); await handle.writeFile('two'); await handle.close();
+     const names = []; for await (const entry of await fs.promises.opendir(at('d'))) names.push([entry.name, entry.isSymbolicLink()]);
+     const big = fs.statSync(at('d/a'), {{ bigint: true }}); const stats = fs.statSync(at('d/a'));
+     return [fs.readdirSync(at('e')), bytesRead, buffer.toString(), handle.fd, closes, names, typeof big.mtimeNs, Object.keys(stats).length,
+       stats.mtime instanceof Date, fs.statSync(at('no'), {{ throwIfNoEntry: false }}) === undefined, typeof fs.statfsSync(at('.')).bavail]"
+  ))
+  .await;
+  assert_eq!(
+    out,
+    json!([
+      ["a"],
+      3,
+      "one",
+      -1,
+      ["close"],
+      [["a", false], ["l", true]],
+      "bigint",
+      14,
+      true,
+      true,
+      "number"
+    ])
+  );
+}
+
+#[tokio::test]
+async fn watching_tells_of_a_change_and_ends_with_its_signal() {
+  let out = eval(&format!(
+    "{FS} const root = fs.realpathSync(at('.')); const ending = new AbortController(); const seen = [];
+     const writing = setInterval(() => fs.writeFileSync(root + '/w', String(Math.random())), 20);
+     try {{
+       for await (const {{ filename }} of fs.promises.watch(root, {{ signal: ending.signal }})) {{ seen.push(filename); ending.abort(); }}
+     }} catch (error) {{ seen.push(error.name) }}
+     clearInterval(writing);
+     return [seen[0], seen.at(-1)]"
+  ))
+  .await;
+  assert_eq!(out, json!(["w", "AbortError"]));
+}

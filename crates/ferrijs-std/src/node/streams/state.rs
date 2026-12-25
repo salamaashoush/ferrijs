@@ -869,6 +869,7 @@ pub(super) const MARKS: &[(&str, i32, Native)] = &[
       streams.mark_objects.set(mark);
     } else {
       streams.mark_bytes.set(mark);
+      streams.told_bytes.set(true);
     }
     call.undefined()
   }),

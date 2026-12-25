@@ -72,6 +72,63 @@ impl<'js> Background<'js> {
   }
 }
 
+/// Wait until no microtask is queued.
+///
+/// What a script is told from outside, it is told once it has finished what it was
+/// at: its ticks and microtasks come first, also those of the callback before. The
+/// engine polls futures before it looks for jobs, so a future that calls into
+/// script asks for its turn.
+pub(crate) async fn turn(ctx: &Ctx<'_>) {
+  std::future::poll_fn(|cx| {
+    // SAFETY: a live runtime, which is only asked.
+    #[allow(unsafe_code)]
+    let busy = unsafe {
+      let runtime = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+      rquickjs::qjs::JS_IsJobPending(runtime)
+    };
+    if !busy {
+      return Poll::Ready(());
+    }
+    // Woken by a job behind those there are: the engine would poll one that wakes
+    // itself again and again, and never come to its jobs.
+    if ctx.userdata::<Waiting>().is_none() {
+      let _ = ctx.store_userdata(Waiting::default());
+    }
+    let Some(waiting) = ctx.userdata::<Waiting>() else {
+      return Poll::Ready(());
+    };
+    let first = waiting.0.borrow().is_empty();
+    waiting.0.borrow_mut().push(cx.waker().clone());
+    drop(waiting);
+    if first {
+      let queued = crate::uncaught::tick(
+        ctx,
+        |ctx, _| {
+          let woken = ctx.userdata::<Waiting>().map(|waiting| waiting.0.take());
+          woken.into_iter().flatten().for_each(std::task::Waker::wake);
+          Ok(())
+        },
+        &[],
+      );
+      if queued.is_err() {
+        return Poll::Ready(());
+      }
+    }
+    Poll::Pending
+  })
+  .await;
+}
+
+/// The futures that wait for the microtasks to be done.
+#[derive(Default)]
+struct Waiting(RefCell<Vec<std::task::Waker>>);
+
+// SAFETY: holds no JS value.
+#[allow(unsafe_code)]
+unsafe impl JsLifetime<'_> for Waiting {
+  type Changed<'to> = Waiting;
+}
+
 /// Run `future` without keeping the realm busy. In a realm whose loop polls no
 /// background set it is an ordinary one.
 pub(crate) fn spawn<'js>(ctx: &Ctx<'js>, future: impl Future<Output = ()> + 'js) {

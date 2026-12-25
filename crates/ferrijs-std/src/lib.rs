@@ -57,8 +57,6 @@ mod navigator;
 /// The Node modules, and what they share.
 pub mod node;
 mod os;
-/// Path helpers `fs` needs. The `path` module itself is in [`node`].
-mod pathutil;
 mod perf_hooks;
 pub mod permissions;
 pub mod stream_web;

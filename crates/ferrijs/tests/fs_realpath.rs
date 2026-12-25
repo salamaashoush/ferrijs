@@ -101,7 +101,7 @@ async fn resolving_needs_the_read_grant_of_where_the_path_leads() -> Result<(), 
 }
 
 #[tokio::test]
-async fn a_buffer_answer_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+async fn the_answer_may_be_a_buffer() -> Result<(), Box<dyn std::error::Error>> {
   let dir = tempfile::tempdir()?;
   let root = dunce::canonicalize(dir.path())?;
   let rt = Runtime::builder()
@@ -111,16 +111,19 @@ async fn a_buffer_answer_is_refused() -> Result<(), Box<dyn std::error::Error>> 
   let run = rt
     .eval_script(
       "const fs = require('node:fs');
-       const name = f => { try { f(); return 'returned'; } catch (e) { return e.name; } };
+       const shown = answer => [Buffer.isBuffer(answer), answer.toString()];
        return [
-         name(() => fs.realpathSync(args[0], 'buffer')),
-         name(() => fs.realpathSync(args[0], { encoding: 'buffer' })),
-         await fs.promises.realpath(args[0], 'buffer').then(() => 'returned', e => e.name),
+         shown(fs.realpathSync(args[0], 'buffer')),
+         shown(fs.realpathSync(args[0], { encoding: 'buffer' })),
+         shown(await fs.promises.realpath(args[0], 'buffer')),
        ];",
       &[serde_json::json!(root)],
       RunOptions::default(),
     )
     .await;
-  assert_eq!(run.result?, serde_json::json!(["TypeError", "TypeError", "TypeError"]));
+  assert_eq!(
+    run.result?,
+    serde_json::json!([[true, root], [true, root], [true, root]])
+  );
   Ok(())
 }

@@ -11,7 +11,7 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["brotli", "crypto", "net", "tls", "urlpattern", "zstd"]
+default = ["brotli", "crypto", "net", "tls", "urlpattern", "watch", "zstd"]
 # `node:crypto` and the WebCrypto globals. Without it neither exists.
 crypto = [
   "dep:aes-gcm",
@@ -43,6 +43,8 @@ net = ["tokio/net"]
 tls = ["net", "dep:rustls", "dep:rustls-platform-verifier", "dep:tokio-rustls"]
 # The `URLPattern` global.
 urlpattern = ["dep:urlpattern"]
+# `fs.watch`. Without it that function says it is unavailable.
+watch = ["dep:notify"]
 
 [dependencies]
 futures-util = { workspace = true }
@@ -104,6 +106,8 @@ rustls-platform-verifier = { version = "0.7", optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"], optional = true }
 # `tty` calls `isatty` on every platform, so this is not unix-only.
 libc = { workspace = true }
+# What the system tells of changed files, for `fs.watch`.
+notify = { version = "9", optional = true }
 # `fs.realpath` answers a path without the `\\?\` prefix Windows puts on
 # a canonical one.
 dunce = "1"

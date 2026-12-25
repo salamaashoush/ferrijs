@@ -283,6 +283,21 @@ impl<'js> ReadableStream<'js> {
     })
   }
 
+  /// Cancel it, whoever holds its lock.
+  ///
+  /// # Errors
+  ///
+  /// When the engine is out of memory.
+  pub fn end(&self) -> Result<()> {
+    within(self.0.ctx(), |w| {
+      let stream = w.this_readable(Ref::of(&self.0))?;
+      readable::cancel(w, &stream, w.undefined().by_ref())?
+        .by_ref()
+        .mark_handled();
+      Ok(())
+    })
+  }
+
   /// Lock it, to read from Rust.
   ///
   /// # Errors

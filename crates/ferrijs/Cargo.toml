@@ -13,7 +13,7 @@ categories.workspace = true
 workspace = true
 
 [features]
-default = ["brotli", "crypto", "fetch", "napi", "net", "tls", "urlpattern", "zstd"]
+default = ["brotli", "crypto", "fetch", "napi", "net", "tls", "urlpattern", "watch", "zstd"]
 # `node:crypto` and WebCrypto, and the brotli and zstd halves of `node:zlib`.
 # Each is absent from the realm when off, and most of a small host's binary
 # when on.
@@ -26,6 +26,8 @@ net = ["ferrijs-std/net"]
 tls = ["net", "ferrijs-std/tls"]
 # The `URLPattern` global.
 urlpattern = ["ferrijs-std/urlpattern"]
+# `fs.watch`.
+watch = ["ferrijs-std/watch"]
 # Zero-copy `bytes::Bytes` / `bytes::BytesMut` <-> JS `ArrayBuffer` conversions.
 bytes = ["dep:bytes"]
 # The WHATWG `fetch` global with `Headers` / `Request` / `Response` over

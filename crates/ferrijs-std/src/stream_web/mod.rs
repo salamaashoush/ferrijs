@@ -299,15 +299,7 @@ impl<'a, 'js> W<'a, 'js> {
 
   /// `ERR_INVALID_ARG_VALUE`
   fn invalid_value(self, kind: &str, name: &str, value: Ref<'_, '_>) -> rquickjs::Error {
-    let shown = crate::node::util::inspect_function(self.ctx)
-      .and_then(|inspect| inspect.call::<_, String>((value.to_value(self.ctx),)));
-    let shown = match shown {
-      Ok(shown) => shown,
-      Err(error) => return error,
-    };
-    let what = if name.contains('.') { "property" } else { "argument" };
-    let message = format!("The {what} '{name}' is invalid. Received {shown}");
-    coded(self.ctx, kind, "ERR_INVALID_ARG_VALUE", &message)
+    crate::node::check::invalid_value(self.ctx, kind, name, &value.to_value(self.ctx), "is invalid")
   }
 
   /// A dictionary: `undefined` and `null` are an empty one.

@@ -23,6 +23,22 @@ pub(crate) fn out_of_range(ctx: &Ctx<'_>, name: &str, range: &str, value: &Value
   coded(ctx, "RangeError", "ERR_OUT_OF_RANGE", &message)
 }
 
+/// `ERR_INVALID_ARG_VALUE`, of the class `kind`. `reason` reads on from the name.
+pub(crate) fn invalid_value(ctx: &Ctx<'_>, kind: &str, name: &str, value: &Value<'_>, reason: &str) -> rquickjs::Error {
+  let shown =
+    super::util::inspect_function(value.ctx()).and_then(|inspect| inspect.call::<_, String>((value.clone(),)));
+  let mut shown = match shown {
+    Ok(shown) => shown,
+    Err(error) => return error,
+  };
+  if shown.chars().count() > 128 {
+    shown = shown.chars().take(128).collect::<String>() + "...";
+  }
+  let what = if name.contains('.') { "property" } else { "argument" };
+  let message = format!("The {what} '{name}' {reason}. Received {shown}");
+  coded(ctx, kind, "ERR_INVALID_ARG_VALUE", &message)
+}
+
 pub(crate) fn function(ctx: &Ctx<'_>, value: &Value<'_>, name: &str) -> Result<()> {
   if value.is_function() {
     return Ok(());

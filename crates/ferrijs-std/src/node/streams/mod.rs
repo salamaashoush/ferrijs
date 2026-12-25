@@ -102,6 +102,7 @@ pub(crate) struct Streams<'js> {
   symbols: Symbols<'js>,
   /// The water marks a stream has when it asks for none.
   mark_bytes: Cell<f64>,
+  told_bytes: Cell<bool>,
   mark_objects: Cell<f64>,
 }
 
@@ -441,6 +442,19 @@ impl<'a, 'js> K<'a, 'js> {
   }
 }
 
+/// What `setDefaultHighWaterMark` was told for bytes, if it was.
+pub(crate) fn user_high_water_mark(ctx: &Ctx<'_>) -> Result<Option<f64>> {
+  let streams = streams(ctx)?;
+  Ok(streams.told_bytes.get().then(|| streams.mark_bytes.get()))
+}
+
+/// Fail a stream as its own code would, for code outside of here.
+pub(crate) fn error_or_destroy<'js>(ctx: &Ctx<'js>, stream: &Object<'js>, error: &Value<'js>) -> Result<()> {
+  let streams = streams(ctx)?;
+  let k = K { ctx, s: &streams };
+  destroy::error_or_destroy(k, Ref::of(stream.as_value()), Ref::of(error), false)
+}
+
 /// Everything `node:stream` exports, on `Stream` itself.
 pub(super) fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let events = crate::modules::events_namespace(ctx)?;
@@ -519,6 +533,7 @@ pub(super) fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
       async_iterator: known("asyncIterator")?,
     },
     mark_bytes: Cell::new(65_536.0),
+    told_bytes: Cell::new(false),
     mark_objects: Cell::new(16.0),
   };
   let _ = (nothing, ctx.store_userdata(Loaded(Rc::new(streams))));
