@@ -69,7 +69,7 @@ rquickjs = { version = "0.15", features = [
   "allocator",
   "disable-assertions",
 ] }
-libmimalloc-sys = { version = "0.1", features = ["extended"] }
+libmimalloc-sys = "3.7"
 # Each crate names the tokio features it uses.
 tokio = { version = "1", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["async-await", "async-await-macro", "std"] }
