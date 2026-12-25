@@ -12,8 +12,9 @@ use super::{http, instance_warning};
 use crate::node::async_context;
 use crate::node::check;
 use crate::node::net::args::{emit, flag, invoke, is, made, number, this};
-use crate::node::net::{is_ip, time};
+use crate::node::net::{Handle, is_ip, time};
 use crate::node::render::text_of;
+use crate::utils::instance::instance;
 use crate::utils::literal::Literal as _;
 use crate::utils::native::{Call, Native, apply, assign, class, methods, native};
 use crate::utils::raw::Ref;
@@ -136,6 +137,10 @@ const FREE: Native = |call| {
   if let Some(requests) = list(&agent, "requests", &name)?
     && !requests.is_empty()
   {
+    if has_pending_read(&socket)? {
+      // The request that waits gets another, once this is closed.
+      return destroy();
+    }
     let request: Object<'_> = take(&requests, "shift")?.get()?;
     let frame: Value<'_> = request.read("_frame")?;
     request.remove("_frame")?;
@@ -321,6 +326,13 @@ fn is_expired(socket: &Object<'_>) -> Result<bool> {
   Ok(limit > 0.0 && socket.read::<Value<'_>>("_timer")?.is_object() && time() - last >= limit)
 }
 
+/// Whether anything came on a socket since the last answer on it was over. Whoever
+/// has it next would take that for their own answer.
+pub(super) fn has_pending_read<'js>(socket: &Object<'js>) -> Result<bool> {
+  let handle: Value<'js> = socket.read("_handle")?;
+  Ok(instance::<Handle<'js>>(&handle).is_some_and(|handle| handle.borrow().has_pending_read()))
+}
+
 /// One that is kept for `name` and still good.
 fn find_free<'js>(agent: &Object<'js>, name: &str) -> Result<Option<Object<'js>>> {
   let Some(free) = list(agent, "freeSockets", name)? else {
@@ -333,7 +345,7 @@ fn find_free<'js>(agent: &Object<'js>, name: &str) -> Result<Option<Object<'js>>
   let mut found = None;
   while !free.is_empty() {
     let socket: Object<'js> = take(&free, if first { "shift" } else { "pop" })?.get()?;
-    if !is(&socket, "destroyed")? && !is_expired(&socket)? {
+    if !is(&socket, "destroyed")? && !is_expired(&socket)? && !has_pending_read(&socket)? {
       found = Some(socket);
       break;
     }

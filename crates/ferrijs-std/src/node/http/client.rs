@@ -8,6 +8,7 @@ use rquickjs::function::Constructor;
 use rquickjs::object::Property;
 use rquickjs::{Class, Ctx, Function, IntoJs as _, JsLifetime, Object, Result, Value};
 
+use super::agent::has_pending_read;
 use super::outgoing::{self, Message, message};
 use super::server::{MAX_HEADER, allow_fields, faulty, hear, max_header, reset, unhear};
 use super::wire::{Flow, Head, Reading, Sink, is_token};
@@ -1082,7 +1083,12 @@ fn give_up<'js>(ctx: &Ctx<'js>, request: &Object<'js>, error: &Value<'js>, told:
 fn on_socket<'js>(ctx: &Ctx<'js>, request: &Object<'js>, socket: &Value<'js>, error: &Value<'js>) -> Result<()> {
   let failed = check::truthy(error)?;
   if !failed && !is(request, "destroyed")? {
-    return begin(ctx, request, &socket.get()?);
+    let socket: Object<'js> = socket.get()?;
+    if is(request, "reusedSocket")? && has_pending_read(&socket)? {
+      let error = reset(ctx, "socket hang up")?;
+      return on_socket(ctx, request, socket.as_value(), &error);
+    }
+    return begin(ctx, request, &socket);
   }
   request.write("destroyed", true)?;
   let reason: Value<'js> = if failed {

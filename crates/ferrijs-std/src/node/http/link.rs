@@ -24,7 +24,7 @@ use super::wire::{self, Fault, Flow, Head, Place, Reading, Sink, latin1, with_co
 use super::{Http, http, incoming};
 use crate::buffer::Buffer;
 use crate::node::net::args::{emit, invoke};
-use crate::node::net::{Handle, Order, Orders, Shared, hears, relay};
+use crate::node::net::{Handle, Order, Orders, Shared, hears, let_go, relay};
 use crate::node::streams::{K, streams, writes_nothing};
 use crate::node::{check, system_error};
 use crate::uncaught::tick;
@@ -60,6 +60,8 @@ pub struct HttpLink<'js> {
   /// Whether the connection outlives it.
   keep: Cell<bool>,
   idle: Cell<bool>,
+  /// Whether anything has come.
+  has_begun: Cell<bool>,
   /// Whether nobody listened when the answer in progress ended.
   unheard: Cell<bool>,
   /// Whether nothing more comes of the connection.
@@ -105,7 +107,7 @@ impl HttpLink<'_> {
   }
 
   pub(super) fn is_idle(&self) -> bool {
-    self.exchange.borrow().is_none()
+    self.idle.get() || !self.has_begun.get()
   }
 
   pub(super) fn idles(&self) -> f64 {
@@ -740,6 +742,7 @@ impl<'js> Talk<'js> {
         done: Cell::new(false),
         keep: Cell::new(true),
         idle: Cell::new(false),
+        has_begun: Cell::new(false),
         unheard: Cell::new(false),
         over: Cell::new(false),
         pending: Cell::new(0),
@@ -870,7 +873,9 @@ impl<'js> Talk<'js> {
       } else if self.link.borrow().idle.get() && at == bytes.len() {
         Some(self.idles)
       } else {
-        Some(self.heads)
+        // A head is part of its request, and has to keep to both.
+        let limits = [self.heads, self.requests];
+        limits.into_iter().filter(|limit| !limit.is_zero()).min()
       }
       .filter(|limit| !limit.is_zero());
       if at > 0 {
@@ -953,6 +958,7 @@ impl<'js> Talk<'js> {
         },
         Next::Read(Ok(_)) => {
           shared.tried(&self.ctx);
+          self.link.borrow().has_begun.set(true);
           if self.link.borrow().idle.get() && !waiting {
             // The head's own clock starts with its first byte.
             self.link.borrow().idle.set(false);
@@ -974,7 +980,7 @@ impl<'js> Talk<'js> {
     }
     shared.close();
     self.report(self.over());
-    drop(shared.stream.take());
+    let_go(&shared, &mut orders);
   }
 
   /// The connection is over: nobody is to find it among the server's.

@@ -125,7 +125,8 @@ const CLOSE_IDLE: Native = |call| {
     } else if let Some(conversation) = instance::<Conversation<'_>>(&one) {
       let (socket, begun) = {
         let conversation = conversation.borrow();
-        (conversation.socket.clone(), conversation.since.get().is_some())
+        let begun = conversation.has_begun.get() && conversation.since.get().is_some();
+        (conversation.socket.clone(), begun)
       };
       let answer: Value<'_> = socket.get(http.n.message.atom())?;
       let answers = match answer.as_object() {
@@ -297,6 +298,11 @@ pub struct Conversation<'js> {
   busy: Cell<bool>,
   /// Whether nothing more is to be read.
   over: Cell<bool>,
+  /// Whether anything has come.
+  has_begun: Cell<bool>,
+  has_failed: Cell<bool>,
+  /// What was wrong with it, which is then wrong with whatever follows.
+  fault: Cell<Option<Fault>>,
   /// The request that is arriving, or arrived last.
   incoming: RefCell<Option<Object<'js>>>,
   /// Those not answered yet, and the answers that wait for their turn.
@@ -423,6 +429,9 @@ pub(super) fn converse<'js>(
       unread: RefCell::default(),
       busy: Cell::new(false),
       over: Cell::new(false),
+      has_begun: Cell::new(false),
+      has_failed: Cell::new(false),
+      fault: Cell::new(None),
       incoming: RefCell::default(),
       requests: RefCell::default(),
       waiting: RefCell::default(),
@@ -551,12 +560,14 @@ fn fail<'js>(ctx: &Ctx<'js>, conversation: &Held<'js>, error: &Value<'js>) -> Re
     (conversation.server.clone(), conversation.socket.clone())
   };
   // Only the first is of interest, and the rest are not to end the program.
-  let listener = conversation.borrow().listeners.borrow().first().cloned();
-  if let Some(listener) = listener {
-    invoke(&socket, "removeListener", &["error".into_js(ctx)?, listener])?;
+  if !conversation.borrow().has_failed.replace(true) {
+    let listener = conversation.borrow().listeners.borrow().first().cloned();
+    if let Some(listener) = listener {
+      invoke(&socket, "removeListener", &["error".into_js(ctx)?, listener])?;
+    }
+    let quiet = native(ctx, "", 1, &[], |call| call.undefined())?;
+    invoke(&socket, "on", &["error".into_js(ctx)?, quiet.into_value()])?;
   }
-  let quiet = native(ctx, "", 1, &[], |call| call.undefined())?;
-  invoke(&socket, "on", &["error".into_js(ctx)?, quiet.into_value()])?;
   let http = http(ctx)?;
   let answer: Value<'js> = socket.get(http.n.message.atom())?;
   let begun = match answer.as_object() {
@@ -569,11 +580,12 @@ fn fail<'js>(ctx: &Ctx<'js>, conversation: &Held<'js>, error: &Value<'js>) -> Re
 fn ended<'js>(ctx: &Ctx<'js>, conversation: &Held<'js>) -> Result<()> {
   let (server, socket, cut) = {
     let conversation = conversation.borrow();
-    let cut = !conversation.unread.borrow().is_empty()
-      || conversation
-        .reading
-        .try_borrow()
-        .is_ok_and(|reading| reading.is_within());
+    let cut = conversation.fault.get().is_none()
+      && (!conversation.unread.borrow().is_empty()
+        || conversation
+          .reading
+          .try_borrow()
+          .is_ok_and(|reading| reading.is_within()));
     (conversation.server.clone(), conversation.socket.clone(), cut)
   };
   if cut {
@@ -625,8 +637,17 @@ struct Turn<'a, 'js> {
 }
 
 fn feed<'js>(ctx: &Ctx<'js>, conversation: &Held<'js>, chunk: Vec<u8>) -> Result<()> {
+  let known = conversation.borrow().fault.get();
+  if let Some(fault) = known {
+    let socket = conversation.borrow().socket.clone();
+    if is(&socket, "destroyed")? {
+      return Ok(());
+    }
+    return fail(ctx, conversation, &faulty(ctx, fault, &chunk, 0)?);
+  }
   {
     let conversation = conversation.borrow();
+    conversation.has_begun.set(true);
     if conversation.over.get() {
       return Ok(());
     }
@@ -665,7 +686,7 @@ fn go_through<'js>(ctx: &Ctx<'js>, conversation: &Held<'js>, chunk: &[u8]) -> Re
     let (read, flow) = match outcome {
       Ok(outcome) => outcome,
       Err(fault) => {
-        conversation.borrow().over.set(true);
+        conversation.borrow().fault.set(Some(fault));
         let parsed = conversation.borrow().reading.borrow().parsed();
         // Of what came last, and not of what it was put behind.
         let parsed = parsed.saturating_sub(bytes.len().saturating_sub(chunk.len()));

@@ -28,7 +28,7 @@ pub(super) use socket::{adopt, hears};
 pub(super) use socket::{now as time, send_past_stream};
 pub(super) use wire::{Handle, Shared, Stream, over};
 #[cfg(feature = "net")]
-pub(super) use wire::{Order, Orders, relay, resolve};
+pub(super) use wire::{Order, Orders, let_go, relay, resolve};
 #[cfg(feature = "tls")]
 pub(super) use wire::{Under, pair};
 

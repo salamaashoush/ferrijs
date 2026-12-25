@@ -66,6 +66,8 @@ pub(in crate::node) struct Shared {
   pub exclusive: Cell<bool>,
   /// Whether it is to end with a reset rather than a goodbye.
   resets: Cell<bool>,
+  /// Whether something was read that the script has yet to hear of.
+  arriving: Cell<bool>,
   /// How much is read at once, where that is less than usual.
   most: Cell<Option<usize>>,
   /// How many bytes came, and how many were given to be sent.
@@ -668,6 +670,32 @@ impl<'js> Handle<'js> {
     Err(io::Error::from_raw_os_error(libc::EBADF))
   }
 
+  /// Whether anything came that nobody has read, by what the system knows now.
+  #[cfg(unix)]
+  #[allow(unsafe_code)]
+  pub(in crate::node) fn has_pending_read(&self) -> bool {
+    use std::os::fd::AsRawFd as _;
+
+    let descriptor = match &*self.shared.stream.borrow() {
+      Some(Stream::Unix(stream)) => stream.as_raw_fd(),
+      Some(stream) => match stream.tcp() {
+        Some(stream) => stream.as_raw_fd(),
+        None => return self.shared.arriving.get(),
+      },
+      None => return false,
+    };
+    let mut byte = 0u8;
+    let flags = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+    // SAFETY: the descriptor of a live stream, and room for the one byte.
+    let count = unsafe { libc::recv(descriptor, (&raw mut byte).cast(), 1, flags) };
+    self.shared.arriving.get() || count > 0
+  }
+
+  #[cfg(not(unix))]
+  pub(in crate::node) fn has_pending_read(&self) -> bool {
+    self.shared.arriving.get()
+  }
+
   /// Read no more than that at once.
   pub fn read_at_most(&self, count: usize) {
     self.shared.most.set(Some(count));
@@ -1045,7 +1073,9 @@ pub(in crate::node) async fn relay<'js>(
           .map(|read| Some(read.map(|()| into.filled().len())))
       });
       let read = read.await;
+      shared.arriving.set(matches!(read, Some(Ok(1..))));
       turn(&ctx).await;
+      shared.arriving.set(false);
       match read {
         // Closed by what had its turn first.
         _ if shared.closed.get() => return,
@@ -1129,6 +1159,11 @@ pub(in crate::node) async fn relay<'js>(
     () = shared.until(|s| s.closed.get()) => {},
     _ = async { tokio::join!(reads, writes) } => {},
   }
+  let_go(&shared, &mut orders);
+}
+
+/// Close a connection, or reset it where that was asked for.
+pub(in crate::node) fn let_go(shared: &Shared, orders: &mut Orders<'_>) {
   shared.close();
   let Some(mut stream) = shared.stream.take() else {
     return;

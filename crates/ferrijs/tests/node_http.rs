@@ -324,3 +324,21 @@ async fn a_handler_may_use_the_socket_of_its_request() {
     ])
   );
 }
+
+/// What arrives where it should not: bytes behind an answer, more of what is no
+/// request, a reset, nothing at all, and half a request behind a whole one.
+#[tokio::test]
+async fn a_connection_that_goes_wrong_ends_as_in_node() {
+  let out = eval(loopback(), include_str!("fixtures/http_on_the_wire.js")).await;
+  let wrong = json!(["HPE_INVALID_METHOD", "*", 1]);
+  assert_eq!(
+    out,
+    json!([
+      [["1", "own"], ["2", "own"], ["3", "own"]],
+      [wrong, wrong, wrong],
+      "ECONNRESET",
+      "closed",
+      ["HTTP/1.1 200 OK", "HTTP/1.1 408 Request Timeout"],
+    ])
+  );
+}
