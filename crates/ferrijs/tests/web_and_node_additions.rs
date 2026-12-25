@@ -437,3 +437,14 @@ async fn immediates_yield_to_timers_and_can_be_cleared() {
   .expect("script");
   assert_eq!(out, json!([["microtask", "immediate"], true]));
 }
+
+#[tokio::test]
+async fn create_require_takes_a_file_and_nothing_else() {
+  let source = "const { createRequire } = require('module'); const said = (from) => { try { createRequire(from); return 'fine' } catch (error) { return error.code } };
+    return [said('/a/b.js'), said('file:///a/b.js'), said(new URL('file:///a/')), said('../'), said('https://acme.example/x.js'), said({})];";
+  let realm = Runtime::builder().build().await.expect("runtime");
+  let run = realm.eval_script(source, &[], RunOptions::default()).await;
+  let wrong = "ERR_INVALID_ARG_VALUE";
+  let expected = serde_json::json!(["fine", "fine", "fine", wrong, wrong, wrong]);
+  assert_eq!(run.result.expect("the script runs"), expected);
+}

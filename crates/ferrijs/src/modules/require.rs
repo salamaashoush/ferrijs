@@ -616,7 +616,12 @@ fn build_require_fn<'js>(
     let sym_val: Value<'js> = sym_for.call(("ferrijs.requireForFile",))?;
     let sym_atom = Atom::from_value(ctx.clone(), &sym_val)?;
     let for_file = Function::new(ctx.clone(), move |ctx: Ctx<'js>, filename: String| {
-      let base = parse_create_require_base(&ctx, &filename)?;
+      let filename = match url::Url::parse(&filename) {
+        Ok(url) if url.scheme() == "file" => url.to_file_path().unwrap_or_default(),
+        _ => PathBuf::from(filename),
+      };
+      let base = filename.parent().filter(|base| !base.as_os_str().is_empty());
+      let base = base.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
       build_require_fn(&ctx, state.clone(), Some(base), false)
     })?;
     require.set(sym_atom, for_file)?;
@@ -672,40 +677,32 @@ pub(crate) fn install_with_policy(
   ctx.globals().set("require", require)
 }
 
-/// Convert a `createRequire(filenameOrUrl)` argument (file path or `file://` URL) into its base directory.
-fn parse_create_require_base(ctx: &Ctx<'_>, input: &str) -> rquickjs::Result<PathBuf> {
-  let file_path = if input.starts_with("file://") {
-    let url = url::Url::parse(input)
-      .map_err(|e| Exception::throw_type(ctx, &format!("createRequire: invalid URL '{input}': {e}")))?;
-    url
-      .to_file_path()
-      .map_err(|()| Exception::throw_type(ctx, &format!("createRequire: URL '{input}' is not a file path")))?
-  } else {
-    PathBuf::from(input)
+/// The directory that `createRequire(filename)` looks from: that of a file which need
+/// not be there, or one that ends in a slash.
+fn directory_of(ctx: &Ctx<'_>, filename: &Value<'_>) -> rquickjs::Result<PathBuf> {
+  let wrong = || {
+    let reason = "must be a file URL object, file URL string, or absolute path string";
+    ferrijs_std::node::check::invalid_value(ctx, "TypeError", "filename", filename, reason)
   };
-  Ok(
-    file_path
-      .parent()
-      .filter(|p| !p.as_os_str().is_empty())
-      .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
-  )
+  let given = match filename.as_object() {
+    Some(url) => url.get::<_, Value<'_>>("href")?,
+    None => filename.clone(),
+  };
+  let given = given.as_string().ok_or_else(wrong)?.to_string()?;
+  let path = if Path::new(&given).is_absolute() {
+    PathBuf::from(&given)
+  } else {
+    let url = url::Url::parse(&given).ok().filter(|url| url.scheme() == "file");
+    url.and_then(|url| url.to_file_path().ok()).ok_or_else(wrong)?
+  };
+  if given.ends_with('/') {
+    return Ok(path);
+  }
+  Ok(path.parent().map_or_else(|| path.clone(), Path::to_path_buf))
 }
 
 fn create_require<'js>(ctx: Ctx<'js>, filename: Value<'js>) -> rquickjs::Result<Function<'js>> {
-  let raw = if let Some(s) = filename.as_string() {
-    s.to_string()?
-  } else if let Some(obj) = filename.as_object() {
-    // Support `URL` instances (`createRequire(new URL(import.meta.url))`).
-    obj
-      .get::<_, String>("href")
-      .map_err(|_| Exception::throw_type(&ctx, "createRequire expects a file path or file URL"))?
-  } else {
-    return Err(Exception::throw_type(
-      &ctx,
-      "createRequire expects a file path or file URL",
-    ));
-  };
-  let base = parse_create_require_base(&ctx, &raw)?;
+  let base = directory_of(&ctx, &filename)?;
   let state = ctx
     .userdata::<RequireState>()
     .map(|ud| (*ud).clone())

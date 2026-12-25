@@ -593,9 +593,54 @@ fn output<'js>(ctx: &Ctx<'js>, emitter: &Object<'js>, level: &str, fd: i32) -> R
   output.set("writable", true)?;
   output.set("writableLength", 0)?;
   let level = rquickjs::String::from_str(ctx.clone(), level)?.into_value();
-  output.set("write", native(ctx, "write", 3, &[level], write)?)?;
+  let held = [
+    native(ctx, "write", 3, &[level], write)?.into_value(),
+    Value::new_bool(ctx.clone(), fd == 2),
+  ];
+  accessor(
+    &output,
+    true,
+    "write",
+    &held,
+    |call| {
+      let own = own_write(call.ctx(), call.held_ref(1).is_true());
+      Ok(own.map_or_else(|| call.held(0), |(_, write)| write.into_value()))
+    },
+    Some(|call| {
+      let given = call.arg(0);
+      let own = given.as_function().filter(|_| given != call.held(0)).cloned();
+      let own = own
+        .zip(call.this().into_object())
+        .map(|(write, stream)| (stream, write));
+      if call.ctx().userdata::<Taken<'_>>().is_none() {
+        crate::utils::userdata::keep(call.ctx(), Taken::default());
+      }
+      if let Some(taken) = call.ctx().userdata::<Taken<'_>>() {
+        taken.0.borrow_mut()[usize::from(call.held_ref(1).is_true())] = own;
+      }
+      call.undefined()
+    }),
+  )?;
   methods(&output, true, OUTPUT)?;
   Ok(output)
+}
+
+/// What a script has in the place of `write`, of each output with that.
+#[derive(Default)]
+struct Taken<'js>(std::cell::RefCell<[Option<(Object<'js>, Function<'js>)>; 2]>);
+
+// SAFETY: the values are of the context the userdata is stored on; `Changed` only
+// renames that lifetime.
+#[allow(unsafe_code)]
+unsafe impl<'js> rquickjs::JsLifetime<'js> for Taken<'js> {
+  type Changed<'to> = Taken<'to>;
+}
+
+/// `process.stdout`, or `stderr`, and its `write`, where a script put one of its own there.
+#[must_use]
+pub fn own_write<'js>(ctx: &Ctx<'js>, is_error: bool) -> Option<(Object<'js>, Function<'js>)> {
+  let taken = ctx.userdata::<Taken<'js>>()?;
+  taken.0.borrow()[usize::from(is_error)].clone()
 }
 
 const OUTPUT: &[(&str, i32, Native)] = &[

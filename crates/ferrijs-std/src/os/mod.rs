@@ -95,7 +95,7 @@ pub fn fill(target: &Object<'_>) -> Result<()> {
   target.set("constants", constants::constants(target.ctx())?)?;
   target.set("devNull", DEV_NULL)?;
   target.set("endianness", Func::from(get_endianness))?;
-  target.set("EOL", EOL)?;
+  target.prop("EOL", rquickjs::object::Property::from(EOL).enumerable())?;
   target.set(
     "getPriority",
     Func::from(|ctx: Ctx<'_>, who: Opt<u32>| -> Result<i32> {

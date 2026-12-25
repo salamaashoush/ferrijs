@@ -211,24 +211,51 @@ impl ConsoleSlot {
   }
 }
 
-/// Push one rendered message, indented by the current `console.group` depth
-/// (Node indents every line of a multi-line message).
-pub(crate) fn emit(slot: &ConsoleSlot, level: ConsoleLevel, message: String) {
-  if !slot.is_enabled() {
-    return;
-  }
+/// A message as it is written within the groups that are open: each line of it is
+/// indented, as in Node.
+fn indented(slot: &ConsoleSlot, message: String) -> String {
   let indent = slot.state.indent.load(Ordering::Relaxed);
   if indent == 0 {
-    slot.with_capture(|c| c.push(level, message));
-    return;
+    return message;
   }
   let prefix = " ".repeat(indent * slot.state.width.unwrap_or(2));
-  let indented = message
-    .split('\n')
-    .map(|line| format!("{prefix}{line}"))
-    .collect::<Vec<_>>()
-    .join("\n");
-  slot.with_capture(|c| c.push(level, indented));
+  let lines = message.split('\n').map(|line| format!("{prefix}{line}"));
+  lines.collect::<Vec<_>>().join("\n")
+}
+
+/// Push one rendered message.
+pub(crate) fn emit(slot: &ConsoleSlot, level: ConsoleLevel, message: String) {
+  if slot.is_enabled() {
+    let message = indented(slot, message);
+    slot.with_capture(|c| c.push(level, message));
+  }
+}
+
+/// [`emit`], or what a script has in the place of the `write` of `process.stdout`: that
+/// is how it reads what it logs.
+fn say(ctx: &Ctx<'_>, slot: &ConsoleSlot, level: ConsoleLevel, message: String) -> rquickjs::Result<()> {
+  let to_error = matches!(level, ConsoleLevel::Warn | ConsoleLevel::Error | ConsoleLevel::Trace);
+  if let Some((stream, write)) = ferrijs_std::node::process::own_write(ctx, to_error)
+    && ctx
+      .userdata::<ConsoleSlotUd>()
+      .is_some_and(|own| std::ptr::eq(&raw const *own.0, slot))
+  {
+    let line = indented(slot, message) + "\n";
+    let Err(error) = write.call::<_, ()>((rquickjs::function::This(stream), line)) else {
+      return Ok(());
+    };
+    let error = ferrijs_std::utils::native::caught(ctx, error)?;
+    // Nobody logs to have that throw. A call too many is not the stream's fault, though.
+    let message = error
+      .as_object()
+      .and_then(|error| error.get::<_, String>("message").ok());
+    if message.is_some_and(|message| message.contains("call stack size")) {
+      return Err(ctx.throw(error));
+    }
+    return Ok(());
+  }
+  emit(slot, level, message);
+  Ok(())
 }
 
 type Label<'js> = rquickjs::function::Opt<Value<'js>>;
@@ -449,8 +476,13 @@ unsafe extern "C" fn console_log_cfunc(
   if unsafe { inspector.args_raw(&ctx, &mut msg, args_ptr, n) }.is_err() {
     return rquickjs::qjs::JS_EXCEPTION;
   }
-  emit(&ud.0, level, msg);
-  rquickjs::qjs::JS_UNDEFINED
+  let slot = Arc::clone(&ud.0);
+  // What a script put in the place of a stream's `write` runs in here.
+  drop(ud);
+  match say(&ctx, &slot, level, msg) {
+    Ok(()) => rquickjs::qjs::JS_UNDEFINED,
+    Err(_) => rquickjs::qjs::JS_EXCEPTION,
+  }
 }
 
 /// Install the `console` global writing through `slot`.
@@ -479,11 +511,10 @@ pub(crate) fn console_over<'js>(ctx: &Ctx<'js>, slot: &Arc<ConsoleSlot>) -> rqui
   for (name, level) in LOGGING {
     let slot = Arc::clone(slot);
     let inspector = Inspector::new(slot.with_capture(|capture| capture.styled_for(level)).unwrap_or(false));
-    let log = move |args: Rest<Value<'_>>| -> rquickjs::Result<()> {
+    let log = move |ctx: Ctx<'_>, args: Rest<Value<'_>>| -> rquickjs::Result<()> {
       let mut message = String::with_capacity(64);
       inspector.args(&mut message, &args.0)?;
-      emit(&slot, level, message);
-      Ok(())
+      say(&ctx, &slot, level, message)
     };
     console.set(name, Func::from(log))?;
   }
@@ -519,7 +550,7 @@ fn fill(console: &Object<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
         }
         // The capture-site stack: an Exception built here carries the JS
         // frames below this native call.
-        if let Some(stack) = rquickjs::Exception::from_message(ctx, "")
+        if let Some(stack) = rquickjs::Exception::from_message(ctx.clone(), "")
           .ok()
           .and_then(|e| e.stack())
           .filter(|s| !s.is_empty())
@@ -527,8 +558,7 @@ fn fill(console: &Object<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
           msg.push('\n');
           msg.push_str(strip_ansi(&stack).trim_end());
         }
-        emit(&slot, ConsoleLevel::Trace, msg);
-        Ok(())
+        say(&ctx, &slot, ConsoleLevel::Trace, msg)
       }),
     )?;
   }
@@ -538,7 +568,7 @@ fn fill(console: &Object<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
     console.set(
       "dir",
       Func::from(
-        move |value: Value<'_>, options: rquickjs::function::Opt<Value<'_>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'_>, value: Value<'_>, options: rquickjs::function::Opt<Value<'_>>| -> rquickjs::Result<()> {
           // `{ depth: null }` means all of it, which the renderer bounds.
           let depth =
             options
@@ -565,8 +595,7 @@ fn fill(console: &Object<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
             .quoted()
             .with_depth(depth)
             .value(&mut msg, &value, 0)?;
-          emit(&slot, ConsoleLevel::Log, msg);
-          Ok(())
+          say(&ctx, &slot, ConsoleLevel::Log, msg)
         },
       ),
     )?;
@@ -577,7 +606,7 @@ fn fill(console: &Object<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
     console.set(
       "table",
       Func::from(
-        move |data: Value<'_>, columns: rquickjs::function::Opt<Value<'_>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'_>, data: Value<'_>, columns: rquickjs::function::Opt<Value<'_>>| -> rquickjs::Result<()> {
           let columns = columns.0.filter(|columns| !columns.is_undefined());
           if let Some(columns) = columns.as_ref().filter(|columns| !columns.is_array()) {
             let expected = "an instance of Array";
@@ -599,8 +628,7 @@ fn fill(console: &Object<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
             // A primitive has no table shape — Node logs it as-is.
             None => log_inspector.args(&mut msg, std::slice::from_ref(&data))?,
           }
-          emit(&slot, ConsoleLevel::Log, msg);
-          Ok(())
+          say(&ctx, &slot, ConsoleLevel::Log, msg)
         },
       ),
     )?;
@@ -610,11 +638,11 @@ fn fill(console: &Object<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
     let slot = slot.clone();
     console.set(
       name,
-      Func::from(move |args: Rest<Value<'_>>| -> rquickjs::Result<()> {
+      Func::from(move |ctx: Ctx<'_>, args: Rest<Value<'_>>| -> rquickjs::Result<()> {
         if !args.0.is_empty() {
           let mut msg = String::with_capacity(64);
           log_inspector.args(&mut msg, &args.0)?;
-          emit(&slot, ConsoleLevel::Log, msg);
+          say(&ctx, &slot, ConsoleLevel::Log, msg)?;
         }
         slot.state.indent.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -639,7 +667,7 @@ fn fill(console: &Object<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
     let slot = slot.clone();
     console.set(
       "count",
-      Func::from(move |label: Label<'_>| -> rquickjs::Result<()> {
+      Func::from(move |ctx: Ctx<'_>, label: Label<'_>| -> rquickjs::Result<()> {
         let label = label_or_default(label)?;
         slot.state.used.store(true, Ordering::Relaxed);
         let n = slot.state.counts.lock().map_or(0, |mut c| {
@@ -647,8 +675,7 @@ fn fill(console: &Object<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
           *n += 1;
           *n
         });
-        emit(&slot, ConsoleLevel::Log, format!("{}: {n}", strip_ansi(&label)));
-        Ok(())
+        say(&ctx, &slot, ConsoleLevel::Log, format!("{}: {n}", strip_ansi(&label)))
       }),
     )?;
   }
@@ -671,7 +698,7 @@ fn fill(console: &Object<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
     let slot = slot.clone();
     console.set(
       "time",
-      Func::from(move |label: Label<'_>| -> rquickjs::Result<()> {
+      Func::from(move |ctx: Ctx<'_>, label: Label<'_>| -> rquickjs::Result<()> {
         let label = label_or_default(label)?;
         slot.state.used.store(true, Ordering::Relaxed);
         let duplicate = slot
@@ -680,11 +707,12 @@ fn fill(console: &Object<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
           .lock()
           .is_ok_and(|mut t| t.insert(label.clone(), Instant::now()).is_some());
         if duplicate {
-          emit(
+          say(
+            &ctx,
             &slot,
             ConsoleLevel::Warn,
             format!("Label '{}' already exists for console.time()", strip_ansi(&label)),
-          );
+          )?;
         }
         Ok(())
       }),
@@ -695,33 +723,34 @@ fn fill(console: &Object<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
     let slot = slot.clone();
     console.set(
       name,
-      Func::from(move |label: Label<'_>, args: Rest<Value<'_>>| -> rquickjs::Result<()> {
-        let label = label_or_default(label)?;
-        let started = slot.state.timers.lock().ok().and_then(|mut t| {
-          if remove {
-            t.remove(&label)
-          } else {
-            t.get(&label).copied()
+      Func::from(
+        move |ctx: Ctx<'_>, label: Label<'_>, args: Rest<Value<'_>>| -> rquickjs::Result<()> {
+          let label = label_or_default(label)?;
+          let started = slot.state.timers.lock().ok().and_then(|mut t| {
+            if remove {
+              t.remove(&label)
+            } else {
+              t.get(&label).copied()
+            }
+          });
+          let Some(started) = started else {
+            // Node emits this through `process.emitWarning`, which lands on
+            // stderr with exactly this text.
+            return say(
+              &ctx,
+              &slot,
+              ConsoleLevel::Warn,
+              format!("No such label '{}' for console.{name}()", strip_ansi(&label)),
+            );
+          };
+          let mut msg = format!("{}: {}", strip_ansi(&label), format_duration(started.elapsed()));
+          if !args.0.is_empty() {
+            msg.push(' ');
+            log_inspector.args(&mut msg, &args.0)?;
           }
-        });
-        let Some(started) = started else {
-          // Node emits this through `process.emitWarning`, which lands on
-          // stderr with exactly this text.
-          emit(
-            &slot,
-            ConsoleLevel::Warn,
-            format!("No such label '{}' for console.{name}()", strip_ansi(&label)),
-          );
-          return Ok(());
-        };
-        let mut msg = format!("{}: {}", strip_ansi(&label), format_duration(started.elapsed()));
-        if !args.0.is_empty() {
-          msg.push(' ');
-          log_inspector.args(&mut msg, &args.0)?;
-        }
-        emit(&slot, ConsoleLevel::Log, msg);
-        Ok(())
-      }),
+          say(&ctx, &slot, ConsoleLevel::Log, msg)
+        },
+      ),
     )?;
   }
 
@@ -730,7 +759,10 @@ fn fill(console: &Object<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
     console.set(
       "assert",
       Func::from(
-        move |condition: rquickjs::function::Opt<Value<'_>>, args: Rest<Value<'_>>| -> rquickjs::Result<()> {
+        move |ctx: Ctx<'_>,
+              condition: rquickjs::function::Opt<Value<'_>>,
+              args: Rest<Value<'_>>|
+              -> rquickjs::Result<()> {
           if condition.0.as_ref().is_some_and(is_truthy) {
             return Ok(());
           }
@@ -739,8 +771,7 @@ fn fill(console: &Object<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
             msg.push_str(": ");
             error_inspector.args(&mut msg, &args.0)?;
           }
-          emit(&slot, ConsoleLevel::Error, msg);
-          Ok(())
+          say(&ctx, &slot, ConsoleLevel::Error, msg)
         },
       ),
     )?;
@@ -765,11 +796,10 @@ fn fill(console: &Object<'_>, slot: &Arc<ConsoleSlot>) -> rquickjs::Result<()> {
     let slot = slot.clone();
     console.set(
       "dirxml",
-      Func::from(move |args: Rest<Value<'_>>| -> rquickjs::Result<()> {
+      Func::from(move |ctx: Ctx<'_>, args: Rest<Value<'_>>| -> rquickjs::Result<()> {
         let mut msg = String::with_capacity(64);
         log_inspector.args(&mut msg, &args.0)?;
-        emit(&slot, ConsoleLevel::Log, msg);
-        Ok(())
+        say(&ctx, &slot, ConsoleLevel::Log, msg)
       }),
     )?;
   }

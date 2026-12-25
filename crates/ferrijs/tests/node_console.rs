@@ -157,3 +157,29 @@ async fn a_table_shows_what_node_does() {
     ])
   );
 }
+
+#[tokio::test]
+async fn a_script_reads_what_it_logs_by_the_write_it_puts_in_place() {
+  let realm = Runtime::builder().build().await.expect("a realm");
+  let source = "const { stdout, stderr } = process; const [out, err] = [stdout.write, stderr.write]; const seen = [];
+    stdout.write = function (text) { seen.push([this === stdout, text]); return true };
+    stderr.write = (text) => { seen.push(text); return true };
+    console.group('g'); console.log('a\\nb'); console.groupEnd(); console.count('k'); console.warn('w'); console.assert(false, 'x');
+    stdout.write = () => { throw new Error('ignored') }; console.log('lost');
+    stdout.write = out; stderr.write = err; console.log('told');
+    return [seen, stdout.write === out];";
+  let run = realm.eval_script(source, &[], RunOptions::default()).await;
+  let told: Vec<_> = run.console.iter().map(|entry| entry.message.as_str()).collect();
+  assert_eq!(told, ["told"]);
+  let expected = serde_json::json!([
+    [
+      [true, "g\n"],
+      [true, "  a\n  b\n"],
+      [true, "k: 1\n"],
+      "w\n",
+      "Assertion failed: x\n"
+    ],
+    true
+  ]);
+  assert_eq!(run.result.expect("the script runs"), expected);
+}
