@@ -992,7 +992,6 @@ dependencies = [
  "dunce",
  "either",
  "ferrijs-permissions",
- "flate2",
  "futures-util",
  "half",
  "hex-simd",
@@ -1017,6 +1016,7 @@ dependencies = [
  "urlpattern",
  "uuid",
  "windows-sys 0.61.2",
+ "zlib-rs",
  "zstd",
 ]
 

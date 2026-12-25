@@ -60,8 +60,7 @@ fn instance<'js>(ctx: &Ctx<'js>) -> Result<(Object<'js>, Object<'js>)> {
 }
 
 /// Whether the realm has it already.
-#[cfg(feature = "crypto")]
-pub(super) fn is_loaded(ctx: &Ctx<'_>) -> bool {
+pub(crate) fn is_loaded(ctx: &Ctx<'_>) -> bool {
   ctx.userdata::<Instance<'_>>().is_some()
 }
 

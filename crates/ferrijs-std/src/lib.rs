@@ -39,8 +39,6 @@ pub mod abort;
 pub mod background;
 pub mod buffer;
 mod call_site;
-/// Codec back-ends behind `zlib`.
-mod compression;
 pub mod context;
 #[cfg(feature = "crypto")]
 mod crypto;

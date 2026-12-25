@@ -505,7 +505,7 @@ pub fn modules() -> Vec<NodeModule> {
     NodeModule {
       specifiers: &["zlib", "node:zlib"],
       declare: declare_fn::<crate::zlib::ZlibModule>(),
-      namespace: zlib_namespace,
+      namespace: crate::zlib::namespace,
     },
     NodeModule {
       specifiers: &["string_decoder", "node:string_decoder"],
@@ -595,43 +595,6 @@ pub fn modules() -> Vec<NodeModule> {
     namespace: crate::node::crypto::namespace,
   });
   modules
-}
-
-/// `zlib`'s members, read back off the module's own default export so
-/// the ES and `require()` forms cannot list different sets.
-const ZLIB_MEMBERS: &[&str] = &[
-  "deflate",
-  "deflateSync",
-  "deflateRaw",
-  "deflateRawSync",
-  "gzip",
-  "gzipSync",
-  "inflate",
-  "inflateSync",
-  "inflateRaw",
-  "inflateRawSync",
-  "gunzip",
-  "gunzipSync",
-  #[cfg(feature = "brotli")]
-  "brotliCompress",
-  #[cfg(feature = "brotli")]
-  "brotliCompressSync",
-  #[cfg(feature = "brotli")]
-  "brotliDecompress",
-  #[cfg(feature = "brotli")]
-  "brotliDecompressSync",
-  #[cfg(feature = "zstd")]
-  "zstdCompress",
-  #[cfg(feature = "zstd")]
-  "zstdCompressSync",
-  #[cfg(feature = "zstd")]
-  "zstdDecompress",
-  #[cfg(feature = "zstd")]
-  "zstdDecompressSync",
-];
-
-fn zlib_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
-  module_default_object::<crate::zlib::ZlibModule>(ctx, "zlib", ZLIB_MEMBERS)
 }
 
 pub(crate) fn string_decoder_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {

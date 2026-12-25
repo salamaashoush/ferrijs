@@ -56,7 +56,7 @@ url = { workspace = true }
 urlpattern = { version = "0.6", optional = true }
 # gzip / deflate for `CompressionStream` / `DecompressionStream` and for
 # the `zlib` module.
-flate2 = { workspace = true, features = ["zlib-rs"] }
+zlib-rs = { version = "0.6.7", default-features = false, features = ["rust-allocator"] }
 # `zlib`'s brotli and zstd codecs. zstd has no pure-Rust encoder, so that
 # crate compiles the C library it carries.
 brotli = { version = "9", features = ["std"], default-features = false, optional = true }
