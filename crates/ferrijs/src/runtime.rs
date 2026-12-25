@@ -123,6 +123,9 @@ pub struct ProcessOptions {
   /// Whether `process.stdin` reads what this process does. Off, it is a stream
   /// that has ended.
   pub stdin: bool,
+  /// Whether the script hears the signals this process is sent. See
+  /// [`ferrijs_std::node::process::ProcessOptions::signals`].
+  pub signals: bool,
   /// Where `process.stdout` and `process.stderr` write, byte for byte, rather
   /// than a line to the console. What the redactor keeps out of that is not
   /// kept out of this.
@@ -977,6 +980,7 @@ impl Runtime {
       exec_path: config.process.exec_path.clone(),
       exec_argv: config.process.exec_argv.clone(),
       stdin: config.process.stdin,
+      signals: config.process.signals,
       output: config.process.output.clone(),
       channel: config.process.channel.clone(),
       exit: config.on_exit.clone(),
@@ -1424,6 +1428,14 @@ impl Runtime {
     };
     guard.settle();
     self.finish(outcome, started, console.as_deref(), timeout)
+  }
+
+  /// Whether nothing in the realm is pending: no timer, no request, no queued job.
+  pub async fn is_idle(&self) -> bool {
+    match &self.engine {
+      Some(engine) => !engine.is_job_pending().await && !self.addons_busy().await,
+      None => true,
+    }
   }
 
   /// Wait until nothing in the realm is pending, or something was thrown that

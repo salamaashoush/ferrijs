@@ -137,8 +137,9 @@ impl<'c, 'js> Cloning<'c, 'js> {
     if value.is_function() {
       return Err(refuse(self.ctx, &self.shown(value)));
     }
+    let is_plain = matches!(kind, Kind::Object | Kind::Arguments | Kind::Namespace);
     let copy = match kind {
-      Kind::Object | Kind::Arguments | Kind::Namespace => {
+      _ if is_plain || kind == Kind::Other && crate::node::environment::is_one(&value.to_value(self.ctx)) => {
         let copy = self.own(Object::new(self.ctx.clone())?.into_value());
         let copy = self.remember(value, copy);
         self.properties(value, copy.by_ref())?;

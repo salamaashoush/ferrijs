@@ -4,8 +4,9 @@
 //! Node's `process` is mostly ambient authority; this exposes only the
 //! members that are either inert (platform/version/timing) or supplied by
 //! the host (`env`, `cwd`, `argv`). Everything that could escape a sandbox
-//! (`binding`, `dlopen`, `chdir`, `kill`, `setuid`, real `exit`) is absent
-//! or neutered, and `env` carries exactly the variables the host passes —
+//! (`binding`, `dlopen`, `chdir`, `setuid`, real `exit`) is absent or
+//! neutered, what tells of the user or the machine or signals a process takes
+//! the grant for it, and `env` carries exactly the variables the host passes —
 //! empty unless it passes some. `exit` reaches the host only through the
 //! hook the host installs.
 //!
@@ -13,24 +14,38 @@
 //! back IS `globalThis.process`, so `import process from 'node:process'`,
 //! `require('process')` and the bare global are one object, as in Node.
 
+mod capture;
+#[cfg(unix)]
+mod signals;
+mod system;
+
+pub(crate) use capture::is_captured;
+
 use std::sync::Arc;
 use std::time::Instant;
 
+use rquickjs::atom::PredefinedAtom;
 use rquickjs::function::{Func, Opt, Rest};
 use rquickjs::{Ctx, Function, Object, Result, Value};
 
 use super::render::{text_of, with_text};
 use super::{coded, path::received};
 use crate::utils::bytes::ObjectBytes;
-use crate::utils::native::{Call, Native, getter, methods, native};
+use crate::utils::native::{Call, Native, accessor, getter, methods, native};
 
 /// The names the module re-exports. `process` itself is installed by the
 /// host; anything it does not set simply does not appear.
 pub const PROCESS_MEMBERS: &[&str] = &[
+  "abort",
+  "addUncaughtExceptionCaptureCallback",
   "arch",
   "argv",
   "argv0",
+  "availableMemory",
+  "chdir",
   "config",
+  "constrainedMemory",
+  "cpuUsage",
   "cwd",
   "emitWarning",
   "env",
@@ -39,18 +54,31 @@ pub const PROCESS_MEMBERS: &[&str] = &[
   "exit",
   "exitCode",
   "features",
+  "getegid",
+  "geteuid",
+  "getgid",
+  "getgroups",
+  "getuid",
+  "hasUncaughtExceptionCaptureCallback",
   "hrtime",
+  "kill",
+  "loadEnvFile",
   "memoryUsage",
   "nextTick",
   "permission",
   "pid",
   "platform",
+  "ppid",
+  "ref",
   "release",
+  "resourceUsage",
+  "setUncaughtExceptionCaptureCallback",
   "stderr",
   "stdin",
   "stdout",
   "title",
   "umask",
+  "unref",
   "uptime",
   "version",
   "versions",
@@ -101,6 +129,10 @@ pub struct ProcessOptions {
   /// Whether `process.stdin` is this process's own. It is a stream that has
   /// ended otherwise: nothing is typed at an embedded script.
   pub stdin: bool,
+  /// Whether the script hears the signals this process is sent, as it asks to with
+  /// `process.on('SIGINT')`. An embedded one asks in vain, since they are for its
+  /// host.
+  pub signals: bool,
   /// Where `process.stdout` and `process.stderr` write, byte for byte. `None`
   /// has them write a line to the console, which is the host's to route.
   pub output: Option<Output>,
@@ -213,6 +245,7 @@ impl std::fmt::Debug for ProcessOptions {
       .field("exec_path", &self.exec_path)
       .field("exec_argv", &self.exec_argv)
       .field("stdin", &self.stdin)
+      .field("signals", &self.signals)
       .field("output", &self.output)
       .field("channel", &self.channel.is_some())
       .finish()
@@ -247,8 +280,13 @@ fn build(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
   // and `process.addListener(...)` when they load. Nothing here emits
   // `exit`; an embedded realm ends without the host process exiting.
   let emitter: Object<'_> = crate::modules::events_namespace(ctx)?.get("prototype")?;
-  let p = Object::new(ctx.clone())?;
-  p.set_prototype(Some(&emitter))?;
+  let prototype = Object::new_proto(ctx.clone(), Some(&emitter))?;
+  crate::utils::native::class(ctx, "process", 0, &prototype, &[], |call| call.undefined())?;
+  let p = Object::new_proto(ctx.clone(), Some(&prototype))?;
+  p.prop(
+    PredefinedAtom::SymbolToStringTag,
+    rquickjs::object::Property::from("process").writable(),
+  )?;
   let identity = crate::identity::get(ctx);
 
   // -- env: the only sensitive surface, default-deny ----------------
@@ -349,14 +387,18 @@ fn build(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
   // script that relies on it fails loudly instead of silently no-oping,
   // unless the host takes the exit itself.
   match options.exit.clone() {
-    Some(hook) => p.set(
-      "exit",
-      // Through a generic fn, as `hrtime.bigint` is, so the `Ctx` and
-      // the argument share one `'js`.
-      Function::new(ctx.clone(), move |ctx, code| exit(ctx, code, &hook))?
-        .with_name("exit")?
-        .with_length(1)?,
-    )?,
+    Some(hook) => {
+      p.set(
+        "exit",
+        // Through a generic fn, as `hrtime.bigint` is, so the `Ctx` and
+        // the argument share one `'js`.
+        Function::new(ctx.clone(), move |ctx, code| exit(ctx, code, &hook))?
+          .with_name("exit")?
+          .with_length(1)?,
+      )?;
+      // As ending the process is the script's own to do, so is this.
+      methods(&p, true, &[("abort", 0, |_| std::process::abort())])?;
+    },
     None => p.set(
       "exit",
       Func::from(|code: Rest<Value<'_>>| -> rquickjs::Result<()> {
@@ -405,18 +447,24 @@ fn build(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
   freeze(ctx, &permission)?;
   p.set("permission", permission)?;
 
-  let memory = Function::new(ctx.clone(), memory_usage)?.with_name("memoryUsage")?;
+  let memory = Function::new(ctx.clone(), system::memory_usage)?.with_name("memoryUsage")?;
   memory.set(
     "rss",
-    native(ctx, "rss", 0, &[], |call| memory_usage(call.ctx().clone())?.get("rss"))?,
+    native(ctx, "rss", 0, &[], |call| {
+      system::memory_usage(call.ctx().clone())?.get("rss")
+    })?,
   )?;
   p.set("title", argv0)?;
   p.set("execPath", options.exec_path.as_deref().unwrap_or(argv0))?;
   p.set("execArgv", options.exec_argv.clone())?;
-  p.set("exitCode", rquickjs::Undefined)?;
+  exit_code_of(&p)?;
   let config = Object::new(ctx.clone())?;
-  config.set("target_defaults", Object::new(ctx.clone())?)?;
-  config.set("variables", Object::new(ctx.clone())?)?;
+  for part in ["target_defaults", "variables"] {
+    let inner = Object::new(ctx.clone())?;
+    freeze(ctx, &inner)?;
+    config.set(part, inner)?;
+  }
+  freeze(ctx, &config)?;
   p.set("config", config)?;
   p.set("features", features(ctx)?)?;
   p.set("stdout", output(ctx, &emitter, "log", 1)?)?;
@@ -436,6 +484,8 @@ fn build(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
       ("umask", 1, |call| call.answer(0o022)),
     ],
   )?;
+  system::install(&p)?;
+  capture::install(&p)?;
   // Made when it is first read, since that takes `node:stream`.
   getter(&p, true, "stdin", |call| {
     let stdin = if call.ctx().userdata::<OwnInput>().is_some() {
@@ -462,6 +512,10 @@ fn build(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
       p.get::<_, Object<'_>>(name)?.set("isTTY", is_terminal)?;
     }
     let _ = ctx.store_userdata(output.clone());
+  }
+  #[cfg(unix)]
+  if options.signals {
+    signals::install(ctx, &p)?;
   }
   g.set("process", p.clone())?;
   match &options.channel {
@@ -503,6 +557,9 @@ fn features<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     features.set(name, cfg!(feature = "tls"))?;
   }
   features.set("openssl_is_boringssl", cfg!(feature = "crypto"))?;
+  features.set("dtls", false)?;
+  features.set("quic", false)?;
+  features.set("cached_builtins", true)?;
   features.set("typescript", "strip")?;
   Ok(features)
 }
@@ -664,7 +721,11 @@ fn emit_warning<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
       return call.undefined();
     }
     if asks("throwDeprecation")? {
-      return Err(ctx.throw(warning.into_value()));
+      let throw = native(ctx, "", 0, &[warning.into_value()], |call| {
+        Err(call.ctx().throw(call.held(0)))
+      })?;
+      next_tick(ctx.clone(), throw.into_value(), Rest(vec![]))?;
+      return call.undefined();
     }
   }
   let tell = native(ctx, "", 0, &[warning.into_value()], |call| {
@@ -693,27 +754,6 @@ fn emit_warning<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
   })?;
   next_tick(ctx.clone(), tell.into_value(), Rest(vec![]))?;
   call.undefined()
-}
-
-/// The realm's own memory, never the host's: the engine's account of its heap
-/// in every field Node has one for.
-fn memory_usage(ctx: Ctx<'_>) -> Result<Object<'_>> {
-  // SAFETY: the runtime is the live context's own, and the struct is plain
-  // counters that the call fills in.
-  #[allow(unsafe_code)]
-  let usage = unsafe {
-    let mut usage = std::mem::zeroed();
-    let runtime = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
-    rquickjs::qjs::JS_ComputeMemoryUsage(runtime, &raw mut usage);
-    usage
-  };
-  let memory = Object::new(ctx)?;
-  memory.set("rss", usage.malloc_size)?;
-  memory.set("heapTotal", usage.malloc_size)?;
-  memory.set("heapUsed", usage.memory_used_size)?;
-  memory.set("external", usage.binary_object_size)?;
-  memory.set("arrayBuffers", usage.binary_object_size)?;
-  Ok(memory)
 }
 
 /// What a realm needs of [`install`] before anything reads `process`.
@@ -759,6 +799,49 @@ fn exit<'js>(ctx: Ctx<'js>, code: Opt<Value<'js>>, hook: &ExitHook) -> rquickjs:
   Err(uncatchable_exit(&ctx, code))
 }
 
+/// `process.exitCode`, which takes only what a process can end with.
+fn exit_code_of(process: &Object<'_>) -> Result<()> {
+  let _ = process.ctx().store_userdata(ExitCode::default());
+  accessor(
+    process,
+    true,
+    "exitCode",
+    &[],
+    |call| match call
+      .ctx()
+      .userdata::<ExitCode<'_>>()
+      .and_then(|code| code.0.borrow().clone())
+    {
+      Some(code) => Ok(code),
+      None => call.undefined(),
+    },
+    Some(|call| {
+      let code = call.arg(0);
+      let status = as_status(call.ctx(), &code)?;
+      // One that is text is kept as the number it says.
+      let code = if code.is_string() {
+        Some(call.answer(status)?)
+      } else {
+        Some(code).filter(|code| !code.is_null())
+      };
+      if let Some(kept) = call.ctx().userdata::<ExitCode<'_>>() {
+        kept.0.replace(code);
+      }
+      call.undefined()
+    }),
+  )
+}
+
+#[derive(Default)]
+struct ExitCode<'js>(std::cell::RefCell<Option<Value<'js>>>);
+
+// SAFETY: the value is of the context the userdata is stored on; `Changed` only
+// renames that lifetime.
+#[allow(unsafe_code)]
+unsafe impl<'js> rquickjs::JsLifetime<'js> for ExitCode<'js> {
+  type Changed<'to> = ExitCode<'to>;
+}
+
 /// The code `process.exit` ends with, validated as Node's `exitCode`
 /// setter validates it, and recorded there as Node records it.
 fn exit_code<'js>(ctx: &Ctx<'js>, code: Option<Value<'js>>) -> rquickjs::Result<i32> {
@@ -770,6 +853,11 @@ fn exit_code<'js>(ctx: &Ctx<'js>, code: Option<Value<'js>>) -> rquickjs::Result<
     },
     _ => process.get("exitCode")?,
   };
+  as_status(ctx, &code)
+}
+
+/// The status that a code comes to.
+fn as_status<'js>(ctx: &Ctx<'js>, code: &Value<'js>) -> rquickjs::Result<i32> {
   if code.is_undefined() || code.is_null() {
     return Ok(0);
   }
@@ -791,7 +879,7 @@ fn exit_code<'js>(ctx: &Ctx<'js>, code: Option<Value<'js>>) -> rquickjs::Result<
       "ERR_INVALID_ARG_TYPE",
       &format!(
         "The \"code\" argument must be of type number. Received {}",
-        received(ctx, &code)
+        received(ctx, code)
       ),
     ));
   };
@@ -890,9 +978,11 @@ pub fn set_env_overlay(ctx: &Ctx<'_>, extra: &[(&str, &str)]) -> rquickjs::Resul
 /// `process.nextTick(cb, ...args)`: `cb` called with `args` and an
 /// undefined `this` from the microtask queue.
 pub(crate) fn next_tick<'js>(ctx: Ctx<'js>, cb: Value<'js>, args: Rest<Value<'js>>) -> rquickjs::Result<()> {
-  let Some(cb) = cb.into_function() else {
-    return Err(rquickjs::Exception::throw_type(&ctx, "callback required"));
-  };
+  super::check::function(&ctx, &cb, "callback")?;
+  let cb: Function<'js> = cb.get()?;
+  if super::async_context::frame(&ctx).is_undefined() {
+    return crate::uncaught::queue(&ctx, &cb, &args.0);
+  }
   let queue: Function<'js> = ctx.globals().get("queueMicrotask")?;
   if args.0.is_empty() {
     return queue.call((cb,));

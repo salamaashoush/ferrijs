@@ -137,10 +137,7 @@ fn describe(error: &io::Error) -> (&'static str, &'static str) {
       _ => 0,
     },
   };
-  ERRORS
-    .iter()
-    .find(|(known, ..)| *known == errno)
-    .map_or(("UNKNOWN", "unknown error"), |(_, name, message)| (name, message))
+  known(-errno).unwrap_or(("UNKNOWN", "unknown error"))
 }
 
 /// Throw `error` as Node reports a failed call on a path.

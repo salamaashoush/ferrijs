@@ -54,6 +54,9 @@ fn heard_by_script<'js>(ctx: &Ctx<'js>, value: &Value<'js>, origin: &str) -> boo
     let this = || rquickjs::function::This(process.clone());
     let kind = "uncaughtException";
     emit.call::<_, Value<'js>>((this(), "uncaughtExceptionMonitor", value.clone(), origin))?;
+    if crate::node::process::is_captured(ctx, value)? {
+      return Ok(true);
+    }
     if process.get::<_, bool>(HANDLING).unwrap_or(false) || !emitters.listens(&process, kind)? {
       return Ok(false);
     }

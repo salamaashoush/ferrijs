@@ -155,6 +155,13 @@ fn plain<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   Ok(object.get_prototype().unwrap_or(object))
 }
 
+/// Whether it is a `process.env`, which is copied as any other object is.
+pub(crate) fn is_one(value: &rquickjs::Value<'_>) -> bool {
+  value
+    .as_object()
+    .is_some_and(|object| Class::<Environment>::from_object(object).is_some())
+}
+
 pub(super) fn new<'js>(ctx: &Ctx<'js>, variables: Vec<(String, String)>) -> Result<Object<'js>> {
   let made = Class::instance_proto(Environment { variables }, plain(ctx)?)?;
   Ok(made.into_inner())

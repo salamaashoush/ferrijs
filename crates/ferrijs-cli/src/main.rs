@@ -221,6 +221,7 @@ impl Grants {
           .map(|path| path.to_string_lossy().into_owned()),
         exec_argv: before_script(&argv),
         stdin: stream,
+        signals: stream,
         output: (stream && !self.json).then(own_output),
         channel: stream.then(ferrijs::Channel::from_env).flatten(),
         argv,
@@ -352,6 +353,12 @@ async fn run_file_with(file: PathBuf, args: Vec<String>, grants: &Grants, stream
 /// about it, and `process.exitCode` is what the process answers.
 async fn leave(rt: &Runtime, run: &ferrijs::Run<serde_json::Value>) {
   if run.result.is_ok() {
+    while let Some(more) = before_exit(rt).await {
+      if let Err(error) = more {
+        complain(&error);
+        std::process::exit(1);
+      }
+    }
     let left = rt.with_sync(|ctx| {
       // `process.exit` does not come back, so what does is a listener's throw.
       exit_if_heard(ctx).map_err(|error| rquickjs::CaughtError::from_error(ctx, error).to_string())
@@ -361,6 +368,51 @@ async fn leave(rt: &Runtime, run: &ferrijs::Run<serde_json::Value>) {
       std::process::exit(1);
     }
   }
+}
+
+/// Ask the `beforeExit` listeners whether there is more to do, and do it. `None`
+/// when there is not.
+async fn before_exit(rt: &Runtime) -> Option<Result<(), ferrijs::ScriptError>> {
+  let asked = rt
+    .run(
+      RunOptions::default(),
+      Box::new(|ctx| {
+        Box::pin(async move {
+          tell_before_exit(&ctx).map_err(|error| {
+            let caught = rquickjs::CaughtError::from_error(&ctx, error);
+            ferrijs::ScriptError::from_caught(&ctx, caught, "")
+          })
+        })
+      }),
+    )
+    .await;
+  match asked.result {
+    Ok(false) => None,
+    Ok(true) if rt.is_idle().await => None,
+    Ok(true) => {
+      let done = rt
+        .run(
+          RunOptions::default().until_idle(),
+          Box::new(|_| Box::pin(std::future::ready(Ok(())))),
+        )
+        .await;
+      Some(done.result)
+    },
+    Err(error) => Some(Err(error)),
+  }
+}
+
+/// Whether anybody was there to hear it.
+fn tell_before_exit(ctx: &Ctx<'_>) -> rquickjs::Result<bool> {
+  let process: Object<'_> = ctx.globals().get("process")?;
+  let count: Function<'_> = process.get("listenerCount")?;
+  if count.call::<_, u32>((This(process.clone()), "beforeExit"))? == 0 {
+    return Ok(false);
+  }
+  let code = process.get::<_, Coerced<i32>>("exitCode").map_or(0, |code| code.0);
+  let emit: Function<'_> = process.get("emit")?;
+  emit.call::<_, ()>((This(process), "beforeExit", code))?;
+  Ok(true)
 }
 
 fn exit_if_heard(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
@@ -436,15 +488,19 @@ fn report(run: &ferrijs::Run<serde_json::Value>) -> ExitCode {
       ExitCode::SUCCESS
     },
     Err(e) => {
-      eprintln!("{e}");
-      if let Some(snippet) = &e.source_snippet {
-        eprint!("{snippet}");
-      }
-      if let Some(stack) = &e.stack {
-        eprintln!("{}", stack.trim_end());
-      }
+      complain(e);
       ExitCode::FAILURE
     },
+  }
+}
+
+fn complain(e: &ferrijs::ScriptError) {
+  eprintln!("{e}");
+  if let Some(snippet) = &e.source_snippet {
+    eprint!("{snippet}");
+  }
+  if let Some(stack) = &e.stack {
+    eprintln!("{}", stack.trim_end());
   }
 }
 

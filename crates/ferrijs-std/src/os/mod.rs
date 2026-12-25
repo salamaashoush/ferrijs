@@ -25,7 +25,8 @@ use self::windows::{DEV_NULL, EOL, get_priority, get_release, get_type, get_user
 mod windows;
 
 use self::network::get_network_interfaces;
-use self::statistics::{get_cpus, get_free_mem, get_total_mem};
+pub(crate) use self::statistics::get_free_mem;
+use self::statistics::{get_cpus, get_total_mem};
 
 mod network;
 mod statistics;

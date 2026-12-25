@@ -11,7 +11,7 @@
 mod child;
 mod exec;
 pub(crate) mod ipc;
-mod signal;
+pub(in crate::node) mod signal;
 mod spec;
 mod stdio;
 mod sync;

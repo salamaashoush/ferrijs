@@ -48,6 +48,15 @@ const SIGNALS: &[(&str, i32)] = &[
   ("SIGTERM", 15),
 ];
 
+/// The number of the signal that goes by exactly this name.
+#[cfg(unix)]
+pub(in crate::node) fn number(name: &str) -> Option<i32> {
+  SIGNALS
+    .iter()
+    .find(|(known, _)| *known == name)
+    .map(|(_, number)| *number)
+}
+
 pub(super) const TERMINATE: i32 = 15;
 
 pub(super) fn name(number: i32) -> Option<&'static str> {
