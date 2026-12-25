@@ -40,6 +40,22 @@ const CASES: &[(&str, &str, &str)] = &[
     "[[\"__proto__\"],true,null]",
   ),
   (
+    "a long list of rows has each row with what is its own",
+    "const rows = Array.from({ length: 200 }, (_, i) => i % 50 === 49 ? { b: i, a: 0 } : { a: i, 7: 'n', b: [{ x: i }], c: null });
+     const text = JSON.stringify(rows);
+     const read = JSON.parse(text);
+     delete read[60].a; read[61].z = 1;
+     return JSON.stringify([JSON.stringify(JSON.parse(text)) === text, Object.keys(read[59]), Object.keys(read[60]), Object.keys(read[61]), read[62].a, Object.keys(read[199])])",
+    "[true,[\"7\",\"a\",\"b\",\"c\"],[\"7\",\"b\",\"c\"],[\"7\",\"a\",\"b\",\"c\",\"z\"],62,[\"b\",\"a\"]]",
+  ),
+  (
+    "rows that name a member twice, or __proto__, are read as one is",
+    "const row = '{\"a\":1,\"b\":2,\"a\":3,\"__proto__\":4}';
+     const read = JSON.parse(`[${Array(100).fill(row).join()}]`);
+     return JSON.stringify([read[0], read[99], Object.getPrototypeOf(read[99]) === Object.prototype, read.length])",
+    "[{\"a\":3,\"b\":2,\"__proto__\":4},{\"a\":3,\"b\":2,\"__proto__\":4},true,100]",
+  ),
+  (
     "parse preserves negative zero",
     "return String(Object.is(JSON.parse('-0'), -0))",
     "true",

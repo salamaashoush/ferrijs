@@ -6,6 +6,7 @@
 
 use rquickjs::{Ctx, qjs};
 
+use crate::utils::layout::Layouts;
 use crate::utils::raw::{Engine, Own, Stack};
 use crate::utils::weight::check_room;
 
@@ -17,6 +18,11 @@ type Read<T> = std::result::Result<T, Unusual>;
 
 /// How many names are remembered. Objects in a list mostly have the same few.
 const NAMES: usize = 64;
+
+/// A list has to have been this long before it is taken for a long one of objects alike,
+/// and this many times as long as they have members: it may end any time.
+const ALIKE: usize = 8;
+const ALIKE_EACH: usize = 4;
 
 /// So many values can be waiting before the realm's limit is asked for more room.
 const UNASKED: usize = 4096;
@@ -37,6 +43,7 @@ pub(super) struct Reader<'a, 'js> {
   waiting: Vec<qjs::JSValue>,
   names: [Known; NAMES],
   stack: Stack<'a>,
+  layouts: Layouts,
 }
 
 impl Drop for Reader<'_, '_> {
@@ -91,6 +98,8 @@ impl<'a, 'js> Reader<'a, 'js> {
       waiting: Vec::new(),
       names: [unknown; NAMES],
       stack: Stack::new(Engine::new(ctx)),
+      // SAFETY: the context that this is in, for as long as this is.
+      layouts: unsafe { Layouts::new(ctx.as_raw().as_ptr()) },
     }
   }
 
@@ -175,13 +184,20 @@ impl<'a, 'js> Reader<'a, 'js> {
   fn array(&mut self) -> Read<qjs::JSValue> {
     self.at += 1;
     let start = self.waiting.len();
+    let begin = self.at;
     self.space();
     if self.peek() == b']' {
       self.at += 1;
     } else {
       loop {
+        self.space();
+        let is_object = self.peek() == b'{';
         let value = self.value()?;
         self.wait(value)?;
+        let count = self.waiting.len() - start;
+        if is_object && count >= ALIKE && count.is_power_of_two() {
+          self.hold_layout(value, count, begin);
+        }
         self.space();
         self.at += 1;
         match self.text.get(self.at - 1) {
@@ -201,6 +217,32 @@ impl<'a, 'js> Reader<'a, 'js> {
       array
     };
     self.made(array)
+  }
+
+  /// Hold the layout of an object just read, for others like it. `seen` of them came since
+  /// `begin`, which tells how many the rest of the text has room for.
+  fn hold_layout(&mut self, object: qjs::JSValue, seen: usize, begin: usize) {
+    let left = (self.text.len() - self.at) / ((self.at - begin) / seen).max(1);
+    if left < ALIKE {
+      return;
+    }
+    let mut table = std::ptr::null_mut();
+    let mut count = 0;
+    let flags = qjs::JS_GPN_STRING_MASK.cast_signed();
+    // SAFETY: a live object, of which the engine says the names and how many there are.
+    // They are freed once the layout has them.
+    unsafe {
+      if qjs::JS_GetOwnPropertyNames(self.raw, &raw mut table, &raw mut count, object, flags) < 0 {
+        qjs::JS_FreeValue(self.raw, qjs::JS_GetException(self.raw));
+        return;
+      }
+      let members = count as usize;
+      if seen >= members * ALIKE_EACH && self.layouts.pays(members, left) {
+        let names: Vec<_> = (0..members).map(|index| (*table.add(index)).atom).collect();
+        self.layouts.hold(&names);
+      }
+      qjs::JS_FreePropertyEnum(self.raw, table, count);
+    }
   }
 
   fn object(&mut self) -> Read<qjs::JSValue> {

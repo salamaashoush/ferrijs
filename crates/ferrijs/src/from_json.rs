@@ -14,12 +14,15 @@ use std::ffi::c_char;
 use rquickjs::{Ctx, Value, qjs};
 use rustc_hash::FxHashMap;
 
+use ferrijs_std::utils::layout::Layouts;
+
 /// The value for `json`, or the error the engine raised building it.
 pub(crate) fn convert<'js>(ctx: &Ctx<'js>, json: &serde_json::Value) -> rquickjs::Result<Value<'js>> {
   let mut builder = Builder {
     ctx: ctx.as_raw().as_ptr(),
     atoms: FxHashMap::default(),
     objects: 0,
+    layouts: unsafe { Layouts::new(ctx.as_raw().as_ptr()) },
   };
   // SAFETY: the build runs on the thread holding `ctx`, and the value it
   // answers is a fresh reference handed to rquickjs to own.
@@ -44,6 +47,7 @@ pub(crate) fn convert_slice(ctx: &Ctx<'_>, items: &[serde_json::Value]) -> rquic
     ctx: ctx.as_raw().as_ptr(),
     atoms: FxHashMap::default(),
     objects: 0,
+    layouts: unsafe { Layouts::new(ctx.as_raw().as_ptr()) },
   };
   unsafe { builder.array(items) }.ok_or(rquickjs::Error::Exception)
 }
@@ -55,6 +59,7 @@ struct Builder<'a> {
   /// key to repeat, and the map would cost it more than it saves.
   atoms: FxHashMap<&'a str, qjs::JSAtom>,
   objects: usize,
+  layouts: Layouts,
 }
 
 impl Drop for Builder<'_> {
@@ -83,6 +88,7 @@ impl<'a> Builder<'a> {
       return None;
     };
     if len <= STACK_CAP {
+      unsafe { self.hold_layout(items) };
       let mut buf = [qjs::JS_UNDEFINED; STACK_CAP];
       for (i, item) in items.iter().enumerate() {
         let Some(el) = (unsafe { self.value(item) }) else {
@@ -99,6 +105,7 @@ impl<'a> Builder<'a> {
       let arr = unsafe { qjs::JS_NewArrayFrom(self.ctx, count, buf.as_ptr()) };
       return (!exception(arr)).then_some(arr);
     }
+    unsafe { self.hold_layout(items) };
     let mut buf = Vec::with_capacity(len);
     for item in items {
       let Some(el) = (unsafe { self.value(item) }) else {
@@ -113,6 +120,34 @@ impl<'a> Builder<'a> {
     }
     let arr = unsafe { qjs::JS_NewArrayFrom(self.ctx, count, buf.as_ptr()) };
     (!exception(arr)).then_some(arr)
+  }
+
+  /// Hold the layout of the first of `items`, which those after it mostly share.
+  unsafe fn hold_layout(&mut self, items: &'a [serde_json::Value]) {
+    let Some(first) = items.first().and_then(|item| item.as_object()) else {
+      return;
+    };
+    if !self.layouts.pays(first.len(), items.len()) {
+      return;
+    }
+    let mut names = Vec::with_capacity(first.len());
+    for key in first.keys() {
+      let name = if let Some(name) = self.atoms.get(key.as_str()) {
+        *name
+      } else {
+        let name = unsafe { qjs::JS_NewAtomLen(self.ctx, key.as_ptr().cast::<c_char>(), key.len() as _) };
+        if name == qjs::JS_ATOM_NULL {
+          unsafe { qjs::JS_FreeValue(self.ctx, qjs::JS_GetException(self.ctx)) };
+          return;
+        }
+        self.atoms.insert(key.as_str(), name);
+        name
+      };
+      names.push(name);
+    }
+    // The first object finds its names already there as well.
+    self.objects += 1;
+    unsafe { self.layouts.hold(&names) };
   }
 
   /// A new reference to the value for `json`; `None` with an exception
@@ -228,6 +263,27 @@ mod tests {
       serde_json::json!({ "__proto__": { "polluted": true }, "constructor": 1, "toString": "s" }),
       serde_json::json!({ "rows": [{ "id": 1, "name": "x" }, { "id": 2, "name": "y" }, { "name": "z", "id": 3 }] }),
       serde_json::json!({ "length": 3, "0": "a" }),
+      (0..40)
+        .map(
+          |i| serde_json::json!({ "id": i, "7": "index", "__proto__": null, "in": [{ "a": i, "b": 1 }, { "a": 2 }] }),
+        )
+        .collect(),
+      (0..40)
+        .map(|i| {
+          if i % 3 == 0 {
+            serde_json::json!({ "b": i, "a": 1 })
+          } else {
+            serde_json::json!({ "a": i, "b": 1, "c": 2 })
+          }
+        })
+        .collect(),
+      (0..12)
+        .map(|_| {
+          (0..12)
+            .map(|i| serde_json::json!({ "x": i, "y": -0.0 }))
+            .collect::<serde_json::Value>()
+        })
+        .collect(),
     ];
     let runtime = Runtime::new().unwrap();
     let context = Context::full(&runtime).unwrap();
