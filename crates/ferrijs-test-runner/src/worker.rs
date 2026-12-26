@@ -157,6 +157,14 @@ pub struct Worker {
   /// Which of the run's slots it holds, the `parallelIndex` a test sees.
   slot: u32,
   means: WorkerMeans,
+  known: Known,
+  watchdog: Arc<Watchdog>,
+  interrupted: Interrupted,
+  sources: crate::code_frame::Sources,
+}
+
+/// What a worker has worked out of its config, which every test asks for.
+struct Known {
   /// See [`crate::model::TestInfo::config_document`].
   config_document: Arc<std::sync::OnceLock<Arc<serde_json::Value>>>,
   expect: Arc<crate::config::ExpectConfig>,
@@ -165,9 +173,18 @@ pub struct Worker {
   /// Of the config, where what processes share is.
   root: std::path::PathBuf,
   snapshot_dir: std::path::PathBuf,
-  watchdog: Arc<Watchdog>,
-  interrupted: Interrupted,
-  sources: crate::code_frame::Sources,
+}
+
+impl Known {
+  fn of(config: &TestConfig) -> Self {
+    Self {
+      config_document: Arc::default(),
+      expect: Arc::new(config.resolved_expect(None)),
+      root: crate::identity::root(config),
+      output_dir: absolutize(config.output_dir.clone()),
+      snapshot_dir: snapshot_dir(config),
+    }
+  }
 }
 
 /// The end of the run, waited for once and not anew in each phase of each test: every wait
@@ -280,20 +297,21 @@ struct Running<'a> {
 
 impl Worker {
   pub(crate) fn new(id: u32, slot: u32, means: WorkerMeans) -> Self {
-    let config = &means.config;
     Self {
       id,
       slot,
-      config_document: Arc::default(),
-      expect: Arc::new(config.resolved_expect(None)),
-      root: crate::identity::root(config),
-      output_dir: absolutize(config.output_dir.clone()),
-      snapshot_dir: snapshot_dir(config),
+      known: Known::of(&means.config),
       watchdog: Arc::default(),
       interrupted: Interrupted::new(means.stop.clone()),
       sources: crate::code_frame::Sources::default(),
       means,
     }
+  }
+
+  /// Go on under `config`, with all that is set up.
+  fn set_config(&mut self, config: Arc<TestConfig>) {
+    self.known = Known::of(&config);
+    self.means.config = config;
   }
 
   fn config(&self) -> &Arc<TestConfig> {
@@ -382,7 +400,7 @@ impl Worker {
   async fn run_group(&self, running: &mut Running<'_>, group: TestGroup) -> GroupEnd {
     let work = running.work;
     let _held = tokio::select! {
-      held = crate::locks::acquire(group.lock_names(), &self.root) => held,
+      held = crate::locks::acquire(group.lock_names(), &self.known.root) => held,
       () = self.interrupted.wait() => return GroupEnd::default(),
     };
 

@@ -392,13 +392,17 @@ async fn eval_bundle(vm: &ferrijs::VmHandle, bundle: &CompiledModule) -> Result<
   .await?
 }
 
+/// A config, and its `use` block as a value.
+type ConfigUse = (Option<Arc<TestConfig>>, Arc<serde_json::Value>);
+
 /// One worker's realm with the test bundle evaluated in it.
 pub struct JsTestSession {
   runtime: ferrijs::Runtime,
   end: RealmEnd,
   console: Arc<TestConsole>,
-  /// The `use` block of the worker's config, which most tests add nothing to.
-  config_use: std::sync::OnceLock<Arc<serde_json::Value>>,
+  /// The `use` block of the worker's config, which most tests add nothing to. A worker that
+  /// is kept warm may go on under another config.
+  config_use: std::sync::Mutex<Option<ConfigUse>>,
 }
 
 impl JsTestSession {
@@ -423,7 +427,7 @@ impl JsTestSession {
       runtime,
       end,
       console,
-      config_use: std::sync::OnceLock::new(),
+      config_use: std::sync::Mutex::default(),
     })
   }
 
@@ -469,15 +473,31 @@ impl JsTestSession {
     self.console.unbind();
   }
 
+  fn use_of(&self, config: Option<&Arc<TestConfig>>) -> Arc<serde_json::Value> {
+    let mut known = self
+      .config_use
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((of, options)) = known.as_ref()
+      && of.as_ref().map(Arc::as_ptr) == config.map(Arc::as_ptr)
+    {
+      return Arc::clone(options);
+    }
+    let options = config.map(|config| config.use_options.clone());
+    let options = Arc::new(serde_json::Value::Object(options.unwrap_or_default()));
+    *known = Some((config.map(Arc::clone), Arc::clone(&options)));
+    options
+  }
+
   /// The options of the worker's config, with `own` on top.
   pub(crate) fn use_options(&self, info: &TestInfo, own: Option<&serde_json::Value>) -> Arc<serde_json::Value> {
-    let of_config = self.config_use.get_or_init(|| {
-      let options = info.config_snapshot.as_ref().map(|config| config.use_options.clone());
-      Arc::new(serde_json::Value::Object(options.unwrap_or_default()))
-    });
+    let of_config = self.use_of(info.config_snapshot.as_ref());
     match own {
-      Some(own) => Arc::new(ferrijs_test_runner::host::merge_use_options(Some(of_config), Some(own))),
-      None => Arc::clone(of_config),
+      Some(own) => Arc::new(ferrijs_test_runner::host::merge_use_options(
+        Some(&of_config),
+        Some(own),
+      )),
+      None => of_config,
     }
   }
 

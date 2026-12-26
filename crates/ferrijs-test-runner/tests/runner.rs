@@ -784,3 +784,108 @@ async fn a_warm_worker_tells_its_host_how_many_tests_to_be_ready_for() {
   }
   assert_eq!(*host.0.lock().unwrap(), [0, 2]);
 }
+
+/// Refuses a device that is told not to be there.
+struct Picky;
+
+impl TestHost for Picky {
+  fn worker_options(&self) -> &[&str] {
+    &["device"]
+  }
+
+  fn configure(&self, config: &mut TestConfig) -> Result<(), String> {
+    if config.use_options.contains_key("noDevice") {
+      return Err("no device".to_owned());
+    }
+    Ok(())
+  }
+
+  fn start_worker(&self, _: &WorkerStart) -> Result<Arc<dyn WorkerHost>, TestFailure> {
+    Ok(Arc::new(Counting::default()))
+  }
+}
+
+#[tokio::test]
+async fn a_warm_worker_leaves_a_scope_when_told_and_goes_on_under_another_config() {
+  let mut spec = Spec::new();
+  let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+  spec.builder.add_suite(SuiteDef {
+    id: "g".into(),
+    name: "g".into(),
+    file: "g".into(),
+    ..SuiteDef::default()
+  });
+  for suite in ["f", "g"] {
+    spec.suite_hook(suite, true, || Ok(()));
+    spec.suite_hook(suite, false, move || match suite {
+      "f" => Err(TestFailure::msg("f is stuck")),
+      _ => Ok(()),
+    });
+    let seen = Arc::clone(&seen);
+    let id = TestId {
+      file: suite.into(),
+      suite: Some(suite.into()),
+      name: "t".into(),
+      ..TestId::default()
+    };
+    let mut case = TestCase::new(id, move |pool| {
+      let info = pool.try_get_cached::<TestInfo>("test_info").unwrap();
+      let config = info.config_snapshot.clone().unwrap();
+      let url = format!("{} {}", config.use_options["url"], config.use_options["device"]);
+      let dir = info.output_dir.parent().unwrap().file_name().unwrap();
+      seen.lock().unwrap().push((url, dir.display().to_string()));
+      async { Ok(()) }
+    });
+    case.use_options = Some(serde_json::json!({ "device": "phone" }));
+    spec.builder.add_test(case);
+  }
+  let log = spec.log.clone();
+  let plan = spec.builder.build();
+  let tests: Vec<TestAssignment> = plan
+    .suites
+    .iter()
+    .flat_map(|suite| suite.tests.iter().map(|test| (test, &suite.scope)))
+    .map(|(test, scope)| TestAssignment {
+      test: test.clone(),
+      attempt: 1,
+      scope: Arc::clone(scope),
+    })
+    .collect();
+  let under = |options: serde_json::Value, dir: &str| {
+    Arc::new(TestConfig {
+      use_options: options.as_object().unwrap().clone(),
+      output_dir: std::env::temp_dir().join(dir),
+      ..config()
+    })
+  };
+  let first = under(serde_json::json!({ "url": "a" }), "one");
+  let made = WarmWorker::new(
+    0,
+    &first,
+    FixtureDefs::default(),
+    Some(Arc::new(Picky)),
+    None,
+    Some(&tests[0]),
+  );
+  let mut worker = made.unwrap();
+  Box::pin(worker.run_test(&tests[0])).await;
+  let second = under(serde_json::json!({ "url": "b" }), "two");
+  worker.set_config(&second).unwrap();
+  let refused = worker.set_config(&under(serde_json::json!({ "noDevice": true }), "three"));
+  assert!(refused.unwrap_err().message.contains("no device"));
+  assert!(worker.suits(&tests[1]), "it is still the worker of a phone");
+  Box::pin(worker.run_test(&tests[1])).await;
+  let expected = [("\"a\" \"phone\"", "one"), ("\"b\" \"phone\"", "two")];
+  let expected = expected.map(|(url, dir)| (url.to_owned(), dir.to_owned()));
+  assert_eq!(*seen.lock().unwrap(), expected);
+
+  assert_eq!(worker.active_scopes(), 2, "{:?}", log.lines());
+  assert_eq!(Box::pin(worker.finish_scope("nobody")).await, [""; 0]);
+  let key = &tests[0].scope.key;
+  assert_eq!(Box::pin(worker.finish_scope(key)).await, ["f is stuck"]);
+  assert_eq!(Box::pin(worker.finish_scope(key)).await, [""; 0], "once");
+  assert_eq!(worker.active_scopes(), 1);
+  assert_eq!(Box::pin(worker.shut_down()).await, [""; 0]);
+  let hooks = ["f beforeAll", "g beforeAll", "f afterAll", "g afterAll"];
+  assert_eq!(log.lines(), hooks);
+}

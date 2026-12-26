@@ -13,12 +13,14 @@ use ferrijs_test::{
   HostFixture, JsFrontend, Realm, RealmFactory, SessionPool, TestApi, TestConsole, TestExtension, TestFiles,
 };
 use ferrijs_test_runner::config::{CliOverrides, ReporterConfig, TestConfig};
+use ferrijs_test_runner::dispatcher::TestAssignment;
 use ferrijs_test_runner::exit;
 use ferrijs_test_runner::fixture::FixtureScope;
-use ferrijs_test_runner::host::{DeadlineControl, InfoBridge, SourceMap, TestWorldData};
+use ferrijs_test_runner::host::{DeadlineControl, FixtureDefs, InfoBridge, SourceMap, TestWorldData};
 use ferrijs_test_runner::model::{TestInfo, TestOutcome, TestStatus};
 use ferrijs_test_runner::reporter::{Reporter, ReporterEvent};
 use ferrijs_test_runner::runner::TestRunner;
+use ferrijs_test_runner::worker::WarmWorker;
 
 #[derive(Clone, Default)]
 struct Acme {
@@ -199,6 +201,39 @@ test.describe(() => {
   let (code, outcomes, _) = Box::pin(run(&Acme::default(), dir.path(), files.into())).await;
   let errors: Vec<_> = outcomes.iter().flat_map(|outcome| &outcome.errors).collect();
   assert_eq!((code, outcomes.len()), (exit::PASSED, 3), "{errors:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_worker_has_the_options_of_the_config_it_goes_on_under() {
+  let dir = tempfile::tempdir().unwrap();
+  let spec = "import { test, expect } from 'ferrijs/test';\n\
+    test('it', ({ locale }) => { expect(locale).toBe('it-IT') });\n\
+    test('de', ({ locale }) => { expect(locale).toBe('de-DE') });\n";
+  let files = write(dir.path(), &[("a.test.ts", spec)]);
+  let frontend = JsFrontend::new(Arc::new(Acme::default()), "ferrijs-test-host");
+  let under = |locale: &str| {
+    let options = serde_json::json!({ "locale": locale });
+    Arc::new(TestConfig {
+      use_options: options.as_object().unwrap().clone(),
+      ..config(dir.path())
+    })
+  };
+  let first = under("it-IT");
+  let (plan, sessions) = frontend.plan_files(files, &first, dir.path()).await.unwrap().unwrap();
+  let made = WarmWorker::new(0, &first, FixtureDefs::default(), None, None, None);
+  let mut worker = made.unwrap();
+  for (test, config) in plan.suites[0].tests.iter().zip([first, under("de-DE")]) {
+    worker.set_config(&config).unwrap();
+    let test = TestAssignment {
+      test: test.clone(),
+      attempt: 1,
+      scope: Arc::clone(&plan.suites[0].scope),
+    };
+    let ran = Box::pin(worker.run_test(&test)).await;
+    assert_eq!(ran.outcome.status, TestStatus::Passed, "{:?}", ran.outcome.error);
+  }
+  assert_eq!(Box::pin(worker.shut_down()).await, [""; 0]);
+  sessions.teardown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

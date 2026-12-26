@@ -151,6 +151,8 @@
   `test` itself takes no more fixtures once test files run: `defineFixtures` threw nothing
   there and reached some suites only.
 - **`JsFrontend::with_cache`** takes the bytecode cache of a host.
+- **`WarmWorker`** goes on under another config with `set_config`, and leaves a scope when
+  told to with `finish_scope`.
 - **`TestInfo::running_step`** is what `attach_to_step` takes for the step that runs.
 - **`testInfo.locks`** and `TestInfo::locks` name the locks that a test declares.
 - **`TestRunner::with_global_values`** gives a run fixtures that are there already.

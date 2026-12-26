@@ -16,6 +16,7 @@ use crate::runner::RunStop;
 /// A worker kept between tests, with the scopes and fixtures that they share.
 pub struct WarmWorker {
   worker: Worker,
+  host: Arc<dyn TestHost>,
   pool: FixturePool,
   active: ActiveScopes,
   most_scopes: usize,
@@ -69,6 +70,7 @@ impl WarmWorker {
     let pool = globals.child_with_defs(means.host.fixtures(), FixtureScope::Worker);
     Ok(Self {
       worker: Worker::new(id, id, means),
+      host,
       pool,
       active: ActiveScopes::default(),
       most_scopes: 16,
@@ -98,6 +100,37 @@ impl WarmWorker {
     self.worker.suits(&TestGroup::from(test.clone()))
   }
 
+  /// Run the tests from here on under `config`, with the scopes and the fixtures there are.
+  /// Those were made under the one before and stay as they are, and so does its host's part
+  /// of the worker: a test sees `config` in its `testInfo` and its options.
+  ///
+  /// # Errors
+  ///
+  /// When the host refuses it with the options that the worker was made for. The one before
+  /// goes on then.
+  pub fn set_config(&mut self, config: &Arc<TestConfig>) -> Result<(), TestFailure> {
+    let options = self.worker.means.options.as_ref();
+    let config = crate::host::config_with_options(&self.host, config, options)?;
+    self.worker.set_config(config);
+    Ok(())
+  }
+
+  /// How many scopes it is in that have a `beforeAll` hook or an `afterAll` one.
+  #[must_use]
+  pub fn active_scopes(&self) -> usize {
+    self.active.len()
+  }
+
+  /// Leave the scope of this [`SuiteScope::key`](crate::scope::SuiteScope::key) and those in
+  /// it: no test of it comes any more. Answers what failed.
+  pub async fn finish_scope(&mut self, key: &str) -> Vec<String> {
+    let left = self
+      .worker
+      .leave_scopes(&mut self.active, None, |scope| !scope.is_within(key))
+      .await;
+    left.into_iter().map(|failure| failure.message).collect()
+  }
+
   /// Run one test. The scopes it is declared in stay set up for the next.
   pub async fn run_test(&mut self, test: &TestAssignment) -> WarmRun {
     let mut errors = Vec::new();
@@ -109,7 +142,7 @@ impl WarmWorker {
       errors.extend(left.into_iter().map(|failure| failure.message));
     }
     self.worker.means.host.expect_tests(self.expected);
-    let _held = crate::locks::acquire(crate::locks::names(&test.test.annotations), &self.worker.root).await;
+    let _held = crate::locks::acquire(crate::locks::names(&test.test.annotations), &self.worker.known.root).await;
     let ran = Box::pin(self.worker.run_test(&self.pool, &mut self.active, test, |_| true)).await;
     errors.extend(ran.errors);
     WarmRun {
