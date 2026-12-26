@@ -54,13 +54,26 @@ async fn whatever_its_script_did() {
     "new CompressionStream('gzip').writable.getWriter().write(new Uint8Array(9))",
     "await crypto.subtle.digest('SHA-256', new Uint8Array(1))",
     "for (const name of ['assert', 'async_hooks', 'child_process', 'crypto', 'diagnostics_channel', 'dns', 'events',
-       'fs', 'http', 'https', 'net', 'os', 'perf_hooks', 'stream', 'timers/promises', 'tls', 'url', 'util', 'zlib'])
+       'fs', 'http', 'https', 'net', 'os', 'perf_hooks', 'stream', 'timers/promises', 'tls', 'url', 'util', 'zlib',
+       'http2', 'v8', 'worker_threads'])
        require(name)",
     "const { pipeline } = require('stream');
      const endless = { [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => hold()) }) };
      pipeline(endless, new WritableStream(), () => hold());
      pipeline(new ReadableStream(), new WritableStream(), () => hold());
      await new Promise((done) => setTimeout(done, 5))",
+    "const fs = require('fs'); const dir = fs.mkdtempSync(require('path').join(require('os').tmpdir(), 'ferrijs-freed-'));
+     const put = (name, text) => fs.writeFileSync(`${dir}/${name}`, text);
+     put('a.mjs', `import { b } from './b.mjs'; import c from './c.cjs'; import d from './d.json' with { type: 'json' };
+       export const a = () => [b, c, d, hold()]; export const later = import('./e.mjs'); export const url = import.meta.resolve`);
+     put('b.mjs', `import { a } from './a.mjs'; export const b = () => [a, hold()]`);
+     put('c.cjs', `module.exports = { c: () => hold(), all: () => import('./a.mjs') }`);
+     put('d.json', `{}`);
+     put('e.mjs', `await null; export const e = () => hold()`);
+     put('f.mjs', `export const f = () => hold(); throw f`);
+     const load = require('module').createRequire(`${dir}/`); const loaded = load('./a.mjs');
+     try { load('./f.mjs') } catch (error) { globalThis.failed = error }
+     await loaded.later; await load('./c.cjs').all(); fs.rmSync(dir, { recursive: true })",
     "const { createCipheriv } = require('crypto');
      createCipheriv('aes-128-cbc', Buffer.alloc(16), Buffer.alloc(16)).on('data', () => hold()).write('x')",
     "const http = require('http');

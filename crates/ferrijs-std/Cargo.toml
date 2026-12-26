@@ -50,6 +50,7 @@ memchr = "2"
 sysinfo = { version = "0.40", default-features = false, features = ["system", "network"] }
 # `half` backs `Float16Array`, which the BYOB reader and `ObjectBytes` handle.
 rquickjs = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 simdutf8 = { version = "0.1", features = ["std", "aarch64_neon"] }
 url = { workspace = true }

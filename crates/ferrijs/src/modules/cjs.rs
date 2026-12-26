@@ -204,25 +204,34 @@ fn from_hoisted<'js>(ctx: &Ctx<'js>, key: &str, external: bool) -> rquickjs::Res
     .extension()
     .and_then(|ext| ext.to_str())
     .is_some_and(|ext| matches!(ext, "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx"));
-  let exports: Value<'js> = if namespace.contains_key("module.exports")? {
-    namespace.get("module.exports")?
-  } else if !namespace.contains_key("default")? {
-    namespace.into_value()
-  } else if (!external && !is_code) || (external && namespace.keys::<String>().count() == 1) {
-    namespace.get("default")?
-  } else if namespace.contains_key("__esModule")? {
-    namespace.into_value()
-  } else {
-    let copy = Object::new(ctx.clone())?;
-    for name in namespace.keys::<String>() {
-      let name = name?;
-      copy.set(name.as_str(), namespace.get::<_, Value<'js>>(name.as_str())?)?;
-    }
-    copy.prop("__esModule", Property::from(true))?;
-    copy.into_value()
-  };
+  let is_data = (!external && !is_code) || (external && namespace.keys::<String>().count() == 1);
+  let exports: Value<'js> =
+    if is_data && namespace.contains_key("default")? && !namespace.contains_key("module.exports")? {
+      namespace.get("default")?
+    } else {
+      as_required(ctx, namespace)?
+    };
   table.set(converted, exports.clone())?;
   Ok(Some(exports))
+}
+
+/// What `require` answers for an ES module with this namespace, once it has run.
+pub(super) fn as_required<'js>(ctx: &Ctx<'js>, namespace: Object<'js>) -> rquickjs::Result<Value<'js>> {
+  if namespace.contains_key("module.exports")? {
+    return namespace.get("module.exports");
+  }
+  if !namespace.contains_key("default")? || namespace.contains_key("__esModule")? {
+    return Ok(namespace.into_value());
+  }
+  let copy = Object::new(ctx.clone())?;
+  copy.set("__esModule", true)?;
+  for name in namespace.keys::<String>() {
+    let name = name?;
+    copy.set(name.as_str(), namespace.get::<_, Value<'js>>(name.as_str())?)?;
+  }
+  let tag: Value<'js> = ctx.globals().get::<_, Object<'js>>("Symbol")?.get("toStringTag")?;
+  copy.prop(rquickjs::Atom::from_value(ctx.clone(), &tag)?, Property::from("Module"))?;
+  Ok(copy.into_value())
 }
 
 /// Run the script `id` for a facade, once the namespaces it needs are in.

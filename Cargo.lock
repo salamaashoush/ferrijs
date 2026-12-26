@@ -1015,6 +1015,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "rustls-platform-verifier",
+ "serde",
  "serde_json",
  "simdutf8",
  "sysinfo",

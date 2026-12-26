@@ -4,16 +4,17 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
-use std::ffi::{CStr, c_char, c_int};
+use std::ffi::c_char;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use ferrijs_std::utils::value_module;
 use rquickjs::module::Declared;
 use rquickjs::{Ctx, Exception, Module, Object, Value, qjs};
 use rustc_hash::FxHashMap;
 
-use crate::env::{canonical_path, js_is_exception, loaded_exports, new_env, remember_exports, with_handle_scope};
+use crate::env::{canonical_path, loaded_exports, new_env, remember_exports, with_handle_scope};
 use crate::sys::{napi_addon_register_func, napi_module};
 
 thread_local! {
@@ -215,54 +216,6 @@ pub fn dlopen<'js>(ctx: &Ctx<'js>, module: &Object<'js>, path: &Path, _flags: i3
 
 // --- Native ES Module wrapper for `import addon, { foo } from './addon.node'` ---
 
-unsafe extern "C" fn napi_esm_init(ctx: *mut qjs::JSContext, m: *mut qjs::JSModuleDef) -> c_int {
-  let exports_val = unsafe { qjs::JS_GetModulePrivateValue(ctx, m) };
-  if js_is_exception(exports_val) {
-    return -1;
-  }
-  if unsafe { qjs::JS_SetModuleExport(ctx, m, c"default".as_ptr(), qjs::JS_DupValue(ctx, exports_val)) } < 0 {
-    unsafe { qjs::JS_FreeValue(ctx, exports_val) };
-    return -1;
-  }
-  if unsafe { qjs::JS_VALUE_GET_NORM_TAG(exports_val) } == qjs::JS_TAG_OBJECT {
-    let mut tab: *mut qjs::JSPropertyEnum = ptr::null_mut();
-    let mut count: u32 = 0;
-    let flags = (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY) as i32;
-    if unsafe { qjs::JS_GetOwnPropertyNames(ctx, &raw mut tab, &raw mut count, exports_val, flags) } == 0 {
-      for i in 0..count as usize {
-        let atom = unsafe { (*tab.add(i)).atom };
-        let cstr = unsafe { qjs::JS_AtomToCStringLen(ctx, ptr::null_mut(), atom) };
-        if !cstr.is_null() {
-          if unsafe { CStr::from_ptr(cstr) } != c"default" {
-            let prop_val = unsafe { qjs::JS_GetProperty(ctx, exports_val, atom) };
-            if js_is_exception(prop_val) {
-              unsafe {
-                qjs::JS_FreeCString(ctx, cstr);
-                qjs::JS_FreePropertyEnum(ctx, tab, count);
-                qjs::JS_FreeValue(ctx, exports_val);
-              }
-              return -1;
-            }
-            let r = unsafe { qjs::JS_SetModuleExport(ctx, m, cstr, prop_val) };
-            if r < 0 {
-              unsafe {
-                qjs::JS_FreeCString(ctx, cstr);
-                qjs::JS_FreePropertyEnum(ctx, tab, count);
-                qjs::JS_FreeValue(ctx, exports_val);
-              }
-              return -1;
-            }
-          }
-          unsafe { qjs::JS_FreeCString(ctx, cstr) };
-        }
-      }
-      unsafe { qjs::JS_FreePropertyEnum(ctx, tab, count) };
-    }
-  }
-  unsafe { qjs::JS_FreeValue(ctx, exports_val) };
-  0
-}
-
 thread_local! {
   static PENDING_ESM_EXPORTS: Cell<Option<qjs::JSValue>> = const { Cell::new(None) };
 }
@@ -271,36 +224,11 @@ unsafe extern "C" fn napi_esm_load_fn(ctx: *mut qjs::JSContext, name: *const c_c
   let Some(exports_val) = PENDING_ESM_EXPORTS.with(|slot| slot.replace(None)) else {
     return ptr::null_mut();
   };
-  let m = unsafe { qjs::JS_NewCModule(ctx, name, Some(napi_esm_init)) };
+  let m = unsafe { value_module::declare(ctx, name) };
   if m.is_null() {
     unsafe { qjs::JS_FreeValue(ctx, exports_val) };
-    return ptr::null_mut();
-  }
-  if unsafe { qjs::JS_AddModuleExport(ctx, m, c"default".as_ptr()) } < 0 {
-    unsafe { qjs::JS_FreeValue(ctx, exports_val) };
-    return ptr::null_mut();
-  }
-  if unsafe { qjs::JS_VALUE_GET_NORM_TAG(exports_val) } == qjs::JS_TAG_OBJECT {
-    let mut tab: *mut qjs::JSPropertyEnum = ptr::null_mut();
-    let mut count: u32 = 0;
-    let flags = (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY) as i32;
-    if unsafe { qjs::JS_GetOwnPropertyNames(ctx, &raw mut tab, &raw mut count, exports_val, flags) } == 0 {
-      for i in 0..count as usize {
-        let atom = unsafe { (*tab.add(i)).atom };
-        let cstr = unsafe { qjs::JS_AtomToCStringLen(ctx, ptr::null_mut(), atom) };
-        if !cstr.is_null() {
-          if unsafe { CStr::from_ptr(cstr) } != c"default" {
-            let _ = unsafe { qjs::JS_AddModuleExport(ctx, m, cstr) };
-          }
-          unsafe { qjs::JS_FreeCString(ctx, cstr) };
-        }
-      }
-      unsafe { qjs::JS_FreePropertyEnum(ctx, tab, count) };
-    }
-  }
-  // `JS_SetModulePrivateValue` takes ownership of `exports_val`.
-  if unsafe { qjs::JS_SetModulePrivateValue(ctx, m, exports_val) } < 0 {
-    return ptr::null_mut();
+  } else {
+    unsafe { value_module::give(ctx, m, exports_val, true, None) };
   }
   m
 }

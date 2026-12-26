@@ -226,6 +226,16 @@
   be `SELF_SIGNED_CERT_IN_CHAIN`, `UNABLE_TO_GET_ISSUER_CERT_LOCALLY` or
   `INVALID_PURPOSE`.
 - **`createRequire`** takes a file URL or an absolute path and nothing else.
+- **`require` loads ES modules** from disk, and packages that have nothing else, as Node
+  does: the answer is the module's namespace, with `__esModule` where it has a default
+  export. What such a module imports is found in `node_modules`, `CommonJS` files
+  included. One with a top-level `await` is refused with `ERR_REQUIRE_ASYNC_MODULE`, but
+  only once it has begun to run. A module that is both imported from disk by the program
+  and required has two instances.
+- **The conditions of a package's `exports`** count in the order the package has them in,
+  `module-sync` among them, and its `imports` (`#name`) are followed.
+- **`http2`, `v8` and `worker_threads`** can be imported, for the libraries that only ask
+  them something. See the gaps in `crates/ferrijs-std/README.md`.
 - **`AsyncLocalStorage`** keeps its store past an `await`.
 - **`console`** writes through `process.stdout.write` where a script put a function of
   its own there. The host's sink does not see those lines.

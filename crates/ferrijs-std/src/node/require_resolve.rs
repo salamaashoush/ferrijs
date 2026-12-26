@@ -28,6 +28,27 @@ const EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "ts", "mts", "cts", "tsx", "js
 /// Index files tried when a specifier names a directory.
 const INDEX_STEMS: &[&str] = &["index"];
 
+/// How a specifier is asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Form {
+  /// By an `import`: the conditions of an ES module.
+  Import,
+  /// By a `require`: those of `CommonJS`.
+  Require,
+  /// By a `require.resolve` that may be about either: as an `import`, with a package's
+  /// `module` ahead of its `main`.
+  Either,
+}
+
+/// What a specifier names.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Found {
+  File(PathBuf),
+  /// What a package's `imports` maps to a name that no package has: a module of the
+  /// runtime.
+  Named(String),
+}
+
 /// Resolve `specifier` as written in a file inside `base_dir` (ESM-first condition order).
 ///
 /// # Errors
@@ -35,42 +56,93 @@ const INDEX_STEMS: &[&str] = &["index"];
 /// Returns an error naming the specifier when nothing resolves, the way
 /// Node's `MODULE_NOT_FOUND` does.
 pub fn resolve(base_dir: &Path, specifier: &str) -> Result<PathBuf, String> {
-  resolve_with_mode(base_dir, specifier, ResolveMode::EsmFirst)
+  only_file(find(base_dir, specifier, Form::Either), base_dir, specifier)
 }
 
 /// Resolve `specifier` as written in a `CommonJS` `require()` call inside `base_dir`,
-/// preferring `"require"` / `"node"` / `"default"` export conditions and `"main"`
-/// ahead of `"module"`.
+/// with `"require"` among the export conditions and `"main"` ahead of `"module"`.
 ///
 /// # Errors
 ///
 /// Returns an error naming the specifier when nothing resolves, the way
 /// Node's `MODULE_NOT_FOUND` does.
 pub fn resolve_cjs(base_dir: &Path, specifier: &str) -> Result<PathBuf, String> {
-  resolve_with_mode(base_dir, specifier, ResolveMode::CjsFirst)
+  only_file(find(base_dir, specifier, Form::Require), base_dir, specifier)
 }
 
-#[derive(Clone, Copy)]
-enum ResolveMode {
-  EsmFirst,
-  CjsFirst,
-}
-
-fn resolve_with_mode(base_dir: &Path, specifier: &str, mode: ResolveMode) -> Result<PathBuf, String> {
-  if specifier.is_empty() {
-    return Err(not_found(specifier, base_dir));
+fn only_file(found: Result<Found, String>, base_dir: &Path, specifier: &str) -> Result<PathBuf, String> {
+  match found? {
+    Found::File(path) => Ok(path),
+    Found::Named(_) => Err(not_found(specifier, base_dir)),
   }
+}
 
-  if is_path_specifier(specifier) {
+/// What `specifier` names, asked for in `form` by a file inside `base_dir`.
+///
+/// # Errors
+///
+/// Returns an error naming the specifier when nothing resolves, the way
+/// Node's `MODULE_NOT_FOUND` does.
+pub fn find(base_dir: &Path, specifier: &str, form: Form) -> Result<Found, String> {
+  let missing = || not_found(specifier, base_dir);
+  if specifier.is_empty() {
+    return Err(missing());
+  }
+  if specifier.starts_with('#') {
+    return from_imports(base_dir, specifier, form).ok_or_else(missing);
+  }
+  let found = if is_path_specifier(specifier) {
     let joined = if Path::new(specifier).is_absolute() {
       PathBuf::from(specifier)
     } else {
       base_dir.join(specifier)
     };
-    return as_file_or_directory(&joined, mode).ok_or_else(|| not_found(specifier, base_dir));
-  }
+    as_file_or_directory(&joined, form)
+  } else {
+    from_node_modules(base_dir, specifier, form).or_else(|| from_itself(base_dir, specifier, form))
+  };
+  found.map(Found::File).ok_or_else(missing)
+}
 
-  from_node_modules(base_dir, specifier, mode).ok_or_else(|| not_found(specifier, base_dir))
+/// The nearest `package.json` above, and where it is.
+fn nearest_manifest(base_dir: &Path) -> Option<(&Path, Json)> {
+  base_dir
+    .ancestors()
+    .find_map(|dir| read_manifest(dir).map(|manifest| (dir, manifest)))
+}
+
+/// Whether the package that `file` is in says its `.js` files are ES modules, or that
+/// they are not. `None` where it says neither.
+#[must_use]
+pub fn is_module_package(file: &Path) -> Option<bool> {
+  let (_, manifest) = nearest_manifest(file.parent()?)?;
+  match manifest.get("type")?.as_str()? {
+    "module" => Some(true),
+    "commonjs" => Some(false),
+    _ => None,
+  }
+}
+
+/// A name that a package gives something for its own files.
+fn from_imports(base_dir: &Path, specifier: &str, form: Form) -> Option<Found> {
+  let (dir, manifest) = nearest_manifest(base_dir)?;
+  let target = mapped(manifest.get("imports")?, specifier, form)?;
+  if target.starts_with("./") {
+    return as_entry(&dir.join(target)).map(Found::File);
+  }
+  let package = from_node_modules(dir, &target, form).map(Found::File);
+  Some(package.unwrap_or(Found::Named(target)))
+}
+
+/// A package asked for by a file of its own, which only its `exports` allow.
+fn from_itself(base_dir: &Path, specifier: &str, form: Form) -> Option<PathBuf> {
+  let (package, subpath) = split_package(specifier);
+  let (dir, manifest) = nearest_manifest(base_dir)?;
+  if manifest.get("name")?.as_str()? != package {
+    return None;
+  }
+  let entry = export_target(manifest.get("exports")?, subpath, form)?;
+  as_entry(&dir.join(entry))
 }
 
 /// `./x`, `../x`, `/x`, `.`, `..`, or a Windows drive-rooted path — everything else is a package name.
@@ -84,8 +156,8 @@ fn is_path_specifier(specifier: &str) -> bool {
 }
 
 /// Node's `LOAD_AS_FILE` then `LOAD_AS_DIRECTORY`.
-fn as_file_or_directory(path: &Path, mode: ResolveMode) -> Option<PathBuf> {
-  as_file(path).or_else(|| as_directory(path, mode))
+fn as_file_or_directory(path: &Path, form: Form) -> Option<PathBuf> {
+  as_file(path).or_else(|| as_directory(path, form))
 }
 
 /// The path itself, then the path with each extension appended.
@@ -110,11 +182,11 @@ fn as_file(path: &Path) -> Option<PathBuf> {
 }
 
 /// A directory resolves through its `package.json` entry, then `index.*`.
-fn as_directory(path: &Path, mode: ResolveMode) -> Option<PathBuf> {
+fn as_directory(path: &Path, form: Form) -> Option<PathBuf> {
   if !path.is_dir() {
     return None;
   }
-  if let Some(entry) = manifest_entry(path, None, mode)
+  if let Some(entry) = manifest_entry(path, None, form)
     && let Some(found) = as_entry(&path.join(entry))
   {
     return Some(found);
@@ -132,64 +204,138 @@ fn as_index(path: &Path) -> Option<PathBuf> {
   INDEX_STEMS.iter().find_map(|stem| as_file(&path.join(stem)))
 }
 
+/// A `package.json`, or part of one. The first condition of a map that holds is the one
+/// that counts, so its entries stay in the order they are written in.
+enum Json {
+  Text(String),
+  List(Vec<Json>),
+  Map(Vec<(String, Json)>),
+  Other,
+}
+
+impl Json {
+  fn get(&self, key: &str) -> Option<&Self> {
+    match self {
+      Self::Map(entries) => entries.iter().find(|(name, _)| name == key).map(|(_, value)| value),
+      _ => None,
+    }
+  }
+
+  fn as_str(&self) -> Option<&str> {
+    match self {
+      Self::Text(text) => Some(text),
+      _ => None,
+    }
+  }
+}
+
+impl<'de> serde::Deserialize<'de> for Json {
+  fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+    struct Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+      type Value = Json;
+
+      fn expecting(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        to.write_str("JSON")
+      }
+
+      fn visit_bool<E>(self, _: bool) -> Result<Json, E> {
+        Ok(Json::Other)
+      }
+
+      fn visit_i64<E>(self, _: i64) -> Result<Json, E> {
+        Ok(Json::Other)
+      }
+
+      fn visit_u64<E>(self, _: u64) -> Result<Json, E> {
+        Ok(Json::Other)
+      }
+
+      fn visit_f64<E>(self, _: f64) -> Result<Json, E> {
+        Ok(Json::Other)
+      }
+
+      fn visit_unit<E>(self) -> Result<Json, E> {
+        Ok(Json::Other)
+      }
+
+      fn visit_str<E>(self, text: &str) -> Result<Json, E> {
+        Ok(Json::Text(text.to_owned()))
+      }
+
+      fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut items: A) -> Result<Json, A::Error> {
+        let mut list = Vec::new();
+        while let Some(item) = items.next_element()? {
+          list.push(item);
+        }
+        Ok(Json::List(list))
+      }
+
+      fn visit_map<A: serde::de::MapAccess<'de>>(self, mut entries: A) -> Result<Json, A::Error> {
+        let mut map = Vec::new();
+        while let Some(entry) = entries.next_entry()? {
+          map.push(entry);
+        }
+        Ok(Json::Map(map))
+      }
+    }
+
+    from.deserialize_any(Visitor)
+  }
+}
+
+fn read_manifest(dir: &Path) -> Option<Json> {
+  let text = std::fs::read(dir.join("package.json")).ok()?;
+  serde_json::from_slice(&text).ok()
+}
+
 /// The file a package's `package.json` points at (root or `./subpath`).
 ///
-/// `exports` first, then `module`/`main` (order depends on `mode`).
-fn manifest_entry(pkg_dir: &Path, subpath: Option<&str>, mode: ResolveMode) -> Option<String> {
-  let text = std::fs::read(pkg_dir.join("package.json")).ok()?;
-  let json: serde_json::Value = serde_json::from_slice(&text).ok()?;
+/// `exports` first, then `module`/`main` (order depends on `form`).
+fn manifest_entry(pkg_dir: &Path, subpath: Option<&str>, form: Form) -> Option<String> {
+  let json = read_manifest(pkg_dir)?;
   if let Some(exports) = json.get("exports")
-    && let Some(entry) = export_target(exports, subpath, mode)
+    && let Some(entry) = export_target(exports, subpath, form)
   {
     return Some(entry);
   }
   if subpath.is_some() {
     return None;
   }
-  let fields = match mode {
-    ResolveMode::EsmFirst => ["module", "main"],
-    ResolveMode::CjsFirst => ["main", "module"],
+  let fields = match form {
+    Form::Either => ["module", "main"],
+    Form::Import | Form::Require => ["main", "module"],
   };
-  for field in fields {
-    if let Some(value) = json.get(field).and_then(|v| v.as_str()) {
-      return Some(value.to_string());
-    }
-  }
-  None
+  fields
+    .into_iter()
+    .find_map(|field| json.get(field).and_then(Json::as_str).map(str::to_owned))
 }
 
 /// The target of an `exports` field for `"."` or `"./<subpath>"`, resolved
 /// through the conditions this runtime presents.
-fn export_target(exports: &serde_json::Value, subpath: Option<&str>, mode: ResolveMode) -> Option<String> {
-  let conditions = match mode {
-    ResolveMode::EsmFirst => ["import", "require", "default", "node"],
-    ResolveMode::CjsFirst => ["require", "node", "default", "import"],
+fn export_target(exports: &Json, subpath: Option<&str>, form: Form) -> Option<String> {
+  let Some(subpath) = subpath else {
+    return select(exports.get(".").unwrap_or(exports), form);
   };
-  if subpath.is_none()
-    && let Some(direct) = exports.as_str()
-  {
-    return Some(direct.to_string());
+  mapped(exports, &format!("./{subpath}"), form)
+}
+
+/// What `key` stands for in a map of names, some of them patterns.
+fn mapped(names: &Json, key: &str, form: Form) -> Option<String> {
+  if let Some(exact) = names.get(key) {
+    return select(exact, form);
   }
-  let key = match subpath {
-    Some(sub) => format!("./{sub}"),
-    None => ".".to_string(),
-  };
-  if let Some(exact) = exports.get(key.as_str()) {
-    return select_condition(exact, &conditions);
-  }
-  if subpath.is_none() {
-    return select_condition(exports, &conditions);
-  }
-  let (target, matched) = pattern(exports.as_object()?, &key)?;
-  Some(select_condition(target, &conditions)?.replace('*', matched))
+  let (target, matched) = pattern(names, key)?;
+  Some(select(target, form)?.replace('*', matched))
 }
 
 /// The entry with a `*` in it that fits `key` most closely, and what that stands for.
-fn pattern<'a, 'k>(
-  exports: &'a serde_json::Map<String, serde_json::Value>,
-  key: &'k str,
-) -> Option<(&'a serde_json::Value, &'k str)> {
-  let fitting = exports.iter().filter_map(|(name, target)| {
+fn pattern<'a, 'k>(names: &'a Json, key: &'k str) -> Option<(&'a Json, &'k str)> {
+  let Json::Map(entries) = names else {
+    return None;
+  };
+  let fitting = entries.iter().filter_map(|(name, target)| {
     let (before, after) = name.split_once('*')?;
     let matched = key.strip_prefix(before)?.strip_suffix(after)?;
     (!matched.is_empty()).then_some(((before.len(), after.len()), target, matched))
@@ -198,28 +344,31 @@ fn pattern<'a, 'k>(
   closest.map(|(_, target, matched)| (target, matched))
 }
 
-fn select_condition(node: &serde_json::Value, conditions: &[&str]) -> Option<String> {
-  if let Some(direct) = node.as_str() {
-    return Some(direct.to_string());
+/// What the conditions of `form` lead to, or else those of the other form: a package
+/// for one of them alone is still that package.
+fn select(target: &Json, form: Form) -> Option<String> {
+  let (own, other) = match form {
+    Form::Require => ("require", "import"),
+    Form::Import | Form::Either => ("import", "require"),
+  };
+  let holds = |name: &str| matches!(name, "node" | "module-sync" | "default") || name == own;
+  first(target, &holds).or_else(|| first(target, &|name| holds(name) || name == other))
+}
+
+fn first(target: &Json, holds: &dyn Fn(&str) -> bool) -> Option<String> {
+  match target {
+    Json::Text(path) => Some(path.clone()),
+    Json::List(several) => several.iter().find_map(|one| first(one, holds)),
+    Json::Map(conditions) => conditions
+      .iter()
+      .filter(|(name, _)| holds(name))
+      .find_map(|(_, target)| first(target, holds)),
+    Json::Other => None,
   }
-  if let Some(several) = node.as_array() {
-    return several.iter().find_map(|one| select_condition(one, conditions));
-  }
-  for &condition in conditions {
-    if let Some(value) = node.get(condition) {
-      if let Some(direct) = value.as_str() {
-        return Some(direct.to_string());
-      }
-      if let Some(nested) = select_condition(value, conditions) {
-        return Some(nested);
-      }
-    }
-  }
-  None
 }
 
 /// Walk `node_modules` upward from `base_dir`, as Node does.
-fn from_node_modules(base_dir: &Path, specifier: &str, mode: ResolveMode) -> Option<PathBuf> {
+fn from_node_modules(base_dir: &Path, specifier: &str, form: Form) -> Option<PathBuf> {
   let (package, subpath) = split_package(specifier);
   for dir in base_dir.ancestors() {
     // `node_modules/node_modules` is not a thing; skip a directory that
@@ -230,13 +379,13 @@ fn from_node_modules(base_dir: &Path, specifier: &str, mode: ResolveMode) -> Opt
     }
     let found = match subpath {
       Some(sub) => {
-        if let Some(mapped) = manifest_entry(&candidate, Some(sub), mode) {
+        if let Some(mapped) = manifest_entry(&candidate, Some(sub), form) {
           as_entry(&candidate.join(mapped))
         } else {
-          as_file_or_directory(&candidate.join(sub), mode)
+          as_file_or_directory(&candidate.join(sub), form)
         }
       },
-      None => as_directory(&candidate, mode),
+      None => as_directory(&candidate, form),
     };
     if found.is_some() {
       return found;
@@ -450,5 +599,44 @@ mod tests {
         .expect("name"),
       "package.json"
     );
+  }
+
+  #[test]
+  fn the_first_condition_that_holds_is_the_one_a_package_wrote_first() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let package = tmp.path().join("node_modules/acme");
+    std::fs::create_dir_all(&package).expect("mkdir");
+    for file in ["node.mjs", "node.cjs", "browser.js", "sync.mjs", "web.js", "own.js"] {
+      std::fs::write(package.join(file), b"").expect("write");
+    }
+    let manifest = r##"{"name":"acme","type":"module","imports":{"#own/*":"./*.js","#fs":{"node":"node:fs"},"#dep":"acme/sync"},
+      "exports":{
+        ".": {"node": {"import": "./node.mjs", "require": "./node.cjs"}, "default": "./browser.js"},
+        "./sync": {"types": "./sync.d.ts", "module-sync": "./sync.mjs", "default": "./web.js"},
+        "./web": {"browser": "./browser.js", "default": "./web.js"}
+      }}"##;
+    std::fs::write(package.join("package.json"), manifest).expect("write");
+    let file = |base: &Path, asked: &str, form| match find(base, asked, form).expect(asked) {
+      Found::File(path) => path.file_name().expect("name").to_string_lossy().into_owned(),
+      Found::Named(name) => name,
+    };
+    for (asked, form, expected) in [
+      ("acme", Form::Import, "node.mjs"),
+      ("acme", Form::Require, "node.cjs"),
+      ("acme/sync", Form::Require, "sync.mjs"),
+      ("acme/web", Form::Import, "web.js"),
+    ] {
+      assert_eq!(file(tmp.path(), asked, form), expected, "{asked}");
+    }
+    for (asked, expected) in [
+      ("#own/own", "own.js"),
+      ("#fs", "node:fs"),
+      ("#dep", "sync.mjs"),
+      ("acme/web", "web.js"),
+    ] {
+      assert_eq!(file(&package, asked, Form::Import), expected, "{asked}");
+    }
+    assert!(find(&package, "#none", Form::Import).is_err());
+    assert_eq!(is_module_package(&package.join("own.js")), Some(true));
   }
 }

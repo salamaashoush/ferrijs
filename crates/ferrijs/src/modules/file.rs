@@ -13,7 +13,8 @@
 //! are refused: there is no node_modules resolution here on purpose. A
 //! program that needs one is bundled before it reaches this loader, and
 //! native specifiers never reach it either (the registry's loader is
-//! chained ahead of this pair).
+//! chained ahead of this pair). What `require` loads is another matter:
+//! that is Node's to resolve, and the ES modules among it are in `esm`.
 //!
 //! With [`ModulePolicy::jail`] on, a resolution that lands outside the
 //! root -- through `..`, an absolute path, or a symlink -- is refused,
@@ -184,11 +185,14 @@ impl FileResolver {
 impl Resolver for FileResolver {
   fn resolve<'js>(
     &mut self,
-    _ctx: &Ctx<'js>,
+    ctx: &Ctx<'js>,
     base: &str,
     name: &str,
-    _attributes: Option<rquickjs::loader::ImportAttributes<'js>>,
+    attributes: Option<rquickjs::loader::ImportAttributes<'js>>,
   ) -> Result<String> {
+    if let Some(found) = super::esm::resolve(ctx, base, name, attributes.as_ref()) {
+      return found;
+    }
     if !self.policy.files {
       return Err(Error::new_loading_message(
         name,
@@ -256,6 +260,9 @@ impl Loader for FileLoader {
     name: &str,
     _attributes: Option<rquickjs::loader::ImportAttributes<'js>>,
   ) -> Result<Module<'js, Declared>> {
+    if let Some(module) = super::esm::load(ctx, name) {
+      return module;
+    }
     let path = Path::new(name);
     #[cfg(feature = "napi")]
     if self.napi_enabled && path.extension().and_then(|e| e.to_str()) == Some("node") {

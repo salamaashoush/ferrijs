@@ -34,6 +34,9 @@ pub mod stepping;
 #[doc(hidden)]
 pub mod thread_clock;
 pub mod userdata;
+/// For the crates beside this one, which have modules of values.
+#[doc(hidden)]
+pub mod value_module;
 pub mod webidl;
 #[doc(hidden)]
 pub mod weight;

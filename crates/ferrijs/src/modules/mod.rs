@@ -7,6 +7,7 @@
 //! CommonJS and ES forms of a native module cannot drift.
 
 mod cjs;
+mod esm;
 pub mod file;
 pub mod registry;
 pub mod require;

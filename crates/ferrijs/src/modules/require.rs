@@ -7,7 +7,8 @@
 //! disk (`.js`, `.cjs`, `.json`, and — when `napi` is enabled — `.node`
 //! native addons including `napi-rs` packages loaded through their
 //! generated `index.js` loader) are resolved with Node's CommonJS
-//! algorithm under the realm's [`ModulePolicy`] and `ffi` grant.
+//! algorithm under the realm's [`ModulePolicy`] and `ffi` grant. One that
+//! turns out to be an ES module is loaded as that.
 //!
 //! Compiled CJS wrapper functions are cached as `QuickJS` bytecode
 //! process-wide (validated by `(mtime, size)`), so creating hundreds of
@@ -25,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::UNIX_EPOCH;
 
+use ferrijs_std::node::require_resolve::{Form, Found, find};
 use rquickjs::function::This;
 use rquickjs::module::{Declarations, Exports, ModuleDef};
 use rquickjs::{Array, Atom, Ctx, Exception, Function, JsLifetime, Object, Persistent, Value};
@@ -175,13 +177,146 @@ fn strip_bom_and_shebang(source: &str) -> &str {
 
 fn default_base_dir(ctx: &Ctx<'_>) -> PathBuf {
   crate::source_map::caller_source_file(ctx)
-    .and_then(|file| file.parent().map(Path::to_path_buf))
+    .and_then(|file| file_of(&file.to_string_lossy()).parent().map(Path::to_path_buf))
     .or_else(|| {
       let cwd = ferrijs_std::node::path::cwd(ctx);
       (!cwd.is_empty()).then(|| PathBuf::from(cwd.as_ref()))
     })
     .or_else(|| std::env::current_dir().ok())
     .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The file that `name` is the path of, or the `file:` URL.
+fn file_of(name: &str) -> PathBuf {
+  match url::Url::parse(name) {
+    Ok(url) if url.scheme() == "file" => url.to_file_path().unwrap_or_default(),
+    _ => PathBuf::from(name),
+  }
+}
+
+/// Whether `import` finds a module of the realm's under `name`.
+pub(super) fn serves(ctx: &Ctx<'_>, name: &str) -> bool {
+  let state = ctx.userdata::<RequireState>();
+  state.is_some_and(|state| state.registry.serves(name))
+}
+
+/// Refuse a file that the realm's policy does not let a `require` load.
+pub(super) fn admit(ctx: &Ctx<'_>, path: &Path) -> rquickjs::Result<()> {
+  let state = ctx.userdata::<RequireState>().map(|state| (*state).clone());
+  match state {
+    Some(state) if state.files => check_jail(ctx, &state, path),
+    _ => Err(not_found(ctx, &path.to_string_lossy())),
+  }
+}
+
+/// Whether the file at `path` runs now, and has yet to export all that it will.
+pub(super) fn is_loading(ctx: &Ctx<'_>, path: &Path) -> rquickjs::Result<bool> {
+  let module: Value<'_> = require_cache_object(ctx)?.get(path.to_string_lossy().as_ref())?;
+  match module.as_object() {
+    Some(module) => Ok(module.get::<_, Value<'_>>("loaded")?.as_bool() == Some(false)),
+    None => Ok(false),
+  }
+}
+
+/// Whether the file at `path` can be compiled as `CommonJS`.
+pub(super) fn is_commonjs(ctx: &Ctx<'_>, path: &Path) -> bool {
+  let compiled = load_cjs_wrapper_fn(ctx, path).is_ok();
+  if !compiled {
+    ctx.catch();
+  }
+  compiled
+}
+
+/// `module.exports` of the `CommonJS` file at `path`.
+pub(super) fn load_script<'js>(ctx: &Ctx<'js>, path: &Path) -> rquickjs::Result<Value<'js>> {
+  if let Some(exports) = cached(ctx, path)? {
+    return Ok(exports);
+  }
+  let state = ctx.userdata::<RequireState>().map(|state| (*state).clone());
+  let Some(state) = state else {
+    return Err(not_found(ctx, &path.to_string_lossy()));
+  };
+  let wrapper = load_cjs_wrapper_fn(ctx, path)?;
+  load_cjs_module(ctx, &state, path, &wrapper)
+}
+
+/// What the file at `path` exports, where it was loaded before.
+fn cached<'js>(ctx: &Ctx<'js>, path: &Path) -> rquickjs::Result<Option<Value<'js>>> {
+  let cache = require_cache_object(ctx)?;
+  if let Ok(existing) = cache.get::<_, Value<'js>>(path.to_string_lossy().as_ref())
+    && let Some(module) = existing.as_object()
+  {
+    return module.get("exports").map(Some);
+  }
+  Ok(None)
+}
+
+/// What the `.js`, `.cjs` or `.mjs` file at `path` exports.
+///
+/// Its package says which kind its `.js` files are. Where it does not, one is
+/// `CommonJS` unless it can only be the other, as in Node.
+fn load_code<'js>(ctx: &Ctx<'js>, state: &RequireState, path: &Path, extension: &str) -> rquickjs::Result<Value<'js>> {
+  if let Some(exports) = cached(ctx, path)? {
+    return Ok(exports);
+  }
+  let is_plain = extension.eq_ignore_ascii_case("js");
+  if extension.eq_ignore_ascii_case("mjs")
+    || (is_plain && !is_compiled(path) && super::esm::is_module_package(ctx, path) == Some(true))
+  {
+    return load_es_module(ctx, path);
+  }
+  match load_cjs_wrapper_fn(ctx, path) {
+    Ok(wrapper) => load_cjs_module(ctx, state, path, &wrapper),
+    Err(error) if !is_plain || !error.is_exception() || super::esm::is_module_package(ctx, path).is_some() => {
+      Err(error)
+    },
+    Err(_) => {
+      let first = ctx.catch();
+      if !is_syntax_error(&first) {
+        return Err(ctx.throw(first));
+      }
+      load_es_module(ctx, path).map_err(|error| {
+        if !error.is_exception() {
+          return error;
+        }
+        let second = ctx.catch();
+        ctx.throw(if is_syntax_error(&second) { first } else { second })
+      })
+    },
+  }
+}
+
+fn is_syntax_error(error: &Value<'_>) -> bool {
+  let name = error.as_object().map(|error| error.get::<_, Option<String>>("name"));
+  matches!(name, Some(Ok(Some(name))) if name == "SyntaxError")
+}
+
+fn load_es_module<'js>(ctx: &Ctx<'js>, path: &Path) -> rquickjs::Result<Value<'js>> {
+  let exports = super::esm::require(ctx, path)?;
+  let name = path.to_string_lossy();
+  let module = Object::new(ctx.clone())?;
+  module.set("id", name.as_ref())?;
+  module.set("filename", name.as_ref())?;
+  module.set(
+    "path",
+    path.parent().map_or_default(|parent| parent.to_string_lossy()).as_ref(),
+  )?;
+  module.set("exports", exports.clone())?;
+  module.set("loaded", true)?;
+  require_cache_object(ctx)?.set(name.as_ref(), module)?;
+  Ok(exports)
+}
+
+/// Whether some realm of the process has compiled the file at `path`, as it is now, as
+/// `CommonJS`.
+fn is_compiled(path: &Path) -> bool {
+  let Some(stamp) = file_stamp(path) else {
+    return false;
+  };
+  let compiled = cjs_bytecode_cache()
+    .read()
+    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  compiled.get(path).is_some_and(|entry| entry.stamp == stamp)
 }
 
 fn throw_module_not_found(ctx: &Ctx<'_>, spec: &str, registry: &ModuleRegistry) -> rquickjs::Error {
@@ -411,14 +546,16 @@ fn load_json_module<'js>(ctx: &Ctx<'js>, canonical: &Path) -> rquickjs::Result<V
   Ok(parsed)
 }
 
-fn load_cjs_module<'js>(ctx: &Ctx<'js>, state: &RequireState, canonical: &Path) -> rquickjs::Result<Value<'js>> {
+/// Run a `CommonJS` file that has not been, by the function it was compiled to.
+fn load_cjs_module<'js>(
+  ctx: &Ctx<'js>,
+  state: &RequireState,
+  canonical: &Path,
+  wrapper: &Function<'js>,
+) -> rquickjs::Result<Value<'js>> {
   let cache = require_cache_object(ctx)?;
   let key = canonical.to_string_lossy();
-  if let Ok(existing) = cache.get::<_, Value<'js>>(key.as_ref())
-    && let Some(mod_obj) = existing.as_object()
-  {
-    return mod_obj.get("exports");
-  }
+  super::esm::note_script(ctx, &key);
 
   let dir = canonical.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
   let dirname_str = dir.to_string_lossy().into_owned();
@@ -436,7 +573,6 @@ fn load_cjs_module<'js>(ctx: &Ctx<'js>, state: &RequireState, canonical: &Path) 
   cache.set(filename_str.as_str(), module_obj.clone())?;
 
   let result = (|| -> rquickjs::Result<Value<'js>> {
-    let wrapper = load_cjs_wrapper_fn(ctx, canonical)?;
     let child_require = build_require_fn(ctx, state.clone(), Some(dir), false)?;
     let _: Value<'js> = wrapper.call((
       This(exports_obj.clone()),
@@ -510,8 +646,10 @@ fn try_load_file_module<'js>(
   let resolved = if let Some(path) = cached_path {
     path
   } else {
-    let Ok(path) = ferrijs_std::node::require_resolve::resolve_cjs(&base, specifier) else {
-      return Ok(None);
+    let path = match find(&base, specifier, Form::Require) {
+      Ok(Found::File(path)) => path,
+      Ok(Found::Named(name)) => return Ok(state.registry.namespace(ctx, &name)?.map(Object::into_value)),
+      Err(_) => return Ok(None),
     };
     if let Some(ud) = ctx.userdata::<RequireCacheUd>() {
       ud.resolved
@@ -540,8 +678,8 @@ fn try_load_file_module<'js>(
   if ext.eq_ignore_ascii_case("json") {
     return Ok(Some(load_json_module(ctx, &resolved)?));
   }
-  if ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("cjs") {
-    return Ok(Some(load_cjs_module(ctx, state, &resolved)?));
+  if ["js", "cjs", "mjs"].iter().any(|known| ext.eq_ignore_ascii_case(known)) {
+    return load_code(ctx, state, &resolved, ext).map(Some);
   }
   Ok(None)
 }
@@ -616,10 +754,7 @@ fn build_require_fn<'js>(
     let sym_val: Value<'js> = sym_for.call(("ferrijs.requireForFile",))?;
     let sym_atom = Atom::from_value(ctx.clone(), &sym_val)?;
     let for_file = Function::new(ctx.clone(), move |ctx: Ctx<'js>, filename: String| {
-      let filename = match url::Url::parse(&filename) {
-        Ok(url) if url.scheme() == "file" => url.to_file_path().unwrap_or_default(),
-        _ => PathBuf::from(filename),
-      };
+      let filename = file_of(&filename);
       let base = filename.parent().filter(|base| !base.as_os_str().is_empty());
       let base = base.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
       build_require_fn(&ctx, state.clone(), Some(base), false)
