@@ -21,8 +21,8 @@ pub mod translate;
 pub const TYPES: &str = include_str!("../types/test.d.ts");
 
 pub use frontend::{
-  JsFrontend, JsTestSession, Realm, RealmFactory, ScriptSource, SessionPool, TEST_MODULE_SPECIFIERS, TestExtension,
-  TestFiles, TsTestSource,
+  JsFrontend, JsTestSession, Realm, RealmFactory, ScriptSource, SessionPool, TEST_MODULE_SPECIFIERS, TestConsole,
+  TestExtension, TestFiles, TsTestSource,
 };
 pub use host::{FixtureFuture, FixtureRequest, HostFixture, ParkedClock, TestApi};
 

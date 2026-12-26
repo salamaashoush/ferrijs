@@ -490,7 +490,7 @@ async fn resume(
 /// # Errors
 ///
 /// When the VM has shut down or the test registry is missing.
-pub(crate) async fn teardown_worker_fixtures(vm: &ferrijs::VmHandle) -> Result<Vec<Thrown>, ScriptError> {
+pub async fn teardown_worker_fixtures(vm: &ferrijs::VmHandle) -> Result<Vec<Thrown>, ScriptError> {
   ferrijs::vm_with!(vm => |ctx| {
     let mut failures = Vec::new();
     loop {

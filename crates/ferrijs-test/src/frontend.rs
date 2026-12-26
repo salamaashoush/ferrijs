@@ -299,13 +299,15 @@ impl std::fmt::Debug for TestConsole {
 }
 
 impl TestConsole {
-  fn bind(&self, test_info: Arc<TestInfo>) {
+  /// What is printed from here on is output of `test_info`, until [`Self::unbind`].
+  pub fn bind(&self, test_info: Arc<TestInfo>) {
     if let Ok(mut target) = self.target.lock() {
       *target = Some(test_info);
     }
   }
 
-  fn unbind(&self) {
+  /// What is printed from here on belongs to no test.
+  pub fn unbind(&self) {
     if let Ok(mut target) = self.target.lock() {
       *target = None;
     }

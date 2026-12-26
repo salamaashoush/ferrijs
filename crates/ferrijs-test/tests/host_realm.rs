@@ -8,8 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ferrijs::js::{CatchResultExt, Function, MaybePromise, Object, This, Value};
-use ferrijs_test::test_api::{RealmTest, Thrown, current_test, fixture_set_of};
-use ferrijs_test::{HostFixture, JsFrontend, Realm, RealmFactory, SessionPool, TestApi, TestExtension, TestFiles};
+use ferrijs_test::test_api::{RealmTest, Thrown, current_test, fixture_set_of, teardown_worker_fixtures};
+use ferrijs_test::{
+  HostFixture, JsFrontend, Realm, RealmFactory, SessionPool, TestApi, TestConsole, TestExtension, TestFiles,
+};
 use ferrijs_test_runner::config::{CliOverrides, ReporterConfig, TestConfig};
 use ferrijs_test_runner::exit;
 use ferrijs_test_runner::fixture::FixtureScope;
@@ -330,6 +332,51 @@ test("no more", () => { expect(refused).toContain("sealed") });
 
 async fn realm(extension: TestExtension) -> ferrijs::Runtime {
   extension.add_to(ferrijs::Runtime::builder()).build().await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_ends_the_worker_fixtures_of_its_own_realm() {
+  let console = Arc::new(TestConsole::default());
+  let builder = ferrijs::Runtime::builder().console(ferrijs::ConsoleOptions {
+    sink: Some(Arc::clone(&console) as _),
+    ..ferrijs::ConsoleOptions::default()
+  });
+  let extension = TestExtension::new(Arc::new(Acme::default()));
+  let runtime = extension.add_to(builder).build().await.unwrap();
+  let vm = runtime.handle();
+  let info = Arc::new(TestInfo::new_anonymous());
+  let bridge = Arc::new(InfoBridge::new(
+    Arc::clone(&info),
+    Arc::default(),
+    Arc::new(Nothing),
+    Arc::new(Nothing),
+    Arc::from(Path::new(".")),
+    Duration::ZERO,
+    Vec::new(),
+  ));
+  let declare = "const { test } = await import('ferrijs/test');\n\
+    globalThis.chain = test.extend({ db: [async ({}, use) => {\n\
+      console.log('up'); await use(1); console.log('down'); throw new Error('still in use');\n\
+    }, { scope: 'worker' }] })";
+  let declared = runtime.eval_script(declare, &[], ferrijs::RunOptions::default()).await;
+  declared.result.unwrap();
+
+  console.bind(Arc::clone(&info));
+  ferrijs::vm_with!(vm => |ctx| {
+    let chain: Value<'_> = ctx.globals().get("chain").unwrap();
+    let set = fixture_set_of(&ctx, &chain).unwrap();
+    let test = RealmTest::open(&ctx, TestWorldData::default(), bridge as _, set).unwrap();
+    test.set_up(&["db".to_owned()], "steps.js").await.unwrap();
+    assert!(test.close().await.is_empty(), "it is the worker's");
+  })
+  .await
+  .unwrap();
+  console.unbind();
+  let left = teardown_worker_fixtures(&vm).await.unwrap();
+  assert_eq!(left.len(), 1, "{left:?}");
+  assert_eq!(left[0].error.message, "still in use");
+  assert!(teardown_worker_fixtures(&vm).await.unwrap().is_empty(), "once");
+  assert_eq!(info.output.lock().unwrap().stdout, "up\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -143,7 +143,8 @@
 - **`RealmTest`** is a test without a body, whose steps a host calls one by one.
   `current_test` finds the test that a realm is in, and `fixture_set_of` the fixtures of a
   `test` object. A host that builds the realm itself adds the test API with
-  `TestExtension::add_to`, or `without_tests` where only scripts run.
+  `TestExtension::add_to`, or `without_tests` where only scripts run. It ends with
+  `teardown_worker_fixtures`, and `TestConsole` gives a test what its realm prints.
 - **`TestApi::of`** is the test API for an extension that is installed after `ferrijs-test`.
   `test` itself takes no more fixtures once test files run: `defineFixtures` threw nothing
   there and reached some suites only.
