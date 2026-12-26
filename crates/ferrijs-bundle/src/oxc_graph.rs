@@ -302,7 +302,13 @@ impl OxcGraphCompiler {
     // whole compiled graph. On an unchanged run, `cache.load` validates all
     // recorded stamps in one pass and unpacks directly (~0.17-0.29 ms even for
     // 200+ modules).
-    let whole_graph_key = crate::cache::entry_key(&format!("bundle:{module_name}"), &entry_paths, &cwd, env_fp);
+    // With the `tsconfig.json` there is: one that is new is no input of what was compiled
+    // without it, which would look current.
+    let kind = match &tsconfig_path {
+      Some(tsconfig) => format!("bundle:{module_name}:{}", tsconfig.display()),
+      None => format!("bundle:{module_name}"),
+    };
+    let whole_graph_key = crate::cache::entry_key(&kind, &entry_paths, &cwd, env_fp);
     if let Some(hit) = self.cache.load(whole_graph_key)
       && let Some(decoded) = decode_graph_blob(&hit.bytecode)
     {

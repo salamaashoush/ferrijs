@@ -253,3 +253,23 @@ async fn a_package_is_taken_in_the_form_that_it_is_asked_for() {
   let expected = json!(["import", "require", "require", "import", "import"]);
   assert_eq!(run(&files, "main.mjs").await, expected);
 }
+
+#[tokio::test]
+async fn a_tsconfig_that_is_new_counts_for_what_is_cached() {
+  let dir = project(&[
+    ("main.ts", "import { at } from '#at'; export default at;"),
+    (
+      "package.json",
+      r##"{ "type": "module", "imports": { "#at": "./one.ts" } }"##,
+    ),
+    ("one.ts", "export const at = 'package';"),
+    ("two.ts", "export const at = 'tsconfig';"),
+  ]);
+  let cache = || BytecodeCache::at(dir.path().join("cache"));
+  for _ in 0..2 {
+    assert_eq!(run_with(dir.path(), "main.ts", cache()).await, Ok(json!("package")));
+  }
+  let paths = r##"{ "compilerOptions": { "paths": { "#at": ["./two.ts"] } } }"##;
+  std::fs::write(dir.path().join("tsconfig.json"), paths).expect("write");
+  assert_eq!(run_with(dir.path(), "main.ts", cache()).await, Ok(json!("tsconfig")));
+}
