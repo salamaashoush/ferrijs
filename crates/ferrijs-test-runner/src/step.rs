@@ -425,6 +425,8 @@ pub async fn step<T, F>(title: impl Into<String>, body: F) -> crate::Result<T>
 where
   F: Future<Output = crate::Result<T>>,
 {
+  // Held once: an argument that is moved keeps its place in the future as well.
+  let body = Box::pin(body);
   let Some(info) = current_test() else {
     return body.await;
   };
@@ -728,5 +730,18 @@ mod tests {
     .await;
     assert!(result.is_ok());
     assert_eq!(driver.last().status, StepStatus::Skipped);
+  }
+
+  #[test]
+  fn a_step_is_little_larger_than_its_body() {
+    use super::step;
+    let body = async {
+      let held = [0_u8; 2048];
+      tokio::task::yield_now().await;
+      Ok(held.len())
+    };
+    let own = size_of_val(&body);
+    let whole = size_of_val(&step("large", body));
+    assert!(whole < own + 1536, "{own} bytes became {whole}");
   }
 }
