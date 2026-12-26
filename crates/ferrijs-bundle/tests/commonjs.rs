@@ -211,3 +211,45 @@ async fn an_edit_that_changes_what_a_file_is_reaches_its_importers_through_the_c
     json!(["edited: an es module now", "an es module now"])
   );
 }
+
+/// A package whose `exports` list `require` first, as `date-fns` has them, with `lines` for
+/// each of its two files.
+const DUAL: [(&str, &str); 5] = [
+  (
+    "node_modules/dual/package.json",
+    r#"{ "type": "module", "exports": {
+      ".": { "require": "./index.cjs", "import": "./index.js" },
+      "./only-require": { "require": "./index.cjs" },
+      "./only-import": { "import": "./index.js" } } }"#,
+  ),
+  ("node_modules/dual/index.js", "export * from './part.js';"),
+  (
+    "node_modules/dual/part.js",
+    "export const form = 'import'; export default form;",
+  ),
+  (
+    "node_modules/dual/index.cjs",
+    "const part = require('./part.cjs'); Object.keys(part).forEach((key) => { exports[key] = part[key] });",
+  ),
+  ("node_modules/dual/part.cjs", "exports.form = 'require';"),
+];
+
+#[tokio::test]
+async fn a_package_is_taken_in_the_form_that_it_is_asked_for() {
+  let mut files = DUAL.to_vec();
+  files.extend([
+    (
+      "main.mjs",
+      "import { form } from 'dual'; import * as only from 'dual/only-require'; import asked from './asked.cjs';
+       export default [form, only.default.form, ...asked, await asked.later];",
+    ),
+    (
+      "asked.cjs",
+      "module.exports = [require('dual').form, require('dual/only-import').form];
+       module.exports.later = require('./lazy.cjs')();",
+    ),
+    ("lazy.cjs", "module.exports = async () => (await import('dual')).form;"),
+  ]);
+  let expected = json!(["import", "require", "require", "import", "import"]);
+  assert_eq!(run(&files, "main.mjs").await, expected);
+}

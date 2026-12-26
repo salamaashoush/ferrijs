@@ -32,8 +32,8 @@ pub struct BundlerOptions {
   pub alias: Vec<(String, PathBuf)>,
   /// `specifier -> inline ES-module source` (never touches the filesystem).
   pub virtual_modules: Vec<(String, String)>,
-  /// Extra `exports`/`imports` condition names prepended before the neutral
-  /// ESM base set (`import`, `module`, `default`).
+  /// `exports`/`imports` condition names presented besides `import`, `module` and `default`
+  /// for an `import`, or `require` and `default` for a `require`.
   pub conditions: Vec<String>,
   /// `package.json` fields consulted when no `exports` entry matches.
   /// Defaults to `["module", "main"]`.

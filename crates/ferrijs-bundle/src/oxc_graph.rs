@@ -31,7 +31,8 @@ use oxc::codegen::{Codegen, CodegenOptions};
 use oxc::parser::{ParseOptions, Parser};
 use oxc::span::SourceType;
 use oxc_resolver::{
-  EnforceExtension, ResolveOptions, Resolver as OxcResolver, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
+  EnforceExtension, ResolveError, ResolveOptions, Resolver as OxcResolver, TsconfigDiscovery, TsconfigOptions,
+  TsconfigReferences,
 };
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{CatchResultExt, Context, Ctx, Module, Runtime as SyncRuntime, WriteOptions, WriteOptionsEndianness};
@@ -51,7 +52,7 @@ const GRAPH_BLOB_MAGIC: &[u8; 5] = b"FJSG\x05";
 /// Version tag folded into [`crate::Bundler::env_fingerprint`] and
 /// [`OxcGraphCompiler::env_fingerprint`]. Bump whenever emitted JS/wrapper
 /// semantics change so stale disk caches are invalidated automatically.
-pub(crate) const OXC_GRAPH_CACHE_VERSION: &str = "oxc-graph-v7";
+pub(crate) const OXC_GRAPH_CACHE_VERSION: &str = "oxc-graph-v8";
 
 /// Have the parser say what a file imports and whether it is a module.
 pub(crate) fn module_record_options() -> ParseOptions {
@@ -379,7 +380,7 @@ impl OxcGraphCompiler {
       FxHashMap::default()
     };
 
-    let resolver = build_resolver(&self.options, &cwd);
+    let resolver = Resolvers::new(&self.options, &cwd);
     let (nodes, edges, mut compiled_bytecodes) = std::thread::scope(|scope| {
       let crew = Crew::new(scope);
       let walk = Walk {
@@ -535,7 +536,7 @@ impl OxcGraphCompiler {
 
     let empty_prev: FxHashMap<String, PrevCachedNode> = FxHashMap::default();
     let mut stats = GraphCompileStats::default();
-    let resolver = build_resolver(&self.options, &cwd);
+    let resolver = Resolvers::new(&self.options, &cwd);
     let (nodes, edges) = std::thread::scope(|scope| {
       let walk = Walk {
         cwd: &cwd,
@@ -1058,7 +1059,7 @@ impl OxcGraphCompiler {
     kind: NodeKind,
     demand: &RequestedExports,
     cwd: &Path,
-    resolver: &OxcResolver,
+    resolver: &Resolvers,
     prev_modules: &FxHashMap<String, PrevCachedNode>,
   ) -> Result<WaveItemResult, ScriptError> {
     // Fast incremental cache hit: if this file's stamp matched AND all its
@@ -1122,7 +1123,7 @@ impl OxcGraphCompiler {
       cwd,
       prev_modules,
       &self.external_exports,
-      &mut |spec, always_in_try| {
+      &mut |spec, wanted| {
         if is_node_addon_specifier(spec) {
           let addon_path = if Path::new(spec).is_absolute() {
             spec.to_string()
@@ -1137,29 +1138,23 @@ impl OxcGraphCompiler {
               joined.to_string_lossy().into_owned()
             }
           } else {
-            match importer_file.as_deref() {
-              Some(file) => resolver.resolve_file(file, spec),
-              None => resolver.resolve(&base_dir, spec),
-            }
-            .ok()
-            .map_or_else(
-              || spec.to_string(),
-              |r| dunce::simplified(r.path()).to_string_lossy().into_owned(),
-            )
+            let found = resolver.resolve(importer_file.as_deref(), &base_dir, spec, wanted.form());
+            found.map_or_else(|_| spec.to_string(), |path| path.to_string_lossy().into_owned())
           };
           pre_resolved_cjs.insert(spec.to_string(), ResolvedTarget::External(addon_path));
           return Ok(CjsDepResolution::Bundled);
         }
 
-        match self.resolve_specifier(resolver, importer_file.as_deref(), &base_dir, spec, id) {
+        match self.resolve_specifier(resolver, importer_file.as_deref(), &base_dir, spec, id, wanted.form()) {
           // Not served here. Its `require` throws when it runs, which a file
           // that only sometimes needs it never does.
           Ok(ResolvedTarget::CjsBuiltin(_)) => Ok(CjsDepResolution::AtRuntime),
           Ok(target) => {
-            pre_resolved_cjs.insert(spec.to_string(), target);
+            // A specifier names one file for a module, and `require` came first.
+            pre_resolved_cjs.entry(spec.to_string()).or_insert(target);
             Ok(CjsDepResolution::Bundled)
           },
-          Err(_) if always_in_try => {
+          Err(_) if wanted.is_optional() => {
             // Optional `require(...)` inside a `try` block (such as napi-rs's
             // per-platform fallback packages): leave unresolved for runtime
             // `require()` to throw `MODULE_NOT_FOUND` inside the `try/catch`.
@@ -1186,10 +1181,11 @@ impl OxcGraphCompiler {
         });
         continue;
       }
-      let target = match pre_resolved_cjs.remove(raw_spec) {
-        Some(cached) => cached,
-        None => self.resolve_specifier(resolver, importer_file.as_deref(), &base_dir, raw_spec, id)?,
-      };
+      let form = if imp.is_cjs { Form::Require } else { Form::Import };
+      let target = pre_resolved_cjs.remove(raw_spec).map_or_else(
+        || self.resolve_specifier(resolver, importer_file.as_deref(), &base_dir, raw_spec, id, form),
+        Ok,
+      )?;
       match &target {
         ResolvedTarget::External(ext_spec) | ResolvedTarget::CjsBuiltin(ext_spec) => {
           spec_to_target.insert(raw_spec.clone(), (ext_spec.clone(), true));
@@ -1243,11 +1239,12 @@ impl OxcGraphCompiler {
 
   fn resolve_specifier(
     &self,
-    resolver: &OxcResolver,
+    resolver: &Resolvers,
     importer_file: Option<&Path>,
     base_dir: &Path,
     specifier: &str,
     importer_id: &str,
+    form: Form,
   ) -> Result<ResolvedTarget, ScriptError> {
     if self.registry.serves(specifier) || self.options.externals.iter().any(|e| e == specifier) {
       return Ok(ResolvedTarget::External(specifier.to_string()));
@@ -1267,13 +1264,8 @@ impl OxcGraphCompiler {
     if is_node_addon_specifier(specifier) {
       return Ok(ResolvedTarget::External(specifier.to_string()));
     }
-    let outcome = match importer_file {
-      Some(file) => resolver.resolve_file(file, specifier),
-      None => resolver.resolve(base_dir, specifier),
-    };
-    match outcome {
-      Ok(resolution) => {
-        let path = dunce::simplified(resolution.path()).to_path_buf();
+    match resolver.resolve(importer_file, base_dir, specifier, form) {
+      Ok(path) => {
         if path
           .extension()
           .and_then(|e| e.to_str())
@@ -1350,7 +1342,7 @@ fn parse_and_transpile_node(
   cwd: &Path,
   prev_modules: &FxHashMap<String, PrevCachedNode>,
   external_exports: &ExternalExports,
-  resolve_cjs: &mut impl FnMut(&str, bool) -> Result<CjsDepResolution, ScriptError>,
+  resolve_cjs: &mut impl FnMut(&str, CjsLookup) -> Result<CjsDepResolution, ScriptError>,
 ) -> Result<(ParsedNode, bool), ScriptError> {
   match kind {
     NodeKind::File(path) => {
@@ -1908,7 +1900,7 @@ struct Walk<'a> {
   cwd: &'a Path,
   entry_id: &'a str,
   prev_modules: &'a FxHashMap<String, PrevCachedNode>,
-  resolver: &'a OxcResolver,
+  resolver: &'a Resolvers,
 }
 
 enum ResolvedTarget {
@@ -1918,7 +1910,91 @@ enum ResolvedTarget {
   CjsBuiltin(String),
 }
 
-fn build_resolver(options: &BundlerOptions, cwd: &Path) -> OxcResolver {
+/// How a module names another, which a package may answer with a file of its own for each.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+  Import,
+  Require,
+}
+
+/// What a `CommonJS` file asks for.
+#[derive(Clone, Copy)]
+enum CjsLookup {
+  Require {
+    is_optional: bool,
+  },
+  /// `import()`, which fails when it runs and not before.
+  Import,
+}
+
+impl CjsLookup {
+  fn form(self) -> Form {
+    match self {
+      Self::Require { .. } => Form::Require,
+      Self::Import => Form::Import,
+    }
+  }
+
+  fn is_optional(self) -> bool {
+    matches!(self, Self::Import | Self::Require { is_optional: true })
+  }
+}
+
+/// One resolver for each [`Form`], over one cache. A package lists the conditions of its
+/// `exports` in an order of its own and the first that is presented counts, so a resolver
+/// that presented both would give an `import` the `CommonJS` build of some packages.
+struct Resolvers {
+  import: OxcResolver,
+  require: OxcResolver,
+}
+
+impl Resolvers {
+  fn new(options: &BundlerOptions, cwd: &Path) -> Self {
+    let options_for = |form| {
+      let own: &[&str] = match form {
+        Form::Import => &["import", "module", "default"],
+        Form::Require => &["require", "default"],
+      };
+      let mut resolve = resolve_options(options, cwd);
+      let missing = own
+        .iter()
+        .filter(|name| !options.conditions.iter().any(|known| known == *name));
+      resolve.condition_names.extend(missing.map(|name| (*name).to_owned()));
+      resolve
+    };
+    let import = OxcResolver::new(options_for(Form::Import));
+    let require = import.clone_with_options(options_for(Form::Require));
+    Self { import, require }
+  }
+
+  /// A package that is only there for the other form is taken in that, since either kind of
+  /// module can be used from the other here.
+  fn resolve(
+    &self,
+    importer: Option<&Path>,
+    base: &Path,
+    specifier: &str,
+    form: Form,
+  ) -> Result<PathBuf, ResolveError> {
+    let with = |resolver: &OxcResolver| match importer {
+      Some(file) => resolver.resolve_file(file, specifier),
+      None => resolver.resolve(base, specifier),
+    };
+    let (own, other) = match form {
+      Form::Import => (&self.import, &self.require),
+      Form::Require => (&self.require, &self.import),
+    };
+    let found = with(own).or_else(|error| match error {
+      ResolveError::PackagePathNotExported { .. } | ResolveError::PackageImportNotDefined(..) => {
+        with(other).map_err(|_| error)
+      },
+      _ => Err(error),
+    })?;
+    Ok(dunce::simplified(found.path()).to_path_buf())
+  }
+}
+
+fn resolve_options(options: &BundlerOptions, cwd: &Path) -> ResolveOptions {
   let tsconfig = Some(match &options.tsconfig {
     Some(path) => TsconfigDiscovery::Manual(TsconfigOptions {
       config_file: path.clone(),
@@ -1926,16 +2002,10 @@ fn build_resolver(options: &BundlerOptions, cwd: &Path) -> OxcResolver {
     }),
     None => TsconfigDiscovery::Auto,
   });
-  let mut condition_names = options.conditions.clone();
-  for base in ["import", "module", "default", "require"] {
-    if !condition_names.iter().any(|c| c == base) {
-      condition_names.push(base.to_string());
-    }
-  }
-  OxcResolver::new(ResolveOptions {
+  ResolveOptions {
     cwd: Some(cwd.to_path_buf()),
     tsconfig,
-    condition_names,
+    condition_names: options.conditions.clone(),
     main_fields: options.main_fields.clone(),
     alias_fields: options.alias_fields.clone(),
     enforce_extension: EnforceExtension::Auto,
@@ -1958,7 +2028,7 @@ fn build_resolver(options: &BundlerOptions, cwd: &Path) -> OxcResolver {
       (".jsx".into(), vec![".tsx".into(), ".jsx".into()]),
     ],
     ..ResolveOptions::default()
-  })
+  }
 }
 
 #[allow(clippy::too_many_arguments)] // Internal transpile helper keeping parameters explicit without a one-off struct.
@@ -1972,7 +2042,7 @@ fn transpile_module_source(
   cache_stamp: Option<u64>,
   demand: &RequestedExports,
   external_exports: &ExternalExports,
-  resolve_cjs: &mut impl FnMut(&str, bool) -> Result<CjsDepResolution, ScriptError>,
+  resolve_cjs: &mut impl FnMut(&str, CjsLookup) -> Result<CjsDepResolution, ScriptError>,
 ) -> Result<ParsedNode, ScriptError> {
   let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("ts");
   let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
@@ -2007,7 +2077,7 @@ fn transpile_module_source(
       else {
         continue;
       };
-      if matches!(resolve_cjs(specifier, true)?, CjsDepResolution::Bundled) {
+      if matches!(resolve_cjs(specifier, CjsLookup::Import)?, CjsDepResolution::Bundled) {
         dynamic_imports.push(specifier.to_owned());
       }
     }
@@ -2687,7 +2757,7 @@ fn commonjs_script(
   scan: CjsScanner,
   cache_path: Option<PathBuf>,
   cache_stamp: Option<u64>,
-  resolve_cjs: &mut impl FnMut(&str, bool) -> Result<CjsDepResolution, ScriptError>,
+  resolve_cjs: &mut impl FnMut(&str, CjsLookup) -> Result<CjsDepResolution, ScriptError>,
 ) -> Result<ParsedNode, ScriptError> {
   let body = body.strip_prefix('\u{feff}').unwrap_or(body);
   let comment = if body.starts_with("#!") { "//" } else { "" };
@@ -2709,12 +2779,15 @@ fn commonjs_script(
     is_cjs,
   };
   for required in requires {
-    if matches!(resolve_cjs(&required.spec, required.in_try)?, CjsDepResolution::Bundled) {
+    let wanted = CjsLookup::Require {
+      is_optional: required.in_try,
+    };
+    if matches!(resolve_cjs(&required.spec, wanted)?, CjsDepResolution::Bundled) {
       imports.push(edge(required.spec, true));
     }
   }
   for spec in scan.dynamic_imports {
-    if matches!(resolve_cjs(&spec, true)?, CjsDepResolution::Bundled) {
+    if matches!(resolve_cjs(&spec, CjsLookup::Import)?, CjsDepResolution::Bundled) {
       imports.push(edge(spec, false));
     }
   }
