@@ -188,9 +188,11 @@ impl ExpectJs {
       reason = "rquickjs hands a method its `Ctx` by value"
     )]
     ctx: Ctx<'js>,
-    expected: Value<'js>,
+    expected: Opt<Value<'js>>,
   ) -> rquickjs::Result<()> {
-    self.judge(&ctx, expected, |subject, expected, _| subject.to_be(expected))
+    self.judge(&ctx, or_undefined(&ctx, expected), |subject, expected, _| {
+      subject.to_be(expected)
+    })
   }
 
   /// Playwright: `toEqual`.
@@ -208,9 +210,9 @@ impl ExpectJs {
       reason = "rquickjs hands a method its `Ctx` by value"
     )]
     ctx: Ctx<'js>,
-    expected: Value<'js>,
+    expected: Opt<Value<'js>>,
   ) -> rquickjs::Result<()> {
-    self.judge(&ctx, expected, |subject, expected, custom| {
+    self.judge(&ctx, or_undefined(&ctx, expected), |subject, expected, custom| {
       subject.to_equal(expected, custom)
     })
   }
@@ -230,9 +232,9 @@ impl ExpectJs {
       reason = "rquickjs hands a method its `Ctx` by value"
     )]
     ctx: Ctx<'js>,
-    expected: Value<'js>,
+    expected: Opt<Value<'js>>,
   ) -> rquickjs::Result<()> {
-    self.judge(&ctx, expected, |subject, expected, custom| {
+    self.judge(&ctx, or_undefined(&ctx, expected), |subject, expected, custom| {
       subject.to_strict_equal(expected, custom)
     })
   }
@@ -705,4 +707,9 @@ fn refuse_expected<'js>(ctx: &Ctx<'js>, given: Opt<Value<'js>>) -> rquickjs::Res
       Err(type_error(ctx, message))
     },
   }
+}
+
+/// An argument that a script left out, which is `undefined` to it.
+fn or_undefined<'js>(ctx: &Ctx<'js>, value: Opt<Value<'js>>) -> Value<'js> {
+  value.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()))
 }

@@ -169,6 +169,10 @@ fn escape(text: &str) -> String {
 
 #[async_trait::async_trait]
 impl Reporter for MarkdownReporter {
+  fn reads_assertions(&self) -> bool {
+    false
+  }
+
   fn follows_steps(&self) -> bool {
     false
   }

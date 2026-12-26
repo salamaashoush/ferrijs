@@ -45,6 +45,11 @@ pub trait TestHostBridge: crate::step::StepDriver {
     None
   }
 
+  /// Whether an assertion that nothing nests in is to be opened as a step.
+  fn records_assertions(&self) -> bool {
+    true
+  }
+
   /// `testInfo.attach` / `stepInfo.attach` — `step_id` names the step
   /// the attachment belongs to, when a step made it.
   fn attach(&self, name: String, content_type: String, body: Vec<u8>, step_id: Option<String>) -> BridgeFuture<()>;

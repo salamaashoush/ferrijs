@@ -83,6 +83,11 @@
 - **`TestInfo::attach`** is no longer `async`, and `attachments` is behind a plain mutex.
 - **`RunStop::interrupt`** cuts short the tests that are running, as `globalTimeout` does
   now. Both still clean up, and report what there is.
+- **`Reporter::reads_assertions`** says whether a reporter looks at the assertions among
+  the steps of an attempt. It answers yes unless it is overridden, and where nobody does
+  they are not recorded. The terminal reporters, `json` and `junit` do not.
+- **Terminal output is gathered** and written when the reporters have nothing left to do.
+  Whoever writes to stdout beside them calls `reporter::base::flush_stdout` first.
 - **`Reporter::reads_preamble`** says whether a reporter looks at the tree of tests that
   `RunStarted` carries. It answers yes unless it is overridden.
 - **`ConfigDocument::made_by`** is for a host with a config of its own.

@@ -28,6 +28,10 @@ impl DotReporter {
 
 #[async_trait]
 impl Reporter for DotReporter {
+  fn reads_assertions(&self) -> bool {
+    false
+  }
+
   fn follows_steps(&self) -> bool {
     false
   }

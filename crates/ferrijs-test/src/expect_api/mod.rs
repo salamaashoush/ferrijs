@@ -64,6 +64,10 @@ pub trait ExpectHost: Send + Sync {
   fn errors(&self) -> Vec<String>;
   fn open_step_now(&self, spec: StepSpec, nests: bool) -> Option<String>;
   fn close_step_now(&self, step_id: &str, outcome: StepOutcome);
+  /// Whether an assertion that nothing nests in is to be opened as a step.
+  fn records_assertions(&self) -> bool {
+    true
+  }
   /// Compare a `string` or byte snapshot against its baseline.
   ///
   /// # Errors
@@ -84,6 +88,13 @@ impl ActiveExpectHost {
     match self {
       Self::Custom(h) => h.record_soft_error(failure),
       Self::Bridge(b) => b.record_soft_error(failure),
+    }
+  }
+
+  pub(super) fn records_assertions(&self) -> bool {
+    match self {
+      Self::Custom(h) => h.records_assertions(),
+      Self::Bridge(b) => b.records_assertions(),
     }
   }
 

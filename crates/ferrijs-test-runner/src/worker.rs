@@ -61,14 +61,72 @@ pub(crate) enum Again {
   Later(TestGroup),
 }
 
+/// The way from a worker to whoever collects the results of all, who has to be woken for
+/// each lot. That takes longer than a short test, so results that ask for nothing go
+/// together.
+pub(crate) struct Results {
+  to: mpsc::UnboundedSender<Vec<WorkerTestResult>>,
+  held: std::sync::Mutex<Vec<WorkerTestResult>>,
+}
+
+/// The most results that go together.
+const LOT: usize = 64;
+
+impl Results {
+  pub fn new(to: mpsc::UnboundedSender<Vec<WorkerTestResult>>) -> Self {
+    Self {
+      to,
+      held: std::sync::Mutex::default(),
+    }
+  }
+
+  fn send(&self, result: WorkerTestResult) -> Result<(), ()> {
+    let is_urgent = !matches!(result.again, Again::Nothing);
+    let mut held = self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    held.push(result);
+    let is_full = held.len() >= LOT;
+    drop(held);
+    if is_urgent || is_full {
+      self.flush();
+    }
+    if self.to.is_closed() { Err(()) } else { Ok(()) }
+  }
+
+  /// Send what is held. A worker does before it waits for work or leaves, since the run is
+  /// over when all have left and nothing is to be read.
+  pub fn flush(&self) {
+    let held = std::mem::take(&mut *self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    if !held.is_empty() {
+      let _ = self.to.send(held);
+    }
+  }
+}
+
+impl Drop for Results {
+  fn drop(&mut self) {
+    self.flush();
+  }
+}
+
 /// Where a worker gets its work and leaves what came of it.
 #[derive(Clone, Copy)]
 pub(crate) struct Assignments<'a> {
   pub dispatcher: &'a Dispatcher,
   pub queue: &'a WorkQueue,
   pub place: &'a RosterPlace,
-  pub results: &'a mpsc::UnboundedSender<WorkerTestResult>,
+  pub results: &'a Results,
   pub project: &'a str,
+}
+
+impl Assignments<'_> {
+  /// The next group for this worker, or nothing when it has left the run.
+  pub async fn next(&self) -> Option<TestGroup> {
+    if let Some(group) = self.place.take_now(self.queue) {
+      return Some(group);
+    }
+    self.results.flush();
+    self.place.next_or_leave(self.queue).await
+  }
 }
 
 /// Why a phase of an attempt did not come to its own end.
@@ -279,7 +337,7 @@ impl Worker {
       if end.is_last || pending.is_some() {
         break;
       }
-      next = work.place.next_or_leave(work.queue).await;
+      next = work.next().await;
     }
 
     let Running {
@@ -484,7 +542,7 @@ fn send(work: Assignments<'_>, outcome: Arc<TestOutcome>, again: Again) -> Resul
     outcome,
     again,
   };
-  work.results.send(result).map_err(drop)
+  work.results.send(result)
 }
 
 #[cfg(test)]

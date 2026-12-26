@@ -162,6 +162,10 @@ impl GithubReporter {
 
 #[async_trait]
 impl Reporter for GithubReporter {
+  fn reads_assertions(&self) -> bool {
+    self.delegate.reads_assertions()
+  }
+
   fn follows_steps(&self) -> bool {
     self.delegate.follows_steps()
   }

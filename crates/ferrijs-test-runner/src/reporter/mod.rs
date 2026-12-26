@@ -332,6 +332,12 @@ pub trait Reporter: Send + Sync {
     true
   }
 
+  /// Whether the steps of an attempt are to have its assertions. A test may make a million,
+  /// and to note one down costs many times what it takes to check it.
+  fn reads_assertions(&self) -> bool {
+    true
+  }
+
   /// Whether it looks at the tests of the [`api::RunPreamble`]. In a run where nobody does,
   /// their tree is not made, and it is empty.
   fn reads_preamble(&self) -> bool {
@@ -376,6 +382,11 @@ impl ReporterSet {
     self.reporters.iter().any(|reporter| reporter.follows_steps())
   }
 
+  #[must_use]
+  pub fn reads_assertions(&self) -> bool {
+    self.reporters.iter().any(|reporter| reporter.reads_assertions())
+  }
+
   /// Whether a reporter in the set looks at the run's preamble.
   #[must_use]
   pub fn reads_preamble(&self) -> bool {
@@ -408,6 +419,7 @@ impl ReporterSet {
         tracing::error!("reporter finalize error: {e}");
       }
     }
+    base::flush_stdout();
   }
 
   /// Whether anything in the set writes to the terminal. Playwright's
@@ -453,8 +465,8 @@ pub struct EventBusBuilder {
 
 struct Subscriber {
   sender: mpsc::UnboundedSender<ReporterEvent>,
-  follows_steps: bool,
-  reads_preamble: bool,
+  closed: Arc<tokio::sync::Notify>,
+  reads: Reads,
 }
 
 impl Default for EventBusBuilder {
@@ -474,23 +486,35 @@ impl EventBusBuilder {
   /// Register a subscriber. Returns a `Subscription` (the receiving end).
   /// Must be called before `build()`.
   pub fn subscribe(&mut self) -> Subscription {
-    self.subscribe_to(true, true)
+    let (sender, rx) = mpsc::unbounded_channel();
+    let closed = Arc::new(tokio::sync::Notify::new());
+    self.subscribers.push(Subscriber {
+      sender,
+      closed: Arc::clone(&closed),
+      reads: Reads {
+        steps: true,
+        assertions: true,
+        preamble: true,
+      },
+    });
+    Subscription { rx, closed }
   }
 
   /// [`Self::subscribe`] for the reporters of a set, which get the events of steps only
   /// if one of them follows those.
   pub fn subscribe_reporters(&mut self, reporters: &ReporterSet) -> Subscription {
-    self.subscribe_to(reporters.follows_steps(), reporters.reads_preamble())
-  }
-
-  fn subscribe_to(&mut self, follows_steps: bool, reads_preamble: bool) -> Subscription {
     let (sender, rx) = mpsc::unbounded_channel();
+    let closed = Arc::new(tokio::sync::Notify::new());
     self.subscribers.push(Subscriber {
       sender,
-      follows_steps,
-      reads_preamble,
+      closed: Arc::clone(&closed),
+      reads: Reads {
+        steps: reporters.follows_steps(),
+        assertions: reporters.reads_assertions(),
+        preamble: reporters.reads_preamble(),
+      },
     });
-    Subscription { rx }
+    Subscription { rx, closed }
   }
 
   /// Finalize the bus. No more subscribers can be added after this.
@@ -500,8 +524,11 @@ impl EventBusBuilder {
     EventBus {
       inner: Arc::new(EventBusInner {
         has_subscribers,
-        follows_steps: self.subscribers.iter().any(|subscriber| subscriber.follows_steps),
-        reads_preamble: self.subscribers.iter().any(|subscriber| subscriber.reads_preamble),
+        reads: Reads {
+          steps: self.subscribers.iter().any(|subscriber| subscriber.reads.steps),
+          assertions: self.subscribers.iter().any(|subscriber| subscriber.reads.assertions),
+          preamble: self.subscribers.iter().any(|subscriber| subscriber.reads.preamble),
+        },
         subscribers: std::sync::RwLock::new(self.subscribers),
       }),
     }
@@ -511,6 +538,8 @@ impl EventBusBuilder {
 /// The receiving end of a subscriber channel.
 pub struct Subscription {
   pub rx: mpsc::UnboundedReceiver<ReporterEvent>,
+  /// The bus was closed: nothing comes after what is in `rx`.
+  closed: Arc<tokio::sync::Notify>,
 }
 
 /// Fan-out event bus. Workers clone this and call `emit()` — events are
@@ -522,10 +551,17 @@ pub struct EventBus {
   inner: Arc<EventBusInner>,
 }
 
+/// What of a run a subscriber has a use for, beside what all of them do.
+#[derive(Clone, Copy)]
+struct Reads {
+  steps: bool,
+  assertions: bool,
+  preamble: bool,
+}
+
 struct EventBusInner {
   has_subscribers: bool,
-  follows_steps: bool,
-  reads_preamble: bool,
+  reads: Reads,
   /// Subscriber channels — frozen after build. Read-only during emit (no lock needed).
   /// `close()` swaps to empty Vec via `std::sync::RwLock` (write only on shutdown).
   subscribers: std::sync::RwLock<Vec<Subscriber>>,
@@ -541,12 +577,18 @@ impl EventBus {
   /// assertions they are about, so ask first.
   #[must_use]
   pub fn follows_steps(&self) -> bool {
-    self.inner.follows_steps
+    self.inner.reads.steps
+  }
+
+  /// Whether anybody reads the assertions among the steps of an attempt.
+  #[must_use]
+  pub fn reads_assertions(&self) -> bool {
+    self.inner.reads.assertions
   }
 
   /// The preamble that `make` makes: with the tests, if a reporter looks at them.
   pub(crate) fn preamble(&self, make: impl FnOnce(bool) -> api::RunPreamble) -> Arc<api::RunPreamble> {
-    Arc::new(make(self.inner.reads_preamble))
+    Arc::new(make(self.inner.reads.preamble))
   }
 
   /// Emit an event to all subscribers. Lock-free read path — `RwLock::read()` never
@@ -563,7 +605,7 @@ impl EventBus {
       .read()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
     let is_step = matches!(event, ReporterEvent::StepStarted(_) | ReporterEvent::StepFinished(_));
-    let mut takers = subs.iter().filter(|subscriber| subscriber.follows_steps || !is_step);
+    let mut takers = subs.iter().filter(|subscriber| subscriber.reads.steps || !is_step);
     let Some(mut taker) = takers.next() else {
       return;
     };
@@ -576,12 +618,14 @@ impl EventBus {
 
   /// Explicitly close all sender channels.
   pub fn close(&self) {
-    self
+    let mut subscribers = self
       .inner
       .subscribers
       .write()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .clear();
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for subscriber in subscribers.drain(..) {
+      subscriber.closed.notify_one();
+    }
   }
 }
 
@@ -598,6 +642,9 @@ pub struct ReporterDriver {
   subscription: Subscription,
 }
 
+/// How long a run may be ahead of what its reporters show, which nobody sees.
+const PAUSE: Duration = Duration::from_millis(10);
+
 impl ReporterDriver {
   #[must_use]
   pub fn new(reporters: ReporterSet, subscription: Subscription) -> Self {
@@ -611,6 +658,19 @@ impl ReporterDriver {
   pub async fn run(mut self) -> ReporterSet {
     while let Some(event) = self.subscription.rx.recv().await {
       self.reporters.emit(&event).await;
+      while let Ok(event) = self.subscription.rx.try_recv() {
+        self.reporters.emit(&event).await;
+      }
+      base::flush_stdout();
+      if self.subscription.rx.is_closed() {
+        continue;
+      }
+      // Whoever reports to a task that waits has to wake it, which takes longer than a
+      // short test does. What comes in the meantime waits in the channel.
+      tokio::select! {
+        () = tokio::time::sleep(PAUSE) => {},
+        () = self.subscription.closed.notified() => {},
+      }
     }
     self.reporters.finalize().await;
     self.reporters

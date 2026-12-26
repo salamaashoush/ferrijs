@@ -179,6 +179,10 @@ impl TestHostBridge for InfoBridge {
     out
   }
 
+  fn records_assertions(&self) -> bool {
+    self.test_info.records_assertions()
+  }
+
   fn test_info(&self) -> Option<Arc<TestInfo>> {
     Some(Arc::clone(&self.test_info))
   }

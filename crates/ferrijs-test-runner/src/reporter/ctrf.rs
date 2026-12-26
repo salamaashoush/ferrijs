@@ -246,6 +246,10 @@ fn ctrf_test(record: &TestRecord) -> CtrfTest {
 
 #[async_trait::async_trait]
 impl Reporter for CtrfReporter {
+  fn reads_assertions(&self) -> bool {
+    false
+  }
+
   fn follows_steps(&self) -> bool {
     false
   }

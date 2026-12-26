@@ -33,6 +33,10 @@ impl FailuresReporter {
 
 #[async_trait]
 impl Reporter for FailuresReporter {
+  fn reads_assertions(&self) -> bool {
+    false
+  }
+
   fn follows_steps(&self) -> bool {
     false
   }

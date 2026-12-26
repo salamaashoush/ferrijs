@@ -12,6 +12,10 @@ pub struct EmptyReporter;
 
 #[async_trait]
 impl Reporter for EmptyReporter {
+  fn reads_assertions(&self) -> bool {
+    false
+  }
+
   fn follows_steps(&self) -> bool {
     false
   }

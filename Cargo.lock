@@ -1035,6 +1035,7 @@ name = "ferrijs-test"
 version = "0.14.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "dashmap",
  "ferrijs",
  "ferrijs-bundle",

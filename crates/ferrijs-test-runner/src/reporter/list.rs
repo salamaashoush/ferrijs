@@ -279,6 +279,10 @@ impl ListReporter {
 
 #[async_trait::async_trait]
 impl Reporter for ListReporter {
+  fn reads_assertions(&self) -> bool {
+    false
+  }
+
   fn follows_steps(&self) -> bool {
     self.print_steps || self.term.screen().tty
   }

@@ -10,6 +10,7 @@
 //!   to. What a terminal is told is in [`super::term`].
 
 use std::borrow::Cow;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -626,6 +627,33 @@ pub enum Out {
   Buffer(Arc<std::sync::Mutex<String>>),
 }
 
+/// What terminal reporters wrote and is not on stdout yet. A run of short tests has several
+/// lines for each time the driver of its reporters wakes, and a call into the system for
+/// every one costs as much as a test.
+static STDOUT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+const MOST_HELD: usize = 32 * 1024;
+
+fn held_stdout() -> std::sync::MutexGuard<'static, String> {
+  STDOUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write_out(held: &mut String) {
+  if !held.is_empty() {
+    let mut stream = std::io::stdout().lock();
+    let _ = stream.write_all(held.as_bytes());
+    let _ = stream.flush();
+    held.clear();
+  }
+}
+
+/// Put on stdout what [`Out`] has for it. The driver of a run's reporters does so whenever
+/// it has no event left, so whoever drives reporters otherwise, or writes to stdout beside
+/// them, does it too.
+pub fn flush_stdout() {
+  write_out(&mut held_stdout());
+}
+
 impl Out {
   /// A sink plus the handle to read back what was written.
   #[must_use]
@@ -661,13 +689,19 @@ impl Out {
   }
 
   fn write_to(&self, stderr: bool, text: &str) {
-    fn send(mut stream: impl std::io::Write, text: &str) {
-      let _ = stream.write_all(text.as_bytes());
-      let _ = stream.flush();
-    }
     match self {
-      Self::Stdout if stderr => send(std::io::stderr().lock(), text),
-      Self::Stdout => send(std::io::stdout().lock(), text),
+      Self::Stdout if stderr => {
+        flush_stdout();
+        let mut stream = std::io::stderr().lock();
+        let _ = stream.write_all(text.as_bytes());
+      },
+      Self::Stdout => {
+        let mut held = held_stdout();
+        held.push_str(text);
+        if held.len() >= MOST_HELD {
+          write_out(&mut held);
+        }
+      },
       Self::Buffer(held) => {
         if let Ok(mut held) = held.lock() {
           held.push_str(text);

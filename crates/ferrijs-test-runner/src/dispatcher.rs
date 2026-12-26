@@ -563,6 +563,17 @@ impl RosterPlace {
     self.roster.lock().owed += 1;
   }
 
+  /// Work that is there for this worker without a question to the others.
+  pub fn take_now(&self, queue: &WorkQueue) -> Option<TestGroup> {
+    if self.pending_grant.get().is_some_and(|grant| grant.is_active()) {
+      return None;
+    }
+    match self.take(queue)? {
+      Next::Group(group) => Some(group),
+      Next::Left | Next::Owed => None,
+    }
+  }
+
   /// The next group, or `None` once the queue is empty and no retry is on its way there, in
   /// which case the worker has left the roster.
   pub async fn next_or_leave(&self, queue: &WorkQueue) -> Option<TestGroup> {

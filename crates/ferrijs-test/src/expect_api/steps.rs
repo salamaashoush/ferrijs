@@ -1,4 +1,5 @@
-use ferrijs_std::utils::native::{apply, caught, native};
+use ferrijs_std::utils::native::{Call, apply, caught, native};
+use ferrijs_std::utils::raw::Ref;
 use rquickjs::IntoJs as _;
 
 use super::{
@@ -26,6 +27,58 @@ fn message_of(error: &Value<'_>) -> rquickjs::Result<String> {
   Ok(said.get::<rquickjs::Coerced<String>>()?.0)
 }
 
+/// Whether this call of `toBe` passes and nobody has a use for its step. Assertions like it
+/// are most of those that suites make, and to call the matcher costs more than to answer.
+fn is_the_same(call: &Call<'_, '_>) -> bool {
+  let ctx = call.ctx();
+  if call.count() > 1 || super::optional_expect_host(ctx).is_some_and(|host| host.records_assertions()) {
+    return false;
+  }
+  let Ok(class) = Class::<ExpectJs>::from_value(&call.this()) else {
+    return false;
+  };
+  let assertion = class.borrow();
+  let is_same = |subject: Value<'_>| Ref::of(&subject).is_same_value(call.arg_ref(0));
+  !assertion.is_not && assertion.subject_value(ctx).is_ok_and(is_same)
+}
+
+fn run_as_step<'js>(call: &Call<'_, 'js>) -> rquickjs::Result<Value<'js>> {
+  let ctx = call.ctx();
+  let expected = (call.count() > 0).then(|| call.arg(0));
+  let step = begin_matcher_step(ctx, &call.this(), &call.held(1), call.held_as(2)?, expected);
+  let ran = call
+    .pass_on(call.held_ref(0), call.this_ref(), 0)
+    .map(|answer| call.give(answer));
+  let Some(step) = step else { return ran };
+  let answer = match ran {
+    Ok(answer) => answer,
+    Err(error) => {
+      let error = caught(ctx, error)?;
+      end_matcher_step(ctx, &step, Some(message_of(&error)?));
+      return Err(ctx.throw(error));
+    },
+  };
+  let then = match answer.as_object() {
+    Some(object) if !answer.is_function() => object.get("then")?,
+    _ => call.undefined()?,
+  };
+  if !then.is_function() {
+    end_matcher_step(ctx, &step, None);
+    return Ok(answer);
+  }
+  let step = [step.into_js(ctx)?];
+  let kept = native(ctx, "", 1, &step, |call| {
+    end_matcher_step(call.ctx(), &call.held_as::<String>(0)?, None);
+    Ok(call.arg(0))
+  })?;
+  let broken = native(ctx, "", 1, &step, |call| {
+    let error = call.arg(0);
+    end_matcher_step(call.ctx(), &call.held_as::<String>(0)?, Some(message_of(&error)?));
+    Err(call.ctx().throw(error))
+  })?;
+  apply(&then, &answer, &[kept.into_value(), broken.into_value()])
+}
+
 /// `raw` run as a step. It stays reachable as `_rawMatcher`, for a caller whose
 /// matcher call is part of a step already (`expect.poll` re-running it on each
 /// value).
@@ -36,42 +89,17 @@ pub(super) fn step_of<'js>(
   nests: bool,
 ) -> rquickjs::Result<Function<'js>> {
   let held = [raw.clone(), name.into_js(ctx)?, Value::new_bool(ctx.clone(), nests)];
-  let stepped = native(ctx, name, 0, &held, |call| {
-    let ctx = call.ctx();
-    let expected = (call.count() > 0).then(|| call.arg(0));
-    let step = begin_matcher_step(ctx, &call.this(), call.held_as(1)?, call.held_as(2)?, expected);
-    let ran = call
-      .pass_on(call.held_ref(0), call.this_ref(), 0)
-      .map(|answer| call.give(answer));
-    let Some(step) = step else { return ran };
-    let answer = match ran {
-      Ok(answer) => answer,
-      Err(error) => {
-        let error = caught(ctx, error)?;
-        end_matcher_step(ctx, &step, Some(message_of(&error)?));
-        return Err(ctx.throw(error));
-      },
-    };
-    let then = match answer.as_object() {
-      Some(object) if !answer.is_function() => object.get("then")?,
-      _ => call.undefined()?,
-    };
-    if !then.is_function() {
-      end_matcher_step(ctx, &step, None);
-      return Ok(answer);
-    }
-    let step = [step.into_js(ctx)?];
-    let kept = native(ctx, "", 1, &step, |call| {
-      end_matcher_step(call.ctx(), &call.held_as::<String>(0)?, None);
-      Ok(call.arg(0))
-    })?;
-    let broken = native(ctx, "", 1, &step, |call| {
-      let error = call.arg(0);
-      end_matcher_step(call.ctx(), &call.held_as::<String>(0)?, Some(message_of(&error)?));
-      Err(call.ctx().throw(error))
-    })?;
-    apply(&then, &answer, &[kept.into_value(), broken.into_value()])
-  })?;
+  let stepped = if name == "toBe" {
+    native(ctx, name, 0, &held, |call| {
+      if is_the_same(&call) {
+        call.undefined()
+      } else {
+        run_as_step(&call)
+      }
+    })?
+  } else {
+    native(ctx, name, 0, &held, |call| run_as_step(&call))?
+  };
   stepped.prop("_rawMatcher", raw)?;
   Ok(stepped)
 }
@@ -181,16 +209,19 @@ fn step_expected_json<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Option<JsonValu
 fn begin_matcher_step<'js>(
   ctx: &Ctx<'js>,
   this: &Value<'js>,
-  matcher: String,
+  matcher: &Value<'js>,
   nests: bool,
   expected: Option<Value<'js>>,
 ) -> Option<String> {
   let host = super::optional_expect_host(ctx)?;
+  if !nests && !host.records_assertions() {
+    return None;
+  }
   // Playwright reports `JSON.parse(JSON.stringify(args[0]))`: a RegExp
   // reads as `{}`, a value JSON cannot hold as nothing at all.
   let expected = expected.and_then(|value| step_expected_json(ctx, value));
   let mut step = ferrijs_test_runner::expect::ExpectStep {
-    matcher,
+    matcher: matcher.get().ok()?,
     expected,
     ..Default::default()
   };

@@ -25,6 +25,10 @@ impl ProgressReporter {
 
 #[async_trait::async_trait]
 impl Reporter for ProgressReporter {
+  fn reads_assertions(&self) -> bool {
+    false
+  }
+
   fn follows_steps(&self) -> bool {
     false
   }

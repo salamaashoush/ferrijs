@@ -545,6 +545,10 @@ fn pathdiff(path: &std::path::Path, base: &std::path::Path) -> Option<PathBuf> {
 
 #[async_trait::async_trait]
 impl Reporter for JUnitReporter {
+  fn reads_assertions(&self) -> bool {
+    false
+  }
+
   fn follows_steps(&self) -> bool {
     false
   }

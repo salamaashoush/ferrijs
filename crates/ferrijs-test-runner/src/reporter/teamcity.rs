@@ -200,6 +200,10 @@ impl TeamCityReporter {
 
 #[async_trait::async_trait]
 impl Reporter for TeamCityReporter {
+  fn reads_assertions(&self) -> bool {
+    false
+  }
+
   fn follows_steps(&self) -> bool {
     false
   }

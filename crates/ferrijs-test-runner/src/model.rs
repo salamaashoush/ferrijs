@@ -828,6 +828,17 @@ impl TestInfo {
     }
   }
 
+  /// Whether an assertion becomes one of the steps: where somebody reads them, or the host
+  /// traces what the test does.
+  #[must_use]
+  pub fn records_assertions(&self) -> bool {
+    let is_read = self
+      .event_bus
+      .as_ref()
+      .is_none_or(crate::reporter::EventBus::reads_assertions);
+    is_read || lock(&self.step_tracer).is_some()
+  }
+
   /// Record one line the test printed and, when a bus is attached,
   /// publish it live. A reporter that streams output (`line`, a UI's
   /// terminal) shows it while the test is still running; the same text

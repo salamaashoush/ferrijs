@@ -15,7 +15,7 @@ use crate::host::{NoHost, TestHost, WorkerStart};
 use crate::model::{Grouping, TestHooks, TestPlan, TestStatus};
 use crate::reporter::{EventBus, EventBusBuilder, ReporterDriver, ReporterEvent, ReporterSet};
 use crate::shard;
-use crate::worker::{Again, Assignments, Worker, WorkerMeans, WorkerTestResult};
+use crate::worker::{Again, Assignments, Results, Worker, WorkerMeans, WorkerTestResult};
 
 /// One run's event plumbing: the bus tests emit into, plus the reporters
 /// draining it — the session's, and any this run added.
@@ -703,6 +703,7 @@ impl TestRunner {
       eprintln!("\nInterrupted again: cleaning up (interrupt once more to leave at once)");
       stop.interrupt();
       wait_for_termination().await;
+      crate::reporter::base::flush_stdout();
       std::process::exit(exit::INTERRUPTED);
     });
     let code = Box::pin(self.run(plan)).await;
@@ -1625,7 +1626,7 @@ impl TestRunner {
     let groups = test_groups(plan, num_workers as usize, self.host.worker_options());
     let (slots, roster) = self.queue_work(groups, &dispatcher, &timings, num_workers);
 
-    let (result_tx, result_rx) = mpsc::unbounded_channel::<WorkerTestResult>();
+    let (result_tx, result_rx) = mpsc::unbounded_channel::<Vec<WorkerTestResult>>();
     let spawner = WorkerSpawner {
       config: Arc::clone(&self.config),
       event_bus: event_bus.has_subscribers().then(|| event_bus.clone()),
@@ -1979,7 +1980,7 @@ impl TestRunner {
   async fn collect_results(
     &self,
     cx: ResultCollection<'_>,
-    mut result_rx: mpsc::UnboundedReceiver<WorkerTestResult>,
+    mut result_rx: mpsc::UnboundedReceiver<Vec<WorkerTestResult>>,
     worker_handles: &mut Vec<WorkerHandle>,
   ) -> AttemptHistory {
     let ResultCollection {
@@ -2011,9 +2012,9 @@ impl TestRunner {
     let mut is_stopping = false;
     let mut left_behind = usize::MAX;
     loop {
-      let result = tokio::select! {
+      let results = tokio::select! {
         biased;
-        result = result_rx.recv() => result,
+        results = result_rx.recv() => results,
         // A worker sends its last result before it leaves, so with every
         // worker gone and nothing left to read, the run is over.
         () = roster.emptied() => {
@@ -2038,28 +2039,28 @@ impl TestRunner {
           continue;
         },
       };
-      let Some(WorkerTestResult {
-        outcome,
-        again,
-        stable_id,
-      }) = result
-      else {
-        break;
-      };
-      record_attempt(&mut attempt_history, timings, stable_id, &outcome);
-      outstanding = outstanding.saturating_sub(1);
-      if let Again::Here(count) = again {
-        outstanding += count;
-      }
-      if let Again::Later(group) = again {
-        outstanding += group.assignments.len();
-        if is_isolated {
-          waiting_tests += group.assignments.len();
-          waiting.push_back(group);
-        } else {
-          retry(group);
+      let Some(results) = results else { break };
+      for result in results {
+        let WorkerTestResult {
+          outcome,
+          again,
+          stable_id,
+        } = result;
+        record_attempt(&mut attempt_history, timings, stable_id, &outcome);
+        outstanding = outstanding.saturating_sub(1);
+        if let Again::Here(count) = again {
+          outstanding += count;
         }
-        roster.retry_settled();
+        if let Again::Later(group) = again {
+          outstanding += group.assignments.len();
+          if is_isolated {
+            waiting_tests += group.assignments.len();
+            waiting.push_back(group);
+          } else {
+            retry(group);
+          }
+          roster.retry_settled();
+        }
       }
 
       if outstanding == 0 {
@@ -2411,7 +2412,7 @@ struct WorkerSpawner {
   stop: RunStop,
   worker_ids: Arc<std::sync::atomic::AtomicU32>,
   dispatcher: Arc<Dispatcher>,
-  result_tx: mpsc::UnboundedSender<WorkerTestResult>,
+  result_tx: mpsc::UnboundedSender<Vec<WorkerTestResult>>,
   globals: FixturePool,
   slots: Arc<crate::dispatcher::RunSlots>,
   roster: Arc<WorkerRoster>,
@@ -2427,7 +2428,7 @@ impl WorkerSpawner {
     let stop = self.stop.clone();
     let worker_ids = Arc::clone(&self.worker_ids);
     let dispatcher = Arc::clone(&self.dispatcher);
-    let results = self.result_tx.clone();
+    let result_tx = self.result_tx.clone();
     let globals = self.globals.clone();
     let slots = Arc::clone(&self.slots);
     let roster = Arc::clone(&self.roster);
@@ -2437,6 +2438,8 @@ impl WorkerSpawner {
       let lease = slots.take(&roster).await;
       place.attach_pending_grant(lease.pending_grant());
       let queue = dispatcher.queue();
+      // Goes before `place` does, however this ends.
+      let results = Results::new(result_tx);
       let option_keys: Arc<[String]> = host.worker_options().iter().map(|key| (*key).to_owned()).collect();
       let work = Assignments {
         dispatcher: &dispatcher,
@@ -2450,7 +2453,7 @@ impl WorkerSpawner {
       loop {
         let group = match pending.take() {
           Some(group) => group,
-          None => match place.next_or_leave(&queue).await {
+          None => match work.next().await {
             Some(group) => group,
             None => break,
           },
