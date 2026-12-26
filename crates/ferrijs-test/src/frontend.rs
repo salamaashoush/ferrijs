@@ -59,6 +59,13 @@ pub trait RealmFactory: Send + Sync + 'static {
   /// is asked once for each file and suite that gives any, when the plan is made.
   fn settle_use(&self, _options: &mut serde_json::Map<String, serde_json::Value>) {}
 
+  /// Fill in the options that a test runs with, those of the config, its project and
+  /// `test.use` put together: what one says only where no layer names another, as
+  /// Playwright's `contextOptions` does. Fixtures see the result, while
+  /// `testInfo.project.use` stays as it is written. It is asked once for a config, and for
+  /// each test, hook and script that has options of its own.
+  fn complete_use(&self, _options: &mut serde_json::Map<String, serde_json::Value>) {}
+
   /// Names that the test module is imported by besides [`TEST_MODULE_SPECIFIERS`].
   fn test_specifiers(&self) -> Vec<String> {
     Vec::new()
@@ -394,11 +401,18 @@ async fn eval_bundle(vm: &ferrijs::VmHandle, bundle: &CompiledModule) -> Result<
   .await?
 }
 
-/// A config, and its `use` block as a value.
-type ConfigUse = (Option<Arc<TestConfig>>, Arc<serde_json::Value>);
+/// The `use` block of a config.
+struct ConfigUse {
+  of: Option<Arc<TestConfig>>,
+  /// What the options of a test go on top of.
+  written: serde_json::Value,
+  /// For a test that has none.
+  completed: Arc<serde_json::Value>,
+}
 
 /// One worker's realm with the test bundle evaluated in it.
 pub struct JsTestSession {
+  realm: Arc<dyn RealmFactory>,
   runtime: ferrijs::Runtime,
   end: RealmEnd,
   console: Arc<TestConsole>,
@@ -426,6 +440,7 @@ impl JsTestSession {
       return Err(error);
     }
     Ok(Self {
+      realm: Arc::clone(realm),
       runtime,
       end,
       console,
@@ -475,32 +490,39 @@ impl JsTestSession {
     self.console.unbind();
   }
 
-  fn use_of(&self, config: Option<&Arc<TestConfig>>) -> Arc<serde_json::Value> {
+  /// The options of the worker's config, with `own` on top, and complete.
+  pub(crate) fn use_options(&self, info: &TestInfo, own: Option<&serde_json::Value>) -> Arc<serde_json::Value> {
+    let config = info.config_snapshot.as_ref();
     let mut known = self
       .config_use
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((of, options)) = known.as_ref()
-      && of.as_ref().map(Arc::as_ptr) == config.map(Arc::as_ptr)
-    {
-      return Arc::clone(options);
+    let is_known = |known: &&mut ConfigUse| known.of.as_ref().map(Arc::as_ptr) == config.map(Arc::as_ptr);
+    let known = if let Some(known) = known.as_mut().filter(is_known) {
+      known
+    } else {
+      let options = config.map(|config| config.use_options.clone());
+      let written = serde_json::Value::Object(options.unwrap_or_default());
+      known.insert(ConfigUse {
+        of: config.map(Arc::clone),
+        completed: Arc::new(self.complete(written.clone())),
+        written,
+      })
+    };
+    match own {
+      Some(own) => {
+        let merged = ferrijs_test_runner::host::merge_use_options(Some(&known.written), Some(own));
+        Arc::new(self.complete(merged))
+      },
+      None => Arc::clone(&known.completed),
     }
-    let options = config.map(|config| config.use_options.clone());
-    let options = Arc::new(serde_json::Value::Object(options.unwrap_or_default()));
-    *known = Some((config.map(Arc::clone), Arc::clone(&options)));
-    options
   }
 
-  /// The options of the worker's config, with `own` on top.
-  pub(crate) fn use_options(&self, info: &TestInfo, own: Option<&serde_json::Value>) -> Arc<serde_json::Value> {
-    let of_config = self.use_of(info.config_snapshot.as_ref());
-    match own {
-      Some(own) => Arc::new(ferrijs_test_runner::host::merge_use_options(
-        Some(&of_config),
-        Some(own),
-      )),
-      None => of_config,
+  fn complete(&self, mut options: serde_json::Value) -> serde_json::Value {
+    if let Some(options) = options.as_object_mut() {
+      self.realm.complete_use(options);
     }
+    options
   }
 
   #[must_use]

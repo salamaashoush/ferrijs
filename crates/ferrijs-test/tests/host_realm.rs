@@ -236,6 +236,70 @@ async fn a_warm_worker_has_the_options_of_the_config_it_goes_on_under() {
   sessions.teardown().await;
 }
 
+struct Completing;
+
+impl RealmFactory for Completing {
+  fn builder(&self) -> ferrijs::Builder {
+    ferrijs::Runtime::builder()
+  }
+
+  fn install_test(&self, api: &TestApi<'_, '_>) -> ferrijs::js::Result<()> {
+    let options = "({ locale: ['en-US', { option: true }], zone: ['UTC', { option: true }],\
+      contextOptions: [{}, { option: true }] })";
+    api.add_fixtures(&api.ctx().eval::<Object<'_>, _>(options)?)
+  }
+
+  fn complete_use(&self, options: &mut serde_json::Map<String, serde_json::Value>) {
+    let all = options.get("contextOptions").and_then(|all| all.as_object()).cloned();
+    for (name, value) in all.unwrap_or_default() {
+      options.entry(name).or_insert(value);
+    }
+  }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn options_are_completed_once_every_layer_is_there() {
+  let dir = tempfile::tempdir().unwrap();
+  let spec = r#"
+import { test, expect } from "ferrijs/test";
+test("of the config", ({ locale, zone }) => {
+  expect([locale, zone]).toEqual(["de-DE", "of config"]);
+  expect(test.info().project.use.zone).toBeUndefined();
+});
+test.describe(() => {
+  test.use({ contextOptions: { locale: "it-IT", zone: "of suite" } });
+  test("a name of any layer comes first", ({ locale, zone }) => {
+    expect([locale, zone]).toEqual(["de-DE", "of suite"]);
+  });
+});
+test.describe(() => {
+  test.use({ contextOptions: { other: 1 } });
+  test("a later one replaces it whole", ({ zone }) => { expect(zone).toBe("UTC") });
+});
+test.describe(() => {
+  test.use({ zone: "named" });
+  test("its own name", ({ zone }) => { expect(zone).toBe("named") });
+});
+test("the config is as it was", ({ zone }) => { expect(zone).toBe("of config") });
+"#;
+  let files = write(dir.path(), &[("a.test.ts", spec)]);
+  let options = serde_json::json!({ "locale": "de-DE", "contextOptions": { "zone": "of config" } });
+  let config = TestConfig {
+    use_options: options.as_object().unwrap().clone(),
+    ..config(dir.path())
+  };
+  let frontend = JsFrontend::new(Arc::new(Completing), "ferrijs-test-host");
+  let (plan, sessions) = frontend.plan_files(files, &config, dir.path()).await.unwrap().unwrap();
+  let outcomes = Outcomes::default();
+  let mut runner = TestRunner::new(config, CliOverrides::default());
+  runner.add_reporter(Box::new(outcomes.clone()));
+  let code = Box::pin(runner.run(plan)).await;
+  sessions.teardown().await;
+  let outcomes = outcomes.0.lock().unwrap();
+  let errors: Vec<_> = outcomes.iter().flat_map(|outcome| &outcome.errors).collect();
+  assert_eq!((code, outcomes.len()), (exit::PASSED, 5), "{errors:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn plain_scripts_run_beside_test_files() {
   let dir = tempfile::tempdir().unwrap();
