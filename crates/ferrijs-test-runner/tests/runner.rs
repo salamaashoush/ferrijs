@@ -889,3 +889,41 @@ async fn a_warm_worker_leaves_a_scope_when_told_and_goes_on_under_another_config
   let hooks = ["f beforeAll", "g beforeAll", "f afterAll", "g afterAll"];
   assert_eq!(log.lines(), hooks);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn isolated_retries_all_run_however_the_workers_leave() {
+  for round in 0..100 {
+    let mut spec = Spec::new();
+    for index in 0..6 {
+      let failed = AtomicU32::new(0);
+      let is_flaky = index < 2;
+      let mut case = spec.case("f", &format!("t{index}"), move |_| {
+        let fails = is_flaky && failed.fetch_add(1, Ordering::SeqCst) == 0;
+        async move {
+          if fails {
+            return Err(TestFailure::msg("no"));
+          }
+          tokio::time::sleep(Duration::from_millis(if is_flaky { 0 } else { 5 })).await;
+          Ok(())
+        }
+      });
+      case.id.line = Some(index);
+      spec.builder.add_test(case);
+    }
+    let ran = spec
+      .run(TestConfig {
+        retries: 1.into(),
+        retry_strategy: RetryStrategy::Isolated,
+        workers: Some(3),
+        fully_parallel: true,
+        ..config()
+      })
+      .await;
+    assert_eq!(
+      (ran.code, ran.attempts().len()),
+      (0, 8),
+      "round {round}: {:?}",
+      ran.attempts()
+    );
+  }
+}

@@ -178,6 +178,8 @@ pub struct TestInfoData {
   /// same document the reporter API hands a reporter, so the two cannot
   /// describe different runs.
   pub config: ConfigDocument,
+  /// `testInfo.project`, Playwright's `FullProject`. Without one it has the name alone.
+  pub project: ConfigDocument,
 }
 
 /// `testInfo.config`, made when it is looked at: it is large, and few tests do.
@@ -190,6 +192,7 @@ pub struct ConfigDocument {
 #[derive(Clone)]
 enum ConfigSource {
   Config(Arc<crate::config::TestConfig>),
+  Project(Arc<crate::config::TestConfig>),
   Host(Arc<dyn Fn() -> serde_json::Value + Send + Sync>),
 }
 
@@ -210,6 +213,15 @@ impl ConfigDocument {
     }
   }
 
+  /// Of the project that the test is in, which is the config itself where that has none.
+  #[must_use]
+  pub fn of_project(info: &crate::model::TestInfo) -> Self {
+    Self {
+      source: info.config_snapshot.clone().map(ConfigSource::Project),
+      made: Arc::clone(&info.project_document),
+    }
+  }
+
   /// The document of a host that has a config of its own. `make` runs once for this and all
   /// of its clones, when the first of them is looked at.
   #[must_use]
@@ -220,12 +232,19 @@ impl ConfigDocument {
     }
   }
 
+  /// Whether there is anything it is made of.
+  #[must_use]
+  pub fn is_there(&self) -> bool {
+    self.source.is_some()
+  }
+
   /// The document, or `null` without a config.
   #[must_use]
   pub fn get(&self) -> Arc<serde_json::Value> {
     let make = || {
       Arc::new(match &self.source {
         Some(ConfigSource::Config(config)) => crate::reporter::api::full_config(config),
+        Some(ConfigSource::Project(config)) => crate::reporter::api::full_project(config, config.project.as_deref()),
         Some(ConfigSource::Host(make)) => make(),
         None => serde_json::Value::Null,
       })

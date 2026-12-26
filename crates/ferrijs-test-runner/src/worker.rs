@@ -167,6 +167,7 @@ pub struct Worker {
 struct Known {
   /// See [`crate::model::TestInfo::config_document`].
   config_document: Arc<std::sync::OnceLock<Arc<serde_json::Value>>>,
+  project_document: Arc<std::sync::OnceLock<Arc<serde_json::Value>>>,
   expect: Arc<crate::config::ExpectConfig>,
   /// Absolute, which it takes the system to say.
   output_dir: std::path::PathBuf,
@@ -179,6 +180,7 @@ impl Known {
   fn of(config: &TestConfig) -> Self {
     Self {
       config_document: Arc::default(),
+      project_document: Arc::default(),
       expect: Arc::new(config.resolved_expect(None)),
       root: crate::identity::root(config),
       output_dir: absolutize(config.output_dir.clone()),

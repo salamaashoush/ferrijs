@@ -57,6 +57,12 @@ pub trait TestHost: Send + Sync {
   /// where [`config.project`](TestConfig::project) is there.
   fn describe_config(&self, _config: &TestConfig, _document: &mut serde_json::Map<String, serde_json::Value>) {}
 
+  /// Where snapshots of `kind` go by `config`, if the host has an option for it, as
+  /// `expect.toHaveScreenshot.pathTemplate` is. It comes before `snapshotPathTemplate`.
+  fn snapshot_template(&self, _config: &TestConfig, _kind: crate::snapshot_path::SnapshotKind) -> Option<String> {
+    None
+  }
+
   /// The run begins, and nothing of it has: neither its global setup nor a worker.
   ///
   /// # Errors

@@ -378,6 +378,7 @@ pub fn world_data(meta: WorldMeta<'_>) -> TestWorldData {
       // reporter API uses, so `testInfo.config` and what a reporter is
       // handed cannot describe different runs.
       config: super::ConfigDocument::of(info),
+      project: super::ConfigDocument::of_project(info),
     },
   }
 }

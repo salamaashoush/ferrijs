@@ -179,6 +179,7 @@ impl Worker {
       ignore_snapshots: config.ignore_snapshots,
       config_snapshot: Some(Arc::clone(config)),
       config_document: Arc::clone(&self.known.config_document),
+      project_document: Arc::clone(&self.known.project_document),
       expect: Arc::clone(&self.known.expect),
       config_dir: config.config_dir.clone().unwrap_or_default(),
       test_dir: config.test_dir.as_ref().map_or_default(std::path::PathBuf::from),

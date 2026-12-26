@@ -355,6 +355,9 @@ pub struct TestPlan {
   pub shard: Option<ShardInfo>,
   /// Whether tests of one file may run at once where nothing says otherwise.
   pub fully_parallel: bool,
+  /// Whether tests are to start in the order they have here, one that a user asked for, and
+  /// not the longest first. A shuffled run has an order of its own.
+  pub keeps_order: bool,
 }
 
 impl TestPlan {
@@ -626,6 +629,8 @@ pub struct TestInfo {
   /// The same as the document a script and a reporter see, which a worker makes once for
   /// all of its tests, when the first of them is asked for it.
   pub config_document: Arc<std::sync::OnceLock<Arc<serde_json::Value>>>,
+  /// `testInfo.project`, likewise.
+  pub project_document: Arc<std::sync::OnceLock<Arc<serde_json::Value>>>,
   /// The `expect` block this test runs under, already resolved against
   /// its project (`TestConfig::resolved_expect`). Matchers start from
   /// these and layer their per-call options on top.
@@ -825,6 +830,7 @@ impl TestInfo {
       project: None,
       config_snapshot: None,
       config_document: Arc::default(),
+      project_document: Arc::default(),
       expect: Arc::new(crate::config::ExpectConfig::default()),
       config_dir: PathBuf::default(),
       test_dir: PathBuf::default(),
@@ -1471,6 +1477,10 @@ impl TestInfo {
     } else {
       self.config_dir.clone()
     };
+    let template_for = |kind| {
+      let config = self.config_snapshot.as_ref()?;
+      config.host.host()?.snapshot_template(config, kind)
+    };
     crate::snapshot_path::SnapshotPathContext {
       // An unset `testDir` is the config's own directory, as
       // Playwright's `project.testDir` defaults — otherwise a spec's
@@ -1497,8 +1507,8 @@ impl TestInfo {
       },
       title_path: self.title_path.clone(),
       snapshot_suffix: self.snapshot_suffix.try_lock().map_or_default(|s| s.clone()),
-      screenshot_template: None,
-      aria_template: None,
+      screenshot_template: template_for(crate::snapshot_path::SnapshotKind::Screenshot),
+      aria_template: template_for(crate::snapshot_path::SnapshotKind::Aria),
       config_template: self.snapshot_path_template.clone(),
     }
   }

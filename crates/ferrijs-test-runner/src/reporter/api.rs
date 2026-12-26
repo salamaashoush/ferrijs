@@ -986,6 +986,7 @@ mod tests {
       total_tests: 3,
       shard: None,
       fully_parallel: false,
+      keeps_order: false,
       suites: vec![
         TestSuite {
           name: "a.spec.ts::serial group".into(),

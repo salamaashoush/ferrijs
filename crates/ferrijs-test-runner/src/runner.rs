@@ -93,6 +93,7 @@ impl ProjectRun {
     if let Some(project) = &self.project {
       filter_plan_for_project(&mut narrowed, &self.config, project);
     }
+    narrowed.fully_parallel = self.config.fully_parallel;
     narrowed.expand_repetitions(self.repeat_each);
     narrowed
   }
@@ -158,6 +159,8 @@ pub struct TestRunner {
   /// rather than one pair per project (which would reset terminal counters
   /// and finalize reporters mid-run).
   suppress_run_boundary: bool,
+  /// The output directory of the run this is a project of, where what the last one left is.
+  run_output_dir: Option<std::path::PathBuf>,
   /// Cooperative cancel for an in-flight `execute` (UI Stop).
   run_stop: RunStop,
   /// Plans discovered per project, when discovery itself differs per
@@ -370,6 +373,7 @@ impl TestRunner {
       settled: Arc::default(),
       run_globals: None,
       suppress_run_boundary: false,
+      run_output_dir: None,
       run_stop: RunStop::default(),
       project_plans: ProjectPlans::default(),
       worker_ids: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -503,6 +507,7 @@ impl TestRunner {
       host: Arc::clone(&self.host),
       run_globals: self.run_globals.clone(),
       suppress_run_boundary: self.suppress_run_boundary,
+      run_output_dir: self.run_output_dir.clone(),
       run_stop: self.run_stop.clone(),
       project_plans: self.project_plans.clone(),
       worker_ids: Arc::clone(&self.worker_ids),
@@ -1075,6 +1080,7 @@ impl TestRunner {
     };
     let mut sub_runner = self.with_run_options(Arc::new(project_config), overrides);
     sub_runner.suppress_run_boundary = true;
+    sub_runner.run_output_dir = Some(self.config.output_dir.clone());
     sub_runner.run_globals = Some(cx.globals.clone());
     sub_runner
   }
@@ -1483,7 +1489,8 @@ impl TestRunner {
     self.apply_filters_but_shard(plan, project);
     crate::discovery::filter_by_only(plan);
     if self.overrides.last_failed {
-      let rerun_path = self.config.output_dir.join("@rerun.txt");
+      let recorded_in = self.run_output_dir.as_ref().unwrap_or(&self.config.output_dir);
+      let rerun_path = recorded_in.join("@rerun.txt");
       crate::discovery::filter_by_rerun(plan, &rerun_path);
     }
     let matched = self.apply_shard(plan, project)?;
@@ -1660,7 +1667,7 @@ impl TestRunner {
       ),
     };
     let groups = test_groups(plan, num_workers as usize, self.host.worker_options());
-    let (slots, roster) = self.queue_work(groups, &dispatcher, &timings, num_workers);
+    let (slots, roster) = self.queue_work(groups, &dispatcher, &timings, num_workers, plan.keeps_order);
 
     let (result_tx, result_rx) = mpsc::unbounded_channel::<Vec<WorkerTestResult>>();
     let spawner = WorkerSpawner {
@@ -1713,6 +1720,8 @@ impl TestRunner {
   /// Returns the summary of a run that cannot start: a filter that does
   /// not apply, or an `.only` that `--forbid-only` refuses.
   fn prepare_plan(&self, plan: &mut TestPlan, project: &str) -> Result<usize, ExecuteSummary> {
+    // What a shard may split goes by it.
+    plan.fully_parallel = self.config.fully_parallel;
     let refused = |exit_code| ExecuteSummary {
       exit_code,
       ..Default::default()
@@ -1951,6 +1960,7 @@ impl TestRunner {
     dispatcher: &Dispatcher,
     timings: &crate::timings::Timings,
     num_workers: u32,
+    keeps_order: bool,
   ) -> (Arc<crate::dispatcher::RunSlots>, Arc<crate::dispatcher::WorkerRoster>) {
     let project = self.config.name.clone().unwrap_or_default();
     let mut groups: Vec<(TestGroup, Option<u64>)> = groups
@@ -1962,7 +1972,7 @@ impl TestRunner {
       .collect();
     if let Some(seed) = &self.overrides.shuffle {
       shuffle_work(&mut groups, seed);
-    } else {
+    } else if !keeps_order {
       // Longest first, so the run does not end on one long test while the
       // other workers wait. A test that never ran has no length to go by
       // and goes first, in plan order. Those that need another worker for their options,
@@ -2040,8 +2050,8 @@ impl TestRunner {
           if !result_rx.is_empty() {
             continue;
           }
-          // A worker that died took nothing but its own tests with it. Others run what it
-          // left, as long as that gets less.
+          // A worker that died took nothing but its own tests with it, and one that is spent
+          // leaves what is queued. Others run that, as long as it gets less or results come.
           let left = dispatcher.queue().len();
           if left == 0 || left >= left_behind || dispatcher.is_stopped() || is_stopping {
             break;
@@ -2059,6 +2069,7 @@ impl TestRunner {
         },
       };
       let Some(results) = results else { break };
+      left_behind = usize::MAX;
       for result in results {
         let WorkerTestResult {
           outcome,

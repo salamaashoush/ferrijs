@@ -595,7 +595,12 @@ impl RosterPlace {
     }
   }
 
+  /// One that has left takes nothing, whatever is queued since: the run counts it no more,
+  /// and may be over before it is done.
   fn take(&self, queue: &WorkQueue) -> Option<Next> {
+    if !self.present.load(Ordering::SeqCst) {
+      return None;
+    }
     let group = queue.take()?;
     self.roster.taken.fetch_add(1, Ordering::SeqCst);
     Some(Next::Group(group))
@@ -690,6 +695,21 @@ mod tests {
     roster.retry_settled();
     assert!(next.await.is_none(), "one that is put off is not waited for");
     assert!(roster.is_empty());
+  }
+
+  #[tokio::test]
+  async fn a_worker_that_has_left_takes_nothing_more() {
+    let dispatcher = Dispatcher::new(0);
+    let queue = dispatcher.queue();
+    let roster = WorkerRoster::new(1, 1);
+    let place = roster.join();
+    assert!(place.next_or_leave(&queue).await.is_none());
+    roster.enqueue(1, || dispatcher.enqueue(group("late")));
+    assert!(place.take_now(&queue).is_none());
+    assert!(place.next_or_leave(&queue).await.is_none());
+    let others = roster.enlist(&queue);
+    assert_eq!(others.len(), 1);
+    assert!(others[0].take_now(&queue).is_some());
   }
 
   #[tokio::test]
