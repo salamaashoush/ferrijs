@@ -4,6 +4,8 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use futures_util::future::Either;
+
 use super::scopes::{ActiveScopes, hook_title};
 use super::verdict::{Ended, Verdict, evaluate_condition, expects_failure, run_caught, should_skip};
 use super::{Cut, Worker, test_artifact_dir_name};
@@ -439,7 +441,7 @@ impl Worker {
     if run.host.is_none() {
       verdict.add_teardown(info, teardown.has_failed_hook, &teardown.errors, &teardown.timeouts);
     }
-    let fails = expects_failure(test, &self.config().use_options)
+    let fails = expects_failure(test, self.config())
       || run
         .modifiers
         .expected_failure
@@ -531,7 +533,7 @@ impl Worker {
       TestAnnotation::Slow {
         condition: Some(condition),
         ..
-      } => evaluate_condition(condition, &self.config().use_options),
+      } => evaluate_condition(condition, self.config()),
       _ => false,
     });
     if is_slow { timeout * 3 } else { timeout }
@@ -545,9 +547,17 @@ fn take<T: Default>(kept: &std::sync::Mutex<T>) -> T {
 impl AttemptRun {
   /// `fut` as the test's own code runs: its soft assertions are kept with the test, and its
   /// `expect` goes by the project's settings.
-  fn in_test_scope<F: Future>(&self, fut: F) -> impl Future<Output = F::Output> {
+  fn in_test_scope<'a>(
+    &'a self,
+    fut: impl Future<Output = Result<(), TestFailure>> + Send + 'a,
+  ) -> impl Future<Output = Result<(), TestFailure>> + 'a {
     let sink = Arc::clone(&self.info) as Arc<dyn ferrijs_expect::SoftSink>;
-    ferrijs_expect::with_expect_config(Arc::clone(&self.info.expect), ferrijs_expect::with_sink(sink, fut))
+    let fut = ferrijs_expect::with_expect_config(Arc::clone(&self.info.expect), ferrijs_expect::with_sink(sink, fut));
+    let fut = crate::step::CURRENT_TEST.scope(Arc::clone(&self.info), fut);
+    match &self.host {
+      Some(host) => Either::Left(host.scope(Box::pin(fut))),
+      None => Either::Right(fut),
+    }
   }
 
   fn call(&self, hook: &EachHook) -> impl Future<Output = Result<(), TestFailure>> {

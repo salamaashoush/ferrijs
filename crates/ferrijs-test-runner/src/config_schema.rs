@@ -692,30 +692,64 @@ pub enum IgnoredTests {
 
 /// A value of the host's own type that goes with a config, shared by its clones.
 #[derive(Clone, Default)]
-pub struct HostValue(Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>);
+pub struct HostValue {
+  value: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+  /// Whose it is.
+  host: Option<std::sync::Arc<dyn crate::host::TestHost>>,
+  /// The settled configs of the projects, once there are any.
+  projects: std::sync::Arc<std::sync::OnceLock<Vec<std::sync::Arc<TestConfig>>>>,
+}
 
 impl HostValue {
   #[must_use]
   pub fn new<T: Send + Sync + 'static>(value: T) -> Self {
-    Self(Some(std::sync::Arc::new(value)))
+    Self {
+      value: Some(std::sync::Arc::new(value)),
+      ..Self::default()
+    }
   }
 
   /// The value, where there is one and it is a `T`.
   #[must_use]
   pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
-    self.0.as_deref()?.downcast_ref()
+    self.value.as_deref()?.downcast_ref()
   }
 
   /// [`Self::get`], to keep.
   #[must_use]
   pub fn share<T: Send + Sync + 'static>(&self) -> Option<std::sync::Arc<T>> {
-    std::sync::Arc::downcast(self.0.clone()?).ok()
+    std::sync::Arc::downcast(self.value.clone()?).ok()
+  }
+
+  pub(crate) fn belongs_to(&mut self, host: std::sync::Arc<dyn crate::host::TestHost>) {
+    self.host = Some(host);
+    // Not those of the config that this one was made from.
+    self.projects = std::sync::Arc::default();
+  }
+
+  pub(crate) fn settled(&self, projects: &[std::sync::Arc<TestConfig>]) {
+    let _ = self.projects.set(projects.to_vec());
+  }
+
+  pub(crate) fn host(&self) -> Option<&dyn crate::host::TestHost> {
+    self.host.as_deref()
+  }
+
+  /// The settled config of `project`.
+  pub(crate) fn project(&self, project: &ProjectConfig) -> Option<&std::sync::Arc<TestConfig>> {
+    let named =
+      |config: &&std::sync::Arc<TestConfig>| config.project.as_ref().is_some_and(|of| of.name == project.name);
+    self.projects.get()?.iter().find(named)
   }
 }
 
 impl std::fmt::Debug for HostValue {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.write_str(if self.0.is_some() { "HostValue(..)" } else { "HostValue" })
+    f.write_str(if self.value.is_some() {
+      "HostValue(..)"
+    } else {
+      "HostValue"
+    })
   }
 }
 

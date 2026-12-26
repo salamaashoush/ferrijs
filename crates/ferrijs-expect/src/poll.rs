@@ -148,7 +148,7 @@ where
   S: FnMut(Duration) -> SFut,
   SFut: Future<Output = ()>,
 {
-  let deadline = tokio::time::Instant::now() + timeout;
+  let deadline = crate::pause::Deadline::after(timeout);
   let mut last_error: Option<MatchError>;
   let mut interval_idx = 0;
   let mut call_log: Vec<String> = Vec::new();
@@ -172,11 +172,11 @@ where
         // whenever the next full interval would cross the deadline gives
         // up early (a 400ms timeout failed at ~170ms); Playwright polls
         // until the deadline expires.
-        let now = tokio::time::Instant::now();
-        if now >= deadline || is_aborted() {
+        let left = deadline.remaining();
+        if left.is_zero() || is_aborted() {
           break;
         }
-        let sleep_dur = Duration::from_millis(interval_ms).min(deadline - now);
+        let sleep_dur = Duration::from_millis(interval_ms).min(left);
         sleep_fn(sleep_dur).await;
       },
     }

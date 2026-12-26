@@ -609,12 +609,14 @@ async fn set_up(pool: &FixturePool, name: &str) -> crate::Result<()> {
   let result = if timeout.is_zero() {
     setup(pool.clone()).await
   } else {
-    tokio::time::timeout(timeout, setup(pool.clone())).await.map_err(|_| {
-      TestFailure::msg(format!(
-        "Fixture \"{known_as}\" timeout of {}ms exceeded during setup.",
-        timeout.as_millis()
-      ))
-    })?
+    crate::pause::run_within(timeout, setup(pool.clone()))
+      .await
+      .map_err(|_| {
+        TestFailure::msg(format!(
+          "Fixture \"{known_as}\" timeout of {}ms exceeded during setup.",
+          timeout.as_millis()
+        ))
+      })?
   };
   let arc_val = result.map_err(|e| TestFailure::msg(format!("fixture '{known_as}' setup failed: {e}")))?;
 

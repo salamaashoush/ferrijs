@@ -75,6 +75,8 @@ pub struct Product {
   pub env: &'static str,
   /// The command that opens a trace, if there is one, which its path is put behind.
   pub show_trace: Option<&'static str>,
+  /// The directory, under the root of a config, for what a run leaves to the next.
+  pub data_dir: &'static str,
   /// Whether a source file is the runner's own, which a failure raised there is not to be
   /// shown at: `library/src/lib.rs` is, and a file of the suite is not.
   pub is_own_source: fn(&str) -> bool,
@@ -90,6 +92,7 @@ impl Default for Product {
       version: env!("CARGO_PKG_VERSION"),
       env: "FERRIJS",
       show_trace: None,
+      data_dir: ".ferrijs-test",
       is_own_source: |_| false,
       describe_error: |_| None,
     }

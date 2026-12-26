@@ -59,9 +59,7 @@ pub fn filter_by_grep(plan: &mut TestPlan, pattern: &str, invert: bool) {
 /// Keep only the tests that a run under `config` would skip.
 pub fn filter_by_ignored(plan: &mut TestPlan, config: &crate::config::TestConfig) {
   for suite in &mut plan.suites {
-    suite
-      .tests
-      .retain(|test| crate::worker::is_ignored(test, &config.use_options));
+    suite.tests.retain(|test| crate::worker::is_ignored(test, config));
   }
   plan.suites.retain(|s| !s.tests.is_empty());
   plan.total_tests = plan.suites.iter().map(|s| s.tests.len()).sum();

@@ -71,6 +71,7 @@ pub struct ProjectRun {
   pub name: String,
   pub config: Arc<TestConfig>,
   project: Option<ProjectConfig>,
+  repeat_each: u32,
   /// This project's own plan, when discovery itself differs per project
   /// (see [`TestRunner::set_project_plans`]). `None` narrows the shared
   /// plan instead.
@@ -92,7 +93,7 @@ impl ProjectRun {
     if let Some(project) = &self.project {
       filter_plan_for_project(&mut narrowed, &self.config, project);
     }
-    narrowed.expand_repetitions(self.config.repeat_each);
+    narrowed.expand_repetitions(self.repeat_each);
     narrowed
   }
 }
@@ -343,7 +344,7 @@ impl TestRunner {
   #[must_use]
   pub fn with_host(mut self, host: Arc<dyn TestHost>) -> Self {
     let mut config = (*self.config).clone();
-    self.misconfigured = host.configure(&mut config).err();
+    self.misconfigured = crate::host::settle(&host, &mut config).err();
     self.config = Arc::new(config);
     self.settled = Arc::default();
     self.host = host;
@@ -518,13 +519,21 @@ impl TestRunner {
     }
     let merge = |project| {
       let mut config = self.config.merge_project(project);
-      self.host.configure(&mut config)?;
+      crate::host::settle(&self.host, &mut config)?;
       Ok(Arc::new(config))
     };
-    let configs = self
-      .settled
-      .get_or_init(|| self.config.projects.iter().map(merge).collect());
+    let configs = self.settled.get_or_init(|| {
+      let configs: Vec<_> = self.config.projects.iter().map(merge).collect::<Result<_, String>>()?;
+      self.config.host.settled(&configs);
+      Ok(configs)
+    });
     configs.as_deref().map_err(Clone::clone)
+  }
+
+  /// How often each test of a project with `config` runs. The command line does not mean the
+  /// projects that others depend on, whose runner has no word from it.
+  fn repetitions(&self, config: &TestConfig) -> u32 {
+    self.overrides.repeat_each.unwrap_or(config.repeat_each)
   }
 
   /// The projects this runner covers: its `[[test.projects]]` merged
@@ -540,6 +549,7 @@ impl TestRunner {
         name: self.config.name.clone().unwrap_or_default(),
         config: Arc::clone(&self.config),
         project: None,
+        repeat_each: self.repetitions(&self.config),
         plan: None,
       }]);
     }
@@ -550,6 +560,7 @@ impl TestRunner {
           name: project.name.clone(),
           config: Arc::clone(config),
           project: Some(project.clone()),
+          repeat_each: self.repetitions(config),
           plan: self.project_plans.get(&project.name),
         })
         .collect(),
@@ -650,7 +661,7 @@ impl TestRunner {
 
       // ── Single-project path ──
       let mut plan = plan;
-      plan.expand_repetitions(self.config.repeat_each);
+      plan.expand_repetitions(self.repetitions(&self.config));
       match self.preprocess_corpus(&plan).await {
         Ok(edits) => {
           let project = self.config.name.clone().unwrap_or_default();
@@ -1126,12 +1137,21 @@ impl TestRunner {
       } else {
         matched_before_shard += before_shard;
       }
-      p.expand_repetitions(mc.repeat_each);
+      p.expand_repetitions(filters.repetitions(mc));
       if let Some(narrow) = hooks.narrow {
         narrow(&projects[idx].name, &mut p);
       }
       total_tests += p.total_tests;
-      merged.insert(idx, Arc::clone(mc));
+      let repeat_each = filters.repetitions(mc);
+      let config = if repeat_each == mc.repeat_each {
+        Arc::clone(mc)
+      } else {
+        Arc::new(TestConfig {
+          repeat_each,
+          ..(**mc).clone()
+        })
+      };
+      merged.insert(idx, config);
       plans.insert(idx, p);
     }
 
@@ -1285,8 +1305,12 @@ impl TestRunner {
     let dependents = dependents_of(&self.config.projects, &indices);
     let mut plans: FxHashMap<usize, TestPlan> = FxHashMap::default();
     for (run, &idx) in runs.iter().zip(&indices).rev() {
-      let mut narrowed = run.narrow(plan);
       let needed_by = dependents.get(&idx).map_or(&[][..], Vec::as_slice);
+      let mut run = run.clone();
+      if !needed_by.is_empty() {
+        run.repeat_each = run.config.repeat_each;
+      }
+      let mut narrowed = run.narrow(plan);
       let overrides = if needed_by.is_empty() {
         self.overrides.clone()
       } else {
@@ -1475,7 +1499,7 @@ impl TestRunner {
       crate::discovery::filter_by_rerun(plan, &rerun_path);
     }
     let matched = self.apply_shard(plan, project)?;
-    plan.expand_repetitions(self.config.repeat_each);
+    plan.expand_repetitions(self.repetitions(&self.config));
     Ok(matched)
   }
 
@@ -2482,7 +2506,7 @@ impl WorkerSpawner {
         }
         let id = worker_ids.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let options = group.worker_options(host.worker_options());
-        let (config, wrong) = match crate::host::config_with_options(&*host, &config, options.as_ref()) {
+        let (config, wrong) = match crate::host::config_with_options(&host, &config, options.as_ref()) {
           Ok(config) => (config, None),
           Err(failure) => (Arc::clone(&config), Some(failure)),
         };
@@ -2864,6 +2888,7 @@ fn without_selection(overrides: &CliOverrides) -> CliOverrides {
   overrides.tag = None;
   overrides.last_failed = false;
   overrides.shard = None;
+  overrides.repeat_each = None;
   overrides
 }
 

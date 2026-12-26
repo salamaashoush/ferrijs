@@ -213,7 +213,7 @@ async fn run(
     runner = runner.with_host(host);
   }
   runner.add_reporter(Box::new(Results(Arc::clone(&results), log.clone())));
-  let code = tokio::time::timeout(Duration::from_secs(20), runner.run(plan))
+  let code = tokio::time::timeout(Duration::from_secs(20), Box::pin(runner.run(plan)))
     .await
     .expect("the run ends");
   let results = results.lock().unwrap().clone();
@@ -720,7 +720,7 @@ async fn a_warm_worker_keeps_what_its_tests_share_until_it_is_shut_down() {
     retries: 1.into(),
     ..config()
   });
-  let mut worker = WarmWorker::new(3, &config, FixtureDefs::default(), Some(host.as_ref()), None, None).unwrap();
+  let mut worker = WarmWorker::new(3, &config, FixtureDefs::default(), Some(Arc::clone(&host)), None, None).unwrap();
   assert!(worker.suits(&tests[0]));
   let mut other = tests[0].clone();
   other.test.use_options = Some(serde_json::json!({ "device": "phone" }));

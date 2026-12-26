@@ -17,7 +17,7 @@ pub mod bridge;
 pub use attempt::{
   AttemptEnd, AttemptHost, AttemptStart, FixtureDefs, HostFuture, RunStart, TestHost, WorkerHost, WorkerStart,
 };
-pub(crate) use attempt::{NoHost, config_with_options};
+pub(crate) use attempt::{NoHost, config_with_options, settle};
 pub use bridge::{InfoBridge, WorldMeta, merge_use_options, static_annotation_pairs, world_data};
 
 use std::future::Future;

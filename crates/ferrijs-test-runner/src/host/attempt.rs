@@ -45,6 +45,18 @@ pub trait TestHost: Send + Sync {
     Ok(())
   }
 
+  /// Whether a condition holds, of a `skip`, `fixme`, `fail` or `slow`, that the runner does
+  /// not know: `firefox`, or `headed`. The `!` and `+` of it are dealt with. `None` is one
+  /// that the host does not know either, which never holds.
+  fn condition(&self, _name: &str, _config: &TestConfig) -> Option<bool> {
+    None
+  }
+
+  /// Add to what reporters and `testInfo.config` show of `config`, or change it: the
+  /// document has the members of Playwright's `FullConfig`, or those of its `FullProject`
+  /// where [`config.project`](TestConfig::project) is there.
+  fn describe_config(&self, _config: &TestConfig, _document: &mut serde_json::Map<String, serde_json::Value>) {}
+
   /// The run begins, and nothing of it has: neither its global setup nor a worker.
   ///
   /// # Errors
@@ -101,9 +113,16 @@ pub struct RunStart<'a> {
   pub events: &'a EventBus,
 }
 
+/// Have `host` settle `config`.
+pub(crate) fn settle(host: &Arc<dyn TestHost>, config: &mut TestConfig) -> Result<(), String> {
+  let settled = host.configure(config);
+  config.host.belongs_to(Arc::clone(host));
+  settled
+}
+
 /// `config` with the options that tests ask of their worker.
 pub(crate) fn config_with_options(
-  host: &dyn TestHost,
+  host: &Arc<dyn TestHost>,
   config: &Arc<TestConfig>,
   options: Option<&serde_json::Value>,
 ) -> Result<Arc<TestConfig>, TestFailure> {
@@ -112,7 +131,7 @@ pub(crate) fn config_with_options(
     return Ok(merged);
   }
   let mut merged = Arc::unwrap_or_clone(merged);
-  host.configure(&mut merged).map_err(TestFailure::msg)?;
+  settle(host, &mut merged).map_err(TestFailure::msg)?;
   Ok(Arc::new(merged))
 }
 
@@ -184,6 +203,13 @@ pub trait AttemptHost: Send + Sync {
   /// Fixtures of this attempt alone.
   fn fixtures(&self) -> FixtureDefs {
     FixtureDefs::default()
+  }
+
+  /// Run `code` as the test's own: a fixture of it, a hook, the body, or what
+  /// [`Self::prepare`] does. A host that tells by the task who made a call says so around it.
+  /// Test files in JavaScript run in a task of their realm, which this is not around.
+  fn scope<'a>(&'a self, code: HostFuture<'a, Result<(), TestFailure>>) -> HostFuture<'a, Result<(), TestFailure>> {
+    code
   }
 
   /// Get ready, on the test's time and before any hook of it: start a recording, say.

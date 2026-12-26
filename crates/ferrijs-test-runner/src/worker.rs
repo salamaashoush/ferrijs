@@ -28,6 +28,7 @@ use crate::scope::{ScopeLifetime, SuiteScope};
 
 use scopes::ActiveScopes;
 pub use verdict::RUNTIME_SKIP_MARKER;
+pub use verdict::unknown_condition;
 pub(crate) use verdict::{is_ignored, run_caught};
 pub use warm::{WarmRun, WarmWorker};
 
@@ -161,6 +162,8 @@ pub struct Worker {
   expect: Arc<crate::config::ExpectConfig>,
   /// Absolute, which it takes the system to say.
   output_dir: std::path::PathBuf,
+  /// Of the config, where what processes share is.
+  root: std::path::PathBuf,
   snapshot_dir: std::path::PathBuf,
   watchdog: Arc<Watchdog>,
   interrupted: Interrupted,
@@ -283,6 +286,7 @@ impl Worker {
       slot,
       config_document: Arc::default(),
       expect: Arc::new(config.resolved_expect(None)),
+      root: crate::identity::root(config),
       output_dir: absolutize(config.output_dir.clone()),
       snapshot_dir: snapshot_dir(config),
       watchdog: Arc::default(),
@@ -378,7 +382,7 @@ impl Worker {
   async fn run_group(&self, running: &mut Running<'_>, group: TestGroup) -> GroupEnd {
     let work = running.work;
     let _held = tokio::select! {
-      held = crate::locks::acquire(group.lock_names()) => held,
+      held = crate::locks::acquire(group.lock_names(), &self.root) => held,
       () = self.interrupted.wait() => return GroupEnd::default(),
     };
 

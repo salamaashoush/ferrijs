@@ -674,9 +674,16 @@ pub struct TestInfo {
 pub struct AttemptProgress {
   status: std::sync::Mutex<Option<TestStatus>>,
   /// When the phase that is running began, and the time it has. Zero is no limit.
-  phase: std::sync::Mutex<Option<(Instant, Duration)>>,
+  phase: std::sync::Mutex<Option<Phase>>,
   sets_up_fixtures: AtomicBool,
   retires_worker: AtomicBool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Phase {
+  began: Instant,
+  parked_before: Duration,
+  limit: Duration,
 }
 
 impl AttemptProgress {
@@ -691,21 +698,26 @@ impl AttemptProgress {
   }
 
   pub(crate) fn start_phase(&self, limit: Duration) {
-    *lock(&self.phase) = Some((Instant::now(), limit));
+    *lock(&self.phase) = Some(Phase {
+      began: Instant::now(),
+      parked_before: crate::pause::parked(),
+      limit,
+    });
   }
 
   /// The test has asked for another limit while the phase runs.
   pub(crate) fn extend_phase(&self, limit: Duration) {
-    if let Some((_, current)) = lock(&self.phase).as_mut() {
-      *current = limit;
+    if let Some(phase) = lock(&self.phase).as_mut() {
+      phase.limit = limit;
     }
   }
 
   /// What is left of the time of the phase that is running, `None` where it has no limit.
   #[must_use]
   pub fn remaining(&self) -> Option<Duration> {
-    let (began, limit) = lock(&self.phase).filter(|(_, limit)| !limit.is_zero())?;
-    Some(limit.saturating_sub(began.elapsed()))
+    let phase = lock(&self.phase).filter(|phase| !phase.limit.is_zero())?;
+    let held = crate::pause::parked().saturating_sub(phase.parked_before);
+    Some(phase.limit.saturating_sub(phase.began.elapsed().saturating_sub(held)))
   }
 
   /// Say that fixtures are being set up, or no longer, for a host that does so within

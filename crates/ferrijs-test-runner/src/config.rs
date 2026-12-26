@@ -76,7 +76,10 @@ fn apply_run_overrides(config: &mut TestConfig, overrides: &CliOverrides) {
   if let Some(n) = overrides.max_failures {
     config.max_failures = n;
   }
-  if let Some(n) = overrides.repeat_each {
+  // With projects it is for those that no other depends on, which the runner knows.
+  if let Some(n) = overrides.repeat_each
+    && config.projects.is_empty()
+  {
     config.repeat_each = n;
   }
   if let Some(t) = overrides.global_timeout {

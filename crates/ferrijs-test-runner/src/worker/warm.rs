@@ -43,14 +43,14 @@ impl WarmWorker {
     id: u32,
     config: &Arc<TestConfig>,
     fixtures: rustc_hash::FxHashMap<String, FixtureDef>,
-    host: Option<&dyn TestHost>,
+    host: Option<Arc<dyn TestHost>>,
     event_bus: Option<EventBus>,
     like: Option<&TestAssignment>,
   ) -> Result<Self, TestFailure> {
-    let host = host.unwrap_or(&NoHost);
+    let host = host.unwrap_or_else(|| Arc::new(NoHost));
     let keys = host.worker_options();
     let options = like.and_then(|like| like.test.worker_options(keys));
-    let config = crate::host::config_with_options(host, config, options.as_ref())?;
+    let config = crate::host::config_with_options(&host, config, options.as_ref())?;
     let start = WorkerStart {
       id,
       slot: id,
@@ -99,7 +99,7 @@ impl WarmWorker {
       errors.extend(left.into_iter().map(|failure| failure.message));
     }
     self.worker.means.host.expect_tests(0);
-    let _held = crate::locks::acquire(crate::locks::names(&test.test.annotations)).await;
+    let _held = crate::locks::acquire(crate::locks::names(&test.test.annotations), &self.worker.root).await;
     let ran = Box::pin(self.worker.run_test(&self.pool, &mut self.active, test, |_| true)).await;
     errors.extend(ran.errors);
     WarmRun {

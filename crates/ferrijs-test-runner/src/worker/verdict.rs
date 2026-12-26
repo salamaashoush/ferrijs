@@ -5,7 +5,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use super::Cut;
-use crate::config::{IgnoredTests, TestConfig, UseOptions};
+use crate::config::{IgnoredTests, TestConfig};
 use crate::host::AttemptEnd;
 use crate::model::{ExpectedStatus, TestAnnotation, TestCase, TestFailure, TestInfo, TestStatus};
 
@@ -117,43 +117,58 @@ impl Verdict {
 
 /// Whether the test is skipped in this run.
 pub(super) fn should_skip(test: &TestCase, config: &TestConfig) -> bool {
-  config.ignored == IgnoredTests::Skip && is_ignored(test, &config.use_options)
+  config.ignored == IgnoredTests::Skip && is_ignored(test, config)
 }
 
 /// Whether a `skip` or `fixme` annotation applies to this run.
-pub(crate) fn is_ignored(test: &TestCase, use_options: &UseOptions) -> bool {
+pub(crate) fn is_ignored(test: &TestCase, config: &TestConfig) -> bool {
   test.annotations.iter().any(|annotation| match annotation {
     TestAnnotation::Skip { condition, .. } | TestAnnotation::Fixme { condition, .. } => condition
       .as_ref()
-      .is_none_or(|condition| evaluate_condition(condition, use_options)),
+      .is_none_or(|condition| evaluate_condition(condition, config)),
     _ => false,
   })
 }
 
 /// Whether a `fail` annotation applies to this run.
-pub(super) fn expects_failure(test: &TestCase, use_options: &UseOptions) -> bool {
+pub(super) fn expects_failure(test: &TestCase, config: &TestConfig) -> bool {
   test.annotations.iter().any(|annotation| match annotation {
     TestAnnotation::Fail { condition, .. } => condition
       .as_ref()
-      .is_none_or(|condition| evaluate_condition(condition, use_options)),
+      .is_none_or(|condition| evaluate_condition(condition, config)),
     _ => false,
   })
 }
 
 /// Whether a `skip` / `fixme` / `fail` / `slow` condition holds: an OS
 /// (`linux`, `macos`, `windows`), `ci`, `debug`, `env:VAR` (set and
-/// non-empty), `use:key` (the `use` option is truthy) or `use:key=value`
-/// (it is that string). `!` negates and `+` joins conditions that must all
-/// hold; an unknown condition never holds.
-pub(super) fn evaluate_condition(condition: &str, use_options: &UseOptions) -> bool {
+/// non-empty), `use:key` (the `use` option is truthy), `use:key=value`
+/// (it is that string), or what the host knows besides. `!` negates and
+/// `+` joins conditions that must all hold; an unknown condition never
+/// holds.
+pub(super) fn evaluate_condition(condition: &str, config: &TestConfig) -> bool {
   let condition = condition.trim();
   if let Some(inner) = condition.strip_prefix('!') {
-    return !evaluate_condition(inner, use_options);
+    return !evaluate_condition(inner, config);
   }
   if condition.contains('+') {
-    return condition.split('+').all(|part| evaluate_condition(part, use_options));
+    return condition.split('+').all(|part| evaluate_condition(part, config));
   }
-  match condition {
+  holds(condition, config).unwrap_or(false)
+}
+
+/// The first part of `condition` that neither the runner nor the host of `config` knows, for
+/// one that wants to refuse it: a test with such a condition runs as if it had none.
+#[must_use]
+pub fn unknown_condition<'a>(condition: &'a str, config: &TestConfig) -> Option<&'a str> {
+  let parts = condition.trim().trim_start_matches('!').split('+');
+  parts
+    .map(|part| part.trim().trim_start_matches('!').trim())
+    .find(|part| holds(part, config).is_none())
+}
+
+fn holds(condition: &str, config: &TestConfig) -> Option<bool> {
+  Some(match condition {
     "linux" => cfg!(target_os = "linux"),
     "macos" | "darwin" => cfg!(target_os = "macos"),
     "windows" | "win32" => cfg!(target_os = "windows"),
@@ -161,16 +176,16 @@ pub(super) fn evaluate_condition(condition: &str, use_options: &UseOptions) -> b
     "debug" => cfg!(debug_assertions),
     other if let Some(var_name) = other.strip_prefix("env:") => std::env::var(var_name).is_ok_and(|v| !v.is_empty()),
     other if let Some(option) = other.strip_prefix("use:") => match option.split_once('=') {
-      Some((key, value)) => use_options.get(key).and_then(serde_json::Value::as_str) == Some(value),
-      None => use_options.get(option).is_some_and(|value| match value {
+      Some((key, value)) => config.use_options.get(key).and_then(serde_json::Value::as_str) == Some(value),
+      None => config.use_options.get(option).is_some_and(|value| match value {
         serde_json::Value::Null => false,
         serde_json::Value::Bool(b) => *b,
         serde_json::Value::String(s) => !s.is_empty(),
         _ => true,
       }),
     },
-    _ => false,
-  }
+    other => return config.host.host()?.condition(other, config),
+  })
 }
 
 std::thread_local! {
@@ -231,8 +246,9 @@ mod tests {
 
   #[test]
   fn use_conditions_read_the_use_options() {
-    let options: UseOptions =
-      serde_json::from_value(serde_json::json!({ "chain": "simulator", "proofs": false, "fund": 10 })).unwrap();
+    let options: TestConfig =
+      serde_json::from_value(serde_json::json!({ "use": { "chain": "simulator", "proofs": false, "fund": 10 } }))
+        .unwrap();
     assert!(evaluate_condition("use:chain=simulator", &options));
     assert!(!evaluate_condition("use:chain=localdev", &options));
     assert!(evaluate_condition("!use:proofs", &options));

@@ -138,6 +138,17 @@
   otherwise.
 - **A worker's fixtures are set up before the time of its first test begins**, for the ones
   that `TestCase::fixture_requests` names.
+- **`pause`** holds every limit while a debugger or a person holds a test: `pause::park`.
+  A realm's own limit does so with `Builder::pause_clock(Arc::new(ParkedClock))`.
+- **`TestHost::describe_config`** adds to the config that reporters and `testInfo.config`
+  show, and `TestHost::condition` answers conditions of a `skip` that the runner does not
+  know. `worker::unknown_condition` finds one that nobody knows.
+- **`AttemptHost::scope`** is around the code of a test. `step::step` and
+  `step::current_test` find the test of the task they run in.
+- **The lock `-exclusive-`** keeps every other test from running. Under `cargo nextest`,
+  locks hold between processes. `locks::acquire` takes the root of the config.
+- **`--repeat-each`** leaves out the projects that others depend on.
+- **`WarmWorker::new`** takes its host in an `Arc`.
 - **A listing** has the tests in the order they are declared, by file. `print_terse` writes
   one name a line, for a tool that runs them one by one.
 

@@ -75,3 +75,14 @@ impl<'js> TestApi<'_, 'js> {
     crate::test_api::add_host_fixture(self.ctx, fixture)
   }
 }
+
+/// [`pause`](ferrijs_test_runner::pause) as a realm's clock, which its own limit then stands
+/// still by. For a host whose tests may be held, since every run of such a realm costs more.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ParkedClock;
+
+impl ferrijs::PauseClock for ParkedClock {
+  fn parked_now(&self) -> std::time::Duration {
+    ferrijs_test_runner::pause::parked()
+  }
+}

@@ -12,6 +12,7 @@ pub mod diff;
 pub mod equality;
 pub mod extend;
 pub mod pattern;
+pub mod pause;
 pub mod poll;
 pub mod soft;
 pub mod subject;

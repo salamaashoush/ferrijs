@@ -65,7 +65,7 @@ impl ExpectPollJs {
     (async move {
       let saved_pred = Persistent::save(&ctx, predicate);
       let generator_fn = self.generator.clone();
-      let deadline = tokio::time::Instant::now() + self.timeout;
+      let deadline = ferrijs_expect::pause::Deadline::after(self.timeout);
       let mut interval_idx = 0;
       let is_not = self.is_not;
       let final_dbg: String = loop {
@@ -88,11 +88,11 @@ impl ExpectPollJs {
         interval_idx += 1;
         // Clamp the interval to the remaining budget so the final
         // attempt lands AT the deadline instead of bailing early.
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
+        let left = deadline.remaining();
+        if left.is_zero() {
           break dbg;
         }
-        let sleep_dur = Duration::from_millis(interval_ms).min(deadline - now);
+        let sleep_dur = Duration::from_millis(interval_ms).min(left);
         tokio::time::sleep(sleep_dur).await;
       };
       let last = final_dbg.as_str();
@@ -267,7 +267,7 @@ async fn poll_matcher<'js>(
     let generator = poll.generator.clone().restore(&ctx)?;
     (generator, poll.timeout, poll.intervals.clone(), poll.is_not)
   };
-  let start = tokio::time::Instant::now();
+  let deadline = ferrijs_expect::pause::Deadline::after(timeout);
   let mut round = 0;
   let last = loop {
     // What the generator throws is not the matcher's to wait out.
@@ -286,7 +286,7 @@ async fn poll_matcher<'js>(
     let mut pause = Duration::from_millis(pause);
     // Without a limit it goes on until it passes.
     if !timeout.is_zero() {
-      let left = timeout.saturating_sub(start.elapsed());
+      let left = deadline.remaining();
       if left.is_zero() {
         break error;
       }

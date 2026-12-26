@@ -152,15 +152,15 @@ where
   /// Poll until `pass(actual)` (or its negation under `.not()`) holds, or
   /// fail at the deadline with the last value received.
   async fn poll(&self, method: &str, expected: String, pass: impl Fn(&T) -> bool) -> Result<(), AssertionFailure> {
-    let deadline = tokio::time::Instant::now() + self.timeout;
+    let deadline = crate::pause::Deadline::after(self.timeout);
     let mut interval_idx = 0;
     loop {
       let actual = (self.generator)().await;
       if pass(&actual) != self.is_not {
         return Ok(());
       }
-      let now = tokio::time::Instant::now();
-      if now >= deadline {
+      let left = deadline.remaining();
+      if left.is_zero() {
         let not = if self.is_not { ".not" } else { "" };
         let prefix = self.message.as_deref().map_or_default(|m| format!("{m}\n\n"));
         return Err(AssertionFailure::new(
@@ -180,7 +180,7 @@ where
       interval_idx += 1;
       // Clamp the interval to the remaining budget so the final
       // attempt lands AT the deadline instead of bailing early.
-      tokio::time::sleep(Duration::from_millis(interval_ms).min(deadline - now)).await;
+      tokio::time::sleep(Duration::from_millis(interval_ms).min(left)).await;
     }
   }
 
@@ -332,7 +332,7 @@ where
   F: Fn() -> Fut,
   Fut: Future<Output = Result<(), AssertionFailure>>,
 {
-  let deadline = tokio::time::Instant::now() + options.timeout;
+  let deadline = crate::pause::Deadline::after(options.timeout);
   let mut interval_idx = 0;
   let mut attempts = 0u32;
 
@@ -351,11 +351,11 @@ where
         interval_idx += 1;
         // Clamp the interval to the remaining budget so the final
         // attempt lands AT the deadline instead of bailing early.
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
+        let left = deadline.remaining();
+        if left.is_zero() {
           break e;
         }
-        let sleep_dur = Duration::from_millis(interval_ms).min(deadline - now);
+        let sleep_dur = Duration::from_millis(interval_ms).min(left);
         tokio::time::sleep(sleep_dur).await;
       },
     }

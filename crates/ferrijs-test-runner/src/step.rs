@@ -391,10 +391,53 @@ where
   run_with_timeout(
     driver,
     spec,
-    |limit, fut| async move { tokio::time::timeout(limit, fut).await.ok() },
+    |limit, fut| async move { crate::pause::run_within(limit, fut).await.ok() },
     body,
   )
   .await
+}
+
+tokio::task_local! {
+  /// The test whose code this task runs.
+  pub(crate) static CURRENT_TEST: Arc<crate::model::TestInfo>;
+}
+
+/// The test whose own code runs in this task: a fixture of it, a hook or its body.
+#[must_use]
+pub fn current_test() -> Option<Arc<crate::model::TestInfo>> {
+  CURRENT_TEST.try_with(Arc::clone).ok()
+}
+
+/// Run `body` as a step of the current test, or as it is where there is none.
+///
+/// ```ignore
+/// step("sign in", async {
+///   shop.sign_in("salama").await?;
+///   Ok(())
+/// })
+/// .await?;
+/// ```
+///
+/// # Errors
+///
+/// What `body` fails with.
+pub async fn step<T, F>(title: impl Into<String>, body: F) -> crate::Result<T>
+where
+  F: Future<Output = crate::Result<T>>,
+{
+  let Some(info) = current_test() else {
+    return body.await;
+  };
+  let mut failed = None;
+  let ran = run(&*info, StepSpec::new(title.into()), |_run| async {
+    body.await.map_err(|failure| {
+      let message = failure.message.clone();
+      failed = Some(failure);
+      StepBodyError::new("Error", message)
+    })
+  })
+  .await;
+  ran.map_err(|error| failed.unwrap_or_else(|| crate::model::TestFailure::msg(error.message())))
 }
 
 /// Extensible variant of [`run`] that lets a host supply its own timeout

@@ -9,26 +9,8 @@ use std::time::{Duration, Instant};
 
 use tokio::time::Sleep;
 
-/// A deadline ran out.
-#[derive(Debug)]
-pub struct Timedout;
-
-impl std::fmt::Display for Timedout {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.write_str("deadline exceeded")
-  }
-}
-
-impl std::error::Error for Timedout {}
-
-/// Run `fut` under `limit`.
-///
-/// # Errors
-///
-/// [`Timedout`] when `limit` elapses before the future finishes.
-pub async fn run_within<F: Future>(limit: Duration, fut: F) -> Result<F::Output, Timedout> {
-  tokio::time::timeout(limit, fut).await.map_err(|_| Timedout)
-}
+use crate::pause::{Deadline, parked};
+pub use crate::pause::{Timedout, run_within};
 
 /// A timer that the phases of a worker's tests have one after the other. All timers of a
 /// runtime are behind one lock, so to register one for each phase makes the workers wait for
@@ -53,21 +35,25 @@ impl Watchdog {
       }
     }
 
-    let deadline = tokio::time::Instant::now() + limit;
+    let deadline = Deadline::after(limit);
+    let Some(at) = deadline.at() else {
+      return std::future::pending().await;
+    };
     let idle = self.lock().take().filter(|timer| !timer.is_elapsed());
     let mut held = Held { dog: self, timer: idle };
-    let timer = held
-      .timer
-      .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
-    if timer.deadline() > deadline {
-      timer.as_mut().reset(deadline);
+    let timer = held.timer.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
+    if timer.deadline() > at {
+      timer.as_mut().reset(at);
     }
     loop {
       timer.as_mut().await;
-      if tokio::time::Instant::now() >= deadline {
-        return;
+      if crate::pause::is_parked() {
+        deadline.reached().await;
       }
-      timer.as_mut().reset(deadline);
+      match deadline.at() {
+        Some(at) if at > tokio::time::Instant::now() => timer.as_mut().reset(at),
+        _ => return,
+      }
     }
   }
 
@@ -82,6 +68,7 @@ impl Watchdog {
 #[derive(Debug, Clone)]
 pub struct BudgetStart {
   started: Instant,
+  parked_before: Duration,
   watchdog: Arc<Watchdog>,
 }
 
@@ -96,8 +83,15 @@ impl BudgetStart {
   pub fn watched_by(watchdog: Arc<Watchdog>) -> Self {
     Self {
       started: Instant::now(),
+      parked_before: parked(),
       watchdog,
     }
+  }
+
+  /// What is left of `limit`, which the time that the process was held is no part of.
+  fn left_of(&self, limit: Duration) -> Duration {
+    let held = parked().saturating_sub(self.parked_before);
+    limit.saturating_sub(self.started.elapsed().saturating_sub(held))
   }
 }
 
@@ -117,7 +111,7 @@ pub async fn run_within_updates_from<F: Future>(
   let mut updates_open = true;
   loop {
     let limit = *updates.borrow_and_update();
-    let remaining = limit.saturating_sub(start.started.elapsed());
+    let remaining = start.left_of(limit);
     if !limit.is_zero() && remaining.is_zero() {
       return Err(Timedout);
     }
@@ -141,7 +135,7 @@ pub async fn run_within_from<F: Future>(start: &BudgetStart, limit: Duration, fu
   if limit.is_zero() {
     return Ok(fut.await);
   }
-  let remaining = limit.saturating_sub(start.started.elapsed());
+  let remaining = start.left_of(limit);
   if remaining.is_zero() {
     return Err(Timedout);
   }

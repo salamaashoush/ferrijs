@@ -437,7 +437,7 @@ pub fn full_config(config: &TestConfig) -> serde_json::Value {
     config.projects.iter().map(|p| full_project(config, Some(p))).collect()
   };
 
-  serde_json::json!({
+  let mut document = serde_json::json!({
     "rootDir": root_dir,
     "argv": std::env::args().collect::<Vec<_>>(),
     "failOnFlakyTests": config.fail_on_flaky_tests,
@@ -466,7 +466,16 @@ pub fn full_config(config: &TestConfig) -> serde_json::Value {
     "version": env!("CARGO_PKG_VERSION"),
     "workers": config.worker_count(),
     "webServer": serde_json::Value::Null,
-  })
+  });
+  if let (Some(host), Some(document)) = (config.host.host(), document.as_object_mut()) {
+    // The document is not of a project, though a test may have only the config of its own.
+    let config = TestConfig {
+      project: None,
+      ..config.clone()
+    };
+    host.describe_config(&config, document);
+  }
+  document
 }
 
 /// Playwright's `FullProject`. `project` is `None` for a config that
@@ -475,8 +484,12 @@ pub fn full_config(config: &TestConfig) -> serde_json::Value {
 #[must_use]
 pub fn full_project(config: &TestConfig, project: Option<&ProjectConfig>) -> serde_json::Value {
   let root_dir = root_dir(config);
-  let merged = project.map(|project| config.merge_project(project));
-  let config = merged.as_ref().unwrap_or(config);
+  let settled = project.and_then(|project| config.host.project(project));
+  let is_merged = |project: &ProjectConfig| config.project.as_ref().is_some_and(|of| of.name == project.name);
+  let merged = project
+    .filter(|project| settled.is_none() && !is_merged(project))
+    .map(|project| config.merge_project(project));
+  let config = settled.map(AsRef::as_ref).or(merged.as_ref()).unwrap_or(config);
   let (mut value, workers) = match project {
     None => (
       serde_json::json!({
@@ -516,6 +529,9 @@ pub fn full_project(config: &TestConfig, project: Option<&ProjectConfig>) -> ser
       map.insert("workers".into(), serde_json::json!(workers));
     }
     map.insert("use".into(), serde_json::Value::Object(config.use_options.clone()));
+    if let Some(host) = config.host.host() {
+      host.describe_config(config, map);
+    }
   }
   value
 }

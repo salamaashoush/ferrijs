@@ -278,9 +278,11 @@ impl FixtureSetup {
   {
     let run = async {
       match self.timeout_ms {
-        Some(ms) if ms > 0 => match tokio::time::timeout(std::time::Duration::from_millis(ms), body()).await {
-          Ok(r) => r,
-          Err(_) => Err(se(format!("fixture `{name}` setup timed out after {ms}ms")).into()),
+        Some(ms) if ms > 0 => {
+          match ferrijs_expect::pause::run_within(std::time::Duration::from_millis(ms), body()).await {
+            Ok(r) => r,
+            Err(_) => Err(se(format!("fixture `{name}` setup timed out after {ms}ms")).into()),
+          }
         },
         _ => body().await,
       }

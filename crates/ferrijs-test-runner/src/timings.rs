@@ -35,7 +35,7 @@ impl Timings {
   /// The durations recorded under `root`, or none when there is no
   /// readable record of this version.
   pub(crate) fn load(root: &Path) -> Self {
-    let path = root.join(".ferrijs-test").join(FILE);
+    let path = root.join(crate::reporter::product().data_dir).join(FILE);
     let tests = std::fs::read(&path)
       .ok()
       .and_then(|bytes| serde_json::from_slice::<Stored>(&bytes).ok())

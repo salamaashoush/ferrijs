@@ -30,6 +30,7 @@ pub mod listing;
 pub mod locks;
 pub mod model;
 pub mod pattern;
+pub use ferrijs_expect::pause;
 pub mod redact;
 pub mod reporter;
 pub mod retry;

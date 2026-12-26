@@ -76,6 +76,23 @@ impl TestHost for Host {
     Ok(())
   }
 
+  fn condition(&self, name: &str, config: &TestConfig) -> Option<bool> {
+    let browser = &config.host.get::<Browser>()?.0;
+    ["any", "firefox", "webkit"]
+      .contains(&name)
+      .then(|| browser.starts_with(name))
+  }
+
+  fn describe_config(&self, config: &TestConfig, document: &mut serde_json::Map<String, serde_json::Value>) {
+    let browser = config.host.get::<Browser>().map(|browser| browser.0.clone());
+    let key = if config.project.is_some() {
+      "projectBrowser"
+    } else {
+      "runBrowser"
+    };
+    document.insert(key.into(), browser.into());
+  }
+
   fn start_run<'a>(&'a self, run: RunStart<'a>) -> HostFuture<'a, Outcome> {
     let projects: Vec<&str> = run.projects.iter().map(|project| name(project)).collect();
     self
@@ -371,4 +388,92 @@ async fn values_given_to_a_run_are_fixtures_of_all_its_projects() {
     TestRunner::new(elsewhere(projects()), CliOverrides::default()).with_global_values(values.into_iter().collect());
   assert_eq!(Box::pin(runner.run(builder.build())).await, exit::PASSED);
   assert_eq!(*seen.lock().unwrap(), [8080, 8080]);
+}
+
+struct Documents(Arc<Mutex<Vec<serde_json::Value>>>);
+
+#[async_trait::async_trait]
+impl Reporter for Documents {
+  async fn on_event(&mut self, event: &ReporterEvent) {
+    if let ReporterEvent::RunStarted { preamble, .. } = event {
+      self.0.lock().unwrap().push(preamble.config.clone());
+    }
+  }
+}
+
+#[tokio::test]
+async fn a_host_describes_the_config_and_each_project_as_it_settled_them() {
+  let log = Log::default();
+  let mut runner = TestRunner::new(elsewhere(projects()), CliOverrides::default()).with_host(Arc::new(Host {
+    log: Arc::clone(&log),
+    refuses: "",
+  }));
+  let documents = Arc::default();
+  runner.add_reporter(Box::new(Documents(Arc::clone(&documents))));
+  assert_eq!(Box::pin(runner.run(plan(&log, None))).await, exit::PASSED);
+  let document = documents.lock().unwrap()[0].clone();
+  assert_eq!(document["runBrowser"], "any null");
+  for list in ["projects", "filteredProjects"] {
+    let browsers: Vec<&serde_json::Value> = document[list]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|it| &it["projectBrowser"])
+      .collect();
+    let mut browsers: Vec<&str> = browsers.into_iter().map(|it| it.as_str().unwrap()).collect();
+    browsers.sort_unstable();
+    assert_eq!(browsers, ["any 3000", "firefox null"], "{list}");
+  }
+  let configured = log
+    .lock()
+    .unwrap()
+    .iter()
+    .filter(|line| line.starts_with("configure"))
+    .count();
+  assert_eq!(configured, 3);
+}
+
+#[tokio::test]
+async fn a_host_answers_the_conditions_it_knows() {
+  use ferrijs_test_runner::model::TestAnnotation;
+  use ferrijs_test_runner::worker::unknown_condition;
+
+  let mut config = elsewhere(TestConfig::default());
+  config.use_options.insert("browser".into(), "firefox".into());
+  let ran = async |condition: &str| {
+    let log = Log::default();
+    let mut runner = TestRunner::new(config.clone(), CliOverrides::default()).with_host(Arc::new(Host {
+      log: Arc::clone(&log),
+      refuses: "",
+    }));
+    let mut plan = plan(&log, None);
+    plan.suites[0].tests[0].annotations.push(TestAnnotation::Skip {
+      reason: None,
+      condition: Some(condition.into()),
+    });
+    Box::pin(runner.run(plan)).await;
+    let known = unknown_condition(condition, runner.config()).map(str::to_owned);
+    let lines = log.lock().unwrap();
+    (lines.iter().any(|line| line == "test"), known)
+  };
+  assert_eq!(ran("firefox").await, (false, None));
+  assert_eq!(ran("!firefox").await, (true, None));
+  assert_eq!(ran("!webkit+firefox").await, (false, None));
+  assert_eq!(ran("firefox+netscape").await, (true, Some("netscape".into())));
+}
+
+#[tokio::test]
+async fn repeat_each_of_the_command_line_leaves_out_what_others_depend_on() {
+  let log = Log::default();
+  let overrides = CliOverrides {
+    repeat_each: Some(3),
+    ..CliOverrides::default()
+  };
+  let mut config = elsewhere(projects());
+  config = ferrijs_test_runner::config::resolve_config_from(config, &overrides);
+  let mut runner = TestRunner::new(config, overrides);
+  let plan = plan(&log, None);
+  assert_eq!(runner.list(&plan).unwrap().len(), 4);
+  assert_eq!(Box::pin(runner.run(plan)).await, exit::PASSED);
+  assert_eq!(log.lock().unwrap().len(), 4);
 }
