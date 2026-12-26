@@ -154,7 +154,8 @@ fn parse_step_options<'js>(ctx: &Ctx<'js>, options: Option<&Value<'js>>) -> rqui
         .json_stringify(params)?
         .map(|text| text.to_string())
         .transpose()?
-        .and_then(|text| serde_json::from_str(&text).ok()),
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .map(Into::into),
       None => None,
     },
   };
@@ -1039,20 +1040,20 @@ pub async fn teardown_worker_fixtures(vm: &ferrijs::VmHandle) -> Result<(), Scri
 fn requested_per_function(reg: &TestRegistry, spec: &RunTestSpec) -> Vec<(String, Vec<String>)> {
   let mut out = vec![(
     "Test".to_string(),
-    reg.tests[spec.test_idx].requested.clone().unwrap_or_default(),
+    reg.test_requests(spec.test_idx).cloned().unwrap_or_default(),
   )];
   for &h in spec.hooks_before.iter().chain(spec.hooks_after.iter()) {
     let hook = &reg.hooks[h];
     out.push((
       format!("{} hook", hook.kind),
-      hook.requested.clone().unwrap_or_default(),
+      reg.hook_requests(h).cloned().unwrap_or_default(),
     ));
   }
   for &m in &spec.modifiers {
     let modifier = &reg.modifiers[m];
     out.push((
       format!("{} modifier", modifier.kind),
-      modifier.requested.clone().unwrap_or_default(),
+      reg.modifier_requests(m).cloned().unwrap_or_default(),
     ));
   }
   out
@@ -1060,7 +1061,7 @@ fn requested_per_function(reg: &TestRegistry, spec: &RunTestSpec) -> Vec<(String
 
 fn requested_names(reg: &TestRegistry, spec: &RunTestSpec) -> Vec<String> {
   let mut names: Vec<String> = Vec::new();
-  let mut add = |req: &Option<Vec<String>>| {
+  let mut add = |req: Option<&Vec<String>>| {
     if let Some(list) = req {
       for n in list {
         if !names.contains(n) {
@@ -1069,12 +1070,12 @@ fn requested_names(reg: &TestRegistry, spec: &RunTestSpec) -> Vec<String> {
       }
     }
   };
-  add(&reg.tests[spec.test_idx].requested);
+  add(reg.test_requests(spec.test_idx));
   for &h in spec.hooks_before.iter().chain(spec.hooks_after.iter()) {
-    add(&reg.hooks[h].requested);
+    add(reg.hook_requests(h));
   }
   for &m in &spec.modifiers {
-    add(&reg.modifiers[m].requested);
+    add(reg.modifier_requests(m));
   }
   names
 }
@@ -1404,7 +1405,7 @@ pub async fn run_standalone_hook(
 
     let (requested, fixture_set, kind) = with_test_registry(&ctx, |r| {
       let hook = r.hooks.get(hook_idx);
-      let req = hook.and_then(|h| h.requested.clone()).unwrap_or_default();
+      let req = r.hook_requests(hook_idx).cloned().unwrap_or_default();
       // The chain the hook was registered on, so a `beforeAll` declared
       // on an extended object can ask for that chain's fixtures.
       (

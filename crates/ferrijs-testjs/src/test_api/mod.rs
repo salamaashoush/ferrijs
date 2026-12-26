@@ -51,6 +51,7 @@ pub use collect::{
   CollectedFileAnnotation, CollectedFileConfigure, CollectedFileUse, CollectedFixture, CollectedModifier,
   CollectedSuite, CollectedTest, CollectedTestHook, CollectedTests, collect_tests,
 };
+pub(crate) use collect::{count_registered, follow_plan};
 pub use registry::{CollectedAnnotation, CollectedSuiteMode};
 
 pub use runner::{run_script_test, run_standalone_hook, run_test, teardown_worker_fixtures};

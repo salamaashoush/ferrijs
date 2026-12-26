@@ -1012,7 +1012,7 @@ impl TestInfo {
           category: category.clone(),
           location: location.clone(),
           subtitle: details.subtitle.clone(),
-          params: details.params.clone(),
+          params: details.params.as_ref().map(crate::step::StepParams::to_value),
         },
       )));
     }
@@ -1483,7 +1483,7 @@ static STEP_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, Default)]
 struct StepDetails {
   subtitle: Option<String>,
-  params: Option<serde_json::Value>,
+  params: Option<crate::step::StepParams>,
   /// Keep the step out of the trace.
   untraced: bool,
 }
@@ -1504,7 +1504,7 @@ pub struct StepHandle {
   /// Recorded into [`TestStep::subtitle`].
   pub subtitle: Option<String>,
   /// Recorded into [`TestStep::params`].
-  pub params: Option<serde_json::Value>,
+  pub params: Option<crate::step::StepParams>,
   /// Arbitrary metadata attached to this step (set before calling `end()`).
   pub metadata: Option<serde_json::Value>,
   /// Source location recorded into [`TestStep::location`].
@@ -1609,7 +1609,7 @@ pub struct TestStep {
   pub subtitle: Option<String>,
   /// Playwright's `TestStep.params`: the parameters the test author
   /// passed as `test.step(…, { params })`.
-  pub params: Option<serde_json::Value>,
+  pub params: Option<crate::step::StepParams>,
   /// Wall-clock start, which places the step on a timeline. The epoch
   /// when it was never recorded (a report merged from an older blob).
   pub start_time: SystemTime,

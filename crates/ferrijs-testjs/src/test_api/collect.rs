@@ -6,7 +6,7 @@ use super::registry::{FixtureBox, FixtureReg, TestRegistry, parse_destructured_k
 #[cfg(test)]
 use super::runner::fixture_step_title;
 use super::runner::fixture_table;
-use super::{FixtureScope, FixtureSlot, ScriptError};
+use super::{Arc, FixtureScope, FixtureSlot, ScriptError};
 
 // ── Collection ───────────────────────────────────────────────────────
 
@@ -156,6 +156,30 @@ fn mode_str(mode: Option<CollectedSuiteMode>) -> Option<String> {
     }
     .to_string()
   })
+}
+
+/// Tell a realm that what it is about to register has been collected and planned.
+///
+/// # Errors
+///
+/// When the VM has shut down or the test registry is not installed in it.
+pub(crate) async fn follow_plan(vm: &ferrijs::VmHandle, planned: Arc<CollectedTests>) -> Result<(), ScriptError> {
+  ferrijs::vm_with!(vm => |ctx| {
+    with_test_registry(&ctx, |r| r.planned = Some(planned))
+  })
+  .await?
+}
+
+/// How many tests and fixture sets a realm has registered.
+///
+/// # Errors
+///
+/// When the VM has shut down or the test registry is not installed in it.
+pub(crate) async fn count_registered(vm: &ferrijs::VmHandle) -> Result<(usize, usize), ScriptError> {
+  ferrijs::vm_with!(vm => |ctx| {
+    with_test_registry(&ctx, |r| (r.tests.len(), r.fixture_sets.len()))
+  })
+  .await?
 }
 
 /// Snapshot the registry after the bundled test module evaluated.

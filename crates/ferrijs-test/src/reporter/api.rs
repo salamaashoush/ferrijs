@@ -589,7 +589,7 @@ pub fn step(step: &ModelStep) -> Step {
     duration: ms(step.duration),
     start_time: epoch_ms(step.start_time),
     subtitle: step.subtitle.clone(),
-    params: step.params.clone(),
+    params: step.params.as_ref().map(crate::step::StepParams::to_value),
     error: step.error.as_ref().map(|message| ReportedError {
       message: base::strip_ansi(message).into_owned(),
       ..ReportedError::default()

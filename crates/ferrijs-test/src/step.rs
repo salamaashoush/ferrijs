@@ -32,7 +32,39 @@ pub struct StepOptions {
   /// Playwright's `subtitle`: shown beside the title.
   pub subtitle: Option<String>,
   /// Playwright's `params`: what the step was called with, for reports.
-  pub params: Option<serde_json::Value>,
+  pub params: Option<StepParams>,
+}
+
+/// What a step was called with. An assertion has at most two of them, which a report makes
+/// an object of: a test keeps one of these for each of its assertions, however many.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StepParams {
+  Given(serde_json::Value),
+  Expect {
+    locator: Option<String>,
+    expected: Option<serde_json::Value>,
+  },
+}
+
+impl StepParams {
+  /// As a report has them.
+  #[must_use]
+  pub fn to_value(&self) -> serde_json::Value {
+    match self {
+      Self::Given(value) => value.clone(),
+      Self::Expect { locator, expected } => {
+        let locator = locator.clone().map(|locator| ("locator".to_owned(), locator.into()));
+        let expected = expected.clone().map(|expected| ("expected".to_owned(), expected));
+        serde_json::Value::Object(locator.into_iter().chain(expected).collect())
+      },
+    }
+  }
+}
+
+impl From<serde_json::Value> for StepParams {
+  fn from(value: serde_json::Value) -> Self {
+    Self::Given(value)
+  }
 }
 
 /// `test.step` vs `test.step.skip`.

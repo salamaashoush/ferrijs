@@ -1,7 +1,7 @@
 use super::registry::{
   CollectedAnnotation, CollectedSuiteMode, FileAnnotationReg, FileConfigureReg, FileUseReg, FixtureBox, FixtureReg,
   ModifierReg, SuiteReg, TestHookReg, TestReg, TestRegistry, TestRegistryUserData, capture_location, destructured_keys,
-  with_test_registry,
+  requests, with_test_registry,
 };
 use super::runner::make_step_fn;
 use super::{
@@ -155,7 +155,7 @@ fn push_test<'js>(
     ));
   }
   let (file, line, col) = capture_location(ctx);
-  let requested = destructured_keys(ctx, &reg.body);
+  let requested = requests(ctx, &reg.body);
   let saved = Persistent::save(ctx, reg.body);
   let mut annotations = extra.to_vec();
   annotations.extend(reg.details.annotations);
@@ -237,7 +237,7 @@ fn modifier_call<'js>(
 
   if let Some(func) = callback {
     let (file, line, col) = capture_location(ctx);
-    let requested = destructured_keys(ctx, &func);
+    let requested = requests(ctx, &func);
     let saved = Persistent::save(ctx, func);
     return with_test_registry(ctx, |r| {
       r.modifiers.push(ModifierReg {
@@ -811,7 +811,7 @@ fn make_hook_fn<'js>(ctx: &Ctx<'js>, kind: &'static str, fixture_set: usize) -> 
         )
       })?;
       let (file, line, col) = capture_location(&ctx);
-      let requested = destructured_keys(&ctx, &func);
+      let requested = requests(&ctx, &func);
       let saved = Persistent::save(&ctx, func);
       with_test_registry(&ctx, |r| {
         r.hooks.push(TestHookReg {

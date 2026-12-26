@@ -39,16 +39,12 @@ impl ExpectStep {
   /// The step spec a host opens for this assertion.
   #[must_use]
   pub fn spec(&self) -> crate::step::StepSpec {
-    let mut params = serde_json::Map::new();
-    if let Some(subtitle) = &self.subtitle {
-      params.insert("locator".to_string(), serde_json::Value::String(subtitle.clone()));
-    }
-    if let Some(expected) = self.expected.clone().filter(truthy) {
-      params.insert("expected".to_string(), expected);
-    }
+    let locator = self.subtitle.clone();
+    let expected = self.expected.clone().filter(truthy);
+    let is_told = locator.is_some() || expected.is_some();
     let mut spec = crate::step::StepSpec::new(self.title()).with_options(crate::step::StepOptions {
       subtitle: self.subtitle.clone(),
-      params: (!params.is_empty()).then_some(serde_json::Value::Object(params)),
+      params: is_told.then_some(crate::step::StepParams::Expect { locator, expected }),
       ..crate::step::StepOptions::default()
     });
     spec.category = crate::model::StepCategory::Expect;

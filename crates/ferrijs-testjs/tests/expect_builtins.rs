@@ -150,3 +150,49 @@ test("has more time", ({}, info) => { info.setTimeout(5000); info.annotations.pu
   let unexpected: Vec<_> = failed.iter().filter(|said| !said.contains("skips itself")).collect();
   assert!(unexpected.is_empty(), "{unexpected:?}");
 }
+
+/// Hooks, modifiers and settings at the top of a file are for its own tests, those of a
+/// describe for the ones in it, and a worker finds them by the place they had in the plan.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_file_declares_is_for_its_own_tests() {
+  let first = r#"
+import { test, expect } from "ferrijs/test";
+const seen: string[] = [];
+test.beforeEach(() => { seen.push("file") });
+test.beforeEach(async ({}, info) => { seen.push(info.title) });
+test.afterEach(() => { seen.length = 0 });
+test("outside", () => { expect(seen).toEqual(["file", "outside"]) });
+test.describe("outer", () => {
+  test.beforeEach(() => { seen.push("outer") });
+  test.describe("inner", () => {
+    test.beforeEach(() => { seen.push("inner") });
+    test("in both", () => { expect(seen).toEqual(["file", "in both", "outer", "inner"]) });
+  });
+  test("in one", () => { expect(seen).toEqual(["file", "in one", "outer"]) });
+});
+"#;
+  let second = r#"
+import { test, expect } from "ferrijs/test";
+import { made } from "./made";
+test.describe.configure({ timeout: 1234 });
+const own = test.extend<{ thing: number }>({ thing: async ({}, use) => { await use(made(6)) } });
+own.beforeEach(({ thing }) => { expect(thing).toBe(42) });
+own("has a fixture", ({ thing }, info) => { expect([thing, info.timeout]).toEqual([42, 1234]); expect(info.line).toBe(7) });
+"#;
+  let third = r#"
+import { test, expect } from "ferrijs/test";
+test.skip(() => true, "not here");
+test("is skipped", () => { throw new Error("ran") });
+"#;
+  let files = [
+    ("first.test.ts", first),
+    ("second.test.ts", second),
+    ("third.test.ts", third),
+    ("made.ts", "export const made = (n: number) => n * 7;\n"),
+  ];
+  let (failed, total) = run("ferrijs-testjs-scopes", &files).await;
+  assert_eq!(total, 5);
+  let unexpected: Vec<_> = failed.iter().filter(|said| !said.contains("is skipped")).collect();
+  assert!(unexpected.is_empty(), "{unexpected:?}");
+  assert!(!failed.iter().any(|said| said.contains("ran")), "{failed:?}");
+}

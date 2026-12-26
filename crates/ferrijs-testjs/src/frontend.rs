@@ -15,7 +15,7 @@ use ferrijs_test::discovery::FileMatcher;
 use ferrijs_test::model::{TestInfo, TestPlan};
 use tokio::sync::OnceCell;
 
-use crate::test_api::{CollectedTests, collect_tests};
+use crate::test_api::{CollectedTests, collect_tests, count_registered, follow_plan};
 use crate::translate::translate_tests;
 
 /// Module label every test bundle is compiled under: it appears in stack
@@ -207,22 +207,30 @@ impl JsTestSession {
   /// checked against the collection pass: a mismatch means test files
   /// register nondeterministically (inside conditionals on ambient state),
   /// which would desync body indices from the plan.
-  async fn load(realm: &dyn RealmFactory, bundle: &CompiledModule, expected: Registrations) -> anyhow::Result<Self> {
+  async fn load(
+    realm: &dyn RealmFactory,
+    bundle: &CompiledModule,
+    planned: &Arc<CollectedTests>,
+  ) -> anyhow::Result<Self> {
     let console = Arc::new(TestConsole::default());
     let runtime = build_realm(realm, Some(Arc::clone(&console)))
       .await
       .map_err(|e| anyhow::anyhow!("build the worker realm: {}", e.message))?;
     let vm = runtime.handle();
+    follow_plan(&vm, Arc::clone(planned))
+      .await
+      .map_err(|e| anyhow::anyhow!("prepare the worker realm: {}", e.message))?;
     eval_bundle(&vm, bundle).await.map_err(|e| {
       anyhow::anyhow!(
         "test bundle failed to load: {}",
         crate::bundle::format_error(bundle, &e)
       )
     })?;
-    let collected = collect_tests(&vm)
+    let expected = Registrations::of(planned);
+    let (tests, fixture_sets) = count_registered(&vm)
       .await
-      .map_err(|e| anyhow::anyhow!("collect tests: {}", e.message))?;
-    let registered = Registrations::of(&collected);
+      .map_err(|e| anyhow::anyhow!("count the tests: {}", e.message))?;
+    let registered = Registrations { tests, fixture_sets };
     if registered != expected {
       anyhow::bail!(
         "test registration is nondeterministic: collection saw {} tests and {} fixture sets, this worker \
@@ -279,7 +287,7 @@ impl ferrijs_test::host::DeadlineControl for RealmDeadline {
 pub struct SessionPool {
   realm: Arc<dyn RealmFactory>,
   bundle: Arc<CompiledModule>,
-  expected: Registrations,
+  planned: Arc<CollectedTests>,
   slots: DashMap<u32, Arc<OnceCell<Arc<JsTestSession>>>>,
 }
 
@@ -301,7 +309,7 @@ impl SessionPool {
     cell
       .get_or_try_init(|| async {
         let session = Arc::new(
-          JsTestSession::load(self.realm.as_ref(), &self.bundle, self.expected)
+          JsTestSession::load(self.realm.as_ref(), &self.bundle, &self.planned)
             .await
             .map_err(|e| e.to_string())?,
         );
@@ -365,7 +373,7 @@ impl SessionPool {
 /// The compiled bundle and collection snapshot a plan is built from.
 pub struct TsTestSource {
   pub bundle: Arc<CompiledModule>,
-  pub collected: CollectedTests,
+  pub collected: Arc<CollectedTests>,
   pub files: Vec<PathBuf>,
 }
 
@@ -462,7 +470,7 @@ impl JsFrontend {
       .map_err(|e| anyhow::anyhow!("collect tests: {}", e.message))?;
     Ok(Some(TsTestSource {
       bundle,
-      collected,
+      collected: Arc::new(collected),
       files,
     }))
   }
@@ -480,7 +488,7 @@ impl JsFrontend {
     let pool = Arc::new(SessionPool {
       realm: Arc::clone(&self.realm),
       bundle: Arc::clone(&source.bundle),
-      expected: Registrations::of(&source.collected),
+      planned: Arc::clone(&source.collected),
       slots: DashMap::new(),
     });
     let plan = translate_tests(&source, config, cwd, &pool)?;

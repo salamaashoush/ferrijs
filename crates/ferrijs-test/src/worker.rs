@@ -980,14 +980,14 @@ impl Worker {
 async fn take_recorded(test_info: &TestInfo, mut attachments: Vec<Attachment>) -> Recorded {
   // A call a timeout cut short never reports its own end.
   test_info.close_open_steps("step never completed (test aborted)");
-  let steps = crate::model::nest_steps(
-    test_info
+  let steps = std::mem::take(
+    &mut *test_info
       .steps
       .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .clone(),
+      .unwrap_or_else(std::sync::PoisonError::into_inner),
   );
-  attachments.extend(test_info.attachments.lock().await.clone());
+  let steps = crate::model::nest_steps(steps);
+  attachments.append(&mut *test_info.attachments.lock().await);
   attachments.extend(
     test_info
       .snapshot_attachments

@@ -3,11 +3,13 @@
 //! (mode, annotations, `use` bags, hook lists), and wrap each body in
 //! a `TestFn` that dispatches into the per-worker `QuickJS` session.
 
-use std::path::Path;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use ferrijs_bundle::CompiledModule as CompiledBundle;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::test_api::{CollectedAnnotation, CollectedTests};
 use ferrijs_test::config::TestConfig;
@@ -32,14 +34,99 @@ struct SuiteChain {
   timeout_ms: Option<u64>,
 }
 
-fn remap_file(bundle: &CompiledBundle, cwd: &Path, file: &str, line: u32, col: u32) -> Option<(String, u32)> {
-  let (src, src_line, _src_col) = crate::bundle::remap_frame(bundle, file, line, col)?;
-  let abs = resolve_source(cwd, &src);
-  let process_dir = std::env::current_dir().ok();
-  let rel = abs
-    .strip_prefix(process_dir.as_deref().unwrap_or(cwd))
-    .map_or_else(|_| abs.display().to_string(), |r| r.display().to_string());
-  Some((rel, src_line))
+/// The files that positions in a bundle are of, by the paths reports name them with.
+struct Sources<'a> {
+  bundle: &'a CompiledBundle,
+  cwd: &'a Path,
+  /// What a path is shown relative to.
+  process_dir: Option<PathBuf>,
+  /// Each file is looked for on the disk once, whatever is declared in it.
+  known: RefCell<FxHashMap<String, String>>,
+}
+
+impl<'a> Sources<'a> {
+  fn new(bundle: &'a CompiledBundle, cwd: &'a Path) -> Self {
+    Self {
+      bundle,
+      cwd,
+      process_dir: std::env::current_dir().ok(),
+      known: RefCell::default(),
+    }
+  }
+
+  fn place(&self, file: &str, line: u32, col: u32) -> Option<(String, u32)> {
+    let (source, line, _) = crate::bundle::remap_frame(self.bundle, file, line, col)?;
+    if let Some(shown) = self.known.borrow().get(&source) {
+      return Some((shown.clone(), line));
+    }
+    let path = resolve_source(self.cwd, &source);
+    let from = self.process_dir.as_deref().unwrap_or(self.cwd);
+    let shown = path.strip_prefix(from).unwrap_or(&path).display().to_string();
+    self.known.borrow_mut().insert(source, shown.clone());
+    Some((shown, line))
+  }
+
+  fn file(&self, file: &str, line: u32, col: u32) -> Option<String> {
+    self.place(file, line, col).map(|(file, _)| file)
+  }
+}
+
+/// Where something that applies to tests was declared. At the top of a file it is for the
+/// tests of that file alone, though one bundle holds many.
+#[derive(PartialEq, Eq, Hash)]
+enum Declared {
+  In(String),
+  Suite(usize),
+}
+
+/// What applies to the tests of a bundle, by where it was declared, so that a test finds
+/// its own without a look at everybody else's.
+struct Scopes {
+  hooks: FxHashMap<Declared, Vec<usize>>,
+  modifiers: FxHashMap<Declared, Vec<usize>>,
+  files: FxHashMap<String, FileScope>,
+  /// Of a file that sets nothing.
+  plain: FileScope,
+}
+
+impl Scopes {
+  fn of(collected: &CollectedTests, sources: &Sources<'_>) -> Self {
+    let declared = |suite: Option<usize>, at: (&str, u32, u32)| match suite {
+      Some(suite) => Some(Declared::Suite(suite)),
+      None => sources.file(at.0, at.1, at.2).map(Declared::In),
+    };
+    let mut scopes = Self {
+      hooks: FxHashMap::default(),
+      modifiers: FxHashMap::default(),
+      files: file_scopes(collected, sources),
+      plain: FileScope::default(),
+    };
+    for (index, hook) in collected.hooks.iter().enumerate() {
+      if let Some(declared) = declared(hook.suite, (&hook.file, hook.line, hook.col)) {
+        scopes.hooks.entry(declared).or_default().push(index);
+      }
+    }
+    for (index, modifier) in collected.modifiers.iter().enumerate() {
+      if let Some(declared) = declared(modifier.suite, (&modifier.file, modifier.line, modifier.col)) {
+        scopes.modifiers.entry(declared).or_default().push(index);
+      }
+    }
+    scopes
+  }
+
+  fn file(&self, file: &str) -> &FileScope {
+    self.files.get(file).unwrap_or(&self.plain)
+  }
+}
+
+/// The scopes around a test, the file's first.
+fn scopes_around(collected: &CollectedTests, file: &str, suite: Option<usize>) -> Vec<Declared> {
+  let mut scopes: Vec<_> = std::iter::successors(suite, |suite| collected.suites[*suite].parent)
+    .map(Declared::Suite)
+    .collect();
+  scopes.push(Declared::In(file.to_owned()));
+  scopes.reverse();
+  scopes
 }
 
 pub(crate) use ferrijs::source_map::resolve_source;
@@ -229,93 +316,29 @@ fn serial_scope(collected: &CollectedTests, file_mode: Option<SuiteMode>, suite:
   )
 }
 
-/// Hook indices applying to a test: file-root hooks (same file) then
-/// suite-chain hooks outer→inner for `beforeEach`; reversed for
-/// `afterEach`.
-fn hooks_for(
-  collected: &CollectedTests,
-  bundle: &CompiledBundle,
-  cwd: &Path,
-  test_file: &str,
-  suite: Option<usize>,
-) -> (Vec<usize>, Vec<usize>) {
-  // Ancestor chain, outer → inner (None = root scope).
-  let mut scopes: Vec<Option<usize>> = vec![None];
-  let mut idxs: Vec<usize> = Vec::new();
-  let mut cur = suite;
-  while let Some(i) = cur {
-    idxs.push(i);
-    cur = collected.suites[i].parent;
-  }
-  idxs.reverse();
-  scopes.extend(idxs.into_iter().map(Some));
-
-  let mut before: Vec<usize> = Vec::new();
-  let mut after: Vec<usize> = Vec::new();
-  for scope in &scopes {
-    for (h_idx, h) in collected.hooks.iter().enumerate() {
-      if h.suite != *scope {
-        continue;
-      }
-      // Root hooks apply per FILE: a top-level beforeEach in a.test.ts
-      // must not run for b.test.ts's tests bundled alongside it.
-      if scope.is_none() {
-        let hook_file = remap_file(bundle, cwd, &h.file, h.line, h.col).map(|(f, _)| f);
-        if hook_file.as_deref() != Some(test_file) {
-          continue;
-        }
-      }
-      match h.kind.as_str() {
-        "beforeEach" => before.push(h_idx),
-        "afterEach" => after.push(h_idx),
-        _ => {},
-      }
+/// `beforeEach` and `afterEach` hooks of one test, in the order they run. A hook at the
+/// top of `a.test.ts` is not for the tests of `b.test.ts`.
+fn hooks_for(collected: &CollectedTests, scopes: &Scopes, around: &[Declared]) -> (Vec<usize>, Vec<usize>) {
+  let (mut before, mut after) = (Vec::new(), Vec::new());
+  for &hook in around.iter().filter_map(|scope| scopes.hooks.get(scope)).flatten() {
+    match collected.hooks[hook].kind.as_str() {
+      "beforeEach" => before.push(hook),
+      "afterEach" => after.push(hook),
+      _ => {},
     }
   }
   after.reverse(); // inner → outer
   (before, after)
 }
 
-/// Suite modifiers that apply to one test, outer scope first — the
-/// same ancestor walk [`hooks_for`] does, and with the same per-FILE
-/// rule for the root scope: a top-level `test.skip(cb)` in `a.test.ts`
-/// must not modify `b.test.ts`'s tests bundled alongside it.
-fn modifiers_for(
-  collected: &CollectedTests,
-  bundle: &CompiledBundle,
-  cwd: &Path,
-  test_file: &str,
-  suite: Option<usize>,
-) -> Vec<usize> {
-  let mut scopes: Vec<Option<usize>> = vec![None];
-  let mut idxs: Vec<usize> = Vec::new();
-  let mut cur = suite;
-  while let Some(i) = cur {
-    idxs.push(i);
-    cur = collected.suites[i].parent;
-  }
-  idxs.reverse();
-  scopes.extend(idxs.into_iter().map(Some));
-
-  let mut out: Vec<usize> = Vec::new();
-  for scope in &scopes {
-    for (m_idx, m) in collected.modifiers.iter().enumerate() {
-      if m.suite != *scope {
-        continue;
-      }
-      if scope.is_none() {
-        let declared_in = remap_file(bundle, cwd, &m.file, m.line, m.col).map(|(f, _)| f);
-        if declared_in.as_deref() != Some(test_file) {
-          continue;
-        }
-      }
-      out.push(m_idx);
-    }
-  }
-  out
+/// Suite modifiers that apply to one test, outer scope first.
+fn modifiers_for(scopes: &Scopes, around: &[Declared]) -> Vec<usize> {
+  let applied = around.iter().filter_map(|scope| scopes.modifiers.get(scope));
+  applied.flatten().copied().collect()
 }
 
 /// File-scope `test.use` bags + `describe.configure` for one file.
+#[derive(Default)]
 struct FileScope {
   use_options: Option<serde_json::Value>,
   mode: Option<SuiteMode>,
@@ -327,53 +350,33 @@ struct FileScope {
   annotations: Vec<CollectedAnnotation>,
 }
 
-fn file_scope(collected: &CollectedTests, bundle: &CompiledBundle, cwd: &Path, file: &str) -> FileScope {
-  let mut out = FileScope {
-    use_options: None,
-    mode: None,
-    retries: None,
-    timeout_ms: None,
-    annotations: Vec::new(),
-  };
+fn file_scopes(collected: &CollectedTests, sources: &Sources<'_>) -> FxHashMap<String, FileScope> {
+  let mut scopes: FxHashMap<String, FileScope> = FxHashMap::default();
   for a in &collected.file_annotations {
-    if remap_file(bundle, cwd, &a.file, a.line, a.col)
-      .map(|(f, _)| f)
-      .as_deref()
-      == Some(file)
-    {
-      out.annotations.push(a.annotation.clone());
+    if let Some(file) = sources.file(&a.file, a.line, a.col) {
+      scopes.entry(file).or_default().annotations.push(a.annotation.clone());
     }
   }
   for u in &collected.file_use {
-    if remap_file(bundle, cwd, &u.file, u.line, u.col)
-      .map(|(f, _)| f)
-      .as_deref()
-      == Some(file)
-    {
-      merge_bag(&mut out.use_options, &u.options);
+    if let Some(file) = sources.file(&u.file, u.line, u.col) {
+      merge_bag(&mut scopes.entry(file).or_default().use_options, &u.options);
     }
   }
   for c in &collected.file_configure {
-    if remap_file(bundle, cwd, &c.file, c.line, c.col)
-      .map(|(f, _)| f)
-      .as_deref()
-      == Some(file)
-    {
-      if let Some(mode) = &c.mode {
-        out.mode = Some(match mode.as_str() {
-          "serial" => SuiteMode::Serial,
-          _ => SuiteMode::Parallel,
-        });
-      }
-      if c.retries.is_some() {
-        out.retries = c.retries;
-      }
-      if c.timeout_ms.is_some() {
-        out.timeout_ms = c.timeout_ms;
-      }
+    let Some(file) = sources.file(&c.file, c.line, c.col) else {
+      continue;
+    };
+    let scope = scopes.entry(file).or_default();
+    if let Some(mode) = &c.mode {
+      scope.mode = Some(match mode.as_str() {
+        "serial" => SuiteMode::Serial,
+        _ => SuiteMode::Parallel,
+      });
     }
+    scope.retries = c.retries.or(scope.retries);
+    scope.timeout_ms = c.timeout_ms.or(scope.timeout_ms);
   }
-  out
+  scopes
 }
 
 /// The body a test runs: one the test bundle registered, with the
@@ -558,7 +561,8 @@ fn script_failure(
 /// Shared translation inputs.
 struct PlanCx<'a> {
   source: &'a TsTestSource,
-  cwd: &'a Path,
+  sources: Sources<'a>,
+  scopes: Scopes,
   cwd_arc: Arc<Path>,
   config_use: Arc<serde_json::Value>,
   sessions: Arc<crate::SessionPool>,
@@ -648,14 +652,16 @@ fn lower_test(
   cx: &PlanCx<'_>,
   test_idx: usize,
   builder: &mut TestPlanBuilder,
-  registered_suites: &mut Vec<String>,
+  registered_suites: &mut FxHashSet<String>,
 ) -> anyhow::Result<TestCase> {
   let collected = &cx.source.collected;
   let bundle = &cx.source.bundle;
   let test = &collected.tests[test_idx];
-  let (file, line) = remap_file(bundle, cx.cwd, &test.file, test.line, test.col)
+  let (file, line) = cx
+    .sources
+    .place(&test.file, test.line, test.col)
     .ok_or_else(|| anyhow::anyhow!("test `{}` has no source-mapped location", test.title))?;
-  let fscope = file_scope(collected, bundle, cx.cwd, &file);
+  let fscope = cx.scopes.file(&file);
   let chain = chain_for(collected, test.suite);
 
   // Suite identity: one core suite per (file, describe path). The id
@@ -674,8 +680,7 @@ fn lower_test(
       chain.mode.or(fscope.mode).unwrap_or_default(),
     )
   };
-  if !registered_suites.contains(&suite_id) {
-    registered_suites.push(suite_id.clone());
+  if registered_suites.insert(suite_id.clone()) {
     builder.add_suite(SuiteDef {
       id: suite_id.clone(),
       name: suite_name,
@@ -687,9 +692,10 @@ fn lower_test(
     });
   }
 
-  let meta = resolve_meta(cx, &chain, &fscope, test_idx);
-  let (hooks_before, hooks_after) = hooks_for(collected, bundle, cx.cwd, &file, test.suite);
-  let modifiers = modifiers_for(collected, bundle, cx.cwd, &file, test.suite);
+  let meta = resolve_meta(cx, &chain, fscope, test_idx);
+  let around = scopes_around(collected, &file, test.suite);
+  let (hooks_before, hooks_after) = hooks_for(collected, &cx.scopes, &around);
+  let modifiers = modifiers_for(&cx.scopes, &around);
   let requests = fixture_requests(
     collected,
     test_idx,
@@ -756,7 +762,8 @@ fn lower_test(
 fn lower_all_hooks(
   source: &TsTestSource,
   config: &TestConfig,
-  cwd: &Path,
+  sources: &Sources<'_>,
+  scopes: &Scopes,
   cwd_arc: &Arc<Path>,
   sessions: &Arc<crate::SessionPool>,
   builder: &mut TestPlanBuilder,
@@ -768,13 +775,13 @@ fn lower_all_hooks(
       "beforeAll" | "afterAll" => h.kind.clone(),
       _ => continue,
     };
-    let Some((file, _)) = remap_file(bundle, cwd, &h.file, h.line, h.col) else {
+    let Some(file) = sources.file(&h.file, h.line, h.col) else {
       continue;
     };
     // The hook's own `use` layers, exactly as a test in the same scope
     // sees them: the file's `test.use` then its describe chain's. The
     // config and project layers go under them at run time.
-    let mut spec_use: Option<serde_json::Value> = file_scope(collected, bundle, cwd, &file).use_options;
+    let mut spec_use: Option<serde_json::Value> = scopes.file(&file).use_options.clone();
     let suite_id = match h.suite {
       Some(sidx) => {
         let chain = chain_for(collected, Some(sidx));
@@ -940,21 +947,31 @@ pub fn translate_tests(
   sessions: &Arc<crate::SessionPool>,
 ) -> anyhow::Result<TestPlan> {
   validate_use_keys(config, &source.collected)?;
+  let sources = Sources::new(&source.bundle, cwd);
   let cx = PlanCx {
     source,
-    cwd,
+    scopes: Scopes::of(&source.collected, &sources),
+    sources,
     cwd_arc: Arc::from(cwd),
     // Effective config `use` bag every test starts from.
     config_use: Arc::new(serde_json::Value::Object(config.use_options.clone())),
     sessions: Arc::clone(sessions),
   };
   let mut builder = TestPlanBuilder::new();
-  let mut registered_suites: Vec<String> = Vec::new();
+  let mut registered_suites = FxHashSet::default();
   for test_idx in 0..source.collected.tests.len() {
     let case = lower_test(&cx, test_idx, &mut builder, &mut registered_suites)?;
     builder.add_test(case);
   }
-  lower_all_hooks(source, config, cwd, &cx.cwd_arc, &cx.sessions, &mut builder);
+  lower_all_hooks(
+    source,
+    config,
+    &cx.sources,
+    &cx.scopes,
+    &cx.cwd_arc,
+    &cx.sessions,
+    &mut builder,
+  );
   let mut plan = builder.build();
   plan.anchor(&ferrijs_test::identity::root(config));
   Ok(plan)

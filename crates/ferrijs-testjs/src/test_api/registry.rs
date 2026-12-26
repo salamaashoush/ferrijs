@@ -1,3 +1,4 @@
+use super::collect::CollectedTests;
 use super::{
   Arc, Ctx, FixtureScope, Function, FxHashMap, JsLifetime, Object, Persistent, RefCell, ScriptError, TestHostBridge,
   Value,
@@ -285,6 +286,9 @@ pub(crate) struct TestRegistry {
   pub(crate) current: Option<CurrentTest>,
   /// What every `testInfo` of the realm inherits.
   pub(crate) info_methods: Option<Persistent<Object<'static>>>,
+  /// What the plan this realm runs was made of. Where a test was declared and what it asks
+  /// for is known from it, at the same index, so a worker does not look again.
+  pub(crate) planned: Option<Arc<CollectedTests>>,
   pub(crate) worker_fixtures: FxHashMap<usize, WorkerFixture>,
 }
 
@@ -295,6 +299,41 @@ impl TestRegistry {
       ..Self::default()
     }
   }
+
+  /// The fixtures a test asks for by name.
+  pub(crate) fn test_requests(&self, test: usize) -> Option<&Vec<String>> {
+    match &self.planned {
+      Some(planned) => planned.tests.get(test)?.requested.as_ref(),
+      None => self.tests.get(test)?.requested.as_ref(),
+    }
+  }
+
+  pub(crate) fn hook_requests(&self, hook: usize) -> Option<&Vec<String>> {
+    match &self.planned {
+      Some(planned) => planned.hooks.get(hook)?.requested.as_ref(),
+      None => self.hooks.get(hook)?.requested.as_ref(),
+    }
+  }
+
+  pub(crate) fn modifier_requests(&self, modifier: usize) -> Option<&Vec<String>> {
+    match &self.planned {
+      Some(planned) => planned.modifiers.get(modifier)?.requested.as_ref(),
+      None => self.modifiers.get(modifier)?.requested.as_ref(),
+    }
+  }
+}
+
+/// Whether what is registered now is what a plan was made of already.
+fn is_planned(ctx: &Ctx<'_>) -> bool {
+  with_test_registry(ctx, |r| r.planned.is_some()).unwrap_or(false)
+}
+
+/// The fixtures that what is being registered asks for, unless the plan has them.
+pub(super) fn requests<'js>(ctx: &Ctx<'js>, func: &Function<'js>) -> Option<Vec<String>> {
+  if is_planned(ctx) {
+    return None;
+  }
+  destructured_keys(ctx, func)
 }
 
 /// Context userdata holding the test registry. Single-threaded VM ⇒
@@ -317,6 +356,9 @@ pub(crate) fn with_test_registry<R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut TestRegis
 /// position to the original `.ts`/`.js` via the bundle's source map (or staged
 /// `ModuleGraph` module).
 pub(super) fn capture_location(ctx: &Ctx<'_>) -> (String, u32, u32) {
+  if is_planned(ctx) {
+    return (String::new(), 0, 0);
+  }
   super::call_site::capture_frame(ctx).unwrap_or_else(|| (String::new(), 0, 0))
 }
 
