@@ -270,6 +270,11 @@ pub(crate) fn give_up(buffer: &Object<'_>) -> Result<()> {
   Ok(())
 }
 
+/// How long one port may go on before timers and other ports are looked at, and how many
+/// messages go by between two looks at the clock.
+const TURN: std::time::Duration = std::time::Duration::from_millis(2);
+const LOOKS: u32 = 16;
+
 /// Read what comes, in a future that does not hold the realm by itself.
 fn read<'js>(ctx: &Ctx<'js>, own: &Own<'js>) {
   let state = Rc::clone(&own.borrow().state);
@@ -278,7 +283,8 @@ fn read<'js>(ctx: &Ctx<'js>, own: &Own<'js>) {
   }
   let (ctx, own) = (ctx.clone(), own.clone());
   crate::background::spawn(&ctx.clone(), async move {
-    let mut run = 0;
+    let mut run = 0_u32;
+    let mut since = std::time::Instant::now();
     loop {
       {
         let changed = state.changed.notified();
@@ -298,6 +304,9 @@ fn read<'js>(ctx: &Ctx<'js>, own: &Own<'js>) {
           break;
         }
       }
+      if run == 0 {
+        since = std::time::Instant::now();
+      }
       crate::background::turn(&ctx).await;
       match step(&ctx, &own, &state) {
         Ok(true) => {},
@@ -306,8 +315,10 @@ fn read<'js>(ctx: &Ctx<'js>, own: &Own<'js>) {
       }
       crate::uncaught::drain(&ctx);
       run += 1;
-      // Others of this thread have their turn, however much is posted.
-      if run % 256 == 0 {
+      // Others of this thread have their turn, however much is posted. A listener may take
+      // long or no time at all, so that a number of messages says little.
+      if run.is_multiple_of(LOOKS) && since.elapsed() >= TURN {
+        run = 0;
         tokio::task::yield_now().await;
       }
     }

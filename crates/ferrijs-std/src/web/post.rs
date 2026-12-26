@@ -3,6 +3,7 @@
 //! A message holds no value of either realm: it is bytes, and beside them what bytes
 //! cannot be, each of which a thread may give to another.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -131,6 +132,8 @@ struct Room {
 pub(crate) struct End {
   own: Shared,
   to: To,
+  /// What came and was taken from `own` at once, before more is asked for there.
+  ready: RefCell<VecDeque<Message>>,
 }
 
 impl End {
@@ -141,6 +144,7 @@ impl End {
     let end = |own: &Shared, to: &Shared| Self {
       own: Arc::clone(own),
       to: To::One(Arc::clone(to)),
+      ready: RefCell::default(),
     };
     (end(&one, &other), end(&other, &one))
   }
@@ -180,17 +184,32 @@ impl End {
   }
 
   pub fn take(&self) -> Option<Message> {
-    lock(&self.own).queue.pop_front()
+    let mut ready = self.ready.borrow_mut();
+    if ready.is_empty() {
+      std::mem::swap(&mut *ready, &mut lock(&self.own).queue);
+    }
+    ready.pop_front()
   }
 
   /// Whether nothing is there and nothing more will come.
   pub fn is_over(&self) -> bool {
+    if !self.ready.borrow().is_empty() {
+      return false;
+    }
     let own = lock(&self.own);
     own.is_over && own.queue.is_empty()
   }
 
   /// Wait for a message, when `reads`, or for the end.
   pub fn poll(&self, cx: &mut Context<'_>, reads: bool) -> Poll<()> {
+    if !self.ready.borrow().is_empty() {
+      if reads {
+        return Poll::Ready(());
+      }
+      // The end is not to be told of before what came first.
+      lock(&self.own).waker = Some(cx.waker().clone());
+      return Poll::Pending;
+    }
     let mut own = lock(&self.own);
     if (reads && !own.queue.is_empty()) || (own.is_over && own.queue.is_empty()) {
       return Poll::Ready(());
@@ -211,6 +230,7 @@ impl Drop for End {
       own.is_over = true;
       std::mem::take(&mut own.queue)
     };
+    empty(self.ready.take());
     empty(queue);
   }
 }
@@ -222,10 +242,12 @@ fn empty(queue: VecDeque<Message>) {
   while let Some(queue) = left.pop() {
     for message in &queue {
       for port in &message.ports {
-        let inside = std::mem::take(&mut lock(&port.own).queue);
-        if !inside.is_empty() {
-          left.push(inside);
-        }
+        let waiting = std::mem::take(&mut lock(&port.own).queue);
+        left.extend(
+          [port.ready.take(), waiting]
+            .into_iter()
+            .filter(|inside| !inside.is_empty()),
+        );
       }
     }
   }
@@ -287,6 +309,7 @@ impl Family {
     End {
       own,
       to: To::Room(room, number),
+      ready: RefCell::default(),
     }
   }
 }
@@ -570,7 +593,11 @@ impl Message {
   /// The value in this realm, and the ports that came with it.
   pub fn open<'js>(self, ctx: &Ctx<'js>) -> Result<(Value<'js>, Vec<Object<'js>>)> {
     let ports = self.ports.into_iter().map(|end| messaging::port_over(ctx, end));
-    let objects = rquickjs::Array::new(ctx.clone())?.into_value();
+    let objects = if self.repeats {
+      rquickjs::Array::new(ctx.clone())?.into_value()
+    } else {
+      super::common::nothing(ctx)
+    };
     let mut host = Incoming {
       buffers: self.buffers.into_iter().map(Some).collect(),
       shared: self.shared,

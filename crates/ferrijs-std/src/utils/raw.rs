@@ -103,11 +103,6 @@ impl Id {
     self.0 >> 31 != 0
   }
 
-  /// The index `index`, unless it is one that takes a text.
-  pub(crate) fn at(index: u32) -> Option<Self> {
-    (index >> 31 == 0).then_some(Self(index | 1 << 31))
-  }
-
   /// Which, for one that is.
   #[must_use]
   pub fn index(self) -> u32 {
@@ -118,6 +113,19 @@ impl Id {
 impl<'js> Name<'js> {
   pub fn new(ctx: &Ctx<'js>, text: &str) -> Result<Self> {
     Self::of(&rquickjs::String::from_str(ctx.clone(), text)?.into_value())
+  }
+
+  /// The name that `id` is, whatever keeps that in use now.
+  pub(crate) fn from_id(ctx: &Ctx<'js>, id: Id) -> Result<Self> {
+    // SAFETY: a name in use. The value that is made of it is this one's.
+    let value = unsafe {
+      let value = qjs::JS_AtomToValue(ctx.as_raw().as_ptr(), id.0);
+      if qjs::JS_IsException(value) {
+        return Err(Error::Exception);
+      }
+      Value::from_raw(ctx.clone(), value)
+    };
+    Self::of(&value)
   }
 
   pub fn of(value: &Value<'js>) -> Result<Self> {
@@ -379,7 +387,18 @@ impl<'c> Stack<'c> {
 
   /// Go a level deeper, or fail as the engine does where the realm's stack is
   /// used up.
+  #[inline]
   pub fn enter(&mut self) -> Result<()> {
+    self.level += 1;
+    if self.level.is_multiple_of(Self::UNSEEN) {
+      self.look()
+    } else {
+      Ok(())
+    }
+  }
+
+  #[inline(never)]
+  fn look(&mut self) -> Result<()> {
     /// It does nothing. The engine looks at the stack before it calls one, as
     /// it does not for one of [`super::native`]'s.
     unsafe extern "C" fn nothing(
@@ -389,10 +408,6 @@ impl<'c> Stack<'c> {
       _: *mut qjs::JSValue,
     ) -> qjs::JSValue {
       qjs::JS_UNDEFINED
-    }
-    self.level += 1;
-    if !self.level.is_multiple_of(Self::UNSEEN) {
-      return Ok(());
     }
     let engine = self.engine;
     let probe = if let Some(probe) = self.probe.take() {
@@ -431,6 +446,50 @@ impl Drop for Own<'_> {
   fn drop(&mut self) {
     // SAFETY: the reference is this one's to give up.
     unsafe { qjs::JS_FreeValue(self.engine.ctx, self.value) }
+  }
+}
+
+/// Values on their way into arrays, those of one array after those of the one it is in, so
+/// that none of them needs memory of its own meanwhile.
+pub(crate) struct Pile<'c> {
+  engine: Engine<'c>,
+  values: Vec<qjs::JSValue>,
+}
+
+impl Drop for Pile<'_> {
+  fn drop(&mut self) {
+    for value in self.values.drain(..) {
+      // SAFETY: the references that were put here.
+      unsafe { qjs::JS_FreeValue(self.engine.ctx, value) }
+    }
+  }
+}
+
+impl<'c> Pile<'c> {
+  pub fn new(engine: Engine<'c>) -> Self {
+    Self {
+      engine,
+      values: Vec::new(),
+    }
+  }
+
+  pub fn len(&self) -> usize {
+    self.values.len()
+  }
+
+  pub fn put(&mut self, value: Own<'c>) {
+    self.values.push(value.into_raw());
+  }
+
+  /// An array of all values from the one at `start` on, which are gone from here.
+  pub fn list(&mut self, start: usize) -> Result<Own<'c>> {
+    let values = self.values.get(start..).unwrap_or_default();
+    let count = i32::try_from(values.len()).map_err(|_| Error::Unknown)?;
+    // SAFETY: a live context. The array takes each reference, and lets go of them all
+    // where it cannot be made, so they are not this one's any more.
+    let made = unsafe { qjs::JS_NewArrayFrom(self.engine.ctx, count, values.as_ptr()) };
+    self.values.truncate(start);
+    self.engine.own(made)
   }
 }
 

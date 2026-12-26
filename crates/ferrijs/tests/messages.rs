@@ -147,3 +147,25 @@ async fn ports_go_over_ports() {
     ])
   );
 }
+
+/// However many wait, a timer that is due is not kept from its turn until the last.
+#[tokio::test]
+async fn a_flood_of_messages_leaves_room_for_timers() {
+  let source = "let heard = 0, at; const spin = () => { const end = performance.now() + 0.2; while (performance.now() < end); };
+     setTimeout(() => { at = heard }, 5); const all = new Promise((done) => port2.on('message', () => { spin(); if (++heard === 1000) done() }));
+     for (let i = 0; i < 1000; i++) port1.postMessage(i); await all; port1.close(); return at > 0 && at < 500";
+  assert_eq!(eval(source).await, json!(true));
+}
+
+/// A layout that is posted often is told of by its number: whatever became of the objects
+/// that had it, and of others like it, the names stay the right ones.
+#[tokio::test]
+async fn a_layout_that_is_common_is_still_the_right_one() {
+  let source = "const kinds = [(i) => ({ id: i, ok: true }), (i) => ({ ok: i, id: false }), (i) => { const o = { id: i, gone: 1, ok: 2 }; delete o.gone; return o },
+       (i) => { const o = { id: i }; Object.defineProperty(o, 'hidden', { value: 1 }); o.ok = i; return o }, (i) => ({ id: i, in: { id: i, ok: null } }),
+       (i) => Object.assign(Object.create({ id: 9 }), { ok: i }), (i) => ({ ['k' + (i % 50)]: i }), () => ({})];
+     let wrong = 0; for (let i = 0; i < 4000; i++) { const value = kinds[i % kinds.length](i); const got = send(i % 3 ? value : [value, value]);
+       if (JSON.stringify(got) !== JSON.stringify(i % 3 ? value : [value, value])) wrong++; if (i % 500 === 0) { let junk = []; for (let n = 0; n < 5000; n++) junk.push({ n }) } }
+     return wrong";
+  assert_eq!(eval(source).await, json!(0));
+}

@@ -9,21 +9,22 @@
 use rquickjs::{Ctx, Error, Result, Value, qjs};
 use rustc_hash::FxHashMap;
 
-use super::wire::{LAYOUT_NAMES, LAYOUTS, Written, run, small, tag};
+use super::common;
+use super::wire::{LAYOUT_NAMES, LAYOUTS, Written, run, tag};
 use crate::node::util::types::{Class as Kind, class_of};
 use crate::utils::chars::Text;
 use crate::utils::inside::Inside;
-use crate::utils::raw::{Engine, Id, Key, Ref, Stack};
+use crate::utils::raw::{Engine, Id, Ref, Stack};
+
+/// No count of references is as low.
+const NOBODY_KNOWS: i32 = i32::MIN;
 
 /// How many strings are remembered, each at its address's place.
-const TEXTS: usize = 64;
+const TEXTS: usize = 32;
 
-/// A string that was there before is written once more to be kept, and is a number after.
-#[derive(Clone, Copy)]
-enum Known {
-  Seen,
-  Kept(usize),
-}
+/// For a string that was there once. The next time it is written to be kept, and is a
+/// number after that.
+const ONCE: u32 = u32::MAX;
 
 struct Near<'a, 'c, 'js> {
   ctx: &'c Ctx<'js>,
@@ -31,13 +32,13 @@ struct Near<'a, 'c, 'js> {
   inside: Inside,
   to: &'a mut Written,
   stack: Stack<'c>,
-  /// The names of each.
-  layouts: Vec<Box<[Key<'c>]>>,
+  /// How many names each has.
+  layouts: Vec<usize>,
   by_place: FxHashMap<usize, usize>,
   /// The layout of the last object, and its number.
   last: (usize, usize),
-  texts: [(usize, Known); TEXTS],
-  kept_texts: usize,
+  texts: [(usize, u32); TEXTS],
+  kept_texts: u32,
 }
 
 /// Write `value`, unless it takes care to. Then `to` is as it was.
@@ -55,13 +56,13 @@ pub(super) fn write<'js>(ctx: &Ctx<'js>, to: &mut Written, value: &Value<'js>) -
     layouts: Vec::new(),
     by_place: FxHashMap::default(),
     last: (0, 0),
-    texts: [(0, Known::Seen); TEXTS],
+    texts: [(0, ONCE); TEXTS],
     kept_texts: 0,
   };
   // SAFETY: the value outlives the call.
   #[allow(unsafe_code)]
   let value = unsafe { Ref::from_raw(engine, value.as_raw()) };
-  match near.value(value, true) {
+  match near.value(value, NOBODY_KNOWS) {
     Ok(()) => Ok(true),
     // Nothing here fails with it but `give_up`.
     Err(Error::Unknown) => {
@@ -82,8 +83,17 @@ impl<'c> Near<'_, 'c, '_> {
     self.to.number(self.ctx, count as u64)
   }
 
-  /// `is_root`: nobody knows who else has it.
-  fn value(&mut self, value: Ref<'_, 'c>, is_root: bool) -> Result<()> {
+  /// A value where the engine has it, of which no reference is taken.
+  fn stored(&mut self, value: qjs::JSValue) -> Result<()> {
+    // SAFETY: it is held by what it is in, which nothing changes meanwhile.
+    #[allow(unsafe_code)]
+    let value = unsafe { Ref::from_raw(self.engine, value) };
+    self.value(value, 0)
+  }
+
+  /// `own` is how many of the references to it were taken here. `NOBODY_KNOWS` is for what
+  /// is in nothing else of the message.
+  fn value(&mut self, value: Ref<'_, 'c>, own: i32) -> Result<()> {
     if let Some(number) = value.as_number() {
       return self.to.plain_number(self.ctx, number);
     }
@@ -91,7 +101,7 @@ impl<'c> Near<'_, 'c, '_> {
       return self.text(value, address);
     }
     let tag = if value.is_object() {
-      return self.object(value, is_root);
+      return self.object(value, own);
     } else if value.is_undefined() {
       tag::UNDEFINED
     } else if value.is_null() {
@@ -106,26 +116,29 @@ impl<'c> Near<'_, 'c, '_> {
 
   fn text(&mut self, value: Ref<'_, 'c>, address: usize) -> Result<()> {
     let place = &mut self.texts[(address >> 4) % TEXTS];
-    if place.0 == address {
-      if let Known::Kept(number) = place.1 {
-        return self.tagged(tag::TEXT_AGAIN, number);
-      }
-      place.1 = Known::Kept(self.kept_texts);
+    if place.0 != address {
+      *place = (address, ONCE);
+    } else if place.1 == ONCE {
+      place.1 = self.kept_texts;
       self.kept_texts += 1;
       self.to.tag(self.ctx, tag::KEPT_TEXT)?;
     } else {
-      *place = (address, Known::Seen);
+      let number = place.1 as usize;
+      return self.tagged(tag::TEXT_AGAIN, number);
     }
     let text = Text::of(value)?;
     self.to.text(self.ctx, text.bytes())
   }
 
-  fn object(&mut self, value: Ref<'_, 'c>, is_root: bool) -> Result<()> {
-    // SAFETY: a live object. One reference is ours, and one its only holder's.
+  fn object(&mut self, value: Ref<'_, 'c>, own: i32) -> Result<()> {
+    // SAFETY: a live object. All references but one are ours, which is its only holder's.
     #[allow(unsafe_code)]
     let (layout, is_single) = unsafe {
       let raw = value.raw();
-      (self.inside.layout(raw), !is_root && self.inside.holders(raw) == 2)
+      (
+        self.inside.layout(raw),
+        self.inside.holders(raw) == own.saturating_add(1),
+      )
     };
     let is_row = self.inside.is_row(layout);
     if !is_row && class_of(self.ctx, value.raw()) != Kind::Object {
@@ -159,9 +172,11 @@ impl<'c> Near<'_, 'c, '_> {
     };
     self.last = (layout, number);
     self.tagged(tag::LAID_OUT, number)?;
-    for at in 0..self.layouts[number].len() {
-      let item = value.get(self.layouts[number][at].id())?;
-      self.value(item.by_ref(), false)?;
+    // SAFETY: a layout that was found to be plain. Nothing runs that could change it.
+    #[allow(unsafe_code)]
+    let slots = unsafe { self.inside.slots(value.raw(), self.layouts[number]) };
+    for slot in slots {
+      self.stored(*slot)?;
     }
     Ok(())
   }
@@ -169,6 +184,16 @@ impl<'c> Near<'_, 'c, '_> {
   /// Write what a layout is, if it is one to remember.
   fn learn(&mut self, value: Ref<'_, 'c>, layout: usize) -> Result<Option<usize>> {
     let number = self.layouts.len();
+    if number < LAYOUTS
+      && let Some(known) = common::posted(self.ctx, layout)
+    {
+      self.tagged(tag::COMMON_LAYOUT, known.number as usize)?;
+      self.to.number(self.ctx, known.names.len() as u64)?;
+      self.to.raw(self.ctx, &known.names)?;
+      self.layouts.push(known.count);
+      self.by_place.insert(layout, number);
+      return Ok(Some(number));
+    }
     let keys = value.keys(false)?;
     if number == LAYOUTS || keys.len() > LAYOUT_NAMES || keys.iter().any(Id::is_index) {
       return Ok(None);
@@ -183,11 +208,19 @@ impl<'c> Near<'_, 'c, '_> {
     if unsafe { self.inside.layout(value.raw()) } != layout {
       return give_up();
     }
-    self.tagged(tag::LAYOUT, keys.len())?;
+    // SAFETY: a live object.
+    #[allow(unsafe_code)]
+    if !unsafe { self.inside.is_plain(value.raw(), &keys) } {
+      return Ok(None);
+    }
+    self.to.tag(self.ctx, tag::LAYOUT)?;
+    let start = self.to.bytes.len();
+    self.to.number(self.ctx, keys.len() as u64)?;
     for id in keys.iter() {
       self.name(id)?;
     }
-    self.layouts.push(keys.iter().map(|id| id.hold(self.engine)).collect());
+    common::learn(self.ctx, self.inside, layout, &keys, &self.to.bytes[start..])?;
+    self.layouts.push(keys.len());
     self.by_place.insert(layout, number);
     Ok(Some(number))
   }
@@ -213,56 +246,93 @@ impl<'c> Near<'_, 'c, '_> {
       } else {
         self.name(id)?;
       }
-      // `data` took a reference as `get` does.
-      self.value(item.by_ref(), false)?;
+      self.value(item.by_ref(), 1)?;
     }
     self.tagged(tag::OBJECT_END, keys.len())
   }
 
   /// An array with its items in a row, in runs of a kind.
   fn row(&mut self, value: Ref<'_, 'c>) -> Result<()> {
-    let length = value.len()?;
-    // Its length may be past its items, which then are none. That the last is there says
-    // that all are.
-    if let Some(last) = length.checked_sub(1) {
-      let last = Id::at(last).ok_or(Error::Unknown)?;
-      if value.data(last)?.is_none() {
-        return give_up();
-      }
+    // SAFETY: an array of that layout. Nothing runs that could change it.
+    #[allow(unsafe_code)]
+    let (items, length) = unsafe { (self.inside.items(value.raw()), self.inside.slots(value.raw(), 1)[0]) };
+    // SAFETY: a value, of which the tag is looked at first.
+    #[allow(unsafe_code)]
+    let length =
+      unsafe { (qjs::JS_VALUE_GET_NORM_TAG(length) == qjs::JS_TAG_INT).then(|| qjs::JS_VALUE_GET_INT(length)) };
+    // Its length may be past them, and what is there comes from elsewhere.
+    if length.map(usize::try_from) != Some(Ok(items.len())) {
+      return give_up();
     }
-    self.tagged(tag::RUNS, length as usize)?;
-    let mut at = 0;
-    let mut next = if length > 0 { Some(value.at(0)?) } else { None };
-    while let Some(mut item) = next.take() {
-      let kind = match item.by_ref().as_number() {
-        Some(number) if small(number).is_some() => run::INTS,
-        Some(_) => run::DOUBLES,
-        None => run::VALUES,
+    self.tagged(tag::RUNS, items.len())?;
+    let mut left = items;
+    while !left.is_empty() {
+      let (count, is_whole) = numbers(left);
+      let run = if count > 0 {
+        self.numbers(&left[..count], is_whole)?;
+        count
+      } else {
+        let place = self.to.begin_run(self.ctx, run::VALUES)?;
+        let mut count = 0;
+        while let Some(item) = left.get(count as usize)
+          && !is_number(*item)
+        {
+          self.stored(*item)?;
+          count += 1;
+        }
+        self.to.end_run(place, count);
+        count as usize
       };
-      let place = self.to.begin_run(self.ctx, kind)?;
-      let start = at;
-      loop {
-        match (kind, item.by_ref().as_number()) {
-          (run::VALUES, None) => self.value(item.by_ref(), false)?,
-          (run::DOUBLES, Some(number)) => {
-            self.to.item(self.ctx, &number.to_ne_bytes(), length - at)?;
-          },
-          (run::INTS, Some(number)) if let Some(whole) = small(number) => {
-            self.to.item(self.ctx, &whole.to_ne_bytes(), length - at)?;
-          },
-          _ => {
-            next = Some(item);
-            break;
-          },
-        }
-        at += 1;
-        if at == length {
-          break;
-        }
-        item = value.at(at)?;
-      }
-      self.to.end_run(place, at - start);
+      left = &left[run..];
     }
     self.tagged(tag::DENSE_END, 0)
   }
+
+  /// A run of numbers, as they are in memory.
+  fn numbers(&mut self, items: &[qjs::JSValue], is_whole: bool) -> Result<()> {
+    let place = self
+      .to
+      .begin_run(self.ctx, if is_whole { run::INTS } else { run::DOUBLES })?;
+    self.to.room(self.ctx, items.len() * if is_whole { 4 } else { 8 })?;
+    // SAFETY: each has a tag that says so.
+    #[allow(unsafe_code)]
+    if is_whole {
+      let numbers = items.iter().map(|item| unsafe { qjs::JS_VALUE_GET_INT(*item) });
+      self.to.bytes.extend(numbers.flat_map(i32::to_ne_bytes));
+    } else {
+      let numbers = items.iter().map(|item| unsafe {
+        if qjs::JS_VALUE_GET_NORM_TAG(*item) == qjs::JS_TAG_INT {
+          f64::from(qjs::JS_VALUE_GET_INT(*item))
+        } else {
+          qjs::JS_VALUE_GET_FLOAT64(*item)
+        }
+      });
+      self.to.bytes.extend(numbers.flat_map(f64::to_ne_bytes));
+    }
+    self
+      .to
+      .end_run(place, u32::try_from(items.len()).map_err(|_| Error::Unknown)?);
+    Ok(())
+  }
+}
+
+fn is_number(value: qjs::JSValue) -> bool {
+  // SAFETY: only the tag is read.
+  #[allow(unsafe_code)]
+  let tag = unsafe { qjs::JS_VALUE_GET_NORM_TAG(value) };
+  tag == qjs::JS_TAG_INT || tag == qjs::JS_TAG_FLOAT64
+}
+
+/// How many numbers there are at the start, and whether the engine has each as a whole one.
+fn numbers(items: &[qjs::JSValue]) -> (usize, bool) {
+  let mut is_whole = true;
+  let count = items.iter().take_while(|item| {
+    // SAFETY: only the tag is read.
+    #[allow(unsafe_code)]
+    let tag = unsafe { qjs::JS_VALUE_GET_NORM_TAG(**item) };
+    is_whole &= tag != qjs::JS_TAG_FLOAT64;
+    tag == qjs::JS_TAG_INT || tag == qjs::JS_TAG_FLOAT64
+  });
+  let count = count.count();
+  (count, is_whole)
 }
