@@ -295,6 +295,12 @@ impl Builder {
     self
   }
 
+  /// Where [`Self::console`] sends what is printed, for one that is to stand before it.
+  #[must_use]
+  pub fn console_sink(&self) -> Option<Arc<dyn ConsoleSink>> {
+    self.config.console.sink.clone()
+  }
+
   #[must_use]
   pub fn realm(mut self, realm: RealmOptions) -> Self {
     self.config.realm = realm;

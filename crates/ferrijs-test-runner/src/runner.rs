@@ -2887,8 +2887,9 @@ fn filter_plan_for_project(plan: &mut TestPlan, config: &TestConfig, project: &P
   // working directory — comparing the two as written keeps nothing.
   if let Some(ref test_dir) = config.test_dir {
     let dir = absolute_path(test_dir);
+    let mut paths = crate::identity::ComparablePaths::default();
     plan.suites.retain(|suite| {
-      let file = absolute_path(&suite.file);
+      let file = paths.of(std::path::Path::new(&suite.file));
       let kept = file.starts_with(&dir);
       if !kept {
         tracing::debug!(
@@ -2917,9 +2918,7 @@ fn filter_plan_for_project(plan: &mut TestPlan, config: &TestConfig, project: &P
   if config.respects_git_ignore() {
     let root = absolute_path(config.test_dir.as_deref().unwrap_or("."));
     let git = crate::git_ignore::GitIgnore::below(&root);
-    crate::discovery::filter_by_file(plan, |file| {
-      !git.ignores(&absolute_path(&file.to_string_lossy()), false)
-    });
+    crate::discovery::filter_by_file(plan, |file| !git.ignores(file, false));
   }
 
   // Apply project-level grep filter (already merged into config.config_grep).

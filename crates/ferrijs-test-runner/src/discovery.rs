@@ -669,9 +669,8 @@ impl FileFilter {
 
 /// Keep only the suites whose file `keep` accepts.
 pub fn filter_by_file(plan: &mut TestPlan, keep: impl Fn(&Path) -> bool) {
-  plan
-    .suites
-    .retain(|suite| keep(&crate::identity::comparable_path(Path::new(&suite.file))));
+  let mut paths = crate::identity::ComparablePaths::default();
+  plan.suites.retain(|suite| keep(&paths.of(Path::new(&suite.file))));
   plan.total_tests = plan.suites.iter().map(|s| s.tests.len()).sum();
 }
 

@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Args;
-use ferrijs_test::JsFrontend;
+use ferrijs_test::{JsFrontend, RealmFactory};
 use ferrijs_test_runner::config::{
   CliOverrides, IgnoredTests, Retries, ShardArg, TestConfig, TestLocation, resolve_config_from,
 };
@@ -140,6 +140,25 @@ impl TestArgs {
   }
 }
 
+/// The realms of a run.
+struct Realms {
+  args: Realm,
+  permissions: ferrijs::Permissions,
+  root: PathBuf,
+}
+
+impl RealmFactory for Realms {
+  fn builder(&self) -> ferrijs::Builder {
+    let (permissions, root) = (self.permissions.clone(), self.root.clone());
+    self.args.apply(ferrijs::Runtime::builder(), permissions, root)
+  }
+
+  /// Nothing runs between the collection and the first worker.
+  fn keeps_collection(&self) -> bool {
+    true
+  }
+}
+
 /// Run the tests, and answer with one of the statuses of [`ferrijs_test_runner::exit`].
 pub async fn test(args: TestArgs) -> ExitCode {
   let code = match Box::pin(run(&args)).await {
@@ -158,8 +177,11 @@ async fn run(args: &TestArgs) -> Result<i32, String> {
   let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
   // Said once here, since a realm that cannot be built has nobody to say it to.
   let permissions = args.realm.permissions()?;
-  let (realm, root) = (args.realm.clone(), cwd.clone());
-  let factory = move || realm.apply(ferrijs::Runtime::builder(), permissions.clone(), root.clone());
+  let factory = Realms {
+    args: args.realm.clone(),
+    permissions,
+    root: cwd.clone(),
+  };
   let planned = JsFrontend::new(Arc::new(factory), "ferrijs-test")
     .plan(&config, &cwd)
     .await

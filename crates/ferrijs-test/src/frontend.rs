@@ -66,6 +66,14 @@ pub trait RealmFactory: Send + Sync + 'static {
   /// each test, hook and script that has options of its own.
   fn complete_use(&self, _options: &mut serde_json::Map<String, serde_json::Value>) {}
 
+  /// Whether the realm that the tests were collected in may be that of the first worker,
+  /// which then need not evaluate every test file again. It was built before the run began,
+  /// so say no where a realm built now would be another, as after a global setup that
+  /// changed the environment. It is asked when the plan is made and when that worker starts.
+  fn keeps_collection(&self) -> bool {
+    false
+  }
+
   /// Names that the test module is imported by besides [`TEST_MODULE_SPECIFIERS`].
   fn test_specifiers(&self) -> Vec<String> {
     Vec::new()
@@ -303,7 +311,16 @@ impl Extension for TestExtension {
 /// belongs to no test.
 #[derive(Default)]
 pub struct TestConsole {
-  target: std::sync::Mutex<Option<Arc<TestInfo>>>,
+  target: std::sync::Mutex<Target>,
+}
+
+#[derive(Default)]
+enum Target {
+  #[default]
+  Nobody,
+  Test(Arc<TestInfo>),
+  /// What the host has for its realms, while tests are collected.
+  Host(Arc<dyn ConsoleSink>),
 }
 
 impl std::fmt::Debug for TestConsole {
@@ -313,25 +330,31 @@ impl std::fmt::Debug for TestConsole {
 }
 
 impl TestConsole {
+  fn aim(&self, at: Target) {
+    if let Ok(mut target) = self.target.lock() {
+      *target = at;
+    }
+  }
+
   /// What is printed from here on is output of `test_info`, until [`Self::unbind`].
   pub fn bind(&self, test_info: Arc<TestInfo>) {
-    if let Ok(mut target) = self.target.lock() {
-      *target = Some(test_info);
-    }
+    self.aim(Target::Test(test_info));
   }
 
   /// What is printed from here on belongs to no test.
   pub fn unbind(&self) {
-    if let Ok(mut target) = self.target.lock() {
-      *target = None;
-    }
+    self.aim(Target::Nobody);
   }
 }
 
 impl ConsoleSink for TestConsole {
   fn emit(&self, entry: &ConsoleEntry) {
     let Ok(target) = self.target.lock() else { return };
-    let Some(test_info) = target.as_ref() else { return };
+    let test_info = match &*target {
+      Target::Nobody => return,
+      Target::Test(test_info) => test_info,
+      Target::Host(sink) => return sink.emit(entry),
+    };
     // Node's split, which Playwright's reporters assume: warnings and
     // errors are stderr, everything else stdout.
     let stderr = matches!(entry.level, ConsoleLevel::Warn | ConsoleLevel::Error);
@@ -355,30 +378,6 @@ impl Registrations {
       tests: collected.tests.len(),
       fixture_sets: collected.fixture_sets.len(),
     }
-  }
-}
-
-/// Build a realm from the host's factory with the test surface and
-/// `console`'s sink.
-async fn build_realm(
-  realm: &Arc<dyn RealmFactory>,
-  console: Option<Arc<TestConsole>>,
-) -> Result<(ferrijs::Runtime, RealmEnd), ScriptError> {
-  let Realm { builder, close } = realm.realm();
-  let end = RealmEnd(std::sync::Mutex::new(close));
-  let mut builder = TestExtension::new(Arc::clone(realm)).add_to(builder);
-  if let Some(console) = console {
-    builder = builder.console(ConsoleOptions {
-      sink: Some(console as Arc<dyn ConsoleSink>),
-      ..ConsoleOptions::default()
-    });
-  }
-  match builder.build().await {
-    Ok(runtime) => Ok((runtime, end)),
-    Err(error) => {
-      end.close_or_warn().await;
-      Err(error)
-    },
   }
 }
 
@@ -422,6 +421,36 @@ pub struct JsTestSession {
 }
 
 impl JsTestSession {
+  /// Build a realm from the host's factory with the test surface, and nothing evaluated in
+  /// it. The one that tests are collected in is built as those of the workers are: a realm
+  /// that differs is how the two come to disagree about what was registered.
+  async fn open(realm: &Arc<dyn RealmFactory>) -> Result<Self, ScriptError> {
+    let Realm { builder, close } = realm.realm();
+    let end = RealmEnd(std::sync::Mutex::new(close));
+    let console = Arc::new(TestConsole::default());
+    if let Some(sink) = builder.console_sink() {
+      console.aim(Target::Host(sink));
+    }
+    let builder = TestExtension::new(Arc::clone(realm)).add_to(builder);
+    let builder = builder.console(ConsoleOptions {
+      sink: Some(Arc::clone(&console) as Arc<dyn ConsoleSink>),
+      ..ConsoleOptions::default()
+    });
+    match builder.build().await {
+      Ok(runtime) => Ok(Self {
+        realm: Arc::clone(realm),
+        runtime,
+        end,
+        console,
+        config_use: std::sync::Mutex::default(),
+      }),
+      Err(error) => {
+        end.close_or_warn().await;
+        Err(error)
+      },
+    }
+  }
+
   /// Build the worker realm and evaluate the bundle. The registrations are
   /// checked against the collection pass: a mismatch means test files
   /// register nondeterministically (inside conditionals on ambient state),
@@ -431,21 +460,25 @@ impl JsTestSession {
     bundle: &CompiledModule,
     planned: &Arc<CollectedTests>,
   ) -> anyhow::Result<Self> {
-    let console = Arc::new(TestConsole::default());
-    let (runtime, end) = build_realm(realm, Some(Arc::clone(&console)))
+    let session = Self::open(realm)
       .await
       .map_err(|e| anyhow::anyhow!("build the worker realm: {}", e.message))?;
-    if let Err(error) = Self::evaluate(&runtime.handle(), bundle, planned).await {
-      end.close_or_warn().await;
+    session.console.unbind();
+    if let Err(error) = Self::evaluate(&session.vm_handle(), bundle, planned).await {
+      session.end.close_or_warn().await;
       return Err(error);
     }
-    Ok(Self {
-      realm: Arc::clone(realm),
-      runtime,
-      end,
-      console,
-      config_use: std::sync::Mutex::default(),
-    })
+    Ok(session)
+  }
+
+  /// Make the realm that `planned` was collected in one of a worker.
+  async fn follow(self, planned: &Arc<CollectedTests>) -> anyhow::Result<Self> {
+    self.console.unbind();
+    if let Err(error) = follow_plan(&self.vm_handle(), Arc::clone(planned)).await {
+      self.end.close_or_warn().await;
+      anyhow::bail!("prepare the worker realm: {}", error.message);
+    }
+    Ok(self)
   }
 
   async fn evaluate(
@@ -566,6 +599,8 @@ pub struct SessionPool {
   /// What tearing down the fixtures of a worker may take.
   teardown_limit: Option<std::time::Duration>,
   slots: DashMap<u32, Arc<OnceCell<Arc<JsTestSession>>>>,
+  /// The realm of the collection, for the first worker that asks.
+  spare: std::sync::Mutex<Option<JsTestSession>>,
 }
 
 impl SessionPool {
@@ -591,6 +626,21 @@ impl SessionPool {
     self.realm.script_globals()
   }
 
+  fn take_spare(&self) -> Option<JsTestSession> {
+    let mut spare = self.spare.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    spare.take()
+  }
+
+  async fn make(&self) -> anyhow::Result<JsTestSession> {
+    if let Some(spare) = self.take_spare() {
+      if self.realm.keeps_collection() {
+        return spare.follow(&self.planned).await;
+      }
+      spare.end.close_or_warn().await;
+    }
+    JsTestSession::load(&self.realm, &self.bundle, &self.planned).await
+  }
+
   pub(crate) async fn get(
     self: &Arc<Self>,
     worker_index: u32,
@@ -607,11 +657,7 @@ impl SessionPool {
     );
     cell
       .get_or_try_init(|| async {
-        let session = Arc::new(
-          JsTestSession::load(&self.realm, &self.bundle, &self.planned)
-            .await
-            .map_err(|e| e.to_string())?,
-        );
+        let session = Arc::new(self.make().await.map_err(|e| e.to_string())?);
         let key = format!("__js_session_{:p}", Arc::as_ptr(self));
         owner.inject(&key, Arc::clone(&session));
         let sessions = Arc::clone(self);
@@ -639,6 +685,9 @@ impl SessionPool {
   /// Resume every suspended worker-scoped fixture and drop the realms.
   /// Call once after the run returns.
   pub async fn teardown(&self) {
+    if let Some(spare) = self.take_spare() {
+      spare.end.close_or_warn().await;
+    }
     let workers: Vec<u32> = self.slots.iter().map(|entry| *entry.key()).collect();
     for worker in workers {
       for error in self.teardown_worker(worker).await {
@@ -779,21 +828,35 @@ impl JsFrontend {
     config: &TestConfig,
     cwd: &Path,
   ) -> anyhow::Result<Option<TsTestSource>> {
-    let TestFiles { mut tests, scripts } = files.into();
+    let Some((source, collection)) = self.collect(files.into(), config, cwd).await? else {
+      return Ok(None);
+    };
+    collection.end.close_or_warn().await;
+    Ok(Some(source))
+  }
+
+  /// [`Self::load_files`], with the realm that the tests were collected in.
+  async fn collect(
+    &self,
+    TestFiles { mut tests, scripts }: TestFiles,
+    config: &TestConfig,
+    cwd: &Path,
+  ) -> anyhow::Result<Option<(TsTestSource, JsTestSession)>> {
     tests.retain(|file| !scripts.contains(file));
     if tests.is_empty() && scripts.is_empty() {
       return Ok(None);
     }
-    // The collection realm is built exactly as a worker's is: a realm that
-    // differs is how the two come to disagree about what was registered.
-    let (collection, end) = build_realm(&self.realm, None)
+    let collection = JsTestSession::open(&self.realm)
       .await
       .map_err(|e| anyhow::anyhow!("build the collection realm: {}", e.message))?;
-    let source = self
-      .load_in(&collection, TestFiles { tests, scripts }, config, cwd)
-      .await;
-    end.close_or_warn().await;
-    source.map(Some)
+    let files = TestFiles { tests, scripts };
+    match self.load_in(&collection.runtime, files, config, cwd).await {
+      Ok(source) => Ok(Some((source, collection))),
+      Err(error) => {
+        collection.end.close_or_warn().await;
+        Err(error)
+      },
+    }
   }
 
   async fn load_in(
@@ -860,8 +923,14 @@ impl JsFrontend {
     config: &TestConfig,
     cwd: &Path,
   ) -> anyhow::Result<Option<(TestPlan, Arc<SessionPool>)>> {
-    let Some(source) = self.load_files(files, config, cwd).await? else {
+    let Some((source, collection)) = self.collect(files.into(), config, cwd).await? else {
       return Ok(None);
+    };
+    let spare = if self.realm.keeps_collection() {
+      Some(collection)
+    } else {
+      collection.end.close_or_warn().await;
+      None
     };
     let pool = Arc::new(SessionPool {
       realm: Arc::clone(&self.realm),
@@ -870,6 +939,7 @@ impl JsFrontend {
       scripts: source.scripts.clone(),
       teardown_limit: (config.timeout > 0).then(|| std::time::Duration::from_millis(config.timeout)),
       slots: DashMap::new(),
+      spare: std::sync::Mutex::new(spare),
     });
     let plan = translate_tests(&source, config, cwd, &pool)?;
     Ok(Some((plan, pool)))

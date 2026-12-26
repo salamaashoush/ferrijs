@@ -366,11 +366,12 @@ impl TestPlan {
   /// and on any machine. Front-ends call this once on the plan they build.
   pub fn anchor(&mut self, root: &std::path::Path) {
     let root = crate::identity::comparable_path(root);
+    let mut paths = crate::identity::ComparablePaths::default();
     // Each file is looked up on the disk once, not for each of its tests.
     let mut known: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for test in self.suites.iter_mut().flat_map(|suite| &mut suite.tests) {
       if !known.contains_key(&test.id.file) {
-        let relative = crate::identity::relative_to(&root, &test.id.file);
+        let relative = crate::identity::below(&root, &paths.of(std::path::Path::new(&test.id.file)));
         known.insert(test.id.file.clone(), relative);
       }
       test.id.root_path = known.get(&test.id.file).cloned();

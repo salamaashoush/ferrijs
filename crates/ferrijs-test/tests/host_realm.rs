@@ -22,7 +22,7 @@ use ferrijs_test_runner::reporter::{Reporter, ReporterEvent};
 use ferrijs_test_runner::runner::TestRunner;
 use ferrijs_test_runner::worker::WarmWorker;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct Acme {
   opened: Arc<AtomicU32>,
   closed: Arc<AtomicU32>,
@@ -298,6 +298,91 @@ test("the config is as it was", ({ zone }) => { expect(zone).toBe("of config") }
   let outcomes = outcomes.0.lock().unwrap();
   let errors: Vec<_> = outcomes.iter().flat_map(|outcome| &outcome.errors).collect();
   assert_eq!((code, outcomes.len()), (exit::PASSED, 5), "{errors:?}");
+}
+
+/// Lets the collection's realm go on as a worker's until it is told not to.
+#[derive(Clone, Debug, Default)]
+struct Keeping {
+  acme: Acme,
+  changed: Arc<std::sync::atomic::AtomicBool>,
+  printed: Arc<Mutex<Vec<String>>>,
+}
+
+impl ferrijs::ConsoleSink for Keeping {
+  fn emit(&self, entry: &ferrijs::ConsoleEntry) {
+    self.printed.lock().unwrap().push(entry.message.clone());
+  }
+}
+
+impl RealmFactory for Keeping {
+  fn builder(&self) -> ferrijs::Builder {
+    self.acme.builder().console(ferrijs::ConsoleOptions {
+      sink: Some(Arc::new(self.clone())),
+      ..ferrijs::ConsoleOptions::default()
+    })
+  }
+
+  fn realm(&self) -> Realm {
+    self.acme.opened.fetch_add(1, Ordering::SeqCst);
+    let closed = Arc::clone(&self.acme.closed);
+    Realm::new(self.builder()).on_close(move || async move {
+      closed.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+  }
+
+  fn keeps_collection(&self) -> bool {
+    !self.changed.load(Ordering::SeqCst)
+  }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_realm_of_the_collection_is_the_first_workers_if_the_host_says_so() {
+  let spec = "import { test, expect } from 'ferrijs/test';\n\
+    console.log('collecting');\n\
+    let turns = 0;\n\
+    const mine = test.extend({ own: [async ({}, use) => { await use(++turns) }, { scope: 'worker' }] });\n\
+    mine('one', ({ own }) => { expect(own).toBe(1); console.log('in a test') });\n\
+    mine('two', ({ own }) => { expect([own, turns]).toEqual([1, 1]) });\n";
+  for (is_changed, realms) in [(false, 1), (true, 2)] {
+    let dir = tempfile::tempdir().unwrap();
+    let files = write(dir.path(), &[("a.test.js", spec)]);
+    let host = Keeping::default();
+    let frontend = JsFrontend::new(Arc::new(host.clone()), "ferrijs-test-host");
+    let config = config(dir.path());
+    let (plan, sessions) = frontend.plan_files(files, &config, dir.path()).await.unwrap().unwrap();
+    assert_eq!(host.acme.counts(), (1, 0), "it is kept");
+    host.changed.store(is_changed, Ordering::SeqCst);
+    let outcomes = Outcomes::default();
+    let mut runner = TestRunner::new(config, CliOverrides::default());
+    runner.add_reporter(Box::new(outcomes.clone()));
+    let code = Box::pin(runner.run(plan)).await;
+    assert_eq!(code, exit::PASSED, "{:?}", outcomes.0.lock().unwrap());
+    sessions.teardown().await;
+    assert_eq!(host.acme.counts(), (realms, realms));
+    assert_eq!(
+      *host.printed.lock().unwrap(),
+      ["collecting"],
+      "a test's output is its own"
+    );
+    let one = Arc::clone(&outcomes.0.lock().unwrap()[0]);
+    assert_eq!(one.stdout, "in a test\n");
+  }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_that_never_runs_closes_the_realm_it_kept() {
+  let dir = tempfile::tempdir().unwrap();
+  let files = write(
+    dir.path(),
+    &[("a.test.js", "import { test } from 'ferrijs/test'; test('a', () => {});")],
+  );
+  let host = Keeping::default();
+  let frontend = JsFrontend::new(Arc::new(host.clone()), "ferrijs-test-host");
+  let config = config(dir.path());
+  let (_, sessions) = frontend.plan_files(files, &config, dir.path()).await.unwrap().unwrap();
+  sessions.teardown().await;
+  assert_eq!(host.acme.counts(), (1, 1));
 }
 
 #[tokio::test(flavor = "multi_thread")]

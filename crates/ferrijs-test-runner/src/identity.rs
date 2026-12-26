@@ -36,18 +36,55 @@ pub fn comparable_path(path: &Path) -> PathBuf {
   normalize_path(&absolute)
 }
 
+/// [`comparable_path`] for many files, which are in fewer folders: where a folder really is
+/// takes the system a look at each part of its path.
+#[derive(Default)]
+pub(crate) struct ComparablePaths {
+  folders: rustc_hash::FxHashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl ComparablePaths {
+  pub(crate) fn of(&mut self, path: &Path) -> PathBuf {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+      return comparable_path(path);
+    };
+    if !self.folders.contains_key(folder) {
+      let shown = if folder.as_os_str().is_empty() {
+        Path::new(".")
+      } else {
+        folder
+      };
+      self
+        .folders
+        .insert(folder.to_path_buf(), std::fs::canonicalize(shown).ok());
+    }
+    let found = self
+      .folders
+      .get(folder)
+      .and_then(Option::as_ref)
+      .map(|real| real.join(name));
+    // A link leads elsewhere, and what is not there is no more than its text.
+    let is_itself = |file: &PathBuf| std::fs::symlink_metadata(file).is_ok_and(|file| !file.is_symlink());
+    found.filter(is_itself).unwrap_or_else(|| comparable_path(path))
+  }
+}
+
 /// `file` relative to `root` (already a [`comparable_path`]), with `/`
 /// separators on every platform. A file outside the root climbs out of it
 /// with `..`, which is still the same string on every machine that checks
 /// the two out side by side.
 #[must_use]
 pub fn relative_to(root: &Path, file: &str) -> String {
-  let file = comparable_path(Path::new(file));
+  below(root, &comparable_path(Path::new(file)))
+}
+
+/// [`relative_to`] for a file that is a [`comparable_path`] already.
+pub(crate) fn below(root: &Path, file: &Path) -> String {
   let root: Vec<Component<'_>> = root.components().collect();
   let target: Vec<Component<'_>> = file.components().collect();
   let common = root.iter().zip(&target).take_while(|(a, b)| a == b).count();
   if common == 0 {
-    return slashes(&file);
+    return slashes(file);
   }
   let mut parts: Vec<String> = std::iter::repeat_n("..".to_string(), root.len() - common).collect();
   parts.extend(
@@ -222,6 +259,50 @@ mod tests {
 
     std::fs::remove_dir_all(&root).expect("remove the test directory");
     std::fs::remove_dir_all(&elsewhere).expect("remove the test directory");
+  }
+
+  #[test]
+  fn many_paths_are_what_each_is_alone() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let at = |name: &str| root.path().join(name);
+    std::fs::create_dir_all(at("real/deep")).expect("dir");
+    for file in ["real/a.ts", "real/deep/b.ts"] {
+      std::fs::write(at(file), "").expect("file");
+    }
+    #[cfg(unix)]
+    {
+      std::os::unix::fs::symlink(at("real"), at("folder")).expect("link");
+      std::os::unix::fs::symlink(at("real/a.ts"), at("real/deep/link.ts")).expect("link");
+    }
+    let mut paths = ComparablePaths::default();
+    for name in [
+      "real/a.ts",
+      "real/./a.ts",
+      "real/deep/b.ts",
+      "real/deep/../a.ts",
+      "real/deep/..",
+      "folder/a.ts",
+      "folder/deep/b.ts",
+      "real/deep/link.ts",
+      "real/nobody.ts",
+      "nowhere/x.ts",
+    ] {
+      let path = at(name);
+      assert_eq!(paths.of(&path), comparable_path(&path), "{name}");
+      assert_eq!(paths.of(&path), comparable_path(&path), "{name}, again");
+    }
+    for name in [
+      "Cargo.toml",
+      "src/lib.rs",
+      "./src/lib.rs",
+      "../nobody.rs",
+      ".",
+      "..",
+      "/",
+      "",
+    ] {
+      assert_eq!(paths.of(Path::new(name)), comparable_path(Path::new(name)), "{name:?}");
+    }
   }
 
   #[test]

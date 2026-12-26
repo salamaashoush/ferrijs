@@ -164,6 +164,12 @@
 - **`testInfo.project`** is the whole project, and a failure tells what caused it.
 - **The error of an `expect`** has the name `Error`, as Playwright's has. It was
   `AssertionError`, though not for `expect.soft`.
+- **An `import` gets a package's `import` build** where its `exports` list `require` first, as
+  those of `date-fns` do, and a `require` the other. Either got whichever came first, and
+  names of the package were missing.
+- **`RealmFactory::keeps_collection`** lets the first worker go on in the realm that the
+  tests were collected in, so that a test file is evaluated once. It is off unless a host
+  says so, since such a realm was built before the run began.
 - **`TestInfo::running_step`** is what `attach_to_step` takes for the step that runs.
 - **`testInfo.locks`** and `TestInfo::locks` name the locks that a test declares.
 - **`TestRunner::with_global_values`** gives a run fixtures that are there already.
