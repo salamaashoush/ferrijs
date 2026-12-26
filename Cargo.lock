@@ -937,6 +937,7 @@ dependencies = [
 name = "ferrijs-macros"
 version = "0.14.0"
 dependencies = [
+ "convert_case",
  "proc-macro2",
  "quote",
  "syn 3.0.10",

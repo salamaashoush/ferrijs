@@ -16,6 +16,7 @@ proc-macro = true
 workspace = true
 
 [dependencies]
+convert_case = "0.12"
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "3", features = ["full", "extra-traits"] }

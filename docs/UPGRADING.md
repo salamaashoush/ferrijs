@@ -29,6 +29,17 @@
   optional. `net` and `tls` are new and on by default, which makes a default build
   larger. See [What to link](EMBEDDING.md#what-to-link).
 
+### Classes of a host
+
+- **An argument that does not fit is named.** A method of `#[ferrijs::methods]` throws
+  `TypeError: value: expected string, got number`, where it said "Error converting from js
+  'int' into type 'string'". The name is the parameter's in `camelCase`, or what
+  `#[js(name = "...")]` on it says.
+- **What a script leaves out is `undefined`.** An `Option` or a `Value` is then given, where
+  the call was refused for having too few arguments.
+- **An `async` method always answers with a promise.** It is rejected when an argument does
+  not fit, where that was thrown at the call.
+
 ### Test runners
 
 - **`ferrijs-expect` compares a host's own values.** `LiveValue` has a `Key` type and

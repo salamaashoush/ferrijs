@@ -133,9 +133,69 @@ impl<'js> Shape<'js> {
   }
 }
 
+/// Takes one of everything.
+#[ferrijs::class]
+pub struct FormJs {
+  size: u8,
+}
+
+#[ferrijs::methods]
+impl FormJs {
+  #[js(constructor)]
+  pub fn new(size: u8) -> Self {
+    Self { size }
+  }
+
+  #[js(get)]
+  pub fn size(&self) -> u8 {
+    self.size
+  }
+
+  #[js(set, rename = "size")]
+  pub fn set_size(&mut self, size: u8) {
+    self.size = size;
+  }
+
+  pub fn fill(&self, selector: String, value: String, Opt(force_it): Opt<bool>) -> String {
+    format!("{selector}={value} {force_it:?}")
+  }
+
+  pub async fn fill_later(&self, _ctx: Ctx<'_>, selector: String, max_wait: f64) -> String {
+    tokio::task::yield_now().await;
+    format!("{selector} {max_wait}")
+  }
+
+  pub fn choose(&self, names: Vec<String>, at: Option<u32>) -> String {
+    format!("{} {at:?}", names.join("+"))
+  }
+
+  pub fn nested(&self, rows: Opt<Vec<bool>>) -> usize {
+    rows.0.map_or(0, |rows| rows.len())
+  }
+
+  pub fn like(&self, other: &Self, #[js(name = "how?")] _how: ferrijs::js::Pattern) -> bool {
+    self.size == other.size
+  }
+
+  pub fn on(&self, event: Value<'_>, listener: Function<'_>) -> bool {
+    event.is_undefined() && listener.is_function()
+  }
+
+  #[js(static)]
+  pub fn parse(r#type: String, big: Option<ferrijs::js::Object<'_>>) -> String {
+    format!("{type} {}", big.is_some())
+  }
+
+  #[js(skip)]
+  pub fn of_the_host(&self) -> Vec<u8> {
+    vec![self.size]
+  }
+}
+
 fn install(ctx: &Ctx<'_>) -> Result<()> {
   let globals = ctx.globals();
   Class::<PageJs<'_>>::define(&globals)?;
+  Class::<FormJs>::define(&globals)?;
   let frame = Frame {
     name: "frame",
     log: Arc::default(),
@@ -194,6 +254,77 @@ async fn a_class_has_its_own_methods_and_those_of_its_mixins() {
     "Object"
   ]);
   assert_eq!(out, expected);
+}
+
+#[tokio::test]
+async fn an_argument_that_does_not_fit_is_named() {
+  let out = eval(
+    "const form = new Form(3), said = (call) => { try { return call() } catch (e) { return `${e.name}: ${e.message}` } };
+     return [
+       form.fill('a', 'b'), form.fill('a', 'b', true), form.fill.length, form.choose(['x', 'y'], null), form.nested(),
+       form.on(undefined, () => {}), form.like(new Form(3), /x/), Form.parse('t'), form.ofTheHost,
+       said(() => form.fill('a', 5)), said(() => form.fill(null, 'b')), said(() => form.fill('a')),
+       said(() => form.fill({}, 'b')), said(() => form.fill('a', 'b', 'yes')), said(() => form.fill('a', 5n)),
+       said(() => form.choose('x')), said(() => form.choose(['x', 2])), said(() => form.choose([], 'z')),
+       said(() => form.nested([true, 'no'])), said(() => form.like({}, 'x')), said(() => form.like(form, 5)),
+       said(() => form.on('x', {})), said(() => Form.parse()), said(() => Form.parse('t', 5)),
+       said(() => new Form(300)), said(() => new Form()), said(() => { form.size = 'big' }), form.size,
+     ];",
+  )
+  .await;
+  let expected = json!([
+    "a=b None",
+    "a=b Some(true)",
+    2,
+    "x+y None",
+    0,
+    true,
+    true,
+    "t false",
+    null,
+    "TypeError: value: expected string, got number",
+    "TypeError: selector: expected string, got object",
+    "TypeError: value: expected string, got undefined",
+    "TypeError: selector: expected string, got object",
+    "TypeError: forceIt: expected boolean, got string",
+    "TypeError: value: expected string, got bigint",
+    "TypeError: names: expected array, got string",
+    "TypeError: names[1]: expected string, got number",
+    "TypeError: at: expected integer, got string",
+    "TypeError: rows: expected boolean in it, got string",
+    "TypeError: other: expected Form, got object",
+    "TypeError: how?: expected a string or a RegExp, got number",
+    "TypeError: listener: expected function, got object",
+    "TypeError: type: expected string, got undefined",
+    "TypeError: big: expected object, got number",
+    "TypeError: size: expected u8, got 300",
+    "TypeError: size: expected integer, got undefined",
+    "TypeError: size: expected integer, got string",
+    3
+  ]);
+  assert_eq!(out, expected);
+}
+
+#[tokio::test]
+async fn an_async_method_answers_with_a_promise_whatever_it_is_given() {
+  let out = eval(
+    "const form = new Form(3), page = new Page('p');
+     const waiting = form.fillLater('a'), other = page.waitLong(5), alone = form.fillLater;
+     const said = (promise) => promise.catch((e) => `${e.name}: ${e.message}`);
+     return [waiting instanceof Promise, await said(waiting), await said(other), await said(form.fillLater('a', 2)),
+       (await said(alone('a', 2))).startsWith('TypeError')];",
+  )
+  .await;
+  assert_eq!(
+    out,
+    json!([
+      true,
+      "TypeError: maxWait: expected float, got undefined",
+      "TypeError: options must be an object",
+      "a 2",
+      true
+    ])
+  );
 }
 
 #[tokio::test]

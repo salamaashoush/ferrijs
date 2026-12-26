@@ -36,6 +36,10 @@
   clippy::unused_self
 )]
 
+/// What `#[ferrijs::methods]` writes uses this.
+#[doc(hidden)]
+#[path = "arguments.rs"]
+pub mod __arguments;
 pub mod access;
 pub mod alloc;
 mod arena;

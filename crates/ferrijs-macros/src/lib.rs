@@ -4,6 +4,7 @@
 //! What they write names nothing but `::ferrijs`, so a host depends on that crate
 //! alone.
 
+mod binding;
 mod class;
 mod methods;
 mod names;
@@ -50,6 +51,11 @@ pub fn class(options: TokenStream, item: TokenStream) -> TokenStream {
 /// Names become `camelCase`, unless `rename_all` says otherwise or a method has
 /// `#[js(rename = "...")]`. The others for a method are `get`, `set`, `static`,
 /// `constructor`, `prop`, and `skip` for one that no script sees.
+///
+/// An argument that does not fit is a `TypeError` that names it, as the parameter is named
+/// in `camelCase`: `value: expected string, got number`. `#[js(name = "...")]` on a
+/// parameter gives it another name. What is left out is `undefined`, as it is to a function
+/// of a script. An `async` method answers with a promise that is rejected with that.
 ///
 /// A `Vec<u8>` does not compile, going in or out: a script has bytes as a `Uint8Array`,
 /// which `ferrijs::js::Bytes` is.

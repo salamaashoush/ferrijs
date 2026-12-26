@@ -4,7 +4,7 @@ use proc_macro2::{Ident, TokenStream, TokenTree};
 use quote::{ToTokens as _, quote};
 use syn::{Error, ImplItem, ItemImpl, Path, Result, Type};
 
-use crate::names;
+use crate::{binding, names};
 
 fn name_of(ty: &Type) -> Result<Ident> {
   if let Type::Path(path) = ty
@@ -34,7 +34,7 @@ fn mixins(options: &mut Vec<syn::Meta>) -> Result<Vec<Path>> {
 pub fn expand(options: TokenStream, item: TokenStream) -> Result<TokenStream> {
   let mut options = names::parse(options)?;
   let mut item: ItemImpl = syn::parse2(item)?;
-  let name = name_of(&item.self_ty)?;
+  name_of(&item.self_ty)?;
 
   let mut mixins = mixins(&mut options)?;
   if !mixins.is_empty() {
@@ -43,21 +43,21 @@ pub fn expand(options: TokenStream, item: TokenStream) -> Result<TokenStream> {
     return Ok(quote!(#first! { [#(#options,)* with(#(#mixins),*)] #item }));
   }
 
-  for item in &mut item.items {
-    if let ImplItem::Fn(method) = item {
-      names::translate(&mut method.attrs);
-      let is_skipped = |attr: &syn::Attribute| attr.to_token_stream().to_string().contains("skip");
-      if !method.attrs.iter().any(is_skipped) {
-        refuse_arrays_of_bytes(&method.sig)?;
-      }
+  let case = binding::case(&mut options)?;
+  if let Some(option) = options.first() {
+    return Err(Error::new_spanned(
+      option,
+      "expected `with(...)` or `rename_all = \"...\"`",
+    ));
+  }
+  for item in &item.items {
+    if let ImplItem::Fn(method) = item
+      && !binding::is_skipped(method)
+    {
+      refuse_arrays_of_bytes(&method.sig)?;
     }
   }
-  if !names::has(&options, "rename_all") {
-    options.push(syn::parse_quote!(rename_all = "camelCase"));
-  }
-  let (engine, import) = names::engine("methods", &name);
-  let place = engine.to_string();
-  options.push(syn::parse_quote!(crate = #place));
+  let bound = binding::bind(&mut item, case)?;
   // The caller is a script, which reads no documentation of errors, may leave an
   // answer alone, and is given what the signature says whether it is used or not.
   item.attrs.push(syn::parse_quote! {
@@ -72,9 +72,8 @@ pub fn expand(options: TokenStream, item: TokenStream) -> Result<TokenStream> {
     )]
   });
   Ok(quote! {
-    #import
-    #[#engine::methods(#(#options),*)]
     #item
+    #bound
   })
 }
 
