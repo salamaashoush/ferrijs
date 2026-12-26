@@ -167,6 +167,12 @@
 - **An `import` gets a package's `import` build** where its `exports` list `require` first, as
   those of `date-fns` do, and a `require` the other. Either got whichever came first, and
   names of the package were missing.
+- **`ferrijs test --only-changed [ref]`** runs the test files that a change reaches, through
+  any import: `JsFrontend::reached_by` and `changed::files_changed_since`. A host tells the
+  runner with `CliOverrides::affected_files`.
+- **Naming a file runs no other.** Every test file was compiled and evaluated first.
+  `JsFrontend::select` picks them before that, for `plan_files`.
+- **A `tsconfig.json` that is new** counts for a bundle that is cached.
 - **`RealmFactory::keeps_collection`** lets the first worker go on in the realm that the
   tests were collected in, so that a test file is evaluated once. It is off unless a host
   says so, since such a realm was built before the run began.

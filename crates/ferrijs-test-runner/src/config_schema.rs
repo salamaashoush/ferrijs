@@ -362,6 +362,10 @@ pub struct CliOverrides {
   pub list_json: bool,
   pub output_dir: Option<String>,
   pub test_files: Vec<String>,
+  /// Run only the tests of these files, whose names are real paths, and those that a project
+  /// with some of them depends on: what a front-end found for `--only-changed`. That there
+  /// are none is no failure.
+  pub affected_files: Option<std::sync::Arc<rustc_hash::FxHashSet<std::path::PathBuf>>>,
   pub test_match: Option<Vec<String>>,
   pub list_only: bool,
   pub watch: bool,

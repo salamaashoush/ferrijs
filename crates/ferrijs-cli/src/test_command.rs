@@ -10,6 +10,7 @@ use ferrijs_test_runner::config::{
   CliOverrides, IgnoredTests, Retries, ShardArg, TestConfig, TestLocation, resolve_config_from,
 };
 use ferrijs_test_runner::exit;
+use ferrijs_test_runner::identity::comparable_path;
 use ferrijs_test_runner::model::TestPlan;
 use ferrijs_test_runner::runner::TestRunner;
 
@@ -60,6 +61,10 @@ pub struct TestArgs {
   /// Run only what failed last time.
   #[arg(long)]
   last_failed: bool,
+  /// Run only the test files that a change since this commit reaches, through any import.
+  /// Changes that are not committed, if none is named.
+  #[arg(long, value_name = "REF", num_args = 0..=1, default_missing_value = "HEAD")]
+  only_changed: Option<String>,
   /// Run the tests that say they are to be skipped, and no others.
   #[arg(long)]
   ignored: bool,
@@ -172,7 +177,7 @@ pub async fn test(args: TestArgs) -> ExitCode {
 }
 
 async fn run(args: &TestArgs) -> Result<i32, String> {
-  let overrides = args.overrides();
+  let mut overrides = args.overrides();
   let config = resolve_config_from(args.config()?, &overrides);
   let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
   // Said once here, since a realm that cannot be built has nobody to say it to.
@@ -182,10 +187,19 @@ async fn run(args: &TestArgs) -> Result<i32, String> {
     permissions,
     root: cwd.clone(),
   };
-  let planned = JsFrontend::new(Arc::new(factory), "ferrijs-test")
-    .plan(&config, &cwd)
-    .await
-    .map_err(|e| format!("{e:#}"))?;
+  let frontend = JsFrontend::new(Arc::new(factory), "ferrijs-test");
+  let mut files = JsFrontend::select(JsFrontend::discover(&config, &cwd), &config, &overrides, &cwd);
+  if let Some(base) = &args.only_changed {
+    let within = config.config_dir.as_deref().unwrap_or(&cwd);
+    let changed = ferrijs_test::changed::files_changed_since(base, within)?;
+    let reached = frontend.reached_by(&changed, &files, &config, &cwd).await;
+    let reached = reached.map_err(|e| format!("{e:#}"))?;
+    let real = reached.iter().map(|file| comparable_path(file)).collect();
+    overrides.affected_files = Some(Arc::new(real));
+    files = JsFrontend::select(files, &config, &overrides, &cwd);
+  }
+  let planned = frontend.plan_files(files, &config, &cwd).await;
+  let planned = planned.map_err(|e| format!("{e:#}"))?;
   let (plan, sessions) = planned.map_or_else(|| (TestPlan::default(), None), |(plan, pool)| (plan, Some(pool)));
   let code = Box::pin(TestRunner::new(config, overrides).run_with_signals(plan)).await;
   if let Some(sessions) = sessions {

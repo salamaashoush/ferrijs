@@ -1410,6 +1410,9 @@ impl TestRunner {
       let files = crate::discovery::FileFilter::new(&self.overrides.test_files, &cwd);
       crate::discovery::filter_by_file(plan, |file| files.matches(file));
     }
+    if let Some(affected) = &self.overrides.affected_files {
+      crate::discovery::filter_by_file(plan, |file| affected.contains(file));
+    }
     if !self.overrides.locations.is_empty() {
       crate::discovery::filter_by_locations(plan, &self.overrides.locations);
     }
@@ -1454,7 +1457,8 @@ impl TestRunner {
   /// A run that has nothing to run on any shard, which fails unless the config says
   /// otherwise.
   fn no_tests_found(&self, event_bus: &EventBus) -> ExecuteSummary {
-    if self.config.pass_with_no_tests || self.overrides.pass_with_no_tests {
+    let may_be_empty = self.overrides.pass_with_no_tests || self.overrides.affected_files.is_some();
+    if self.config.pass_with_no_tests || may_be_empty {
       return ExecuteSummary::default();
     }
     if event_bus.has_subscribers() {
@@ -2868,6 +2872,7 @@ fn dependents_of(projects: &[ProjectConfig], scheduled: &[usize]) -> FxHashMap<u
 fn without_selection(overrides: &CliOverrides) -> CliOverrides {
   let mut overrides = overrides.clone();
   overrides.test_files.clear();
+  overrides.affected_files = None;
   overrides.locations.clear();
   overrides.test_ids.clear();
   overrides.grep = None;

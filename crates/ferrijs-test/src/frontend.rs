@@ -13,8 +13,8 @@ use ferrijs::js::{Ctx, Object, Value};
 use ferrijs::modules::{ModuleRegistry, NativeModule};
 use ferrijs::{ConsoleEntry, ConsoleLevel, ConsoleOptions, ConsoleSink, Extension, ScriptError};
 use ferrijs_bundle::{Bundler, BundlerOptions, BytecodeCache, CompileJob, CompiledModule};
-use ferrijs_test_runner::config::TestConfig;
-use ferrijs_test_runner::discovery::FileMatcher;
+use ferrijs_test_runner::config::{ProjectConfig, TestConfig};
+use ferrijs_test_runner::discovery::{FileFilter, FileMatcher};
 use ferrijs_test_runner::git_ignore::GitIgnore;
 use ferrijs_test_runner::model::{TestInfo, TestPlan};
 use tokio::sync::OnceCell;
@@ -806,6 +806,70 @@ impl JsFrontend {
     files
   }
 
+  /// Those of `files` that a run of `config` with `overrides` can have tests of. To compile
+  /// and evaluate the others only to leave them out takes far longer than a small run does.
+  /// All of them where a project depends on another, which runs whole.
+  #[must_use]
+  pub fn select(
+    mut files: Vec<PathBuf>,
+    config: &TestConfig,
+    overrides: &ferrijs_test_runner::config::CliOverrides,
+    cwd: &Path,
+  ) -> Vec<PathBuf> {
+    let is_chained = |project: &ProjectConfig| !project.dependencies.is_empty() || project.teardown.is_some();
+    if config.projects.iter().any(is_chained) {
+      return files;
+    }
+    if !overrides.test_files.is_empty() {
+      let named = FileFilter::new(&overrides.test_files, cwd);
+      files.retain(|file| named.matches(file));
+    }
+    if let Some(affected) = &overrides.affected_files {
+      files.retain(|file| affected.contains(&ferrijs_test_runner::identity::comparable_path(file)));
+    }
+    files
+  }
+
+  /// Those of `files` that a file of `changed` reaches: it is one of them, or one of them
+  /// imports it, however far away. [`files_changed_since`](crate::changed::files_changed_since)
+  /// asks git for the files that have changed.
+  ///
+  /// # Errors
+  ///
+  /// When building a realm or bundling the files fails.
+  pub async fn reached_by(
+    &self,
+    changed: &[PathBuf],
+    files: &[PathBuf],
+    config: &TestConfig,
+    cwd: &Path,
+  ) -> anyhow::Result<Vec<PathBuf>> {
+    if changed.is_empty() || files.is_empty() {
+      return Ok(Vec::new());
+    }
+    // For what it serves itself, which a bundle does not look for.
+    let realm = JsTestSession::open(&self.realm)
+      .await
+      .map_err(|e| anyhow::anyhow!("build a realm: {}", e.message))?;
+    let bundler = Bundler::new(
+      self.bundler_options(config, cwd),
+      Arc::clone(realm.runtime.registry()),
+      self.cache.clone(),
+    );
+    let bundle = bundler.compile(files, cwd, BUNDLE_NAME).await;
+    realm.end.close_or_warn().await;
+    let bundle = bundle.map_err(|e| anyhow::anyhow!("bundle test files: {}", e.message))?;
+    Ok(crate::changed::reached(files, changed, &bundle))
+  }
+
+  fn bundler_options(&self, config: &TestConfig, cwd: &Path) -> BundlerOptions {
+    let options = self.bundler.clone();
+    match &config.tsconfig {
+      Some(tsconfig) => options.with_tsconfig(Some(tsconfig), cwd),
+      None => options,
+    }
+  }
+
   /// Discover, bundle and collect: everything up to translation. `None`
   /// when no test file matches.
   ///
@@ -866,10 +930,7 @@ impl JsFrontend {
     config: &TestConfig,
     cwd: &Path,
   ) -> anyhow::Result<TsTestSource> {
-    let mut options = self.bundler.clone();
-    if let Some(tsconfig) = &config.tsconfig {
-      options = options.with_tsconfig(Some(tsconfig), cwd);
-    }
+    let mut options = self.bundler_options(config, cwd);
     // A realm has one copy of a module, whichever bundle brought it, so it has to have the
     // exports that the others use.
     if files.scripts.len() + usize::from(!files.tests.is_empty()) > 1 {

@@ -9,6 +9,7 @@
 
 pub mod bundle;
 pub(crate) mod call_site;
+pub mod changed;
 pub(crate) mod convert;
 pub mod expect_api;
 pub mod frontend;
