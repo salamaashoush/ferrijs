@@ -1208,24 +1208,35 @@ fn parse_event_lines(
 ) -> Result<Vec<ReporterEvent>, String> {
   let mut events = Vec::new();
   for (i, line) in text.lines().enumerate() {
-    if line.trim().is_empty() {
-      continue;
-    }
-    let wire: WireEvent =
-      serde_json::from_str(line).map_err(|e| format!("parse line {} in {}: {e}", i + 1, path.display()))?;
-    if let WireEvent::Header { schema, .. } = &wire
-      && *schema > SCHEMA_VERSION
-    {
-      return Err(format!(
-        "{}: blob schema {schema} is newer than this build understands ({SCHEMA_VERSION})",
-        path.display()
-      ));
-    }
-    if let Some(event) = wire.into_runtime_with(resources) {
-      events.push(event);
-    }
+    let event = read_line(line, resources).map_err(|why| format!("line {} of {}: {why}", i + 1, path.display()))?;
+    events.extend(event);
   }
   Ok(events)
+}
+
+/// The event that a line of the [`stream`](super::stream) reporter has. `None` for the line
+/// that a stream starts with, and for an empty one.
+///
+/// # Errors
+///
+/// When it is no such line, or one of a later version.
+pub fn decode_line(line: &str) -> Result<Option<ReporterEvent>, String> {
+  read_line(line, &FxHashMap::default())
+}
+
+fn read_line(line: &str, resources: &FxHashMap<String, Vec<u8>>) -> Result<Option<ReporterEvent>, String> {
+  if line.trim().is_empty() {
+    return Ok(None);
+  }
+  let wire: WireEvent = serde_json::from_str(line).map_err(|error| error.to_string())?;
+  if let WireEvent::Header { schema, .. } = &wire
+    && *schema > SCHEMA_VERSION
+  {
+    return Err(format!(
+      "blob schema {schema} is newer than this build understands ({SCHEMA_VERSION})"
+    ));
+  }
+  Ok(wire.into_runtime_with(resources))
 }
 
 #[cfg(test)]

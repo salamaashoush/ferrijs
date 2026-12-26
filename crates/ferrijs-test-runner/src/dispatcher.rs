@@ -272,6 +272,23 @@ impl RunSlots {
     }
   }
 
+  /// As many as are free now and nobody waits for, `most` at the most.
+  pub(crate) fn take_free(self: &Arc<Self>, most: usize) -> Vec<SlotLease> {
+    let mut state = self.lock();
+    let mut held = Vec::new();
+    while held.len() < most
+      && state.waiters.is_empty()
+      && let Some(index) = state.free.pop_first()
+    {
+      held.push(SlotLease {
+        slots: Some(Arc::clone(self)),
+        index,
+        pending_grant: None,
+      });
+    }
+    held
+  }
+
   /// Hand free slots to the waiters with the longest critical path, ties
   /// to whoever asked first.
   fn assign(self: &Arc<Self>) {

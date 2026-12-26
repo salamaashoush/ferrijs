@@ -997,6 +997,7 @@ mod tests {
             mode: Some(SuiteMode::Serial),
             ..Default::default()
           }),
+          remote: None,
         },
         TestSuite {
           name: "a.spec.ts::parallel group".into(),
@@ -1007,6 +1008,7 @@ mod tests {
             mode: Some(SuiteMode::Parallel),
             ..Default::default()
           }),
+          remote: None,
         },
         TestSuite {
           name: "a.spec.ts::default group".into(),
@@ -1017,6 +1019,7 @@ mod tests {
             mode: Some(SuiteMode::Ordered),
             ..Default::default()
           }),
+          remote: None,
         },
       ],
     };

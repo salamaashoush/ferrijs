@@ -350,6 +350,7 @@ mod tests {
           mode: Some(SuiteMode::Serial),
           ..SuiteScope::default()
         }),
+        remote: None,
       }],
       total_tests: 1,
       fully_parallel: true,
@@ -396,6 +397,7 @@ mod tests {
         mode: serial.then_some(SuiteMode::Serial),
         ..Default::default()
       }),
+      remote: None,
     };
     ListedTest {
       declared: 0,

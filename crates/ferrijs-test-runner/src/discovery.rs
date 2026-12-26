@@ -312,6 +312,7 @@ mod tests {
         tests,
         annotations: suite_annotations,
         scope: Arc::default(),
+        remote: None,
       }],
       total_tests: total,
       ..TestPlan::default()

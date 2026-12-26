@@ -95,12 +95,41 @@ impl ResourceSink for FileResources {
   }
 }
 
+/// Makes a line of each event, for [`decode_line`](super::blob::decode_line) to read.
+pub struct LineEncoder {
+  resources: FileResources,
+  shard: Option<(u32, u32)>,
+}
+
+impl LineEncoder {
+  /// What a test attached inline goes into files of `dir`, which the lines name.
+  #[must_use]
+  pub fn new(dir: PathBuf) -> Self {
+    Self {
+      resources: FileResources {
+        dir,
+        seen: rustc_hash::FxHashSet::default(),
+      },
+      shard: None,
+    }
+  }
+
+  /// Write the line that goes before all others.
+  pub fn header(&self, to: &mut Vec<u8>) {
+    write_event(to, &WireEvent::header(self.shard.map(|s| s.0), self.shard.map(|s| s.1)));
+  }
+
+  /// Write `event` as one line, with its end.
+  pub fn encode(&mut self, event: &ReporterEvent, to: &mut Vec<u8>) {
+    write_event(to, &WireEvent::from_runtime(event, &mut self.resources));
+  }
+}
+
 pub struct StreamReporter {
   target: StreamTarget,
   out: Option<Box<dyn Write + Send + Sync>>,
   failed: bool,
-  resources: FileResources,
-  shard: Option<(u32, u32)>,
+  encoder: LineEncoder,
   line: Vec<u8>,
 }
 
@@ -115,11 +144,7 @@ impl StreamReporter {
       target,
       out: None,
       failed: false,
-      resources: FileResources {
-        dir,
-        seen: rustc_hash::FxHashSet::default(),
-      },
-      shard: None,
+      encoder: LineEncoder::new(dir),
       line: Vec::new(),
     }
   }
@@ -127,32 +152,30 @@ impl StreamReporter {
   /// Record the shard in the header line, as the blob reporter does.
   #[must_use]
   pub fn with_shard(mut self, current: u32, total: u32) -> Self {
-    self.shard = Some((current, total));
+    self.encoder.shard = Some((current, total));
     self
   }
 
-  fn write(&mut self, event: &WireEvent) {
-    if self.failed {
+  /// Open the target, once, and write the line that comes first.
+  fn open(&mut self) {
+    if self.failed || self.out.is_some() {
       return;
     }
-    if self.out.is_none() {
-      match self.target.open() {
-        Ok(out) => self.out = Some(out),
-        Err(e) => {
-          tracing::error!("stream: could not open {:?}: {e}", self.target);
-          self.failed = true;
-          return;
-        },
-      }
-      let header = WireEvent::header(self.shard.map(|s| s.0), self.shard.map(|s| s.1));
-      self.emit(&header);
+    match self.target.open() {
+      Ok(out) => {
+        self.out = Some(out);
+        self.line.clear();
+        self.encoder.header(&mut self.line);
+        self.write_line();
+      },
+      Err(e) => {
+        tracing::error!("stream: could not open {:?}: {e}", self.target);
+        self.failed = true;
+      },
     }
-    self.emit(event);
   }
 
-  fn emit(&mut self, event: &WireEvent) {
-    self.line.clear();
-    write_event(&mut self.line, event);
+  fn write_line(&mut self) {
     let Some(out) = self.out.as_mut() else { return };
     // A reader that went away (a closed pipe) ends the stream, not the run.
     if let Err(e) = out.write_all(&self.line).and_then(|()| out.flush()) {
@@ -165,19 +188,17 @@ impl StreamReporter {
 #[async_trait]
 impl Reporter for StreamReporter {
   async fn on_event(&mut self, event: &ReporterEvent) {
-    let wire = WireEvent::from_runtime(event, &mut self.resources);
-    self.write(&wire);
+    self.open();
+    if !self.failed {
+      self.line.clear();
+      self.encoder.encode(event, &mut self.line);
+      self.write_line();
+    }
   }
 
   async fn finalize(&mut self) -> Result<(), crate::reporter::ReportError> {
-    if self.out.is_none() && !self.failed {
-      // Nothing ran: a header alone is still a valid, empty stream.
-      if let Ok(out) = self.target.open() {
-        self.out = Some(out);
-        let header = WireEvent::header(self.shard.map(|s| s.0), self.shard.map(|s| s.1));
-        self.emit(&header);
-      }
-    }
+    // Nothing ran: a header alone is still a valid, empty stream.
+    self.open();
     if let Some(out) = self.out.as_mut() {
       let _ = out.flush();
     }

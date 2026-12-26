@@ -241,7 +241,7 @@ fn apply_status_override(reporters: &ReporterSet, exit_code: i32) -> i32 {
 pub struct RunStop(Arc<tokio::sync::watch::Sender<StopLevel>>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum StopLevel {
+pub(crate) enum StopLevel {
   Running,
   /// The tests that are running end by themselves, and nothing new starts.
   Finishing,
@@ -273,7 +273,7 @@ impl RunStop {
     self.raise(StopLevel::TimedOut);
   }
 
-  fn raise(&self, level: StopLevel) {
+  pub(crate) fn raise(&self, level: StopLevel) {
     self.0.send_if_modified(|current| {
       let is_raised = *current < level;
       *current = level.max(*current);
@@ -287,20 +287,31 @@ impl RunStop {
 
   /// Whether a stop was asked for: the difference between a run that finished and one that
   /// was cut short.
-  pub(crate) fn is_requested(&self) -> bool {
+  #[must_use]
+  pub fn is_requested(&self) -> bool {
     *self.0.borrow() != StopLevel::Running
+  }
+
+  pub(crate) fn level(&self) -> StopLevel {
+    *self.0.borrow()
+  }
+
+  /// Resolves once more is asked for than `level`.
+  pub(crate) async fn beyond(&self, level: StopLevel) {
+    let _ = self.0.subscribe().wait_for(|now| *now > level).await;
   }
 
   fn is_timed_out(&self) -> bool {
     *self.0.borrow() == StopLevel::TimedOut
   }
 
-  async fn wait(&self) {
+  /// Resolves once nothing new is to start.
+  pub async fn requested(&self) {
     self.reached(StopLevel::Finishing).await;
   }
 
   /// Resolves once the tests that are running are to be cut short.
-  pub(crate) async fn interrupted(&self) {
+  pub async fn interrupted(&self) {
     self.reached(StopLevel::Interrupted).await;
   }
 
@@ -1692,19 +1703,27 @@ impl TestRunner {
       .map(|place| spawner.spawn(place))
       .collect();
 
-    let attempt_history = Box::pin(self.collect_results(
+    let mut attempt_history = Box::pin(self.collect_results(
       ResultCollection {
         dispatcher: &dispatcher,
         roster: &roster,
         timings: &timings,
         project,
-        total_tests: plan.total_tests,
+        total_tests: plan.local_tests(),
         spawner: &spawner,
       },
       result_rx,
       &mut worker_handles,
     ))
     .await;
+    let mut infrastructure_failed = join_workers(worker_handles, event_bus, &self.config).await;
+    for (remote, tests) in plan.remotes() {
+      if dispatcher.is_stopped() || self.run_stop.is_requested() {
+        break;
+      }
+      let run = self.run_remote(remote, tests, &spawner, &timings, project, &mut attempt_history);
+      infrastructure_failed |= Box::pin(run).await;
+    }
 
     if owns_timings && let Err(error) = timings.save() {
       tracing::warn!(target: "ferrijs_test_runner::runner", "could not keep test durations: {error}");
@@ -1712,8 +1731,48 @@ impl TestRunner {
 
     WorkersRun {
       attempt_history,
-      infrastructure_failed: join_workers(worker_handles, event_bus, &self.config).await,
+      infrastructure_failed,
     }
+  }
+
+  /// Have `remote` run its `tests` in as many of the run's slots as are free, once one is.
+  /// Its workers are not told of others that become free later.
+  async fn run_remote(
+    &self,
+    remote: Arc<dyn crate::remote::RemoteTests>,
+    tests: Vec<crate::model::TestId>,
+    spawner: &WorkerSpawner,
+    timings: &crate::timings::Timings,
+    project: &str,
+    attempt_history: &mut AttemptHistory,
+  ) -> bool {
+    let most = (self.config.worker_count().max(1) as usize).min(tests.len());
+    let first = tokio::select! {
+      slot = spawner.slots.take(&spawner.roster) => slot,
+      () = self.run_stop.requested() => return false,
+    };
+    let mut held = vec![first];
+    held.extend(spawner.slots.take_free(most - 1));
+    let dispatcher = &spawner.dispatcher;
+    let no_bus = EventBusBuilder::new().build();
+    let job = crate::remote::Job {
+      remote,
+      tests,
+      config: Arc::clone(&self.config),
+      workers: u32::try_from(held.len()).unwrap_or(u32::MAX),
+      repeat_each: self.repetitions(&self.config),
+      run_stop: &self.run_stop,
+      is_over: &|| dispatcher.is_stopped(),
+    };
+    let relay = crate::remote::Relay {
+      bus: spawner.event_bus.as_ref().unwrap_or(&no_bus),
+      project,
+      config: &self.config,
+      worker_ids: &self.worker_ids,
+      finished: &mut |outcome, stable_id| record_attempt(attempt_history, timings, stable_id, outcome),
+      failed: &|| dispatcher.failed(),
+    };
+    crate::remote::run(job, relay).await
   }
 
   /// Narrow `plan` to what this run executes, after the `--forbid-only`
@@ -2064,7 +2123,7 @@ impl TestRunner {
           enlist(worker_handles);
           continue;
         },
-        () = self.run_stop.wait(), if !is_stopping => {
+        () = self.run_stop.requested(), if !is_stopping => {
           // Workers drop what is queued and end after their current test. The run then
           // unwinds as any other: what they send until then is still read.
           is_stopping = true;
@@ -2268,7 +2327,7 @@ fn test_groups(plan: &TestPlan, workers: usize, option_keys: &[&str]) -> Vec<Tes
   }
   let mut groups: Vec<Building> = Vec::new();
   let mut joined: FxHashMap<(Within<'_>, &str, u32, String), usize> = FxHashMap::default();
-  for suite in &plan.suites {
+  for suite in plan.suites.iter().filter(|suite| suite.remote.is_none()) {
     let grouping = suite.scope.grouping(plan.fully_parallel);
     for test in &suite.tests {
       let within = match grouping {
@@ -2998,7 +3057,7 @@ mod run_stop_tests {
     let waiting: Vec<_> = (0..3)
       .map(|_| {
         let stop = stop.clone();
-        tokio::spawn(async move { stop.wait().await })
+        tokio::spawn(async move { stop.requested().await })
       })
       .collect();
     tokio::task::yield_now().await;
@@ -3009,7 +3068,7 @@ mod run_stop_tests {
         .expect("every waiting project wakes")
         .expect("task");
     }
-    tokio::time::timeout(Duration::from_millis(100), stop.wait())
+    tokio::time::timeout(Duration::from_millis(100), stop.requested())
       .await
       .expect("a project that waits after the request returns at once");
   }
@@ -3039,6 +3098,7 @@ mod project_plan_tests {
         tests: vec![TestCase::new(id, |_| async { Ok(()) })],
         annotations: Vec::new(),
         scope: Arc::default(),
+        remote: None,
       }],
       total_tests: 1,
       ..TestPlan::default()

@@ -205,6 +205,7 @@ mod tests {
         )],
         annotations: Vec::new(),
         scope: std::sync::Arc::default(),
+        remote: None,
       }],
       total_tests: 1,
       ..TestPlan::default()

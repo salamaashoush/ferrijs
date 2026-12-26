@@ -33,6 +33,7 @@ pub mod panics;
 pub mod pattern;
 pub use ferrijs_expect::pause;
 pub mod redact;
+pub mod remote;
 pub mod reporter;
 pub mod retry;
 mod retry_rules;

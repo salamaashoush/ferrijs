@@ -23,6 +23,12 @@
   wait for the deadline and end as `Timeout`.
 - **mimalloc is 3.7.** Cargo links one copy of it, so a host that depends on
   `mimalloc` or `libmimalloc-sys` itself has to ask for `3.7` as well.
+- **A plan can have tests that something else runs**, such as a harness binary:
+  `TestPlan::add_remote` puts them in, and they are selected, listed, sharded and counted
+  as the others are. They run after those of this process, in the same worker slots.
+  `TestSuite` has the field `remote` for it, which is `None` for all others.
+- **`reporter::stream::LineEncoder` and `reporter::blob::decode_line`** (feature `shards`)
+  turn a reporter's event into a line of JSON and back.
 - **`JsFrontend::with_load_report`** times each module as test files are loaded, and
   `load_report` has the result by file, package and module.
 - **Workers are off** until `Builder::workers` says how many there may be. See

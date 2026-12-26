@@ -271,6 +271,8 @@ pub struct TestSuite {
   pub annotations: Vec<TestAnnotation>,
   /// What its tests are declared in, with the hooks around them.
   pub scope: Arc<SuiteScope>,
+  /// Who runs its tests, where that is not this process. See [`TestPlan::add_remote`].
+  pub remote: Option<Arc<dyn crate::remote::RemoteTests>>,
 }
 
 impl TestSuite {
@@ -555,6 +557,7 @@ impl TestPlanBuilder {
           tests: Vec::new(),
           annotations: Vec::new(),
           scope,
+          remote: None,
         });
         position.insert(key, suites.len() - 1);
         suites.len() - 1
