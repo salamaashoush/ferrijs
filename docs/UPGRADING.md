@@ -28,6 +28,9 @@
   `brotli`, `zstd`, `net`, `tls`, `fetch`, `napi`, `urlpattern` and `watch` are each
   optional. `net` and `tls` are new and on by default, which makes a default build
   larger. See [What to link](EMBEDDING.md#what-to-link).
+- **`Limits` and `RunOptions` have a `cpu` field**, a budget of processor time. Code that
+  names every field has one more to name.
+- **`Builder::strict`** is a realm for a script that is not trusted. See `SANDBOX.md`.
 
 ### Classes of a host
 

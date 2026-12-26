@@ -81,6 +81,20 @@ impl RealmOptions {
   }
 }
 
+impl RealmOptions {
+  /// The language alone, as it is: `eval` refused, the intrinsics frozen and the clocks
+  /// in whole milliseconds. See [`Builder::strict`](crate::Builder::strict).
+  #[must_use]
+  pub fn strict() -> Self {
+    Self {
+      eval: false,
+      freeze_intrinsics: true,
+      clock_resolution: Some(std::time::Duration::from_millis(1)),
+      ..Self::default()
+    }
+  }
+}
+
 impl Default for RealmOptions {
   fn default() -> Self {
     Self {

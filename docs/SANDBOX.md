@@ -105,6 +105,15 @@ nothing from disk. `Builder::without_fetch` installs no `fetch`, no
 `RealmOptions::remove_globals` deletes any global by name after every
 extension installed.
 
+## The strict preset
+
+`Builder::strict` sets for a script that is not trusted what a host would
+otherwise have to know to set: no grants, no modules of the standard library
+or files, no `process`, `require`, `fetch`, `WebSocket` or native addons,
+`eval` refused, intrinsics frozen, clocks in whole milliseconds. What is left
+computes, prints, and calls what the host's extensions add. The limits are the
+host's to tighten. The command line has it as `--strict`.
+
 ## Narrowing at runtime
 
 `Container::revoke(remaining)` intersects the policy with `remaining`;
@@ -147,6 +156,13 @@ directly through `Ctx::spawn` need their own limits.
 holds in Rust for a script: buffers, blobs, encoded text, bodies and timers.
 `Limits::timeout` covers a run, and each turn of the loop after it, so a
 timer or a listener that never returns is halted too.
+
+`Limits::cpu`, off by default, is a budget of processor time: what the realm's
+thread works while a run lasts. A busy machine or a slow server does not use it
+up, so `timeout` may be generous beside it. It does not end a run that waits
+for ever, counts no work of other threads or of a child process, and is looked
+at where the interpreter looks at the clock, so a script that does little but
+call long native functions is over it for a while before it is halted.
 
 A halt poisons the realm. To stop a call and keep it, give the run a
 `Cancel` and a `grace`: at the deadline, or when the host cancels, the

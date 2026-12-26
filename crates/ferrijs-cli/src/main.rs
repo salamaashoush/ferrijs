@@ -111,6 +111,16 @@ struct Grants {
   /// Heap ceiling, in MiB.
   #[arg(long, default_value_t = 256)]
   memory_mb: usize,
+  /// Processor time for the run, in seconds. Unlike `--timeout`, waiting and a busy
+  /// machine do not use it up.
+  #[arg(long)]
+  cpu: Option<u64>,
+  /// Run a script that is not trusted: no modules, no `process`, `require` or `fetch`, no
+  /// `eval`, frozen intrinsics and coarse clocks.
+  #[arg(long, conflicts_with_all = [
+    "allow_all", "allow_read", "allow_write", "allow_net", "allow_env", "allow_sys", "allow_run", "allow_ffi",
+  ])]
+  strict: bool,
   /// Refuse `eval` and `new Function`.
   #[arg(long)]
   no_eval: bool,
@@ -201,20 +211,28 @@ impl Grants {
       // call to make. A batch is several.
       builder = builder.on_exit(|code| std::process::exit(code));
     }
+    builder = if self.strict {
+      let mut realm = RealmOptions::strict();
+      realm.clock_resolution = self.clock_ms.map(Duration::from_millis).or(realm.clock_resolution);
+      builder.strict().realm(realm)
+    } else {
+      builder
+        .permissions(self.permissions()?)
+        .modules(modules)
+        .realm(RealmOptions {
+          eval: !self.no_eval,
+          freeze_intrinsics: self.freeze_intrinsics,
+          clock_resolution: self.clock_ms.map(Duration::from_millis),
+          ..RealmOptions::default()
+        })
+    };
     let rt = builder
-      .permissions(self.permissions()?)
       .limits(Limits {
         timeout: Some(Duration::from_secs(self.timeout)),
+        cpu: self.cpu.map(Duration::from_secs),
         memory: self.memory_mb * 1024 * 1024,
         ..Limits::default()
       })
-      .realm(RealmOptions {
-        eval: !self.no_eval,
-        freeze_intrinsics: self.freeze_intrinsics,
-        clock_resolution: self.clock_ms.map(Duration::from_millis),
-        ..RealmOptions::default()
-      })
-      .modules(modules)
       .process(ferrijs::ProcessOptions {
         exec_path: std::env::current_exe()
           .ok()
@@ -343,12 +361,24 @@ async fn run_file_with(file: PathBuf, args: Vec<String>, grants: &Grants, stream
       .compile(std::slice::from_ref(&file), &root, &name)
       .await
       .map_err(|e| e.to_string())?;
+    // The bundler reads files with this process's authority, so what it found beside the
+    // script is no more served than a file at run time.
+    let found = module.graph.as_ref().and_then(|graph| graph.modules.first());
+    if let Some(other) = found.filter(|_| grants.strict) {
+      return Err(format!(
+        "{}: `--strict` serves no other file: {}",
+        file.display(),
+        other.id
+      ));
+    }
     rt.eval_module(&module, &args, RunOptions::default().until_idle()).await
   } else {
-    rt.with_sync(move |ctx| name_script(ctx, &file))
-      .await
-      .map_err(|e| e.to_string())?
-      .map_err(|e| e.to_string())?;
+    if !grants.strict {
+      rt.with_sync(move |ctx| name_script(ctx, &file))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    }
     rt.eval_script(&source, &args, RunOptions::default().until_idle()).await
   };
   Ok((rt, run))
@@ -409,7 +439,9 @@ async fn before_exit(rt: &Runtime) -> Option<Result<(), ferrijs::ScriptError>> {
 
 /// Whether anybody was there to hear it.
 fn tell_before_exit(ctx: &Ctx<'_>) -> js::Result<bool> {
-  let process: Object<'_> = ctx.globals().get("process")?;
+  let Some(process) = ctx.globals().get::<_, Option<Object<'_>>>("process")? else {
+    return Ok(false);
+  };
   let count: Function<'_> = process.get("listenerCount")?;
   if count.call::<_, u32>((This(process.clone()), "beforeExit"))? == 0 {
     return Ok(false);
@@ -421,7 +453,9 @@ fn tell_before_exit(ctx: &Ctx<'_>) -> js::Result<bool> {
 }
 
 fn exit_if_heard(ctx: &Ctx<'_>) -> js::Result<()> {
-  let process: Object<'_> = ctx.globals().get("process")?;
+  let Some(process) = ctx.globals().get::<_, Option<Object<'_>>>("process")? else {
+    return Ok(());
+  };
   let code = process.get::<_, Coerced<bool>>("exitCode")?.0;
   let count: Function<'_> = process.get("listenerCount")?;
   if code || count.call::<_, u32>((This(process.clone()), "exit"))? > 0 {

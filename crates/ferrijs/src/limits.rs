@@ -58,6 +58,15 @@ pub struct Limits {
   /// and [`Deadline::arm`] still force-halts from outside. A budget too
   /// large to add to the current instant counts as `None`.
   pub timeout: Option<Duration>,
+  /// Processor time for one run, `None` by default: how long the realm's thread may
+  /// work while the run lasts, for this run and any beside it. Unlike
+  /// [`timeout`](Self::timeout) it does not end a run because the machine is busy.
+  ///
+  /// It is looked at where the interpreter looks at the clock, and does not end a run
+  /// that waits, nor count what other threads do for it. So it goes with a `timeout`,
+  /// which may then be generous. Past it the script is halted at once, without the
+  /// [`grace`](RunOptions::grace) it has after a timeout, and the realm is poisoned.
+  pub cpu: Option<Duration>,
   /// See [`DEFAULT_BACKSTOP_GRACE`].
   pub backstop_grace: Duration,
   /// Whether a backstop fire poisons the realm. The default is `true`,
@@ -80,6 +89,7 @@ impl Default for Limits {
       stack: DEFAULT_STACK_SIZE,
       gc_threshold: DEFAULT_GC_THRESHOLD,
       timeout: Some(DEFAULT_TIMEOUT),
+      cpu: None,
       backstop_grace: DEFAULT_BACKSTOP_GRACE,
       backstop_poisons: true,
     }
@@ -92,6 +102,8 @@ pub struct RunOptions {
   /// This run's budget in place of [`Limits::timeout`], which applies
   /// when this is `None`.
   pub timeout: Option<Duration>,
+  /// This run's processor time in place of [`Limits::cpu`].
+  pub cpu: Option<Duration>,
   pub memory: Option<usize>,
   pub stack: Option<usize>,
   pub gc_threshold: Option<usize>,
@@ -186,6 +198,128 @@ impl AppliedLimits {
   }
 }
 
+/// A budget of processor time.
+struct CpuBudget {
+  token: u64,
+  limit: Duration,
+  /// What [`Cpu::spent`] will be when it is used up. Not known until the realm's thread,
+  /// which alone can read its clock, begins on what comes after the arming.
+  end: Option<u64>,
+}
+
+/// What the realm's thread works, in nanoseconds, kept only while somebody has a budget.
+struct Cpu {
+  budgets: std::sync::Mutex<Vec<CpuBudget>>,
+  /// The least `end`, or [`TimeoutState::DISARMED`].
+  earliest: AtomicU64,
+  /// One of the budgets has no `end` yet.
+  has_new: AtomicBool,
+  /// Up to when the loop was left last.
+  spent: AtomicU64,
+  /// The thread's clock when this time in the loop began to count, or
+  /// [`TimeoutState::DISARMED`]. Like `spent`, written by the realm's thread alone.
+  since: AtomicU64,
+  /// The limit that was passed, in milliseconds and at least 1, or 0.
+  passed_ms: AtomicU64,
+  /// Tells the runs of [`Self::passed_ms`].
+  passed: tokio::sync::Notify,
+}
+
+impl Cpu {
+  fn new() -> Self {
+    Self {
+      budgets: std::sync::Mutex::default(),
+      earliest: AtomicU64::new(TimeoutState::DISARMED),
+      has_new: AtomicBool::new(false),
+      spent: AtomicU64::new(0),
+      since: AtomicU64::new(TimeoutState::DISARMED),
+      passed_ms: AtomicU64::new(0),
+      passed: tokio::sync::Notify::new(),
+    }
+  }
+
+  fn clock() -> u64 {
+    let time = ferrijs_std::utils::thread_clock::thread_cpu_time().unwrap_or_default();
+    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
+  }
+
+  fn budgets(&self) -> std::sync::MutexGuard<'_, Vec<CpuBudget>> {
+    self.budgets.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+
+  fn recompute(&self, budgets: &[CpuBudget]) {
+    let earliest = budgets.iter().filter_map(|budget| budget.end).min();
+    self
+      .earliest
+      .store(earliest.unwrap_or(TimeoutState::DISARMED), Ordering::Relaxed);
+  }
+
+  fn arm(&self, token: u64, limit: Duration) {
+    self.budgets().push(CpuBudget {
+      token,
+      limit,
+      end: None,
+    });
+    self.has_new.store(true, Ordering::Release);
+  }
+
+  fn disarm(&self, token: u64) {
+    let mut budgets = self.budgets();
+    budgets.retain(|budget| budget.token != token);
+    self.recompute(&budgets);
+  }
+
+  /// On the realm's thread, inside its loop. Starts to count where nothing did.
+  fn spent_now(&self) -> u64 {
+    let now = Self::clock();
+    let since = self.since.load(Ordering::Relaxed);
+    if since == TimeoutState::DISARMED {
+      self.since.store(now, Ordering::Relaxed);
+    }
+    let spent = self.spent.load(Ordering::Relaxed);
+    spent.saturating_add(now.saturating_sub(since))
+  }
+
+  fn enter(&self) {
+    if self.earliest.load(Ordering::Relaxed) != TimeoutState::DISARMED {
+      self.since.store(Self::clock(), Ordering::Relaxed);
+    }
+  }
+
+  fn next_turn(&self) {
+    if !self.has_new.load(Ordering::Acquire) {
+      return;
+    }
+    let mut budgets = self.budgets();
+    self.has_new.store(false, Ordering::Relaxed);
+    let spent = self.spent_now();
+    for budget in budgets.iter_mut().filter(|budget| budget.end.is_none()) {
+      let limit = u64::try_from(budget.limit.as_nanos()).unwrap_or(u64::MAX);
+      budget.end = Some(spent.saturating_add(limit).min(TimeoutState::DISARMED - 1));
+    }
+    self.recompute(&budgets);
+  }
+
+  fn leave(&self) {
+    if self.since.load(Ordering::Relaxed) != TimeoutState::DISARMED {
+      self.spent.store(self.spent_now(), Ordering::Relaxed);
+      self.since.store(TimeoutState::DISARMED, Ordering::Relaxed);
+    }
+  }
+
+  /// From the interrupt handler. The limit that is used up, as [`Self::passed_ms`] has it.
+  fn used_up(&self) -> Option<u64> {
+    let earliest = self.earliest.load(Ordering::Relaxed);
+    if earliest == TimeoutState::DISARMED || self.spent_now() < earliest {
+      return None;
+    }
+    let budgets = self.budgets();
+    let passed = budgets.iter().find(|budget| budget.end == Some(earliest));
+    let limit = passed.map_or(Duration::ZERO, |budget| budget.limit);
+    Some(u64::try_from(limit.as_millis()).unwrap_or(u64::MAX).max(1))
+  }
+}
+
 /// Deadline state consulted by the realm's single interrupt handler,
 /// installed once at creation.
 ///
@@ -223,6 +357,7 @@ pub(crate) struct TimeoutState {
   /// What one turn may take when no run is in progress.
   turn_limit_ms: u64,
   pub cancelled: AtomicBool,
+  cpu: Cpu,
   clock: Arc<dyn PauseClock>,
   /// [`PauseClock::never_parks`], read once: it cannot change, and the
   /// interrupt handler consults it on every check.
@@ -260,6 +395,7 @@ impl TimeoutState {
         u64::try_from(limit.as_millis()).unwrap_or(Self::DISARMED)
       }),
       cancelled: AtomicBool::new(false),
+      cpu: Cpu::new(),
       never_parks: clock.never_parks(),
       clock,
     }
@@ -310,6 +446,30 @@ impl TimeoutState {
     self.recompute(&armed);
   }
 
+  /// Allow what is submitted from here on `limit` of processor time, until the token is
+  /// given to [`Self::disarm_cpu`].
+  pub fn arm_cpu(&self, limit: Duration) -> ArmToken {
+    let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+    self.cpu.arm(token, limit);
+    ArmToken(token)
+  }
+
+  pub fn disarm_cpu(&self, token: ArmToken) {
+    self.cpu.disarm(token.0);
+  }
+
+  /// Hears that a budget of processor time is used up. What was halted may be a callback
+  /// that a run waits for, which then never tells it.
+  pub fn cpu_passed(&self) -> tokio::sync::futures::Notified<'_> {
+    self.cpu.passed.notified()
+  }
+
+  /// The error for a script that this halted, if it was for its processor time.
+  pub fn cpu_error(&self) -> Option<crate::ScriptError> {
+    let limit_ms = self.cpu.passed_ms.load(Ordering::Acquire);
+    (limit_ms != 0).then(|| crate::ScriptError::cpu_time(limit_ms))
+  }
+
   /// Arm (or re-arm) the host's slot.
   pub fn arm_host(&self, deadline: Instant) {
     let mut armed = self.armed();
@@ -345,16 +505,19 @@ impl TimeoutState {
     let turn = self.turn.load(Ordering::Relaxed);
     let next = (turn | 1).wrapping_add(1) | u32::from(self.has_run());
     self.turn.store(next, Ordering::Relaxed);
+    self.cpu.next_turn();
   }
 
   /// The realm's thread enters its loop. Scripts run only inside.
   pub fn enter(&self) {
+    self.cpu.enter();
     self.next_turn();
     let inside = self.inside.load(Ordering::Relaxed).wrapping_add(1);
     self.inside.store(inside, Ordering::Relaxed);
   }
 
   pub fn leave(&self) {
+    self.cpu.leave();
     let inside = self.inside.load(Ordering::Relaxed).wrapping_add(1);
     self.inside.store(inside, Ordering::Relaxed);
   }
@@ -393,6 +556,13 @@ impl TimeoutState {
   pub fn halts(&self) -> bool {
     if self.timed_out.load(Ordering::Relaxed) || self.expired() {
       self.timed_out.store(true, Ordering::Relaxed);
+      return true;
+    }
+    if let Some(limit_ms) = self.cpu.used_up() {
+      // In this order, since a run that hears of it asks whether anything was halted.
+      self.timed_out.store(true, Ordering::Relaxed);
+      self.cpu.passed_ms.store(limit_ms, Ordering::Release);
+      self.cpu.passed.notify_waiters();
       return true;
     }
     let turn = self.turn.load(Ordering::Relaxed);

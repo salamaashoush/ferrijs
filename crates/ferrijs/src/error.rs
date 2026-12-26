@@ -147,6 +147,14 @@ impl ScriptError {
   }
 
   #[must_use]
+  pub(crate) fn cpu_time(limit_ms: u64) -> Self {
+    Self {
+      kind: ScriptErrorKind::Timeout,
+      ..Self::internal(format!("script exceeded its processor time of {limit_ms}ms"))
+    }
+  }
+
+  #[must_use]
   pub fn memory_limit(limit_bytes: usize) -> Self {
     Self {
       kind: ScriptErrorKind::MemoryLimit,

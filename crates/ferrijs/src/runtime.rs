@@ -410,6 +410,36 @@ impl Builder {
     self
   }
 
+  /// A realm for a script that is not trusted: it can compute, print and call what the
+  /// host's extensions add, and nothing more.
+  ///
+  /// Nothing is granted, no module of the standard library and no file is served, and
+  /// there is no `process`, `require`, `fetch`, `WebSocket` or native addon. `eval` and
+  /// its like are refused, what the language has is frozen, and clocks move in whole
+  /// milliseconds. What a call after this one sets, holds.
+  ///
+  /// The [`Limits`] stay as they are. A host that knows its scripts sets tighter ones,
+  /// with [`Limits::cpu`] among them. It is no boundary of a process, as
+  /// `docs/SANDBOX.md` says.
+  #[must_use]
+  pub fn strict(mut self) -> Self {
+    self.config.realm = RealmOptions::strict();
+    self.config.permissions = Arc::new(Container::new(Permissions::none()));
+    self.config.fs_global = false;
+    self.config.install_process = false;
+    self.config.install_require = false;
+    self.modules = Some(ModulePolicy::new(std::path::PathBuf::new()).no_builtins().no_files());
+    #[cfg(feature = "fetch")]
+    {
+      self.fetch = FetchChoice::Disabled;
+    }
+    #[cfg(feature = "napi")]
+    {
+      self.config.napi = false;
+    }
+    self
+  }
+
   /// How many compiled scripts the realm keeps so a repeated
   /// [`Runtime::eval_script`] skips the parse. Zero turns it off, for a
   /// host that runs every script exactly once and would rather not hold
@@ -751,6 +781,7 @@ struct RunGuard<'a> {
   runtime: &'a Runtime,
   /// The run's budget, when it has one.
   token: Option<crate::limits::ArmToken>,
+  cpu: Option<crate::limits::ArmToken>,
   /// It has none, and nothing is to halt it.
   is_unbounded: bool,
   /// Restores the realm's previous console capture when a per-run
@@ -766,6 +797,9 @@ impl RunGuard<'_> {
     self.pending = false;
     if let Some(token) = self.token.take() {
       self.runtime.timeout.disarm(token);
+    }
+    if let Some(token) = self.cpu.take() {
+      self.runtime.timeout.disarm_cpu(token);
     }
     if std::mem::take(&mut self.is_unbounded) {
       self.runtime.timeout.end_unbounded();
@@ -1398,6 +1432,7 @@ impl Runtime {
       },
     };
     let timeout = self.apply_run_options(&options).await;
+    let cpu = options.cpu.or(self.config.limits.cpu);
     // Per-run sink override takes precedence, restoring the previous console
     // capture on `RunGuard` drop. When console capture is disabled and no
     // per-run sink is provided, skip locking or retargeting `console_slot`
@@ -1438,6 +1473,7 @@ impl Runtime {
     let mut guard = RunGuard {
       runtime: self,
       token: deadline.map(|deadline| self.timeout.arm(deadline)),
+      cpu: cpu.map(|limit| self.timeout.arm_cpu(limit)),
       is_unbounded: deadline.is_none(),
       console_override,
       pending: true,
@@ -1467,6 +1503,19 @@ impl Runtime {
         return Err(poisoned_error());
       }
       crate::uncaught::guard(watch, body(ctx)).await
+    });
+    let mut fut = std::pin::pin!(fut);
+    let mut passed = std::pin::pin!(cpu.map(|_| self.timeout.cpu_passed()));
+    let fut = std::future::poll_fn(|cx| {
+      let done = fut.as_mut().poll(cx);
+      if done.is_pending()
+        && let Some(passed) = passed.as_mut().as_pin_mut()
+        && (passed.poll(cx).is_ready() || self.timeout.cpu_error().is_some())
+        && let Some(error) = self.timeout.cpu_error()
+      {
+        return std::task::Poll::Ready(Err(error));
+      }
+      done
     });
 
     let backstop = timeout
@@ -1618,7 +1667,7 @@ impl Runtime {
     let mut pause = Duration::from_micros(100);
     while !self.uncaught.failed() && !self.vm.is_closed() && (engine.is_job_pending().await || self.addons_busy().await)
     {
-      if self.timeout.expired() {
+      if self.timeout.expired() || self.timeout.timed_out.load(Ordering::Relaxed) {
         return false;
       }
       tokio::time::sleep(pause).await;
@@ -1671,7 +1720,10 @@ impl Runtime {
           // deadline, whose length is the host's to know: the run's own
           // duration is the best account of it.
           let limit_ms = timeout.map_or(duration_ms, |limit| limit.as_millis().try_into().unwrap_or(u64::MAX));
-          err = ScriptError::timeout(duration_ms, limit_ms);
+          err = self
+            .timeout
+            .cpu_error()
+            .unwrap_or_else(|| ScriptError::timeout(duration_ms, limit_ms));
         } else if oom {
           err.kind = ScriptErrorKind::MemoryLimit;
         }
@@ -1698,16 +1750,18 @@ impl Runtime {
   /// the realm is poisoned -- see [`crate::Limits::backstop_poisons`]
   /// for the host that chooses otherwise.
   fn finish_backstop<T>(&self, started: Instant, console: Option<&ConsoleCapture>, timeout: Duration) -> Run<T> {
-    let poisoned = self.config.limits.backstop_poisons;
+    let poisoned = self.config.limits.backstop_poisons || self.timeout.timed_out.load(Ordering::Relaxed);
     if poisoned {
       self.poisoned.store(true, Ordering::Relaxed);
     }
     let duration_ms = elapsed_ms(started);
     Run {
-      result: Err(ScriptError::timeout(
-        duration_ms,
-        timeout.as_millis().try_into().unwrap_or(u64::MAX),
-      )),
+      result: Err(
+        self
+          .timeout
+          .cpu_error()
+          .unwrap_or_else(|| ScriptError::timeout(duration_ms, timeout.as_millis().try_into().unwrap_or(u64::MAX))),
+      ),
       duration_ms,
       console: console.map_or_else(Vec::new, ConsoleCapture::drain),
       poisoned,
