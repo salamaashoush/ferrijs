@@ -237,3 +237,25 @@ async fn an_import_call_shares_what_was_required() {
     ])
   );
 }
+
+/// A name that ends as an addon's does may be the start of a script's.
+#[tokio::test]
+async fn a_script_may_be_named_as_an_addon_is() {
+  let (_dir, root) = project(&[
+    ("a.js", ""),
+    ("impl.node.js", "module.exports = 'script'"),
+    (
+      "node_modules/acme/index.js",
+      "module.exports = require('./lib/impl.node')",
+    ),
+    ("node_modules/acme/lib/impl.node.js", "module.exports = 'inner'"),
+  ]);
+  let rt = realm(&root).await;
+  let out = eval(
+    &rt,
+    &root,
+    "return [require('./impl.node'), require('acme'), require('acme/lib/impl.node'), code(() => require('./gone.node'))]",
+  )
+  .await;
+  assert_eq!(out, json!(["script", "inner", "inner", "MODULE_NOT_FOUND"]));
+}

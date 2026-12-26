@@ -201,7 +201,7 @@ pub(super) fn serves(ctx: &Ctx<'_>, name: &str) -> bool {
 }
 
 /// Refuse a file that the realm's policy does not let a `require` load.
-pub(super) fn admit(ctx: &Ctx<'_>, path: &Path) -> rquickjs::Result<()> {
+pub(crate) fn admit(ctx: &Ctx<'_>, path: &Path) -> rquickjs::Result<()> {
   let state = ctx.userdata::<RequireState>().map(|state| (*state).clone());
   match state {
     Some(state) if state.files => check_jail(ctx, &state, path),
@@ -598,34 +598,24 @@ fn try_load_file_module<'js>(
   base_dir: Option<&Path>,
   specifier: &str,
 ) -> rquickjs::Result<Option<Value<'js>>> {
-  let looks_like_node = Path::new(specifier)
-    .extension()
-    .is_some_and(|ext| ext.eq_ignore_ascii_case("node"));
-
-  #[cfg(feature = "napi")]
-  if looks_like_node {
-    if !state.napi_enabled {
+  let is_addon = |path: &Path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("node"));
+  // A file by that very name is taken as it is. `./a.node` may be `./a.node.js` as well.
+  if is_addon(Path::new(specifier)) {
+    let base = || base_dir.map_or_else(|| default_base_dir(ctx), Path::to_path_buf);
+    let named = Path::new(specifier).is_absolute() || specifier.starts_with("./") || specifier.starts_with("../");
+    let path = if named {
+      Some(base().join(specifier))
+    } else {
+      ferrijs_std::node::require_resolve::resolve_cjs(&base(), specifier).ok()
+    };
+    if let Some(path) = path.filter(|path| is_addon(path) && path.is_file()) {
+      #[cfg(feature = "napi")]
+      if state.napi_enabled {
+        return ferrijs_napi::load_addon_value(ctx, &path).map(Some);
+      }
+      let _ = path;
       return Ok(None);
     }
-    let path = if Path::new(specifier).is_absolute() {
-      PathBuf::from(specifier)
-    } else if specifier.starts_with("./") || specifier.starts_with("../") {
-      let base = base_dir.map_or_else(|| default_base_dir(ctx), Path::to_path_buf);
-      base.join(specifier)
-    } else {
-      let base = base_dir.map_or_else(|| default_base_dir(ctx), Path::to_path_buf);
-      match ferrijs_std::node::require_resolve::resolve_cjs(&base, specifier) {
-        Ok(p) => p,
-        Err(_) => return Ok(None),
-      }
-    };
-    let val = ferrijs_napi::load_addon_value(ctx, &path)?;
-    return Ok(Some(val));
-  }
-
-  #[cfg(not(feature = "napi"))]
-  if looks_like_node {
-    return Ok(None);
   }
 
   // Do not hit the filesystem for `node:*` built-in specifiers.
