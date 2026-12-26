@@ -64,9 +64,30 @@ impl FixtureScope {
   }
 }
 
-/// Type-erased fixture value stored in the pool.
-/// A fixture's value, of whatever type it is.
-pub type ArcValue = Arc<dyn Any + Send + Sync>;
+/// What a fixture can be: anything that tests may share.
+pub trait FixtureValue: Any + Send + Sync {
+  /// The name of its type, which `Any` does not keep, for whoever asks for another.
+  fn type_name(&self) -> &'static str;
+}
+
+impl<T: Any + Send + Sync> FixtureValue for T {
+  fn type_name(&self) -> &'static str {
+    std::any::type_name::<T>()
+  }
+}
+
+/// A fixture's value, of whatever type it is: `Arc::new(value) as ArcValue`.
+pub type ArcValue = Arc<dyn FixtureValue>;
+
+/// The value, if it is a `T`.
+///
+/// # Errors
+///
+/// Gives back the value that is none.
+pub fn downcast<T: Any + Send + Sync>(value: ArcValue) -> Result<Arc<T>, ArcValue> {
+  let any: Arc<dyn Any + Send + Sync> = Arc::clone(&value) as _;
+  any.downcast().map_err(|_| value)
+}
 
 /// Async setup function: receives the `FixturePool` (to resolve deps), returns the value.
 pub type SetupFn =
@@ -147,7 +168,7 @@ impl<T: Any + Send + Sync> Fixture<T> {
       let cell = std::sync::Mutex::new(Some(f));
       Arc::new(move |value: ArcValue| -> TeardownFuture {
         let f = cell.lock().ok().and_then(|mut guard| guard.take());
-        match (f, value.downcast::<T>()) {
+        match (f, downcast::<T>(value)) {
           (Some(f), Ok(typed)) => f(typed),
           _ => Box::pin(async {
             Err(TestFailure::msg(
@@ -346,11 +367,16 @@ impl FixturePool {
     let name = name.to_string();
     Box::pin(async move {
       ensure_resolved(&pool, &name).await?;
-      pool
+      let value = pool
         .cached_value(&name)
-        .ok_or_else(|| TestFailure::msg(format!("fixture '{name}' not defined")))?
-        .downcast::<T>()
-        .map_err(|_| TestFailure::msg(format!("fixture '{name}' type mismatch")))
+        .ok_or_else(|| TestFailure::msg(format!("fixture '{name}' not defined")))?;
+      downcast::<T>(value).map_err(|value| {
+        TestFailure::msg(format!(
+          "fixture '{name}' is a `{}`, but it was requested as a `{}`",
+          (*value).type_name(),
+          std::any::type_name::<T>()
+        ))
+      })
     })
   }
 
@@ -406,7 +432,7 @@ impl FixturePool {
   #[must_use]
   pub fn try_get_cached<T: Any + Send + Sync>(&self, name: &str) -> Option<Arc<T>> {
     if let Some(val) = self.inner.values.get(name) {
-      Arc::clone(val.value()).downcast::<T>().ok()
+      downcast::<T>(Arc::clone(val.value())).ok()
     } else if let Some(parent) = &self.inner.parent {
       parent.try_get_cached::<T>(name)
     } else {
@@ -832,5 +858,24 @@ mod setup_tests {
     let reaches = |request: &str| pool.requests_any(&[request.to_owned()], &["context", "browser"]);
     assert!(reaches("context") && reaches("page") && reaches("cart") && reaches("browser"));
     assert!(!reaches("clock") && !reaches("nobody"));
+  }
+
+  #[tokio::test]
+  async fn a_wrong_request_names_both_types() {
+    let mut names = def("names", FixtureScope::Test, &[]);
+    names.setup = Arc::new(|_| Box::pin(async { Ok(Arc::new(vec!["salama".to_owned()]) as ArcValue) }));
+    let pool = FixturePool::new(FxHashMap::from_iter([("names".into(), names)]), FixtureScope::Test);
+    pool.inject("port", Arc::new(80_u16));
+    assert_eq!(
+      pool.get::<Vec<u8>>("names").await.unwrap_err().message,
+      "fixture 'names' is a `alloc::vec::Vec<alloc::string::String>`, but it was requested as a \
+       `alloc::vec::Vec<u8>`"
+    );
+    let port = pool.get::<u32>("port").await.unwrap_err();
+    assert_eq!(
+      port.message,
+      "fixture 'port' is a `u16`, but it was requested as a `u32`"
+    );
+    assert_eq!(*pool.get::<u16>("port").await.unwrap(), 80);
   }
 }

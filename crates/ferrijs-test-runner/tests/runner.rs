@@ -357,7 +357,7 @@ async fn a_test_that_times_out_still_cleans_up_and_costs_its_worker() {
     name: "thing".into(),
     scope: FixtureScope::Test,
     dependencies: Vec::new(),
-    setup: Arc::new(|_| Box::pin(async { Ok(Arc::new(1_u32) as Arc<dyn std::any::Any + Send + Sync>) })),
+    setup: Arc::new(|_| Box::pin(async { Ok(Arc::new(1_u32) as ferrijs_test_runner::fixture::ArcValue) })),
     teardown: Some(Arc::new(move |_| {
       down.say("down");
       Box::pin(async { Ok(()) })
