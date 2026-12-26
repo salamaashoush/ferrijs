@@ -4,6 +4,7 @@
 use std::fmt;
 use std::path::Path;
 
+use crate::config::FilePattern;
 use crate::model::{TestAnnotation, TestPlan};
 
 // ── Discovery ──
@@ -220,6 +221,18 @@ pub fn filter_by_locations(plan: &mut TestPlan, locations: &[crate::config::Test
   plan.total_tests = plan.suites.iter().map(|s| s.tests.len()).sum();
 }
 
+/// Give every test the tags its run has, ahead of its own.
+pub fn tag_all(plan: &mut TestPlan, tags: &[String]) {
+  for test in plan.suites.iter_mut().flat_map(|suite| &mut suite.tests) {
+    for tag in tags.iter().rev() {
+      let has = |a: &TestAnnotation| matches!(a, TestAnnotation::Tag(t) if t == tag);
+      if !test.annotations.iter().any(has) {
+        test.annotations.insert(0, TestAnnotation::Tag(tag.clone()));
+      }
+    }
+  }
+}
+
 /// Filter a test plan by tag.
 pub fn filter_by_tag(plan: &mut TestPlan, tag: &str) {
   for suite in &mut plan.suites {
@@ -409,48 +422,104 @@ const PATH_GLOB: glob::MatchOptions = glob::MatchOptions {
   require_literal_leading_dot: false,
 };
 
-/// Playwright's `createFileMatcher` over string patterns
-/// (`/tmp/playwright/packages/playwright/src/util.ts`): a pattern not
-/// already starting with `**/` is given one, so `console/**/*.spec.ts`
-/// matches wherever `console` sits, and each is matched against the
-/// file's absolute path, ignoring case, with dotfiles included.
+/// Playwright's `createFileMatcher` (`packages/playwright/src/util.ts`): a glob not already
+/// starting with `**/` is given one, so `console/**/*.spec.ts` matches wherever `console` sits,
+/// and is matched ignoring case, with dotfiles included. A regular expression is searched for.
+/// Either way it is the file's absolute path that is matched.
 #[derive(Debug, Clone, Default)]
 pub struct FileMatcher {
-  patterns: Vec<glob::Pattern>,
+  globs: Vec<glob::Pattern>,
+  expressions: Vec<regex::Regex>,
 }
 
 impl FileMatcher {
+  /// Drops a pattern that does not parse, with a warning naming it.
   #[must_use]
-  pub fn new(patterns: &[String]) -> Self {
-    let patterns = patterns
-      .iter()
-      .filter_map(|pattern| {
-        let pattern = pattern.replace('\\', "/");
-        let anchored = if pattern.starts_with("**/") || pattern.starts_with('/') {
-          pattern
-        } else {
-          format!("**/{pattern}")
-        };
-        glob::Pattern::new(&anchored).ok()
-      })
-      .collect();
-    Self { patterns }
+  pub fn new<P: Clone + Into<FilePattern>>(patterns: &[P]) -> Self {
+    let mut matcher = Self::default();
+    for pattern in patterns {
+      match pattern.clone().into() {
+        FilePattern::Glob(glob) => matcher.add_glob(&glob),
+        FilePattern::RegExp(expression) => match expression.compile() {
+          Ok(expression) => matcher.expressions.push(expression),
+          Err(error) => tracing::warn!("ignoring a file pattern: {error}"),
+        },
+      }
+    }
+    matcher
+  }
+
+  fn add_glob(&mut self, glob: &str) {
+    for glob in expand_braces(&glob.replace('\\', "/")) {
+      let anchored = if glob.starts_with("**/") || Path::new(&glob).is_absolute() {
+        glob
+      } else {
+        format!("**/{}", glob.trim_start_matches('/'))
+      };
+      match glob::Pattern::new(&anchored) {
+        Ok(pattern) => self.globs.push(pattern),
+        Err(error) => tracing::warn!("ignoring the file pattern {anchored}: {error}"),
+      }
+    }
   }
 
   #[must_use]
   pub fn is_empty(&self) -> bool {
-    self.patterns.is_empty()
+    self.globs.is_empty() && self.expressions.is_empty()
+  }
+
+  /// Whether a glob names everything under `directory`, which then need not be read.
+  #[must_use]
+  pub fn covers(&self, directory: &Path) -> bool {
+    let inside = directory.join("file").to_string_lossy().replace('\\', "/");
+    self
+      .globs
+      .iter()
+      .any(|glob| glob.as_str().ends_with("/**") && glob.matches_with(&inside, PATH_GLOB))
   }
 
   /// Whether `file`, an absolute path, matches any pattern.
   #[must_use]
   pub fn matches(&self, file: &Path) -> bool {
-    let path = file.to_string_lossy().replace('\\', "/");
-    self
-      .patterns
-      .iter()
-      .any(|pattern| pattern.matches_with(&path, PATH_GLOB))
+    let native = file.to_string_lossy();
+    let path = native.replace('\\', "/");
+    self.globs.iter().any(|pattern| pattern.matches_with(&path, PATH_GLOB))
+      || self
+        .expressions
+        .iter()
+        .any(|expression| expression.is_match(&native) || expression.is_match(&path))
   }
+}
+
+/// Every glob a `{a,b}` in `glob` stands for. Braces without a comma are literal, as in
+/// minimatch.
+#[must_use]
+pub fn expand_braces(glob: &str) -> Vec<String> {
+  let part = |from: usize, to: usize| glob.get(from..to).unwrap_or_default();
+  for (open, _) in glob.match_indices('{') {
+    let mut depth = 0;
+    let mut cuts = vec![open];
+    for (at, c) in glob.char_indices().skip_while(|(at, _)| *at < open) {
+      match c {
+        '{' => depth += 1,
+        '}' => depth -= 1,
+        ',' if depth == 1 => cuts.push(at),
+        _ => {},
+      }
+      if depth == 0 {
+        cuts.push(at);
+        break;
+      }
+    }
+    if depth == 0 && cuts.len() > 2 {
+      let (before, after) = (part(0, open), part(cuts[cuts.len() - 1] + 1, glob.len()));
+      return cuts
+        .windows(2)
+        .flat_map(|ends| expand_braces(&format!("{before}{}{after}", part(ends[0] + 1, ends[1]))))
+        .collect();
+    }
+  }
+  vec![glob.to_owned()]
 }
 
 /// The positional file arguments of a test command (`test a.spec.ts dir/`).

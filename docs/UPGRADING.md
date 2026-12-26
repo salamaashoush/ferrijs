@@ -100,6 +100,20 @@
   Playwright names its parenthesis.
 - **`ReporterEvent`**: `TestStarted` has the test's `tags`, `RunError` the worker it came
   from. `TestPlan::documents` goes to reporters as it is.
+- **A host's own config** can hold a `TestConfig` with `#[serde(flatten)]`. Keys of a project
+  that only the host knows are in `ProjectConfig::other`, and sections of `expect` in
+  `ExpectConfig::other`. `testMatch` and `testIgnore` are `FilePattern`s, globs or regular
+  expressions. New are `respectGitIgnore`, `shard` and `tag`; `captureGitInfo` takes
+  `{ commit, diff }`, and says what Playwright's does.
+- **`TestHost::configure`** settles a config once, for the run and for each project, and may
+  leave a value of its own in `TestConfig::host`. `TestConfig::project` is the entry a config
+  was merged from. `TestRunner::project_runs` may fail.
+- **`TestHost::start_run`, `end_run`, `start_project` and `end_project`** are asked around a
+  run and its projects.
+- **Global setup and teardown run once** for all projects. Each project ran its own.
+- **A run without tests fails**, unless `passWithNoTests` is set or another shard has them.
+- **`--shard` comes after** `--grep`, `.only` and `--last-failed`, and a project that others
+  depend on runs whole on every shard.
 - **A listing** has the tests in the order they are declared, by file. `print_terse` writes
   one name a line, for a tool that runs them one by one.
 

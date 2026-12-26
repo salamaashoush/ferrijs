@@ -143,6 +143,10 @@ pub struct TestRunner {
   fixtures: FxHashMap<String, FixtureDef>,
   /// What the tests run on besides the runner's own.
   host: Arc<dyn TestHost>,
+  /// Why the host cannot run with `config`.
+  misconfigured: Option<String>,
+  /// The config of each of its projects, once somebody asked for them.
+  settled: Arc<std::sync::OnceLock<Result<Vec<Arc<TestConfig>>, String>>>,
   /// The `Global` fixtures of the run that this is a project of, which has them set up
   /// before its projects and torn down after.
   run_globals: Option<FixturePool>,
@@ -320,13 +324,20 @@ impl TestRunner {
   /// Run the tests on `host`.
   #[must_use]
   pub fn with_host(mut self, host: Arc<dyn TestHost>) -> Self {
+    let mut config = (*self.config).clone();
+    self.misconfigured = host.configure(&mut config).err();
+    self.config = Arc::new(config);
+    self.settled = Arc::default();
     self.host = host;
     self
   }
 
   /// Build a runner with programmatic suite hooks supplied at construction.
   #[must_use]
-  pub fn with_hooks(config: TestConfig, hooks: TestHooks, overrides: CliOverrides) -> Self {
+  pub fn with_hooks(config: TestConfig, hooks: TestHooks, mut overrides: CliOverrides) -> Self {
+    if overrides.shard.is_none() {
+      overrides.shard.clone_from(&config.shard);
+    }
     let reporters = crate::reporter::create_reporters(&config.reporter, &config);
     Self {
       config: Arc::new(config),
@@ -335,6 +346,8 @@ impl TestRunner {
       overrides,
       fixtures: FxHashMap::default(),
       host: Arc::new(NoHost),
+      misconfigured: None,
+      settled: Arc::default(),
       run_globals: None,
       suppress_run_boundary: false,
       run_stop: RunStop::default(),
@@ -380,7 +393,7 @@ impl TestRunner {
       return Ok(edits);
     }
     let runs: Vec<ProjectRun> = if self.config.projects.is_empty() {
-      self.project_runs()
+      self.project_runs()?
     } else {
       let selected = select_projects(
         &self.config.projects,
@@ -388,7 +401,7 @@ impl TestRunner {
         self.overrides.include_non_default_projects,
       )?;
       self
-        .project_runs()
+        .project_runs()?
         .into_iter()
         .enumerate()
         .filter(|(idx, _)| selected.contains(idx))
@@ -447,12 +460,21 @@ impl TestRunner {
   }
 
   /// A runner for one caller-driven run: this runner's fixtures, hooks
-  /// and stop signal under a different config and overrides. Reporters
-  /// stay with this runner — the caller owns the run's event bus.
+  /// and stop signal under a different config and overrides. The config is
+  /// one of [`Self::project_runs`], or made from one, since the host is not
+  /// asked about it again. Reporters stay with this runner — the caller
+  /// owns the run's event bus.
   #[must_use]
   pub fn with_run_options(&self, config: Arc<TestConfig>, overrides: CliOverrides) -> Self {
+    let settled = if Arc::ptr_eq(&config, &self.config) {
+      Arc::clone(&self.settled)
+    } else {
+      Arc::default()
+    };
     Self {
       config,
+      settled,
+      misconfigured: self.misconfigured.clone(),
       hooks: self.hooks.clone(),
       reporters: ReporterSet::default(),
       overrides,
@@ -469,29 +491,49 @@ impl TestRunner {
     }
   }
 
+  /// The config of each entry of `projects`, merged and settled with the host once.
+  fn project_configs(&self) -> Result<&[Arc<TestConfig>], String> {
+    if let Some(wrong) = &self.misconfigured {
+      return Err(wrong.clone());
+    }
+    let merge = |project| {
+      let mut config = self.config.merge_project(project);
+      self.host.configure(&mut config)?;
+      Ok(Arc::new(config))
+    };
+    let configs = self
+      .settled
+      .get_or_init(|| self.config.projects.iter().map(merge).collect());
+    configs.as_deref().map_err(Clone::clone)
+  }
+
   /// The projects this runner covers: its `[[test.projects]]` merged
   /// onto the config, or the config itself when it declares none.
-  #[must_use]
-  pub fn project_runs(&self) -> Vec<ProjectRun> {
+  ///
+  /// # Errors
+  ///
+  /// What the host finds wrong with one of their configs.
+  pub fn project_runs(&self) -> Result<Vec<ProjectRun>, String> {
+    let configs = self.project_configs()?;
     if self.config.projects.is_empty() {
-      return vec![ProjectRun {
+      return Ok(vec![ProjectRun {
         name: self.config.name.clone().unwrap_or_default(),
         config: Arc::clone(&self.config),
         project: None,
         plan: None,
-      }];
+      }]);
     }
-    self
-      .config
-      .projects
-      .iter()
-      .map(|project| ProjectRun {
-        name: project.name.clone(),
-        config: Arc::new(self.config.merge_project(project)),
-        project: Some(project.clone()),
-        plan: self.project_plans.get(&project.name),
-      })
-      .collect()
+    let runs = self.config.projects.iter().zip(configs);
+    Ok(
+      runs
+        .map(|(project, config)| ProjectRun {
+          name: project.name.clone(),
+          config: Arc::clone(config),
+          project: Some(project.clone()),
+          plan: self.project_plans.get(&project.name),
+        })
+        .collect(),
+    )
   }
 
   /// Cancel the run in flight (the UI's Stop). Workers drop what is
@@ -558,7 +600,11 @@ impl TestRunner {
   /// and delegates to `execute()`. For real-time external observation (TUI, WebSocket),
   /// use `execute()` directly with a custom bus.
   pub async fn run(&mut self, plan: TestPlan) -> i32 {
-    if let Err(message) = self.validate_selection(&plan) {
+    let is_usable = self
+      .project_configs()
+      .map(|_| ())
+      .and_then(|()| self.validate_selection(&plan));
+    if let Err(message) = is_usable {
       eprintln!("Error: {message}");
       return exit::USAGE;
     }
@@ -725,6 +771,9 @@ impl TestRunner {
     hooks: ProjectHooks<'_>,
   ) -> ExecuteSummary {
     self.worker_ids.store(0, std::sync::atomic::Ordering::SeqCst);
+    if let Some(wrong) = &self.misconfigured {
+      return Self::unusable(wrong);
+    }
     if self.config.projects.is_empty() {
       return self.execute_single_project(plan, bus, &hooks).await;
     }
@@ -759,6 +808,9 @@ impl TestRunner {
       },
     };
     let total_tests = planning.total_tests;
+    if total_tests == 0 && planning.matched_before_shard == 0 {
+      return self.no_tests_found(&bus);
+    }
 
     // ── Single aggregate run boundary ──
     let reporting_enabled = bus.has_subscribers();
@@ -782,18 +834,19 @@ impl TestRunner {
           })
         })
         .collect();
-      bus.emit(ReporterEvent::RunStarted {
-        total_tests,
-        num_workers,
-        metadata: with_shuffle_seed(self.config.metadata.clone(), self.overrides.shuffle.as_deref()),
-        start_time: std::time::SystemTime::now(),
-        preamble: bus.preamble(|with_tests| {
-          crate::reporter::api::RunPreamble::build(&self.config, &project_plans, with_tests)
-            .with_shard(self.overrides.shard.as_ref())
-        }),
-      });
+      self.emit_run_started(&bus, &project_plans, total_tests, num_workers);
     }
     let run_start = Instant::now();
+
+    let with_tests = scheduled
+      .iter()
+      .filter(|idx| plans.get(idx).is_some_and(|plan| plan.total_tests > 0));
+    let configs = with_tests.filter_map(|idx| planning.merged.get(idx).cloned()).collect();
+    let globals = FixturePool::new(self.fixtures.clone(), FixtureScope::Global);
+    let scope = match self.set_up_run(&globals, configs, &bus).await {
+      Ok(scope) => scope,
+      Err(failed) => return Self::report_failed_setup(failed, &bus, reporting_enabled, total_tests, run_start),
+    };
 
     let mut agg = Box::pin(self.schedule_projects(
       ProjectRunContext {
@@ -802,35 +855,29 @@ impl TestRunner {
         num_workers,
         hooks: &hooks,
         bus: &bus,
+        globals: &globals,
       },
       &mut plans,
       ProjectSchedule::new(prereqs, scheduled),
     ))
     .await;
+    if self.tear_down_run(scope, &globals, &bus).await {
+      agg.exit_code = exit::worst(agg.exit_code, exit::INFRASTRUCTURE);
+    }
 
     // ── Single aggregate RunFinished ──
     if reporting_enabled {
-      bus.emit(ReporterEvent::RunFinished {
-        total: total_tests,
-        passed: agg.passed,
-        failed: agg.failed,
-        skipped: agg.skipped,
-        flaky: agg.flaky,
-        duration: run_start.elapsed(),
-        status: if agg.failed > 0 {
-          crate::reporter::RunStatus::Failed
-        } else if self.run_stop.is_requested() {
-          crate::reporter::RunStatus::Interrupted
-        } else {
-          crate::reporter::RunStatus::Passed
-        },
-      });
+      let has_failed = agg.exit_code != exit::PASSED && agg.exit_code != exit::INTERRUPTED;
+      let status = self.run_status(has_failed);
+      Self::emit_run_finished(&bus, &agg, total_tests, run_start.elapsed(), status);
     }
 
     // Every project is finished with its scratch directory now.
     crate::artifacts::sweep(&self.config.output_dir);
 
-    if self.run_stop.is_requested() {
+    if self.run_stop.is_timed_out() {
+      agg.exit_code = exit::worst(agg.exit_code, exit::FAILED);
+    } else if self.run_stop.is_requested() {
       agg.exit_code = exit::worst(agg.exit_code, exit::INTERRUPTED);
     }
     agg.total = total_tests;
@@ -1000,6 +1047,7 @@ impl TestRunner {
     };
     let mut sub_runner = self.with_run_options(Arc::new(project_config), overrides);
     sub_runner.suppress_run_boundary = true;
+    sub_runner.run_globals = Some(cx.globals.clone());
     sub_runner
   }
 
@@ -1023,19 +1071,21 @@ impl TestRunner {
     let mut merged: FxHashMap<usize, Arc<TestConfig>> = FxHashMap::default();
     let mut plans: FxHashMap<usize, TestPlan> = FxHashMap::default();
     let mut total_tests = 0usize;
+    let mut matched_before_shard = 0usize;
     // A project others depend on runs whole, and only when one of them
     // has tests (see `dependents_of`); dependents are planned first.
     let dependents = dependents_of(projects, scheduled);
-    let exempt_overrides = without_file_filters(&self.overrides);
+    let exempt_overrides = without_selection(&self.overrides);
     let exempt_runner = self.with_run_options(Arc::clone(&self.config), exempt_overrides.clone());
     let mut exempt: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
+    let configs = self.project_configs()?;
     for &idx in scheduled.iter().rev() {
-      let mc = self.config.merge_project(&projects[idx]);
+      let mc = &configs[idx];
       let mut p = self
         .project_plans
         .get(&projects[idx].name)
         .map_or_else(|| plan.clone(), |own| (*own).clone());
-      filter_plan_for_project(&mut p, &mc, &projects[idx]);
+      filter_plan_for_project(&mut p, mc, &projects[idx]);
       let needed_by = dependents.get(&idx).map_or(&[][..], Vec::as_slice);
       let filters = if needed_by.is_empty() {
         self
@@ -1043,7 +1093,8 @@ impl TestRunner {
         exempt.insert(idx);
         &exempt_runner
       };
-      filters.apply_run_filters(&mut p, &projects[idx].name)?;
+      p.fully_parallel = mc.fully_parallel;
+      let before_shard = filters.apply_run_filters(&mut p, &projects[idx].name)?;
       if !needed_by.is_empty()
         && needed_by
           .iter()
@@ -1051,13 +1102,15 @@ impl TestRunner {
       {
         p.suites.clear();
         p.total_tests = 0;
+      } else {
+        matched_before_shard += before_shard;
       }
       p.expand_repetitions(mc.repeat_each);
       if let Some(narrow) = hooks.narrow {
         narrow(&projects[idx].name, &mut p);
       }
       total_tests += p.total_tests;
-      merged.insert(idx, Arc::new(mc));
+      merged.insert(idx, Arc::clone(mc));
       plans.insert(idx, p);
     }
 
@@ -1073,6 +1126,7 @@ impl TestRunner {
       ProjectPlanning {
         merged,
         total_tests,
+        matched_before_shard,
         exempt,
         exempt_overrides,
       },
@@ -1140,7 +1194,7 @@ impl TestRunner {
   /// Every project a run covers, in the order it schedules them. A config
   /// without projects is itself the one project.
   fn scheduled_runs(&self) -> Result<Vec<ProjectRun>, String> {
-    let runs = self.project_runs();
+    let runs = self.project_runs()?;
     if self.config.projects.is_empty() {
       return Ok(runs);
     }
@@ -1215,7 +1269,7 @@ impl TestRunner {
       let overrides = if needed_by.is_empty() {
         self.overrides.clone()
       } else {
-        without_file_filters(&self.overrides)
+        without_selection(&self.overrides)
       };
       let runner = self.with_run_options(Arc::clone(&run.config), overrides);
       runner.select_tests(&mut narrowed, &run.name)?;
@@ -1298,7 +1352,15 @@ impl TestRunner {
   /// `project`. Applied by every `execute`, and by the multi-project
   /// orchestrator when it counts the run — a total that ignored `--grep`
   /// reported more tests than ever ran.
-  fn apply_run_filters(&self, plan: &mut TestPlan, project: &str) -> Result<(), String> {
+  ///
+  /// Answers how many tests there are for all shards together.
+  fn apply_run_filters(&self, plan: &mut TestPlan, project: &str) -> Result<usize, String> {
+    self.apply_filters_but_shard(plan, project);
+    self.apply_shard(plan, project)
+  }
+
+  fn apply_filters_but_shard(&self, plan: &mut TestPlan, project: &str) {
+    crate::discovery::tag_all(plan, &self.config.tag);
     if !self.overrides.test_ids.is_empty() {
       crate::discovery::filter_by_test_ids(plan, project, &self.overrides.test_ids);
     }
@@ -1311,17 +1373,6 @@ impl TestRunner {
     }
     if !self.overrides.locations.is_empty() {
       crate::discovery::filter_by_locations(plan, &self.overrides.locations);
-    }
-    if let Some(shard_arg) = &self.overrides.shard {
-      shard::filter_by_shard(
-        plan,
-        &crate::model::ShardInfo {
-          current: shard_arg.current,
-          total: shard_arg.total,
-        },
-        project,
-        self.overrides.shard_assignment.as_ref(),
-      )?;
     }
     // Apply grep: CLI overrides take precedence, then config-level grep.
     let grep = self.overrides.grep.as_ref().or(self.config.config_grep.as_ref());
@@ -1339,23 +1390,69 @@ impl TestRunner {
     if let Some(tag) = &self.overrides.tag {
       crate::discovery::filter_by_tag(plan, tag);
     }
-    Ok(())
+  }
+
+  /// Leave the tests of this shard, and answer how many there were.
+  fn apply_shard(&self, plan: &mut TestPlan, project: &str) -> Result<usize, String> {
+    let matched = plan.total_tests;
+    if let Some(shard_arg) = &self.overrides.shard {
+      shard::filter_by_shard(
+        plan,
+        &crate::model::ShardInfo {
+          current: shard_arg.current,
+          total: shard_arg.total,
+        },
+        project,
+        self.overrides.shard_assignment.as_ref(),
+      )?;
+    }
+    Ok(matched)
+  }
+
+  /// A run that has nothing to run on any shard, which fails unless the config says
+  /// otherwise.
+  fn no_tests_found(&self, event_bus: &EventBus) -> ExecuteSummary {
+    if self.config.pass_with_no_tests || self.overrides.pass_with_no_tests {
+      return ExecuteSummary::default();
+    }
+    if event_bus.has_subscribers() {
+      event_bus.emit(ReporterEvent::RunError {
+        error: Box::new(crate::model::TestFailure::msg("No tests found")),
+        worker_info: None,
+      });
+    } else {
+      eprintln!("Error: No tests found");
+    }
+    ExecuteSummary {
+      exit_code: exit::FAILED,
+      ..Default::default()
+    }
+  }
+
+  fn unusable(why: &str) -> ExecuteSummary {
+    eprintln!("Error: {why}");
+    ExecuteSummary {
+      exit_code: exit::USAGE,
+      ..Default::default()
+    }
   }
 
   /// Everything that decides which tests of `plan` run, in the order
-  /// `execute` applies it: the run filters, `repeatEach`, `.only` and
-  /// `--last-failed`. `--list` goes through exactly this, so what it
-  /// prints is what a run with the same flags executes.
-  fn select_tests(&self, plan: &mut TestPlan, project: &str) -> Result<(), String> {
+  /// `execute` applies it: the run filters, `.only`, `--last-failed`, then
+  /// `--shard` and `repeatEach`. `--list` goes through exactly this, so
+  /// what it prints is what a run with the same flags executes. Answers how
+  /// many tests there are for all shards together.
+  fn select_tests(&self, plan: &mut TestPlan, project: &str) -> Result<usize, String> {
     plan.fully_parallel = self.config.fully_parallel;
-    self.apply_run_filters(plan, project)?;
-    plan.expand_repetitions(self.config.repeat_each);
+    self.apply_filters_but_shard(plan, project);
     crate::discovery::filter_by_only(plan);
     if self.overrides.last_failed {
       let rerun_path = self.config.output_dir.join("@rerun.txt");
       crate::discovery::filter_by_rerun(plan, &rerun_path);
     }
-    Ok(())
+    let matched = self.apply_shard(plan, project)?;
+    plan.expand_repetitions(self.config.repeat_each);
+    Ok(matched)
   }
 
   /// Core execution engine, returning the full per-run tally. `execute()` is
@@ -1364,9 +1461,13 @@ impl TestRunner {
   #[tracing::instrument(skip_all, fields(workers = self.config.worker_count(), tests = plan.total_tests))]
   pub async fn execute_with_summary(&self, mut plan: TestPlan, event_bus: EventBus) -> ExecuteSummary {
     let project = self.config.name.clone().unwrap_or_default();
-    if let Err(summary) = self.prepare_plan(&mut plan, &project) {
-      return summary;
+    if let Some(wrong) = &self.misconfigured {
+      return Self::unusable(wrong);
     }
+    let matched_before_shard = match self.prepare_plan(&mut plan, &project) {
+      Ok(matched) => matched,
+      Err(summary) => return summary,
+    };
 
     let total_tests = plan.total_tests;
     tracing::debug!(
@@ -1376,6 +1477,9 @@ impl TestRunner {
       "test plan after filtering",
     );
     if total_tests == 0 {
+      if matched_before_shard == 0 && !self.suppress_run_boundary {
+        return self.no_tests_found(&event_bus);
+      }
       tracing::info!(target: "ferrijs_test::runner", "no tests found");
       return ExecuteSummary::default();
     }
@@ -1406,16 +1510,7 @@ impl TestRunner {
         project: None,
         plan: &plan,
       }];
-      event_bus.emit(ReporterEvent::RunStarted {
-        total_tests,
-        num_workers,
-        metadata: self.run_metadata(),
-        start_time: std::time::SystemTime::now(),
-        preamble: event_bus.preamble(|with_tests| {
-          crate::reporter::api::RunPreamble::build(&self.config, &project_plans, with_tests)
-            .with_shard(self.overrides.shard.as_ref())
-        }),
-      });
+      self.emit_run_started(&event_bus, &project_plans, total_tests, num_workers);
     }
 
     let start = Instant::now();
@@ -1424,19 +1519,23 @@ impl TestRunner {
       Some(shared) => shared.clone(),
       None => FixturePool::new(self.fixtures.clone(), FixtureScope::Global),
     };
-    if let Err(e) = self.set_up_globals(&globals).await {
-      self.tear_down_globals(&globals, &event_bus).await;
-      Self::report_global_setup_failure(e, &event_bus, emit_boundary, total_tests, start);
-      return ExecuteSummary {
-        exit_code: 1,
-        total: total_tests,
-        failed: total_tests,
-        ..Default::default()
-      };
-    }
+    let scope = if self.run_globals.is_some() {
+      None
+    } else {
+      match self
+        .set_up_run(&globals, vec![Arc::clone(&self.config)], &event_bus)
+        .await
+      {
+        Ok(scope) => Some(scope),
+        Err(failed) => return Self::report_failed_setup(failed, &event_bus, emit_boundary, total_tests, start),
+      }
+    };
 
     let workers = Box::pin(self.run_workers(&plan, &event_bus, &globals, num_workers, &project)).await;
-    let has_failed_teardown = self.tear_down_globals(&globals, &event_bus).await;
+    let has_failed_teardown = match scope {
+      Some(scope) => self.tear_down_run(scope, &globals, &event_bus).await,
+      None => false,
+    };
     let infrastructure_failed = workers.infrastructure_failed || has_failed_teardown;
 
     let duration = start.elapsed();
@@ -1451,26 +1550,58 @@ impl TestRunner {
       crate::artifacts::sweep(&self.config.output_dir);
     }
 
-    if emit_boundary {
-      event_bus.emit(ReporterEvent::RunFinished {
-        total: total_tests,
-        passed: counts.passed,
-        failed: counts.failed,
-        skipped: counts.skipped,
-        flaky: counts.flaky,
-        duration,
-        status: self.run_status(counts.failed > 0 || infrastructure_failed),
-      });
-    }
-
-    ExecuteSummary {
+    let ran = ExecuteSummary {
       exit_code: self.run_exit_code(&counts, infrastructure_failed),
       total: total_tests,
       passed: counts.passed,
       failed: counts.failed,
       skipped: counts.skipped,
       flaky: counts.flaky,
+    };
+    if emit_boundary {
+      let status = self.run_status(counts.failed > 0 || infrastructure_failed);
+      Self::emit_run_finished(&event_bus, &ran, total_tests, duration, status);
     }
+    ran
+  }
+
+  fn emit_run_started(
+    &self,
+    bus: &EventBus,
+    projects: &[crate::reporter::api::ProjectPlan<'_>],
+    total_tests: usize,
+    num_workers: u32,
+  ) {
+    let metadata = self.run_metadata();
+    bus.emit(ReporterEvent::RunStarted {
+      total_tests,
+      num_workers,
+      metadata: metadata.clone(),
+      start_time: std::time::SystemTime::now(),
+      preamble: bus.preamble(|with_tests| {
+        crate::reporter::api::RunPreamble::build(&self.config, projects, with_tests)
+          .with_shard(self.overrides.shard.as_ref())
+          .with_metadata(&metadata)
+      }),
+    });
+  }
+
+  fn emit_run_finished(
+    bus: &EventBus,
+    ran: &ExecuteSummary,
+    total: usize,
+    duration: std::time::Duration,
+    status: crate::reporter::RunStatus,
+  ) {
+    bus.emit(ReporterEvent::RunFinished {
+      total,
+      passed: ran.passed,
+      failed: ran.failed,
+      skipped: ran.skipped,
+      flaky: ran.flaky,
+      duration,
+      status,
+    });
   }
 
   /// Queue the plan's work and run it on workers that come and go with
@@ -1544,7 +1675,7 @@ impl TestRunner {
   ///
   /// Returns the summary of a run that cannot start: a filter that does
   /// not apply, or an `.only` that `--forbid-only` refuses.
-  fn prepare_plan(&self, plan: &mut TestPlan, project: &str) -> Result<(), ExecuteSummary> {
+  fn prepare_plan(&self, plan: &mut TestPlan, project: &str) -> Result<usize, ExecuteSummary> {
     let refused = |exit_code| ExecuteSummary {
       exit_code,
       ..Default::default()
@@ -1562,10 +1693,10 @@ impl TestRunner {
       }
     }
 
-    if let Err(message) = self.select_tests(plan, project) {
+    let matched = self.select_tests(plan, project).map_err(|message| {
       eprintln!("Error: {message}");
-      return Err(refused(exit::USAGE));
-    }
+      refused(exit::USAGE)
+    })?;
 
     // ── preserve_output: "never" — wipe output_dir at run start ──
     if self.config.preserve_output == "never" && !self.suppress_run_boundary {
@@ -1580,7 +1711,7 @@ impl TestRunner {
     if !self.suppress_run_boundary {
       crate::artifacts::sweep(&self.config.output_dir);
     }
-    Ok(())
+    Ok(matched)
   }
 
   /// Validate the fixture graph the run's tests will resolve against.
@@ -1616,79 +1747,152 @@ impl TestRunner {
   /// `captureGitInfo`, the git state.
   fn run_metadata(&self) -> serde_json::Value {
     let mut run_metadata = with_shuffle_seed(self.config.metadata.clone(), self.overrides.shuffle.as_deref());
-    if self.config.capture_git_info {
+    if run_metadata.is_null() {
+      run_metadata = serde_json::json!({});
+    }
+    let Some(map) = run_metadata.as_object_mut() else {
+      return run_metadata;
+    };
+    if self.config.capture_git_info.commit == Some(true) {
       let info = crate::git_info::GitInfo::capture();
-      let git_value = serde_json::to_value(&info).unwrap_or(serde_json::Value::Null);
-      match &mut run_metadata {
-        serde_json::Value::Object(map) => {
-          map.insert("git".into(), git_value);
-        },
-        other => {
-          *other = serde_json::json!({ "git": git_value });
-        },
-      }
+      map.insert("git".into(), serde_json::to_value(&info).unwrap_or_default());
+    }
+    let directory = std::env::current_dir().unwrap_or_default();
+    crate::commit_info::capture(map, self.config.capture_git_info, &directory);
+    if map.is_empty() {
+      return self.config.metadata.clone();
     }
     run_metadata
   }
 
+  /// Set up what is there once for the whole run: the host's part, the globals, then the
+  /// host's part for each of `projects`. What was set up before a failure is torn down.
+  async fn set_up_run(
+    &self,
+    globals: &FixturePool,
+    projects: Vec<Arc<TestConfig>>,
+    bus: &EventBus,
+  ) -> Result<RunScope, FailedSetup> {
+    let mut scope = RunScope::default();
+    let run = crate::host::RunStart {
+      config: &self.config,
+      projects: &projects,
+      events: bus,
+    };
+    let setting_up = async {
+      let refused = |error| FailedSetup {
+        error,
+        exit_code: exit::INFRASTRUCTURE,
+      };
+      crate::worker::run_caught(self.host.start_run(run))
+        .await
+        .map_err(refused)?;
+      scope.has_globals = true;
+      self.set_up_globals(globals).await.map_err(|error| FailedSetup {
+        error: error.context("global setup failed"),
+        exit_code: exit::FAILED,
+      })?;
+      for project in &projects {
+        scope.projects.push(Arc::clone(project));
+        crate::worker::run_caught(self.host.start_project(project))
+          .await
+          .map_err(refused)?;
+      }
+      Ok(())
+    };
+    let ended = tokio::select! {
+      ended = setting_up => ended,
+      () = self.run_stop.interrupted() => Err(FailedSetup {
+        error: crate::model::TestFailure::msg("the run was interrupted"),
+        exit_code: if self.run_stop.is_timed_out() {
+          exit::FAILED
+        } else {
+          exit::INTERRUPTED
+        },
+      }),
+    };
+    match ended {
+      Ok(()) => Ok(scope),
+      Err(failed) => {
+        self.tear_down_run(scope, globals, bus).await;
+        Err(failed)
+      },
+    }
+  }
+
+  /// Undo [`Self::set_up_run`] in reverse. Whatever fails keeps nothing else from running,
+  /// and is an error of the run. Answers whether anything did.
+  async fn tear_down_run(&self, scope: RunScope, globals: &FixturePool, bus: &EventBus) -> bool {
+    let mut has_failed = false;
+    let mut report = |ended: Result<(), crate::model::TestFailure>| {
+      let Err(error) = ended else { return };
+      has_failed = true;
+      tracing::error!(target: "ferrijs_test::runner", "{error}");
+      bus.emit(ReporterEvent::RunError {
+        error: Box::new(error),
+        worker_info: None,
+      });
+    };
+    for project in scope.projects.iter().rev() {
+      report(crate::worker::run_caught(self.host.end_project(project)).await);
+    }
+    if scope.has_globals {
+      for error in self.tear_down_globals(globals).await {
+        report(Err(error.context("global teardown failed")));
+      }
+    }
+    report(crate::worker::run_caught(self.host.end_run()).await);
+    has_failed
+  }
+
   /// Set up the `Global` fixtures that are `auto`, and run every global setup function in
-  /// order, unless the run around this one did.
+  /// order.
   ///
   /// # Errors
   ///
   /// Returns the first failure; what comes after it does not run.
   async fn set_up_globals(&self, globals: &FixturePool) -> Result<(), crate::model::TestFailure> {
-    if self.run_globals.is_some() {
-      return Ok(());
+    for name in globals.auto_fixture_names_for(FixtureScope::Global) {
+      crate::worker::run_caught(globals.resolve(&name)).await?;
     }
-    let setting_up = async {
-      for name in globals.auto_fixture_names_for(FixtureScope::Global) {
-        crate::worker::run_caught(globals.resolve(&name)).await?;
-      }
-      for setup_fn in &self.hooks.global_setup_fns {
-        crate::worker::run_caught(setup_fn(globals.clone())).await?;
-      }
-      Ok(())
-    };
-    tokio::select! {
-      ended = setting_up => ended,
-      () = self.run_stop.interrupted() => Err(crate::model::TestFailure::msg("the run was interrupted")),
+    for setup_fn in &self.hooks.global_setup_fns {
+      crate::worker::run_caught(setup_fn(globals.clone())).await?;
     }
+    Ok(())
   }
 
-  /// Report a global setup failure: logged, and on the run's own
+  /// Report a run that could not be set up: logged, and on the run's own
   /// boundary as a run error and a run of nothing but failures.
-  fn report_global_setup_failure(
-    e: crate::model::TestFailure,
+  fn report_failed_setup(
+    failed: FailedSetup,
     event_bus: &EventBus,
     emit_boundary: bool,
     total_tests: usize,
     start: Instant,
-  ) {
-    tracing::error!(target: "ferrijs_test::runner", "global setup failed: {e}");
-    if !emit_boundary {
-      return;
-    }
-    // A setup failure belongs to no test; without this channel
-    // every report would show a run of zero failures.
-    event_bus.emit(ReporterEvent::RunError {
-      error: Box::new(crate::model::TestFailure {
-        name: None,
-        message: format!("global setup failed: {e}"),
-        stack: e.stack,
-        ..crate::model::TestFailure::msg("")
-      }),
-      worker_info: None,
-    });
-    event_bus.emit(ReporterEvent::RunFinished {
+  ) -> ExecuteSummary {
+    let FailedSetup { error, exit_code } = failed;
+    tracing::error!(target: "ferrijs_test::runner", "{error}");
+    let none_ran = ExecuteSummary {
+      exit_code,
       total: total_tests,
-      passed: 0,
       failed: total_tests,
-      skipped: 0,
-      flaky: 0,
-      duration: start.elapsed(),
-      status: crate::reporter::RunStatus::Failed,
-    });
+      ..Default::default()
+    };
+    if emit_boundary {
+      // It belongs to no test; without this channel every report would
+      // show a run of zero failures.
+      event_bus.emit(ReporterEvent::RunError {
+        error: Box::new(error),
+        worker_info: None,
+      });
+      let status = if exit_code == exit::INTERRUPTED {
+        crate::reporter::RunStatus::Interrupted
+      } else {
+        crate::reporter::RunStatus::Failed
+      };
+      Self::emit_run_finished(event_bus, &none_ran, total_tests, start.elapsed(), status);
+    }
+    none_ran
   }
 
   /// How a run that has finished reads: failed, stopped, or passed.
@@ -1704,13 +1908,9 @@ impl TestRunner {
     }
   }
 
-  /// Run every global teardown function and tear down the `Global` fixtures, unless the run
-  /// around this one does. Whatever fails keeps nothing else from running, and is an error
-  /// of the run. Answers whether anything did.
-  async fn tear_down_globals(&self, globals: &FixturePool, event_bus: &EventBus) -> bool {
-    if self.run_globals.is_some() {
-      return false;
-    }
+  /// Run every global teardown function and tear down the `Global` fixtures. Whatever fails
+  /// keeps nothing else from running.
+  async fn tear_down_globals(&self, globals: &FixturePool) -> Vec<crate::model::TestFailure> {
     let mut errors = Vec::new();
     for teardown_fn in &self.hooks.global_teardown_fns {
       let ended = crate::worker::run_caught(teardown_fn(globals.clone())).await;
@@ -1719,15 +1919,7 @@ impl TestRunner {
     let limit = std::time::Duration::from_millis(self.config.timeout);
     let stuck = globals.teardown_within(limit).await;
     errors.extend(stuck.into_iter().map(crate::model::TestFailure::msg));
-    let has_failed = !errors.is_empty();
-    for error in errors {
-      tracing::error!(target: "ferrijs_test::runner", "global teardown error: {error}");
-      event_bus.emit(ReporterEvent::RunError {
-        error: Box::new(error.context("global teardown failed")),
-        worker_info: None,
-      });
-    }
-    has_failed
+    errors
   }
 
   /// Order the work (shuffled, or longest first) and queue it on
@@ -2268,13 +2460,16 @@ impl WorkerSpawner {
         }
         let id = worker_ids.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let options = group.worker_options(host.worker_options());
-        let config = config.with_use(options.as_ref());
+        let (config, wrong) = match crate::host::config_with_options(&*host, &config, options.as_ref()) {
+          Ok(config) => (config, None),
+          Err(failure) => (Arc::clone(&config), Some(failure)),
+        };
         let start = WorkerStart {
           id,
           slot: lease.index(),
           config: Arc::clone(&config),
         };
-        let started = host.start_worker(&start);
+        let started = wrong.map_or_else(|| host.start_worker(&start), Err);
         let (worker_host, refused) = match started {
           Ok(host) => (host, None),
           Err(failure) => (Arc::new(NoHost) as Arc<dyn crate::host::WorkerHost>, Some(failure)),
@@ -2305,11 +2500,27 @@ impl WorkerSpawner {
   }
 }
 
+/// What a run has set up around its tests.
+#[derive(Default)]
+struct RunScope {
+  has_globals: bool,
+  /// Those the host was told of, in that order.
+  projects: Vec<Arc<TestConfig>>,
+}
+
+/// Why a run did not get to its tests.
+struct FailedSetup {
+  error: crate::model::TestFailure,
+  exit_code: i32,
+}
+
 /// The planned projects of a multi-project run.
 struct ProjectPlanning {
   merged: FxHashMap<usize, Arc<TestConfig>>,
   total_tests: usize,
-  /// Projects others depend on, which run whole: no file filters.
+  /// How many tests there are for all shards together.
+  matched_before_shard: usize,
+  /// Projects others depend on, which run whole.
   exempt: rustc_hash::FxHashSet<usize>,
   exempt_overrides: CliOverrides,
 }
@@ -2321,6 +2532,8 @@ struct ProjectRunContext<'a> {
   num_workers: u32,
   hooks: &'a ProjectHooks<'a>,
   bus: &'a EventBus,
+  /// The run's, which its projects share.
+  globals: &'a FixturePool,
 }
 
 /// Where the ready-set scheduler stands.
@@ -2616,12 +2829,19 @@ fn dependents_of(projects: &[ProjectConfig], scheduled: &[usize]) -> FxHashMap<u
     .collect()
 }
 
-/// `overrides` without the positional file and `file:line` filters, as a
-/// dependency project runs.
-fn without_file_filters(overrides: &CliOverrides) -> CliOverrides {
+/// `overrides` without what picks tests, as a project others depend on runs:
+/// Playwright filters and shards the projects asked for only
+/// (`runner/loadUtils.ts`).
+fn without_selection(overrides: &CliOverrides) -> CliOverrides {
   let mut overrides = overrides.clone();
   overrides.test_files.clear();
   overrides.locations.clear();
+  overrides.test_ids.clear();
+  overrides.grep = None;
+  overrides.grep_invert = None;
+  overrides.tag = None;
+  overrides.last_failed = false;
+  overrides.shard = None;
   overrides
 }
 
@@ -2656,6 +2876,15 @@ fn filter_plan_for_project(plan: &mut TestPlan, config: &TestConfig, project: &P
   if !test_match.is_empty() || !test_ignore.is_empty() {
     crate::discovery::filter_by_file(plan, |file| {
       (test_match.is_empty() || test_match.matches(file)) && !test_ignore.matches(file)
+    });
+  }
+
+  // Another project may have collected what this one leaves out.
+  if config.respects_git_ignore() {
+    let root = absolute_path(config.test_dir.as_deref().unwrap_or("."));
+    let git = crate::git_ignore::GitIgnore::below(&root);
+    crate::discovery::filter_by_file(plan, |file| {
+      !git.ignores(&absolute_path(&file.to_string_lossy()), false)
     });
   }
 
@@ -3048,7 +3277,7 @@ mod project_plan_tests {
     runner.set_project_plans(plans);
 
     let shared = plan_named("shared");
-    let runs = runner.project_runs();
+    let runs = runner.project_runs().expect("projects");
 
     let smoke = runs.iter().find(|r| r.name == "smoke").expect("smoke run");
     assert_eq!(smoke.narrow(&shared).suites[0].name, "smoke-only");

@@ -12,6 +12,7 @@ use ferrijs::{ConsoleEntry, ConsoleLevel, ConsoleOptions, ConsoleSink, Extension
 use ferrijs_bundle::{Bundler, BundlerOptions, BytecodeCache, CompiledModule};
 use ferrijs_test::config::TestConfig;
 use ferrijs_test::discovery::FileMatcher;
+use ferrijs_test::git_ignore::GitIgnore;
 use ferrijs_test::model::{TestInfo, TestPlan};
 use tokio::sync::OnceCell;
 
@@ -419,27 +420,22 @@ impl JsFrontend {
   }
 
   /// The test files `config` names, resolved against `cwd` (and
-  /// `testDir` when set), with `testIgnore` pruned. Playwright's default
-  /// globs apply when the config names none.
+  /// `testDir` when set), with `testIgnore` and what a `.gitignore` names
+  /// pruned. Playwright's default globs apply when the config names none.
+  ///
+  /// With projects, each has its own files, and these are those of all of
+  /// them; the runner then gives each project only its own.
   #[must_use]
   pub fn discover(config: &TestConfig, cwd: &Path) -> Vec<PathBuf> {
-    let base = match &config.test_dir {
-      Some(dir) => {
-        let p = Path::new(dir);
-        if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) }
-      },
-      None => cwd.to_path_buf(),
-    };
-    let patterns: Vec<String> = if config.test_match.is_empty() {
-      DEFAULT_TEST_MATCH.iter().map(|s| (*s).to_string()).collect()
-    } else {
-      config.test_match.clone()
-    };
-    let test_match = FileMatcher::new(&patterns);
-    let test_ignore = FileMatcher::new(&config.test_ignore);
+    if config.projects.is_empty() {
+      return files_of(config, cwd);
+    }
     let mut files = Vec::new();
-    collect_files(&base, &mut files);
-    files.retain(|file| has_test_extension(file) && !test_ignore.matches(file) && test_match.matches(file));
+    for project in &config.projects {
+      files.extend(files_of(&config.merge_project(project), cwd));
+    }
+    files.sort();
+    files.dedup();
     files
   }
 
@@ -521,10 +517,32 @@ fn has_test_extension(file: &Path) -> bool {
     .is_some_and(|e| TEST_EXTENSIONS.contains(&e))
 }
 
+/// The test files of one project.
+fn files_of(config: &TestConfig, cwd: &Path) -> Vec<PathBuf> {
+  let base = config
+    .test_dir
+    .as_ref()
+    .map_or_else(|| cwd.to_path_buf(), |dir| cwd.join(dir));
+  let test_match = if config.test_match.is_empty() {
+    FileMatcher::new(DEFAULT_TEST_MATCH)
+  } else {
+    FileMatcher::new(&config.test_match)
+  };
+  let test_ignore = FileMatcher::new(&config.test_ignore);
+  let git = config.respects_git_ignore().then(|| GitIgnore::below(&base));
+  let is_left_out = |path: &Path, is_folder: bool| {
+    (is_folder && test_ignore.covers(path)) || git.as_ref().is_some_and(|git| git.ignores(path, is_folder))
+  };
+  let mut files = Vec::new();
+  collect_files(&base, &is_left_out, &mut files);
+  files.retain(|file| has_test_extension(file) && !test_ignore.matches(file) && test_match.matches(file));
+  files
+}
+
 /// Every file under `dir`, in name order, as Playwright's `collectFiles`
 /// walks it: `node_modules` is never entered, so a project's
 /// dependencies cost nothing however many files they hold.
-fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) {
+fn collect_files(dir: &Path, is_left_out: &impl Fn(&Path, bool) -> bool, files: &mut Vec<PathBuf>) {
   let Ok(read) = std::fs::read_dir(dir) else { return };
   let mut entries: Vec<_> = read.flatten().collect();
   entries.sort_by_key(std::fs::DirEntry::file_name);
@@ -532,10 +550,11 @@ fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) {
     let Ok(kind) = entry.file_type() else { continue };
     let path = entry.path();
     if kind.is_dir() {
-      if entry.file_name() != "node_modules" {
-        collect_files(&path, files);
+      let name = entry.file_name();
+      if name != "node_modules" && name != ".git" && !is_left_out(&path, true) {
+        collect_files(&path, is_left_out, files);
       }
-    } else if kind.is_file() {
+    } else if kind.is_file() && !is_left_out(&path, false) {
       files.push(path);
     }
   }

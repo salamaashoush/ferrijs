@@ -14,8 +14,10 @@
 mod attempt;
 pub mod bridge;
 
-pub(crate) use attempt::NoHost;
-pub use attempt::{AttemptEnd, AttemptHost, AttemptStart, FixtureDefs, HostFuture, TestHost, WorkerHost, WorkerStart};
+pub use attempt::{
+  AttemptEnd, AttemptHost, AttemptStart, FixtureDefs, HostFuture, RunStart, TestHost, WorkerHost, WorkerStart,
+};
+pub(crate) use attempt::{NoHost, config_with_options};
 pub use bridge::{InfoBridge, WorldMeta, merge_use_options, static_annotation_pairs, world_data};
 
 use std::future::Future;
@@ -37,6 +39,12 @@ pub type BridgeFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 /// implements too: `test.step`'s options, its location rule and its
 /// timeout are core rules, and a host only hands over a body to run.
 pub trait TestHostBridge: crate::step::StepDriver {
+  /// The test itself, for what a host does of its own to it, such as a matcher that keeps
+  /// evidence. A stand-in has none.
+  fn test_info(&self) -> Option<Arc<crate::model::TestInfo>> {
+    None
+  }
+
   /// `testInfo.attach` / `stepInfo.attach` — `step_id` names the step
   /// the attachment belongs to, when a step made it.
   fn attach(&self, name: String, content_type: String, body: Vec<u8>, step_id: Option<String>) -> BridgeFuture<()>;

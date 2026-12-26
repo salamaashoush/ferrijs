@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-pub use crate::retry_rules::{RegExpPattern, Retries, RetryRule};
+pub use crate::pattern::{FilePattern, RegExpPattern};
+use crate::pattern::{file_patterns, optional_file_patterns, title_pattern};
+pub use crate::retry_rules::{Retries, RetryRule};
 pub use ferrijs_expect::config::{DEFAULT_EXPECT_TIMEOUT_MS, ExpectConfig, ToPassConfig};
 
 /// The `use` options: open, host-defined keys.
@@ -24,11 +26,14 @@ pub type UseOptions = serde_json::Map<String, serde_json::Value>;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TestConfig {
-  #[serde(deserialize_with = "one_or_many_patterns")]
-  pub test_match: Vec<String>,
+  #[serde(deserialize_with = "file_patterns")]
+  pub test_match: Vec<FilePattern>,
   pub test_dir: Option<String>,
-  #[serde(deserialize_with = "one_or_many_patterns")]
-  pub test_ignore: Vec<String>,
+  #[serde(deserialize_with = "file_patterns")]
+  pub test_ignore: Vec<FilePattern>,
+  /// Leave out test files that a `.gitignore` names. Unset, only where there is no
+  /// `testDir`, as in Playwright.
+  pub respect_git_ignore: Option<bool>,
   /// Per-test timeout, in ms.
   pub timeout: u64,
   pub expect: ExpectConfig,
@@ -52,7 +57,9 @@ pub struct TestConfig {
   /// Most projects allowed to run at once; `0` means every
   /// dependency-ready project runs at once.
   pub max_parallel_projects: u32,
+  #[serde(deserialize_with = "one_or_many_patterns")]
   pub global_setup: Vec<String>,
+  #[serde(deserialize_with = "one_or_many_patterns")]
   pub global_teardown: Vec<String>,
   pub repeat_each: u32,
   pub forbid_only: bool,
@@ -65,17 +72,21 @@ pub struct TestConfig {
   pub tsconfig: Option<String>,
   pub name: Option<String>,
   pub fail_on_flaky_tests: bool,
-  /// Record the git commit and state in the run's metadata.
-  pub capture_git_info: bool,
+  pub capture_git_info: CaptureGitInfo,
+  /// The part of the tests this run takes. `--shard` wins over it.
+  pub shard: Option<ShardArg>,
+  /// Tags that every test of the run has.
+  #[serde(deserialize_with = "run_tags")]
+  pub tag: Vec<String>,
   pub snapshot_dir: Option<String>,
   pub snapshot_path_template: Option<String>,
   pub update_snapshots: UpdateSnapshotsMode,
   pub preserve_output: String,
   pub report_slow_tests: Option<ReportSlowTestsConfig>,
   pub quiet: bool,
-  #[serde(rename = "grep")]
+  #[serde(rename = "grep", deserialize_with = "title_pattern")]
   pub config_grep: Option<String>,
-  #[serde(rename = "grepInvert")]
+  #[serde(rename = "grepInvert", deserialize_with = "title_pattern")]
   pub config_grep_invert: Option<String>,
   pub metadata: serde_json::Value,
   /// Extra import specifiers the module loader answers, mapped onto the
@@ -86,6 +97,12 @@ pub struct TestConfig {
   /// `<secret>NAME</secret>` in everything the run writes. Set by the host.
   #[serde(skip)]
   pub secrets: Vec<(String, String)>,
+  /// What the host made of this config. See [`TestHost::configure`](crate::host::TestHost::configure).
+  #[serde(skip)]
+  pub host: HostValue,
+  /// The entry of `projects` that this config was merged from.
+  #[serde(skip)]
+  pub project: Option<std::sync::Arc<ProjectConfig>>,
 }
 
 impl Default for TestConfig {
@@ -94,6 +111,7 @@ impl Default for TestConfig {
       test_match: Vec::new(),
       test_dir: None,
       test_ignore: Vec::new(),
+      respect_git_ignore: None,
       timeout: 30_000,
       expect: ExpectConfig::default(),
       config_dir: None,
@@ -117,7 +135,9 @@ impl Default for TestConfig {
       tsconfig: None,
       name: None,
       fail_on_flaky_tests: false,
-      capture_git_info: false,
+      capture_git_info: CaptureGitInfo::default(),
+      shard: None,
+      tag: Vec::new(),
       snapshot_dir: None,
       snapshot_path_template: None,
       update_snapshots: UpdateSnapshotsMode::default(),
@@ -129,6 +149,8 @@ impl Default for TestConfig {
       metadata: serde_json::Value::Null,
       module_aliases: BTreeMap::new(),
       secrets: Vec::new(),
+      host: HostValue::default(),
+      project: None,
     }
   }
 }
@@ -171,6 +193,12 @@ impl TestConfig {
     project
       .and_then(|p| p.expect.clone())
       .unwrap_or_else(|| self.expect.clone())
+  }
+
+  /// Whether test files that a `.gitignore` names are left out.
+  #[must_use]
+  pub fn respects_git_ignore(&self) -> bool {
+    self.respect_git_ignore.unwrap_or(self.test_dir.is_none())
   }
 
   /// The run's worker budget: the configured count, else the default.
@@ -219,6 +247,9 @@ impl TestConfig {
     if let Some(ref dir) = project.test_dir {
       merged.test_dir = Some(dir.clone());
     }
+    if project.respect_git_ignore.is_some() {
+      merged.respect_git_ignore = project.respect_git_ignore;
+    }
     if let Some(workers) = project.workers {
       merged.workers = Some(merged.worker_count().min(workers));
     }
@@ -252,6 +283,7 @@ impl TestConfig {
       }
     }
     merged.projects = Vec::new();
+    merged.project = Some(std::sync::Arc::new(project.clone()));
     merged
   }
 }
@@ -261,10 +293,11 @@ impl TestConfig {
 #[serde(default, rename_all = "camelCase")]
 pub struct ProjectConfig {
   pub name: String,
-  #[serde(deserialize_with = "optional_patterns")]
-  pub test_match: Option<Vec<String>>,
-  #[serde(deserialize_with = "optional_patterns")]
-  pub test_ignore: Option<Vec<String>>,
+  #[serde(deserialize_with = "optional_file_patterns")]
+  pub test_match: Option<Vec<FilePattern>>,
+  #[serde(deserialize_with = "optional_file_patterns")]
+  pub test_ignore: Option<Vec<FilePattern>>,
+  pub respect_git_ignore: Option<bool>,
   pub test_dir: Option<String>,
   #[serde(rename = "use")]
   pub use_options: Option<UseOptions>,
@@ -274,7 +307,9 @@ pub struct ProjectConfig {
   pub timeout: Option<u64>,
   pub repeat_each: Option<u32>,
   pub fully_parallel: Option<bool>,
+  #[serde(deserialize_with = "title_pattern")]
   pub grep: Option<String>,
+  #[serde(deserialize_with = "title_pattern")]
   pub grep_invert: Option<String>,
   pub dependencies: Vec<String>,
   pub teardown: Option<String>,
@@ -286,9 +321,13 @@ pub struct ProjectConfig {
   #[serde(deserialize_with = "deserialize_optional_workers")]
   pub workers: Option<u32>,
   pub metadata: serde_json::Value,
+  #[serde(deserialize_with = "optional_patterns")]
   pub tag: Option<Vec<String>>,
   /// The project's `expect` block, which replaces the config's whole.
   pub expect: Option<ExpectConfig>,
+  /// Keys that only the host knows, as they are.
+  #[serde(flatten)]
+  pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Command-line overrides, which win over the config.
@@ -441,7 +480,7 @@ fn deserialize_optional_workers<'de, D: serde::Deserializer<'de>>(deserializer: 
     .map_err(serde::de::Error::custom)
 }
 
-/// Playwright's `testMatch` / `testIgnore`: one glob, or a list of them.
+/// One string, or a list of them.
 fn one_or_many_patterns<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
   Ok(optional_patterns(deserializer)?.unwrap_or_default())
 }
@@ -459,6 +498,16 @@ fn optional_patterns<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Resul
       OneOrMany::Many(patterns) => patterns,
     }),
   )
+}
+
+fn run_tags<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+  let tags = one_or_many_patterns(deserializer)?;
+  match tags.iter().find(|tag| !tag.starts_with('@')) {
+    Some(tag) => Err(serde::de::Error::custom(format!(
+      "Tag must start with \"@\" symbol, got \"{tag}\" instead."
+    ))),
+    None => Ok(tags),
+  }
 }
 
 /// Playwright's `reporter`: one reporter's name, or a list of entries.
@@ -592,6 +641,67 @@ impl<'de> Deserialize<'de> for ReporterConfig {
   }
 }
 
+/// What the run's `metadata` says of the repository. Playwright: `captureGitInfo`. A part
+/// that is unset is captured on CI. `true` stands for the commit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct CaptureGitInfo {
+  pub commit: Option<bool>,
+  pub diff: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for CaptureGitInfo {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Parts {
+      commit: Option<bool>,
+      diff: Option<bool>,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged, expecting = "expected a boolean or { commit, diff }")]
+    enum Setting {
+      All(bool),
+      Parts(Parts),
+    }
+    Ok(match Setting::deserialize(deserializer)? {
+      Setting::All(on) => Self {
+        commit: Some(on),
+        diff: (!on).then_some(false),
+      },
+      Setting::Parts(Parts { commit, diff }) => Self { commit, diff },
+    })
+  }
+}
+
+/// A value of the host's own type that goes with a config, shared by its clones.
+#[derive(Clone, Default)]
+pub struct HostValue(Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>);
+
+impl HostValue {
+  #[must_use]
+  pub fn new<T: Send + Sync + 'static>(value: T) -> Self {
+    Self(Some(std::sync::Arc::new(value)))
+  }
+
+  /// The value, where there is one and it is a `T`.
+  #[must_use]
+  pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+    self.0.as_deref()?.downcast_ref()
+  }
+
+  /// [`Self::get`], to keep.
+  #[must_use]
+  pub fn share<T: Send + Sync + 'static>(&self) -> Option<std::sync::Arc<T>> {
+    std::sync::Arc::downcast(self.0.clone()?).ok()
+  }
+}
+
+impl std::fmt::Debug for HostValue {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(if self.0.is_some() { "HostValue(..)" } else { "HostValue" })
+  }
+}
+
 /// When a failed test is retried. Playwright: `retryStrategy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -656,7 +766,7 @@ impl Default for ReportSlowTestsConfig {
   }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardArg {
   pub current: u32,
   pub total: u32,
@@ -723,7 +833,7 @@ impl TestLocation {
 mod reporter_config_tests {
   use std::collections::BTreeMap;
 
-  use super::ReporterConfig;
+  use super::{FilePattern, ReporterConfig};
 
   fn parse(toml_src: &str) -> Vec<ReporterConfig> {
     #[derive(serde::Deserialize)]
@@ -805,9 +915,12 @@ mod reporter_config_tests {
     assert_eq!(config.test_ignore, ["e2e/console/**"]);
     assert_eq!(
       config.projects[0].test_match.as_deref(),
-      Some(&["console/*.spec.ts".to_string()][..])
+      Some(&[FilePattern::from("console/*.spec.ts")][..])
     );
-    assert_eq!(config.projects[0].test_ignore.as_deref().map(<[String]>::len), Some(2));
+    assert_eq!(
+      config.projects[0].test_ignore.as_deref().map(<[FilePattern]>::len),
+      Some(2)
+    );
   }
 
   #[test]
@@ -847,5 +960,109 @@ mod location_tests {
     assert_eq!(TestLocation::parse("tests/**/*.spec.ts"), None);
     assert_eq!(TestLocation::parse("tests/a:b.spec.ts"), None);
     assert_eq!(TestLocation::parse(":12"), None);
+  }
+}
+
+#[cfg(test)]
+mod embedding_tests {
+  use super::{FilePattern, HostValue, ProjectConfig, TestConfig};
+
+  /// What a host with settings of its own reads its file into.
+  #[derive(serde::Deserialize)]
+  #[serde(default, rename_all = "camelCase")]
+  struct HostConfig {
+    #[serde(flatten)]
+    test: TestConfig,
+    base_url: Option<String>,
+    has_video: bool,
+  }
+
+  impl Default for HostConfig {
+    fn default() -> Self {
+      Self {
+        test: TestConfig::default(),
+        base_url: None,
+        has_video: true,
+      }
+    }
+  }
+
+  const FILE: &str = r#"
+    testMatch = ["**/*.spec.ts", { regExp = "smoke\\.ts$", flags = "i" }]
+    testIgnore = "old/**"
+    grep = [{ regExp = "cart" }, "checkout"]
+    tag = "@nightly"
+    workers = "3"
+    retries = 2
+    captureGitInfo = { commit = true }
+    shard = { current = 1, total = 4 }
+    baseUrl = "https://example.com"
+    [expect]
+    timeout = 1500
+    [expect.toHaveScreenshot]
+    maxDiffPixels = 10
+    [[projects]]
+    name = "firefox"
+    testMatch = { regExp = "ff" }
+    webServer = { port = 3000 }
+    [projects.expect.toMatchSnapshot]
+    threshold = 0.5
+  "#;
+
+  #[test]
+  fn a_host_reads_its_own_keys_beside_the_shared_ones() {
+    let config: HostConfig = toml::from_str(FILE).expect("a config");
+    assert_eq!(config.base_url.as_deref(), Some("https://example.com"));
+    assert!(config.has_video);
+    let test = &config.test;
+    assert_eq!((test.workers, test.timeout), (Some(3), 30_000));
+    assert_eq!(test.test_match[0], "**/*.spec.ts");
+    assert!(matches!(&test.test_match[1], FilePattern::RegExp(expression) if expression.flags == "i"));
+    assert_eq!(test.test_ignore, ["old/**"]);
+    assert_eq!(test.config_grep.as_deref(), Some("(?:cart)|(?:checkout)"));
+    assert_eq!(test.tag, ["@nightly"]);
+    assert_eq!(
+      (test.capture_git_info.commit, test.capture_git_info.diff),
+      (Some(true), None)
+    );
+    assert_eq!(test.shard.as_ref().map(|shard| shard.total), Some(4));
+    assert_eq!(test.expect.other["toHaveScreenshot"]["maxDiffPixels"], 10);
+    assert_eq!(test.projects[0].other["webServer"]["port"], 3000);
+  }
+
+  #[test]
+  fn a_projects_expect_takes_the_place_of_the_configs_whole() {
+    let config: HostConfig = toml::from_str(FILE).expect("a config");
+    let merged = config.test.merge_project(&config.test.projects[0]);
+    assert_eq!(merged.expect.timeout, None);
+    assert!(!merged.expect.other.contains_key("toHaveScreenshot"));
+    assert_eq!(merged.expect.other["toMatchSnapshot"]["threshold"], 0.5);
+    let project = merged
+      .project
+      .as_deref()
+      .map(|project: &ProjectConfig| project.name.as_str());
+    assert_eq!(project, Some("firefox"));
+  }
+
+  #[test]
+  fn a_tag_without_its_sign_is_refused() {
+    assert!(serde_json::from_value::<TestConfig>(serde_json::json!({ "tag": "nightly" })).is_err());
+  }
+
+  #[test]
+  fn a_host_value_is_found_by_its_type_and_shared_by_clones() {
+    let config = TestConfig {
+      host: HostValue::new(String::from("chromium")),
+      ..TestConfig::default()
+    };
+    let clone = config.clone();
+    assert_eq!(clone.host.get::<String>().map(String::as_str), Some("chromium"));
+    assert_eq!(clone.host.get::<u8>(), None);
+    let (one, other) = (config.host.share::<String>(), clone.host.share::<String>());
+    assert!(
+      one
+        .zip(other)
+        .is_some_and(|(one, other)| std::sync::Arc::ptr_eq(&one, &other))
+    );
   }
 }

@@ -12,6 +12,9 @@ pub struct ExpectConfig {
   /// Default timeout for auto-retrying matchers, in ms.
   pub timeout: Option<u64>,
   pub to_pass: ToPassConfig,
+  /// The defaults of matchers that a host adds, such as `toHaveScreenshot`, as they are.
+  #[serde(flatten)]
+  pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ExpectConfig {

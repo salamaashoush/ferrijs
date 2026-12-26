@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::TestFailure;
+use crate::pattern::RegExpPattern;
 
 /// `retries`: a number, as Playwright has it, or `{ count: number, condition?: RegExp }[]`,
 /// which it does not have.
@@ -27,29 +28,6 @@ pub struct RetryRule {
   pub count: u32,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub condition: Option<RegExpPattern>,
-}
-
-/// A JavaScript regular expression.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RegExpPattern {
-  #[serde(rename = "regExp")]
-  pub source: String,
-  #[serde(default, skip_serializing_if = "String::is_empty")]
-  pub flags: String,
-}
-
-impl RegExpPattern {
-  /// The expression with its flags inline. `g` and `y` say where a search goes on and `u`
-  /// how the source is read, none of which changes whether there is a match.
-  fn compile(&self) -> Result<regex::Regex, regex::Error> {
-    let flags: String = self.flags.chars().filter(|flag| "ims".contains(*flag)).collect();
-    if flags.is_empty() {
-      regex::Regex::new(&self.source)
-    } else {
-      regex::Regex::new(&format!("(?{flags}:{})", self.source))
-    }
-  }
 }
 
 impl Default for Retries {

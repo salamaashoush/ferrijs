@@ -13,6 +13,7 @@ use rustc_hash::FxHashMap;
 use crate::config::TestConfig;
 use crate::fixture::{FixtureDef, FixturePool};
 use crate::model::{Attachment, TestCase, TestFailure, TestInfo, TestStatus};
+use crate::reporter::EventBus;
 
 pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type FixtureDefs = FxHashMap<String, FixtureDef>;
@@ -29,12 +30,90 @@ pub trait TestHost: Send + Sync {
     &[]
   }
 
+  /// Settle what the host makes of `config`, which it may put in
+  /// [`config.host`](TestConfig::host), where its workers and their tests find it.
+  ///
+  /// This is asked once for the config of the run and once for that of each project, whose
+  /// entry is [`config.project`](TestConfig::project), and again where tests need a worker
+  /// with other options in `use`. The value that is there then is that of the config this
+  /// one was made from.
+  ///
+  /// # Errors
+  ///
+  /// Returns what is wrong with it. Nothing runs then.
+  fn configure(&self, _config: &mut TestConfig) -> Result<(), String> {
+    Ok(())
+  }
+
+  /// The run begins, and nothing of it has: neither its global setup nor a worker.
+  ///
+  /// # Errors
+  ///
+  /// Returns why it cannot go on. [`Self::end_run`] is asked all the same.
+  fn start_run<'a>(&'a self, _run: RunStart<'a>) -> HostFuture<'a, Result<(), TestFailure>> {
+    nothing(Ok(()))
+  }
+
+  /// The run has ended, its global teardown with it. Also after a [`Self::start_run`] that
+  /// failed, or that was dropped because the run was interrupted.
+  ///
+  /// # Errors
+  ///
+  /// Returns what went wrong, now or since the start, which fails the run.
+  fn end_run(&self) -> HostFuture<'_, Result<(), TestFailure>> {
+    nothing(Ok(()))
+  }
+
+  /// A project with tests to run is about to. All of them are started, one after the other,
+  /// between the global setup and the first test, since one may need what another has up.
+  ///
+  /// # Errors
+  ///
+  /// Returns why it cannot, which ends the run. [`Self::end_project`] is asked all the same.
+  fn start_project<'a>(&'a self, _project: &'a Arc<TestConfig>) -> HostFuture<'a, Result<(), TestFailure>> {
+    nothing(Ok(()))
+  }
+
+  /// The tests of all projects have ended. The project started last is ended first.
+  ///
+  /// # Errors
+  ///
+  /// Returns what went wrong, which fails the run.
+  fn end_project<'a>(&'a self, _project: &'a Arc<TestConfig>) -> HostFuture<'a, Result<(), TestFailure>> {
+    nothing(Ok(()))
+  }
+
   /// A worker is about to start.
   ///
   /// # Errors
   ///
   /// Returns why it cannot: the tests it was to run fail with that.
   fn start_worker(&self, worker: &WorkerStart) -> Result<Arc<dyn WorkerHost>, TestFailure>;
+}
+
+/// The run a [`TestHost`] is told of.
+#[derive(Clone, Copy)]
+pub struct RunStart<'a> {
+  pub config: &'a Arc<TestConfig>,
+  /// The config of each project that has tests to run. A run without projects is one itself.
+  pub projects: &'a [Arc<TestConfig>],
+  /// Where to report what goes wrong in between, such as a server that stopped.
+  pub events: &'a EventBus,
+}
+
+/// `config` with the options that tests ask of their worker.
+pub(crate) fn config_with_options(
+  host: &dyn TestHost,
+  config: &Arc<TestConfig>,
+  options: Option<&serde_json::Value>,
+) -> Result<Arc<TestConfig>, TestFailure> {
+  let merged = config.with_use(options);
+  if Arc::ptr_eq(&merged, config) {
+    return Ok(merged);
+  }
+  let mut merged = Arc::unwrap_or_clone(merged);
+  host.configure(&mut merged).map_err(TestFailure::msg)?;
+  Ok(Arc::new(merged))
 }
 
 /// The worker a [`TestHost`] is asked to set up.

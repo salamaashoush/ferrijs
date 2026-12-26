@@ -57,9 +57,55 @@ fn test_dir_test_match_and_test_ignore_narrow_the_set() {
   }
   let config = TestConfig {
     test_dir: Some("tests".to_owned()),
-    test_match: vec!["*.check.ts".to_owned()],
-    test_ignore: vec!["**/skip.*".to_owned()],
+    test_match: vec!["*.check.ts".into()],
+    test_ignore: vec!["**/skip.*".into()],
     ..TestConfig::default()
   };
   assert_eq!(names(root, &config), ["tests/keep.check.ts"]);
+}
+
+#[test]
+fn what_git_ignores_is_left_out_unless_a_test_dir_is_named() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path();
+  for file in ["built/a.spec.ts", "src/b.spec.ts", "src/c.gen.spec.ts"] {
+    touch(root, file);
+  }
+  std::fs::write(root.join(".gitignore"), "built/\n*.gen.spec.ts\n").unwrap();
+  let config = TestConfig::default();
+  assert_eq!(names(root, &config), ["src/b.spec.ts"]);
+  let all = ["built/a.spec.ts", "src/b.spec.ts", "src/c.gen.spec.ts"];
+  let config = TestConfig {
+    respect_git_ignore: Some(false),
+    ..config
+  };
+  assert_eq!(names(root, &config), all);
+  let config = TestConfig {
+    test_dir: Some(".".into()),
+    respect_git_ignore: None,
+    ..config
+  };
+  assert_eq!(names(root, &config).len(), all.len());
+}
+
+#[test]
+fn projects_have_their_files_by_glob_brace_or_expression() {
+  let dir = tempfile::tempdir().unwrap();
+  let root = dir.path();
+  for file in ["a.setup.ts", "a.check.ts", "b.spec.ts", "Smoke.ts", "old/z.spec.ts"] {
+    touch(root, file);
+  }
+  let config: TestConfig = serde_json::from_value(serde_json::json!({
+    "testIgnore": "old/**",
+    "projects": [
+      { "name": "setup", "testMatch": "*.{setup,check}.ts" },
+      { "name": "smoke", "testMatch": { "regExp": "smoke\\.ts$", "flags": "i" } },
+      { "name": "all" },
+    ],
+  }))
+  .unwrap();
+  assert_eq!(
+    names(root, &config),
+    ["Smoke.ts", "a.check.ts", "a.setup.ts", "b.spec.ts"]
+  );
 }

@@ -50,7 +50,7 @@ impl WarmWorker {
     let host = host.unwrap_or(&NoHost);
     let keys = host.worker_options();
     let options = like.and_then(|like| like.test.worker_options(keys));
-    let config = config.with_use(options.as_ref());
+    let config = crate::host::config_with_options(host, config, options.as_ref())?;
     let start = WorkerStart {
       id,
       slot: id,

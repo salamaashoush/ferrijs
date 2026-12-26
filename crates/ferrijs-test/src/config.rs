@@ -59,7 +59,10 @@ fn apply_run_overrides(config: &mut TestConfig, overrides: &CliOverrides) {
     config.output_dir = PathBuf::from(dir);
   }
   if let Some(ref patterns) = overrides.test_match {
-    config.test_match.clone_from(patterns);
+    config.test_match = patterns.iter().map(|pattern| pattern.as_str().into()).collect();
+  }
+  if overrides.shard.is_some() {
+    config.shard.clone_from(&overrides.shard);
   }
   if overrides.forbid_only {
     config.forbid_only = true;

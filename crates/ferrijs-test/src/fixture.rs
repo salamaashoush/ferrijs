@@ -342,6 +342,12 @@ impl FixturePool {
     self.inner.parent.as_ref().and_then(|p| p.cached_value(name))
   }
 
+  /// Whether this pool or one around it defines a fixture `name`, or has its value.
+  #[must_use]
+  pub fn has_fixture(&self, name: &str) -> bool {
+    self.inner.defs.contains_key(name) || self.is_provided(name)
+  }
+
   /// Whether `name` exists without a registration of its own here — an
   /// injected value, or a definition a parent pool owns. It is what
   /// separates a legitimate override from a self-reference with nothing

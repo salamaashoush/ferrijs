@@ -179,6 +179,10 @@ impl TestHostBridge for InfoBridge {
     out
   }
 
+  fn test_info(&self) -> Option<Arc<TestInfo>> {
+    Some(Arc::clone(&self.test_info))
+  }
+
   fn record_soft_error(&self, mut failure: TestFailure) {
     failure.stack = failure.stack.map(|stack| self.source_map.resolve_stack(&stack));
     // One store: the test's own collector, which decides the outcome and

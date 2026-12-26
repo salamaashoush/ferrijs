@@ -460,8 +460,8 @@ pub fn full_config(config: &TestConfig) -> serde_json::Value {
       .map(|r| serde_json::json!([r.name, r.options]))
       .collect::<Vec<_>>(),
     "reportSlowTests": config.report_slow_tests,
-    "shard": serde_json::Value::Null,
-    "tags": [],
+    "shard": config.shard,
+    "tags": config.tag,
     "updateSnapshots": config.update_snapshots,
     "version": env!("CARGO_PKG_VERSION"),
     "workers": config.worker_count(),
