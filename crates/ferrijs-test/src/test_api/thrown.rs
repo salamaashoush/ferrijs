@@ -34,23 +34,38 @@ impl Thrown {
       CaughtError::Value(value) => value.as_object().cloned(),
       CaughtError::Error(_) => None,
     };
-    let aria_snapshot = thrown
+    let matcher_result = thrown
       .as_ref()
-      .and_then(|error| error.get::<_, Object<'_>>("matcherResult").ok())
-      .and_then(|result| result.get::<_, Option<String>>("ariaSnapshot").ok().flatten());
+      .and_then(|error| error.get::<_, Object<'_>>("matcherResult").ok());
+    let is_of_matcher = matcher_result.is_some();
+    let aria_snapshot =
+      matcher_result.and_then(|result| result.get::<_, Option<String>>("ariaSnapshot").ok().flatten());
     let mut others = Vec::new();
     if let Some(thrown) = &thrown
       && let Some(errors) = errors_in(thrown)
     {
       flatten(&errors, source, &mut vec![thrown.clone()], &mut others);
     }
+    let mut error = caught_to_script_error(caught, source);
+    if is_of_matcher && let Some(stack) = &mut error.stack {
+      drop_native_frames(stack);
+    }
     // A getter among what was looked at may have thrown.
     ctx.catch();
     Self {
-      error: caught_to_script_error(caught, source),
+      error,
       others,
       aria_snapshot,
     }
+  }
+}
+
+/// A failure is of the line that calls `expect`, and not of what that does inside.
+fn drop_native_frames(stack: &mut String) {
+  let is_native = |line: &&str| line.trim_end().ends_with("(native)");
+  let own: usize = stack.split_inclusive('\n').take_while(is_native).map(str::len).sum();
+  if own < stack.len() {
+    stack.drain(..own);
   }
 }
 

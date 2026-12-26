@@ -20,7 +20,9 @@ use ferrijs_test_runner::model::{TestInfo, TestPlan};
 use tokio::sync::OnceCell;
 
 use crate::host::TestApi;
-use crate::test_api::{CollectedTests, Interrupt, collect_tests, count_registered, follow_plan};
+use crate::test_api::{
+  CollectedTests, Interrupt, collect_tests, count_registered, follow_plan, teardown_worker_fixtures_within,
+};
 use crate::translate::translate_tests;
 
 /// Module label every test bundle is compiled under: it appears in stack
@@ -539,6 +541,8 @@ pub struct SessionPool {
   bundle: Arc<CompiledModule>,
   planned: Arc<CollectedTests>,
   scripts: Vec<ScriptSource>,
+  /// What tearing down the fixtures of a worker may take.
+  teardown_limit: Option<std::time::Duration>,
   slots: DashMap<u32, Arc<OnceCell<Arc<JsTestSession>>>>,
 }
 
@@ -627,14 +631,15 @@ impl SessionPool {
       return Vec::new();
     };
     let Some(session) = cell.get() else { return Vec::new() };
-    // Nothing runs any more in a realm that was halted.
-    let mut failures = if session.deadline().force_halted() {
-      Vec::new()
-    } else {
-      match crate::test_api::teardown_worker_fixtures(&session.vm_handle()).await {
-        Ok(failures) => failures.into_iter().map(|failure| failure.error.message).collect(),
-        Err(error) => vec![error.message],
-      }
+    let budget = crate::test_api::Budget {
+      deadline: session.deadline(),
+      limit: self.teardown_limit,
+      cleans_up: true,
+    };
+    let torn_down = teardown_worker_fixtures_within(&session.vm_handle(), Some(budget)).await;
+    let mut failures = match torn_down {
+      Ok(failures) => failures.into_iter().map(|failure| failure.error.message).collect(),
+      Err(error) => vec![error.message],
     };
     failures.extend(session.end.close().await.err());
     failures
@@ -841,6 +846,7 @@ impl JsFrontend {
       bundle: Arc::clone(&source.bundle),
       planned: Arc::clone(&source.collected),
       scripts: source.scripts.clone(),
+      teardown_limit: (config.timeout > 0).then(|| std::time::Duration::from_millis(config.timeout)),
       slots: DashMap::new(),
     });
     let plan = translate_tests(&source, config, cwd, &pool)?;

@@ -60,8 +60,8 @@ pub use collect::{
 pub(crate) use collect::{count_registered, follow_plan};
 pub use registry::{CollectedAnnotation, CollectedSuiteMode};
 
-pub(crate) use fixtures::Automatic;
 pub use fixtures::teardown_worker_fixtures;
+pub(crate) use fixtures::{Automatic, teardown_worker_fixtures_within};
 pub(crate) use interrupt::Interrupt;
 pub(crate) use phases::{
   Budget, Opening, Phase, PhaseProgress, TestCode, TestSpec, close_test, run_phase, run_suite_hook,

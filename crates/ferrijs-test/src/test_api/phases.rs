@@ -44,15 +44,20 @@ pub(crate) struct TestSpec {
 pub(crate) struct Budget {
   pub(crate) deadline: ferrijs::Deadline,
   pub(crate) limit: Option<Duration>,
+  /// It cleans up, which a realm that was halted does as well.
+  pub(crate) cleans_up: bool,
 }
 
 impl Budget {
   /// Set from inside the loop, once what ran before has let go of it: from outside, it
   /// would give more time to one that is about to be halted.
-  fn begin(&self) {
+  pub(crate) fn begin(&self) {
     match self.limit {
       Some(limit) => self.deadline.arm(limit),
       None => self.deadline.disarm(),
+    }
+    if self.cleans_up && self.deadline.force_halted() {
+      self.deadline.resume();
     }
   }
 }
@@ -140,7 +145,9 @@ pub(crate) async fn run_phase(
     if matches!(spec.code, TestCode::Script(_)) {
       clear_script_globals(&ctx);
     }
-    if phase == Phase::LastBody && with_test_registry(&ctx, |r| r.current.as_ref().is_some_and(|c| c.pending.is_empty()))? {
+    // A halted realm closes the test in a job of its own, which lets it run again.
+    let is_halted = budget.deadline.force_halted();
+    if phase == Phase::LastBody && !is_halted && with_test_registry(&ctx, |r| r.current.as_ref().is_some_and(|c| c.pending.is_empty()))? {
       let closed = close_current(&ctx).await;
       budget.deadline.disarm();
       progress.is_closed.store(true, Ordering::Relaxed);

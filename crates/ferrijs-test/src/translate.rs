@@ -248,10 +248,11 @@ impl Realm {
     }
   }
 
-  fn budget(session: &crate::JsTestSession, info: &TestInfo) -> Budget {
+  fn budget(session: &crate::JsTestSession, info: &TestInfo, cleans_up: bool) -> Budget {
     Budget {
       deadline: session.deadline(),
       limit: info.progress.remaining(),
+      cleans_up,
     }
   }
 
@@ -376,7 +377,7 @@ impl OpenTest {
   async fn run(&self, phase: Phase) -> Result<(), TestFailure> {
     let ended = run_phase(
       &self.session.vm_handle(),
-      Realm::budget(&self.session, &self.info),
+      Realm::budget(&self.session, &self.info, matches!(phase, Phase::Hook(_))),
       Arc::clone(&self.spec),
       self.take_opening(),
       phase,
@@ -409,15 +410,12 @@ impl OpenTest {
       self.let_go().await;
       return Ok(());
     }
-    if self.session.deadline().force_halted() {
-      // Nothing runs any more in a realm that was halted.
-      self.info.progress.retire_worker();
-      self.let_go().await;
-      return Ok(());
-    }
-    let budget = Realm::budget(&self.session, &self.info);
+    let budget = Realm::budget(&self.session, &self.info, true);
     let closed = close_test(&self.session.vm_handle(), budget).await;
     self.let_go().await;
+    if self.session.deadline().force_halted() {
+      self.info.progress.retire_worker();
+    }
     let failures = closed.map_err(|error| self.realm.lower(&error, None))?;
     let mut failures = failures.iter().map(|thrown| self.realm.failure(&self.info, thrown));
     let Some(first) = failures.next() else { return Ok(()) };
@@ -509,9 +507,8 @@ fn each_hook(hook: usize) -> HookFn {
   Arc::new(move |pool, _| {
     Box::pin(async move {
       match pool.try_get_cached::<OpenTest>(OPEN_TEST) {
-        // Nothing runs any more in a realm that was halted.
-        Some(open) if !open.session.deadline().force_halted() => open.run(Phase::Hook(hook)).await,
-        _ => Ok(()),
+        Some(open) => open.run(Phase::Hook(hook)).await,
+        None => Ok(()),
       }
     })
   })
@@ -530,9 +527,6 @@ fn suite_hook(realm: Arc<Realm>, hook: usize, label: String, own_use: Option<ser
         .try_get_cached::<TestInfo>("test_info")
         .unwrap_or_else(|| Arc::new(TestInfo::new_anonymous()));
       let session = realm.session(&info, &pool).await?;
-      if session.deadline().force_halted() {
-        return Ok(());
-      }
       let bridge = realm.bridge(&session, &info, Arc::default(), Vec::new());
       let world = world_of(
         &pool,
@@ -547,7 +541,7 @@ fn suite_hook(realm: Arc<Realm>, hook: usize, label: String, own_use: Option<ser
         world,
         bridge: Arc::clone(&bridge) as _,
       };
-      let budget = Realm::budget(&session, &info);
+      let budget = Realm::budget(&session, &info, true);
       let ended = run_suite_hook(&session.vm_handle(), budget, hook, label, opening).await;
       session.release_console();
       bridge.flush().await;

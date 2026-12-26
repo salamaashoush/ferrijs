@@ -153,6 +153,14 @@
 - **`JsFrontend::with_cache`** takes the bytecode cache of a host.
 - **`WarmWorker`** goes on under another config with `set_config`, and leaves a scope when
   told to with `finish_scope`.
+- **A test that never yields** (`for (;;);`) is cleaned up after: its `afterEach` and
+  `afterAll` hooks run and its fixtures are torn down, in the realm that was halted, each
+  under a limit of its own. A host does so with `Deadline::resume`.
+- **`retryStrategy: 'isolated'`** and other late retries no longer get lost. A worker that had
+  left could take one, and the run ended without it.
+- **`TestPlan::keeps_order`** starts tests in the order of the plan, not the longest first.
+- **`TestHost::snapshot_template`** says where screenshots or aria snapshots go by the config.
+- **`testInfo.project`** is the whole project, and a failure tells what caused it.
 - **`TestInfo::running_step`** is what `attach_to_step` takes for the step that runs.
 - **`testInfo.locks`** and `TestInfo::locks` name the locks that a test declares.
 - **`TestRunner::with_global_values`** gives a run fixtures that are there already.

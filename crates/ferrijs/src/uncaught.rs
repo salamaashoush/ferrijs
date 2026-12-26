@@ -49,9 +49,9 @@ impl Watch {
     }
   }
 
-  /// Whether the realm's interpreter was halted.
+  /// Whether the realm's interpreter is halted.
   pub(crate) fn is_halted(&self) -> bool {
-    self.timeout.timed_out.load(Ordering::Relaxed)
+    self.timeout.is_stopped()
   }
 
   pub(crate) fn failed(&self) -> bool {

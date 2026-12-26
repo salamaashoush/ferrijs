@@ -136,7 +136,7 @@ fn look() -> bool {
     realm.late += 1;
     // The interrupt handler had its chance: twice, so that it was a whole tick.
     if realm.late == 2 && realm.state.inside() == Some(turn) {
-      realm.state.timed_out.store(true, Ordering::Relaxed);
+      realm.state.cut();
       // SAFETY: the runtime is alive while it is in the list, which is locked. This
       // stores two numbers, which the realm's thread only compares with; whether it
       // sees the old or the new one at any moment makes no difference.

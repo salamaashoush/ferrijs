@@ -345,6 +345,10 @@ pub(crate) struct TimeoutState {
   /// Set by the interrupt handler when it force-halted the interpreter.
   /// Never cleared: the realm is poisoned from then on.
   pub timed_out: AtomicBool,
+  /// Set with it. Nothing runs until a host clears it, to clean up.
+  stops: AtomicBool,
+  /// The watchdog had to end what the handler could not, for good.
+  is_cut: AtomicBool,
   /// Runs in progress that have no budget, during which nothing is halted.
   unbounded: AtomicU32,
   /// Goes up each time the realm's loop is entered.
@@ -386,6 +390,8 @@ impl TimeoutState {
       armed: std::sync::Mutex::new(Vec::new()),
       next_token: AtomicU64::new(1),
       timed_out: AtomicBool::new(false),
+      stops: AtomicBool::new(false),
+      is_cut: AtomicBool::new(false),
       unbounded: AtomicU32::new(0),
       turn: AtomicU32::new(2),
       inside: AtomicU32::new(0),
@@ -548,19 +554,43 @@ impl TimeoutState {
     self.unbounded.fetch_sub(1, Ordering::Relaxed);
   }
 
+  fn halt(&self) {
+    self.timed_out.store(true, Ordering::Relaxed);
+    self.stops.store(true, Ordering::Relaxed);
+  }
+
+  /// The watchdog halts the interpreter in a way that cannot be taken back.
+  pub fn cut(&self) {
+    self.is_cut.store(true, Ordering::Relaxed);
+    self.halt();
+  }
+
+  /// Whether nothing runs any more, as opposed to having been halted once.
+  pub fn is_stopped(&self) -> bool {
+    self.stops.load(Ordering::Relaxed)
+  }
+
+  fn resume(&self) -> bool {
+    if self.is_cut.load(Ordering::Relaxed) {
+      return false;
+    }
+    self.stops.store(false, Ordering::Relaxed);
+    true
+  }
+
   /// Whether the interpreter is to stop where it is.
   ///
   /// What a run leaves behind, such as a timer or an answer that comes late, has no
   /// budget of a run's: each turn of the loop has as long as a run would.
-  /// Nothing more runs in a realm that was halted once.
+  /// Nothing more runs in a realm that was halted once, unless its host has it clean up.
   pub fn halts(&self) -> bool {
-    if self.timed_out.load(Ordering::Relaxed) || self.expired() {
-      self.timed_out.store(true, Ordering::Relaxed);
+    if self.stops.load(Ordering::Relaxed) || self.expired() {
+      self.halt();
       return true;
     }
     if let Some(limit_ms) = self.cpu.used_up() {
       // In this order, since a run that hears of it asks whether anything was halted.
-      self.timed_out.store(true, Ordering::Relaxed);
+      self.halt();
       self.cpu.passed_ms.store(limit_ms, Ordering::Release);
       self.cpu.passed.notify_waiters();
       return true;
@@ -577,7 +607,7 @@ impl TimeoutState {
     }
     let halts = now.saturating_sub(self.seen_at_ms.load(Ordering::Relaxed)) >= self.turn_limit_ms;
     if halts {
-      self.timed_out.store(true, Ordering::Relaxed);
+      self.halt();
     }
     halts
   }
@@ -648,6 +678,18 @@ impl Deadline {
   #[must_use]
   pub fn force_halted(&self) -> bool {
     self.0.timed_out.load(Ordering::Relaxed)
+  }
+
+  /// Let a halted realm run again, for a host to have it clean up what it holds, such as the
+  /// fixtures of a test. Give that a limit of its own first, or the one that has passed
+  /// halts it again. Call it on the realm's loop, where what was halted has let go: before
+  /// that, it would go on.
+  ///
+  /// The realm stays one that was [halted](Self::force_halted), and is fit for nothing else.
+  /// Answers whether it runs again, which it does not where the engine was stuck in a call
+  /// of its own.
+  pub fn resume(&self) -> bool {
+    self.0.resume()
   }
 }
 

@@ -1312,6 +1312,8 @@ pub fn install_test(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   }
   let _ = ctx.store_userdata(TestRegistryUserData(RefCell::new(TestRegistry::new())));
 
+  let documents = super::test_info::Documents::new(ctx)?;
+  let _ = with_test_registry(ctx, |r| r.documents = Some(documents));
   let test = make_test_object(ctx, BASE_FIXTURE_SET)?;
   let describe = make_describe_object(ctx)?;
   let fd = namespace(ctx)?;

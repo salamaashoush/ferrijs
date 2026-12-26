@@ -3,7 +3,7 @@
 use ferrijs::js::{Bytes, Class, Opt, This};
 use ferrijs_test_runner::host::ConfigDocument;
 use ferrijs_test_runner::model::{Attachment, AttachmentBody, TestFailure, TestStatus};
-use rquickjs::object::{Accessor, Property};
+use rquickjs::object::Property;
 
 use super::builders::{namespace, runtime_modifier};
 use super::registry::{AnnotationsMirror, CurrentTest, with_test_registry};
@@ -26,6 +26,9 @@ fn refused(ctx: &Ctx<'_>, message: impl Into<String>) -> rquickjs::Error {
 pub(super) struct TestInfoJs {
   bridge: Arc<dyn TestHostBridge>,
   annotations: AnnotationsMirror,
+  config: ConfigDocument,
+  project: ConfigDocument,
+  project_name: Option<String>,
 }
 
 #[ferrijs::methods]
@@ -169,19 +172,65 @@ fn shown_attachment<'js>(ctx: &Ctx<'js>, attachment: Attachment) -> rquickjs::Re
   Ok(shown)
 }
 
-/// `testInfo.config`, which becomes a plain member once it is read or assigned.
-fn lend_config<'js>(obj: &Object<'js>, config: &ConfigDocument) -> rquickjs::Result<()> {
-  fn settle<'js>(on: &Object<'js>, value: Value<'js>) -> rquickjs::Result<()> {
-    on.prop("config", Property::from(value).writable().enumerable().configurable())
+/// What gives a `testInfo` its `config` and `project`, each a plain member once it is read or
+/// assigned. They are large and few tests look at them. The functions are made once for a
+/// realm: every test has the members, and pays for no closures.
+#[derive(Clone)]
+pub(crate) struct Documents {
+  define: Persistent<Function<'static>>,
+  descriptors: Persistent<Object<'static>>,
+}
+
+impl Documents {
+  pub(super) fn new(ctx: &Ctx<'_>) -> rquickjs::Result<Self> {
+    let descriptors = Object::new(ctx.clone())?;
+    lend(&descriptors, "config", |ctx, info| {
+      crate::convert::json_to_js(ctx, &info.config.get())
+    })?;
+    lend(&descriptors, "project", |ctx, info| {
+      if info.project.is_there() {
+        return crate::convert::json_to_js(ctx, &info.project.get());
+      }
+      // A config without projects runs Playwright's one unnamed project.
+      let project = Object::new(ctx.clone())?;
+      project.set("name", info.project_name.as_deref().unwrap_or_default())?;
+      Ok(project.into_value())
+    })?;
+    let object: Object<'_> = ctx.globals().get("Object")?;
+    let define: Function<'_> = object.get("defineProperties")?;
+    Ok(Self {
+      define: Persistent::save(ctx, define),
+      descriptors: Persistent::save(ctx, descriptors),
+    })
   }
-  let config = config.clone();
-  let read = move |ctx: Ctx<'js>, this: This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
-    let made = crate::convert::json_to_js(&ctx, &config.get())?;
-    settle(&this.0, made.clone())?;
-    Ok(made)
+
+  fn add_to<'js>(self, ctx: &Ctx<'js>, info: &Object<'js>) -> rquickjs::Result<()> {
+    let define = self.define.restore(ctx)?;
+    define.call((info.clone(), self.descriptors.restore(ctx)?))
+  }
+}
+
+fn lend<'js>(
+  descriptors: &Object<'js>,
+  name: &'static str,
+  make: for<'a> fn(&Ctx<'a>, &TestInfoJs) -> rquickjs::Result<Value<'a>>,
+) -> rquickjs::Result<()> {
+  fn settle<'js>(on: &Object<'js>, name: &str, value: Value<'js>) -> rquickjs::Result<()> {
+    on.prop(name, Property::from(value).writable().enumerable().configurable())
+  }
+  let read = move |ctx: Ctx<'js>, this: This<Class<'js, TestInfoJs>>| -> rquickjs::Result<Value<'js>> {
+    let document = make(&ctx, &this.0.borrow())?;
+    settle(&this.0, name, document.clone())?;
+    Ok(document)
   };
-  let write = |this: This<Object<'js>>, value: Value<'js>| settle(&this.0, value);
-  obj.prop("config", Accessor::new(read, write).enumerable().configurable())
+  let write = move |this: This<Object<'js>>, value: Value<'js>| settle(&this.0, name, value);
+  let ctx = descriptors.ctx();
+  let descriptor = Object::new(ctx.clone())?;
+  descriptor.set("get", Function::new(ctx.clone(), read)?)?;
+  descriptor.set("set", Function::new(ctx.clone(), write)?)?;
+  descriptor.set("enumerable", true)?;
+  descriptor.set("configurable", true)?;
+  descriptors.set(name, descriptor)
 }
 
 /// The plain members of `testInfo`.
@@ -204,13 +253,7 @@ fn set_members<'js>(ctx: &Ctx<'js>, obj: &Object<'js>, info: &TestInfoData) -> r
   obj.set("tags", info.tags.clone())?;
   obj.set("outputDir", info.output_dir.as_str())?;
   obj.set("snapshotDir", info.snapshot_dir.as_str())?;
-  obj.set("snapshotSuffix", info.snapshot_suffix.as_str())?;
-  lend_config(obj, &info.config)?;
-  // A config without projects runs Playwright's one unnamed project, so
-  // `testInfo.project` is always there, its name empty.
-  let project = Object::new(ctx.clone())?;
-  project.set("name", info.project_name.as_deref().unwrap_or_default())?;
-  obj.set("project", project)
+  obj.set("snapshotSuffix", info.snapshot_suffix.as_str())
 }
 
 /// `testInfo.timeout`, once the running test has asked for another.
@@ -245,11 +288,17 @@ pub(super) fn open_current(
     TestInfoJs {
       bridge: Arc::clone(&bridge),
       annotations: annotations.clone(),
+      config: world.info.config.clone(),
+      project: world.info.project.clone(),
+      project_name: world.info.project_name.clone(),
     },
   )
   .map_err(se)?;
   let info: Object<'_> = info.as_object().ok_or_else(|| se("testInfo is no object"))?.clone();
   set_members(ctx, &info, &world.info).map_err(se)?;
+  if let Some(documents) = with_test_registry(ctx, |r| r.documents.clone())? {
+    documents.add_to(ctx, &info).map_err(se)?;
+  }
   let fixtures = Object::new(ctx.clone()).map_err(se)?;
   fixtures.set("testInfo", info.clone()).map_err(se)?;
   // Every bare `expect(...)` of the test starts from its project's settings.

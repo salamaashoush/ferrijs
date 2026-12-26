@@ -491,7 +491,18 @@ async fn resume(
 ///
 /// When the VM has shut down or the test registry is missing.
 pub async fn teardown_worker_fixtures(vm: &ferrijs::VmHandle) -> Result<Vec<Thrown>, ScriptError> {
+  teardown_worker_fixtures_within(vm, None).await
+}
+
+/// With a limit, which a realm that was halted runs again for.
+pub(crate) async fn teardown_worker_fixtures_within(
+  vm: &ferrijs::VmHandle,
+  budget: Option<super::Budget>,
+) -> Result<Vec<Thrown>, ScriptError> {
   ferrijs::vm_with!(vm => |ctx| {
+    if let Some(budget) = &budget {
+      budget.begin();
+    }
     let mut failures = Vec::new();
     loop {
       // Highest registration index first: within an extend chain that is
