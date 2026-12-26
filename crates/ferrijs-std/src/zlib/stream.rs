@@ -10,6 +10,7 @@ use super::engine::{Engine, Fault, Moved, all_with};
 use super::options::{Options, buffer_too_large, small};
 use super::{throw, trailing_junk};
 use crate::buffer::Buffer;
+use crate::buffer::coding::{memory, place};
 use crate::node::check;
 use crate::node::net::args::{invoke, is, made};
 use crate::utils::native::{Native, apply, caught, getter, methods, spread};
@@ -52,6 +53,20 @@ pub(super) fn prototypes<'js>(ctx: &Ctx<'js>) -> Result<Base<'js>> {
   getter(&any, false, "_closed", |call| {
     let this: Object<'_> = call.this().get()?;
     call.answer(working(&this)?.is_none())
+  })?;
+  // Every stream of Node's has them, which here nothing but such a package asks for.
+  getter(&any, false, "_outOffset", |call| call.answer(0))?;
+  getter(&any, false, "_outBuffer", |call| {
+    let this: Object<'_> = call.this().get()?;
+    let made = match working(&this)? {
+      Some(held) => Buffer(vec![0; held.borrow().chunk]).into_js(call.ctx())?,
+      None => return call.undefined(),
+    };
+    this.prop(
+      "_outBuffer",
+      rquickjs::object::Property::from(made.clone()).configurable().writable(),
+    )?;
+    Ok(made)
   })?;
   let zlib = Object::new_proto(ctx.clone(), Some(&any))?;
   methods(&zlib, false, &[("params", 3, PARAMS)])?;
@@ -105,6 +120,67 @@ impl<'js> Trace<'js> for Working<'js> {
       pass.chunk.trace(tracer);
       pass.done.trace(tracer);
     }
+  }
+}
+
+/// What Node's own handle has that packages call, such as those that unpack an image at
+/// once: `stream._handle.writeSync(...)`.
+#[rquickjs::methods(rename_all = "camelCase")]
+impl<'js> Working<'js> {
+  /// Unpack or pack `size` bytes of `from` into `room` bytes of `to`, and answer how many
+  /// of each are left over. Node writes that to the stream's `_writeState`, as it did not
+  /// always: whoever reads it there looks at the answer first.
+  #[allow(clippy::too_many_arguments)] // Node's.
+  pub fn write_sync(
+    &mut self,
+    ctx: Ctx<'js>,
+    flush: i32,
+    from: Value<'js>,
+    start: usize,
+    size: usize,
+    to: Value<'js>,
+    offset: usize,
+    room: usize,
+  ) -> Result<Vec<usize>> {
+    let part = |value: &Value<'js>, start: usize, size: usize| {
+      let (place, length) = place(Ref::of(value)).unwrap_or((std::ptr::null_mut(), 0));
+      if start.checked_add(size).is_none_or(|end| end > length) {
+        return Err(rquickjs::Exception::throw_range(
+          &ctx,
+          "The part is out of the buffer's bounds",
+        ));
+      }
+      Ok(if size == 0 {
+        (std::ptr::null_mut(), 0)
+      } else {
+        (place.wrapping_add(start), size)
+      })
+    };
+    let (from, to) = (part(&from, start, size)?, part(&to, offset, room)?);
+    let Some(engine) = &mut self.engine else {
+      let message = "zlib binding closed, or a write is in progress";
+      return Err(crate::node::coded(&ctx, "Error", "ERR_INTERNAL_ASSERTION", message));
+    };
+    let is_apart = from.0.wrapping_add(from.1) <= to.0 || to.0.wrapping_add(to.1) <= from.0;
+    // SAFETY: within two live buffers, and no script runs before they are done with. What
+    // is written is nowhere in what is read.
+    #[allow(unsafe_code)]
+    let moved = unsafe {
+      if is_apart {
+        engine.run(memory(from), memory(to), flush)
+      } else {
+        let copy = memory(from).to_vec();
+        engine.run(&copy, memory(to), flush)
+      }
+    };
+    let moved = moved.map_err(|fault| throw(&ctx, &fault))?;
+    Ok(vec![size - moved.taken, room - moved.given])
+  }
+
+  pub fn close(&mut self) {
+    self.is_closed = true;
+    self.engine = None;
+    self.waiting = None;
   }
 }
 
