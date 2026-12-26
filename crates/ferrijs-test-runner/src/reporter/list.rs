@@ -342,6 +342,14 @@ mod tests {
   use std::time::{Duration, SystemTime};
 
   use super::*;
+
+  /// Whatever this console can show.
+  fn with_marks(term: Term) -> ListReporter {
+    ListReporter {
+      marks: MARKS,
+      ..ListReporter::new(term)
+    }
+  }
   use crate::model::{ExpectedStatus, StepStatus, TestFailure, TestStep};
   use crate::reporter::api::RunPreamble;
   use crate::reporter::base::{Out, Screen};
@@ -421,7 +429,7 @@ mod tests {
   /// Drive a whole run and return everything the reporter printed.
   async fn run(configure: impl FnOnce(ListReporter) -> ListReporter, events: Vec<ReporterEvent>) -> String {
     let (out, held) = Out::buffer();
-    let mut reporter = configure(ListReporter::new(Term::plain(out)));
+    let mut reporter = configure(with_marks(Term::plain(out)));
     let started = ReporterEvent::RunStarted {
       total_tests: 3,
       num_workers: 2,

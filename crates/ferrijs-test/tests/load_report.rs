@@ -22,7 +22,7 @@ const WAIT: &str = "{ const end = performance.now() + 20; while (performance.now
 
 fn project() -> (tempfile::TempDir, PathBuf) {
   let dir = tempfile::tempdir().expect("folder");
-  let root = std::fs::canonicalize(dir.path()).expect("root");
+  let root = dunce::canonicalize(dir.path()).expect("root");
   let log = |name: &str| format!("(globalThis.ran ??= []).push('{name}');");
   let files = [
     (

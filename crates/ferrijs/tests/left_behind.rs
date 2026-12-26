@@ -2,9 +2,13 @@
 //! What a run leaves in its realm runs after it, with no budget of a run's. None of
 //! it may keep the realm for itself, and a realm that broke says so.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use ferrijs::extension::FnExtension;
 use ferrijs::{Limits, RunOptions, Runtime, ScriptErrorKind};
+use rquickjs::function::Func;
 
 async fn realm(limits: Limits) -> Runtime {
   Runtime::builder().limits(limits).build().await.expect("a realm")
@@ -218,10 +222,23 @@ async fn a_run_lends_its_budget_to_nobody() {
     "while (true) {}",
     "const items = new Uint8Array(1 << 24); while (true) items.indexOf(1)",
   ] {
-    let realm = realm(brief()).await;
-    let left = format!("setTimeout(() => {{ {spin} }}, 1); return 0");
+    let spins = Arc::new(AtomicBool::new(false));
+    let begun = Arc::clone(&spins);
+    let tells = FnExtension::new("spins", move |ctx: &rquickjs::Ctx<'_>| {
+      let begun = Arc::clone(&begun);
+      let tell = Func::from(move || begun.store(true, Ordering::SeqCst));
+      ctx.globals().set("spins", tell)
+    });
+    let realm = Runtime::builder().limits(brief()).extension(tells).build();
+    let realm = realm.await.expect("a realm");
+    let left = format!("setTimeout(() => {{ spins(); {spin} }}, 1); return 0");
     assert!(eval(&realm, &left).await.result.is_ok());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // One that only begins while the run is there would be a part of it.
+    let waited = Instant::now();
+    while !spins.load(Ordering::SeqCst) {
+      assert!(waited.elapsed() < Duration::from_secs(20), "the timer never came");
+      tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     let options = |timeout| RunOptions {
       timeout,
       ..RunOptions::default()

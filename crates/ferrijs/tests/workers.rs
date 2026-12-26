@@ -33,6 +33,11 @@ async fn eval(source: &str) -> Value {
   eval_in(&realm(Permissions::none(), &Workers::up_to(8)).await, source).await
 }
 
+/// A path as a script can have it in a string, on Windows too.
+fn in_script(path: &std::path::Path) -> String {
+  path.display().to_string().replace('\\', "/")
+}
+
 #[tokio::test]
 async fn it_runs_tells_and_ends() {
   let source = "return [
@@ -107,7 +112,7 @@ async fn it_may_do_what_the_realm_may_and_no_more() {
   std::fs::write(&file, "text").expect("file");
   let source = format!(
     "return (await all(`const {{ parentPort }} = require('worker_threads'); try {{ parentPort.postMessage(require('fs').readFileSync('{}', 'utf8')) }} catch (e) {{ parentPort.postMessage('refused') }}`))[1][1]",
-    file.display()
+    in_script(&file)
   );
   let workers = Workers::up_to(4);
   assert_eq!(
@@ -132,7 +137,7 @@ async fn its_file_is_one_that_the_realm_could_load() {
   let source = format!(
     "const run = async (name) => {{ const worker = new Worker(`{}/${{name}}`); const told = []; worker.on('message', (m) => told.push(m)); worker.on('error', () => told.push('refused'));
        await new Promise((done) => worker.on('exit', done)); return told }}; return [await run('in/own.js'), await run('out.js')]",
-    dir.display()
+    in_script(&dir)
   );
   let anywhere = ModulePolicy::new(dir.join("in"));
   let mut jailed = anywhere.clone();
