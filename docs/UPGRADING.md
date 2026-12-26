@@ -21,6 +21,7 @@
   a limit that was just enough may be too small now. Running out ends the run as
   `MemoryLimit` at once, wherever it happens; within a chain of promises it used to
   wait for the deadline and end as `Timeout`.
+- **Rust 1.101 is needed** to build it.
 - **mimalloc is 3.7.** Cargo links one copy of it, so a host that depends on
   `mimalloc` or `libmimalloc-sys` itself has to ask for `3.7` as well.
 - **A plan can have tests that something else runs**, such as a harness binary:

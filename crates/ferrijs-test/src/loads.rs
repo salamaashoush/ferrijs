@@ -201,7 +201,7 @@ pub(crate) fn report(
   let evaluate_ms = ran.iter().map(|(_, time)| ms(time.own)).sum();
   // An importer is done after all that it was the first to import.
   for (id, time) in ran {
-    let by = time.imported_by.as_deref().map(&own_name);
+    let by = time.imported_by.as_deref().map(own_name);
     let total = modules.get_mut(&id).map(|module| {
       module.cost.evaluate_ms += ms(time.own);
       module.evaluate_total_ms += ms(time.own);
