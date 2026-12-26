@@ -12,8 +12,11 @@ pub mod compression;
 pub mod form_data;
 pub mod js_iterator;
 pub mod messaging;
+mod near;
 pub mod performance;
 pub mod performance_observer;
+pub(crate) mod post;
+pub mod shared;
 pub mod timers;
 #[cfg(feature = "urlpattern")]
 pub mod url_pattern;
@@ -91,6 +94,7 @@ pub fn init_base(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
 
   globals.set("structuredClone", Func::from(clone::structured_clone))?;
   globals.set("reportError", Func::from(messaging::report_error))?;
+  shared::install_atomics(ctx)?;
   Ok(())
 }
 

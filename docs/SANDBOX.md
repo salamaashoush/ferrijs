@@ -215,6 +215,12 @@ one may take is bounded by what the memory limit lets it work on.
   it installs; the model governs what the standard library and `fetch`
   do, and gives an extension the same `check_*` functions to call.
   Whether it calls them is the extension's discipline.
+- **A worker is a realm of the same trust.** It starts with a copy of the policy as it is
+  at that moment, so it can do no more than the script that started it. A `revoke` after
+  that reaches the realm it is made on and not its workers: revoke first, or allow none.
+  Each has a thread, and a heap as large as the realm's, which is why there are none
+  unless the host says how many. With memory to share, a worker that counts is a clock:
+  `clock_resolution` does not hold against it, and `strict` has no workers.
 - **Two trust levels need two realms.** There is no way to run one
   function under a narrower policy than the code around it, on purpose.
 

@@ -1,4 +1,6 @@
-//! `node:perf_hooks`: the performance timeline, which is global as well.
+//! `node:perf_hooks`: the performance timeline, which is global as well, and histograms.
+
+mod histogram;
 
 use rquickjs::module::{Declarations, Exports, ModuleDef};
 use rquickjs::{Ctx, Object, Result, Value};
@@ -13,6 +15,7 @@ pub(crate) const MEMBERS: &[&str] = &[
   "PerformanceObserver",
   "PerformanceObserverEntryList",
   "performance",
+  "createHistogram",
 ];
 
 pub struct PerfHooksModule;
@@ -32,7 +35,9 @@ impl ModuleDef for PerfHooksModule {
       for name in MEMBERS {
         default.set(*name, globals.get::<_, Value<'js>>(*name)?)?;
       }
-      Ok(())
+      let held = [histogram::prototype(ctx)?.into_value()];
+      let create = crate::utils::native::native(ctx, "createHistogram", 0, &held, histogram::create)?;
+      default.set("createHistogram", create)
     })
   }
 }

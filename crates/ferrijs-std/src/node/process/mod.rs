@@ -129,6 +129,8 @@ pub struct ProcessOptions {
   /// Whether `process.stdin` is this process's own. It is a stream that has
   /// ended otherwise: nothing is typed at an embedded script.
   pub stdin: bool,
+  /// What `process.stdin` reads in place of this process's own, in a worker.
+  pub input: Option<super::worker_threads::OwnInput>,
   /// Whether the script hears the signals this process is sent, as it asks to with
   /// `process.on('SIGINT')`. An embedded one asks in vain, since they are for its
   /// host.
@@ -258,6 +260,7 @@ impl std::fmt::Debug for ProcessOptions {
       .field("exec_path", &self.exec_path)
       .field("exec_argv", &self.exec_argv)
       .field("stdin", &self.stdin)
+      .field("input", &self.input.is_some())
       .field("signals", &self.signals)
       .field("output", &self.output)
       .field("channel", &self.channel.is_some())
@@ -519,7 +522,7 @@ fn build(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
   })?;
 
   if options.stdin {
-    crate::utils::userdata::keep(ctx, OwnInput);
+    crate::utils::userdata::keep(ctx, OwnInput(options.input.clone()));
   }
   if let Some(output) = &options.output {
     for (name, is_terminal) in ["stdout", "stderr"].into_iter().zip(output.terminals) {
@@ -539,8 +542,13 @@ fn build(ctx: &Ctx<'_>, options: &ProcessOptions) -> rquickjs::Result<()> {
 }
 
 /// Whether a script may read what this process does.
-#[derive(rquickjs::JsLifetime)]
-struct OwnInput;
+struct OwnInput(Option<super::worker_threads::OwnInput>);
+
+// SAFETY: holds no value of a script's.
+#[allow(unsafe_code)]
+unsafe impl rquickjs::JsLifetime<'_> for OwnInput {
+  type Changed<'to> = OwnInput;
+}
 
 /// This process's own input, which is read once somebody wants it.
 fn own_input<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
@@ -553,11 +561,16 @@ fn own_input<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   options.set("writable", false)?;
   let class: rquickjs::function::Constructor<'js> = net.socket.get("constructor")?;
   let stdin: Object<'js> = class.construct((options,))?;
-  let own = super::net::Stream::Reads(Box::new(tokio::io::stdin()));
+  let given = ctx.userdata::<OwnInput>().and_then(|own| own.0.clone());
+  let is_terminal = given.is_none() && std::io::stdin().is_terminal();
+  let own = super::net::Stream::Reads(match given.and_then(|given| given.take()) {
+    Some(given) => Box::new(given),
+    None => Box::new(tokio::io::stdin()),
+  });
   let handle = super::net::over(ctx, own, super::net::hears(ctx, &stdin)?)?;
   super::net::adopt(&net, &stdin, &handle.into_value())?;
   stdin.set("fd", 0)?;
-  stdin.set("isTTY", std::io::stdin().is_terminal())?;
+  stdin.set("isTTY", is_terminal)?;
   Ok(stdin)
 }
 

@@ -114,6 +114,14 @@ impl ConsoleSlot {
     self
   }
 
+  /// Add a line to what is printed now, from any thread.
+  pub(crate) fn push(&self, level: ConsoleLevel, message: &str) {
+    if self.is_enabled() {
+      let capture = self.capture.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+      capture.push(level, message);
+    }
+  }
+
   #[inline]
   pub(crate) fn is_enabled(&self) -> bool {
     self.enabled.load(Ordering::Relaxed)

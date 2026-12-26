@@ -145,6 +145,7 @@ pub struct ProcessOptions {
 /// Everything a [`Runtime`] is built from. Assembled by [`Builder`].
 // Independent feature/global toggles built incrementally via `Builder`.
 #[allow(clippy::struct_excessive_bools)]
+#[derive(Clone)]
 pub struct Config {
   pub limits: Limits,
   pub console: ConsoleOptions,
@@ -195,6 +196,10 @@ pub struct Config {
   pub fail_on_unhandled_rejection: bool,
   /// What `process.exit(code)` calls. See [`Builder::on_exit`].
   pub on_exit: Option<ferrijs_std::node::process::ExitHook>,
+  /// The workers a script may start. See [`Builder::workers`].
+  pub workers: Option<crate::worker::Workers>,
+  /// What makes the realm that of a worker.
+  pub(crate) birth: Option<Arc<crate::worker::Birth>>,
 }
 
 impl std::fmt::Debug for Config {
@@ -273,6 +278,8 @@ impl Default for Builder {
         on_uncaught: None,
         fail_on_unhandled_rejection: false,
         on_exit: None,
+        workers: None,
+        birth: None,
       },
       modules: None,
       #[cfg(feature = "fetch")]
@@ -283,6 +290,30 @@ impl Default for Builder {
 }
 
 impl Builder {
+  pub(crate) fn from_config(config: Config) -> Self {
+    Self {
+      modules: Some(config.modules.clone()),
+      #[cfg(feature = "fetch")]
+      fetch: match &config.fetch {
+        Some(backend) => FetchChoice::Custom(Arc::clone(backend)),
+        None => FetchChoice::Disabled,
+      },
+      cluster: None,
+      config,
+    }
+  }
+
+  /// Let the script start workers, with `Worker` of `node:worker_threads`. Without this
+  /// one is refused.
+  ///
+  /// A worker is a realm built as this one is, on a thread of its own, with what this
+  /// one may do at that moment and no more. It ends with this one.
+  #[must_use]
+  pub fn workers(mut self, workers: crate::worker::Workers) -> Self {
+    self.config.workers = Some(workers);
+    self
+  }
+
   #[must_use]
   pub fn limits(mut self, limits: Limits) -> Self {
     self.config.limits = limits;
@@ -434,6 +465,7 @@ impl Builder {
     self.config.fs_global = false;
     self.config.install_process = false;
     self.config.install_require = false;
+    self.config.workers = None;
     self.modules = Some(ModulePolicy::new(std::path::PathBuf::new()).no_builtins().no_files());
     #[cfg(feature = "fetch")]
     {
@@ -1046,7 +1078,11 @@ impl Runtime {
     let identity = config.identity.clone();
     #[cfg(feature = "napi")]
     let napi_enabled = config.napi;
-    let mut env = permissions.permissions().env_snapshot();
+    let birth = config.birth.clone();
+    let mut env = match &birth {
+      Some(birth) => birth.env.clone(),
+      None => permissions.permissions().env_snapshot(),
+    };
     for (k, v) in &config.process.extra_env {
       if let Some(entry) = env.iter_mut().find(|(ek, _)| ek == k) {
         entry.1.clone_from(v);
@@ -1066,6 +1102,7 @@ impl Runtime {
       exec_path: config.process.exec_path.clone(),
       exec_argv: config.process.exec_argv.clone(),
       stdin: config.process.stdin,
+      input: birth.as_ref().and_then(|birth| birth.input.clone()),
       signals: config.process.signals,
       output: config.process.output.clone(),
       channel: config.process.channel.clone(),
@@ -1101,10 +1138,23 @@ impl Runtime {
 
     let weight = Weight::new(memory_limit);
     let install_weight = Arc::clone(&weight);
+    let threads = config.workers.clone().map(|workers| {
+      let mut config = config.clone();
+      config.birth = None;
+      Arc::new(crate::worker::Starter {
+        config,
+        workers,
+        console: Arc::clone(&console_slot),
+      })
+    });
+    let halts = Arc::clone(&timeout);
+    let blocks = arenas.blocks();
 
     let installed: Result<Result<(), ScriptError>, ScriptError> = vm_with!(vm => |ctx| {
       ferrijs_std::utils::userdata::keep(&ctx, VmHandleUd(ud_vm));
       install_weight.install(&ctx);
+      ferrijs_std::utils::userdata::keep(&ctx, blocks);
+      ferrijs_std::utils::userdata::keep(&ctx, ferrijs_std::web::shared::Halts(Arc::new(move || halts.halts())));
       ferrijs_std::utils::userdata::keep(&ctx, RegistryUd(Arc::clone(&install_registry)));
       #[allow(unsafe_code)]
       {
@@ -1118,6 +1168,12 @@ impl Runtime {
       let language = realm.only_globals.is_some().then(|| crate::realm::own_names(&ctx)).transpose();
       crate::host::prepare(&ctx);
       ferrijs_std::permissions::install(&ctx, permissions);
+      if let Some(seed) = birth.and_then(|birth| birth.seed()) {
+        seed.install(&ctx);
+      }
+      if let Some(threads) = threads {
+        ferrijs_std::node::worker_threads::allow(&ctx, threads);
+      }
       ferrijs_std::identity::set(&ctx, identity);
       crate::script_cache::install(&ctx, script_cache);
       crate::uncaught::install(&ctx, install_uncaught, on_uncaught, uncaught_redactor);
@@ -1267,6 +1323,13 @@ impl Runtime {
       Some(sink) => capture.with_sink(Arc::clone(sink)),
       None => capture,
     }
+  }
+
+  /// End the realm, and wait until it has let go of all that it held.
+  pub async fn close(self) {
+    let vm = self.vm.clone();
+    drop(self);
+    let _ = tokio::time::timeout(crate::worker::PARTING, vm.closed()).await;
   }
 
   /// The realm's event-loop handle. Cloneable; a host keeps one to

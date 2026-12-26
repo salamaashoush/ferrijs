@@ -50,6 +50,8 @@ pub(crate) struct Watch {
   all_held: AtomicU32,
   opened: AtomicU32,
   pending: AtomicBool,
+  /// The block a buffer is leaving the realm with. See [`ferrijs_std::utils::loose`].
+  parting: Arc<AtomicPtr<u8>>,
   /// Null until the realm wants arenas held, and for one that does not.
   runtime: AtomicPtr<qjs::JSRuntime>,
 }
@@ -60,6 +62,14 @@ impl Watch {
     // SAFETY: a live context, asked for its runtime.
     let runtime = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
     self.runtime.store(runtime, Relaxed);
+  }
+
+  /// What moves a buffer out of the realm.
+  pub(crate) fn blocks(&self) -> ferrijs_std::utils::loose::Blocks {
+    ferrijs_std::utils::loose::Blocks {
+      parting: Arc::clone(&self.parting),
+      free: crate::alloc::free_block,
+    }
   }
 
   fn lose(&self, class: usize) {
@@ -184,6 +194,10 @@ unsafe impl<A: Allocator> Allocator for Watched<A> {
 
   #[inline]
   unsafe fn dealloc(&mut self, ptr: *mut u8) {
+    if ptr == self.watch.parting.load(Relaxed) && !ptr.is_null() {
+      self.watch.parting.store(std::ptr::null_mut(), Relaxed);
+      return;
+    }
     if !ptr.is_null()
       && let Some(place) = self.newest.iter_mut().find(|known| **known == ptr)
     {

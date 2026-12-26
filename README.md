@@ -32,7 +32,7 @@ println!("{:?} in {}ms", run.result, run.duration_ms);
 - **The web platform**: `fetch`, `Headers`, `Request`, `Response`, `WebSocket`, the
   Streams API, `URL`, `URLSearchParams`, `TextEncoder` / `TextDecoder`,
   `crypto` (WebCrypto with ML-DSA, ML-KEM, SHA-3 and the classics),
-  `AbortController`, `Event` / `EventTarget`, `MessageChannel`,
+  `AbortController`, `Event` / `EventTarget`, `MessageChannel`, `BroadcastChannel`,
   `URLPattern`, `Blob`, `File`, `FormData`, `structuredClone`, `atob` /
   `btoa`, `performance`, the compression streams, the timers,
   `queueMicrotask`, `reportError`, `console`.
@@ -43,7 +43,8 @@ println!("{:?} in {}ms", run.result, run.duration_ms);
   `child_process` (under the `run`
   grant), `stream` (and `stream/promises`, `stream/consumers`),
   `stream/web`, `querystring`, `util/types`, `constants`, `string_decoder`, `timers`, `perf_hooks`, `tty`,
-  `diagnostics_channel`, `readline`, `process`; `require()` for the CommonJS
+  `diagnostics_channel`, `readline`, `process`, `worker_threads` (as many as the host
+  allows); `require()` for the CommonJS
   spelling; `process` with `env`, `cwd()`, `hrtime`, `nextTick`,
   `permission.has()` and `permission.drop()`.
 - **`Intl`**, with the `intl` feature: `Collator`, `NumberFormat`,

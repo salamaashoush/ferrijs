@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
-use ferrijs::js::{self, Coerced, Ctx, Function, Object, This};
 use ferrijs::{
   ConsoleEntry, ConsoleLevel, ConsoleSink, Limits, ModulePolicy, Permissions, RealmOptions, RunOptions, Runtime,
 };
@@ -64,6 +63,9 @@ enum Command {
     realm: Realm,
   },
 }
+
+/// How many workers a program may have at a time. Node has no limit but the system's.
+const MOST_WORKERS: usize = 256;
 
 /// What the realm may reach. Nothing, unless a flag says otherwise.
 // A command line is a bag of switches; splitting them into structs would
@@ -216,6 +218,8 @@ impl Realm {
     if self.no_builtins {
       modules = modules.no_builtins();
     }
+    let workers = ferrijs::Workers::up_to(MOST_WORKERS).loading(Arc::new(load_worker));
+    let builder = builder.workers(workers);
     builder.permissions(permissions).modules(modules).realm(RealmOptions {
       eval: !self.no_eval,
       freeze_intrinsics: self.freeze_intrinsics,
@@ -312,34 +316,6 @@ fn parse_args(raw: &[String]) -> Vec<serde_json::Value> {
 /// A run that is over, with the realm it ran in.
 type Finished = (Runtime, ferrijs::Run<serde_json::Value>);
 
-/// What a `CommonJS` file finds in its scope. The script runs in one of its own,
-/// so these are globals that it may put others in the place of.
-fn name_script(ctx: &ferrijs::js::Ctx<'_>, file: &std::path::Path) -> ferrijs::js::Result<()> {
-  use ferrijs::js::Object;
-
-  let (name, dir) = (
-    file.to_string_lossy(),
-    file
-      .parent()
-      .map_or_else(Default::default, std::path::Path::to_string_lossy),
-  );
-  let globals = ctx.globals();
-  let (module, exports) = (Object::new(ctx.clone())?, Object::new(ctx.clone())?);
-  module.set("id", ".")?;
-  module.set("path", &*dir)?;
-  module.set("filename", &*name)?;
-  module.set("loaded", false)?;
-  module.set("children", ferrijs::js::Array::new(ctx.clone())?)?;
-  module.set("exports", exports.clone())?;
-  let require: Object<'_> = globals.get("require")?;
-  require.set("main", module.clone())?;
-  module.set("require", require)?;
-  globals.set("module", module)?;
-  globals.set("exports", exports)?;
-  globals.set("__filename", &*name)?;
-  globals.set("__dirname", &*dir)
-}
-
 async fn run_file(file: PathBuf, args: Vec<String>, realm: Realm) -> Result<Finished, String> {
   run_file_with(file, args, &realm, true).await
 }
@@ -380,7 +356,7 @@ async fn run_file_with(file: PathBuf, args: Vec<String>, realm: &Realm, stream: 
     rt.eval_module(&module, &args, RunOptions::default().until_idle()).await
   } else {
     if !realm.strict {
-      rt.with_sync(move |ctx| name_script(ctx, &file))
+      rt.with_sync(move |ctx| ferrijs::program::name_script(ctx, &file))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
@@ -393,82 +369,32 @@ async fn run_file_with(file: PathBuf, args: Vec<String>, realm: &Realm, stream: 
 /// End a program that ran to its end as Node does: its `exit` listeners hear
 /// about it, and `process.exitCode` is what the process answers.
 async fn leave(rt: &Runtime, run: &ferrijs::Run<serde_json::Value>) {
-  if run.result.is_ok() {
-    while let Some(more) = before_exit(rt).await {
-      if let Err(error) = more {
-        complain(&error);
-        std::process::exit(1);
-      }
+  if run.result.is_ok()
+    && let Err(error) = rt.leave().await
+  {
+    complain(&error);
+    std::process::exit(1);
+  }
+}
+
+/// The file of a worker: TypeScript and ES modules are bundled, as the program is.
+fn load_worker(file: PathBuf, registry: Arc<ferrijs::ModuleRegistry>) -> ferrijs::worker::Loading {
+  Box::pin(async move {
+    let is_typescript = ferrijs_bundle::is_typescript_path(&file);
+    let source = std::fs::read_to_string(&file).unwrap_or_default();
+    if !is_typescript && !ferrijs_bundle::source_is_es_module(&source) {
+      return Ok(None);
     }
-    let left = rt.with_sync(|ctx| {
-      // `process.exit` does not come back, so what does is a listener's throw.
-      exit_if_heard(ctx).map_err(|error| js::CaughtError::from_error(ctx, error).to_string())
-    });
-    if let Ok(Err(thrown)) = left.await {
-      eprintln!("{thrown}");
-      std::process::exit(1);
-    }
-  }
-}
-
-/// Ask the `beforeExit` listeners whether there is more to do, and do it. `None`
-/// when there is not.
-async fn before_exit(rt: &Runtime) -> Option<Result<(), ferrijs::ScriptError>> {
-  let asked = rt
-    .run(
-      RunOptions::default(),
-      Box::new(|ctx| {
-        Box::pin(async move {
-          tell_before_exit(&ctx).map_err(|error| {
-            let caught = js::CaughtError::from_error(&ctx, error);
-            ferrijs::ScriptError::from_caught(&ctx, caught, "")
-          })
-        })
-      }),
-    )
-    .await;
-  match asked.result {
-    Ok(false) => None,
-    Ok(true) if rt.is_idle().await => None,
-    Ok(true) => {
-      let done = rt
-        .run(
-          RunOptions::default().until_idle(),
-          Box::new(|_| Box::pin(std::future::ready(Ok(())))),
-        )
-        .await;
-      Some(done.result)
-    },
-    Err(error) => Some(Err(error)),
-  }
-}
-
-/// Whether anybody was there to hear it.
-fn tell_before_exit(ctx: &Ctx<'_>) -> js::Result<bool> {
-  let Some(process) = ctx.globals().get::<_, Option<Object<'_>>>("process")? else {
-    return Ok(false);
-  };
-  let count: Function<'_> = process.get("listenerCount")?;
-  if count.call::<_, u32>((This(process.clone()), "beforeExit"))? == 0 {
-    return Ok(false);
-  }
-  let code = process.get::<_, Coerced<i32>>("exitCode").map_or(0, |code| code.0);
-  let emit: Function<'_> = process.get("emit")?;
-  emit.call::<_, ()>((This(process), "beforeExit", code))?;
-  Ok(true)
-}
-
-fn exit_if_heard(ctx: &Ctx<'_>) -> js::Result<()> {
-  let Some(process) = ctx.globals().get::<_, Option<Object<'_>>>("process")? else {
-    return Ok(());
-  };
-  let code = process.get::<_, Coerced<bool>>("exitCode")?.0;
-  let count: Function<'_> = process.get("listenerCount")?;
-  if code || count.call::<_, u32>((This(process.clone()), "exit"))? > 0 {
-    let exit: Function<'_> = process.get("exit")?;
-    exit.call::<_, ()>((This(process),))?;
-  }
-  Ok(())
+    let root = file.parent().map_or_default(PathBuf::from);
+    let name = file
+      .file_name()
+      .map_or_else(|| "worker.js".to_string(), |name| name.to_string_lossy().into_owned());
+    let bundler = Bundler::new(BundlerOptions::default(), registry, BytecodeCache::for_app("ferrijs"));
+    bundler
+      .compile(std::slice::from_ref(&file), &root, &name)
+      .await
+      .map(Some)
+  })
 }
 
 /// Every file in a realm of its own, at most `jobs` at a time, reported

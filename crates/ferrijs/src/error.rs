@@ -188,6 +188,13 @@ impl ScriptError {
     source: &str,
     line_offset: u32,
   ) -> Self {
+    match &caught {
+      rquickjs::CaughtError::Exception(thrown) => {
+        ferrijs_std::node::worker_threads::tell_error(thrown.as_object().as_value());
+      },
+      rquickjs::CaughtError::Value(thrown) => ferrijs_std::node::worker_threads::tell_error(thrown),
+      rquickjs::CaughtError::Error(_) => {},
+    }
     let mut err = Self::from_caught_unmapped(caught, source, line_offset);
     if let Some(stack) = err.stack.take() {
       err.stack = Some(crate::source_map::remap_stack(ctx, &stack));

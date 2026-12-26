@@ -220,6 +220,32 @@ A closure cannot say that what it returns is of the realm it was called in. A
 function that answers with a `Value`, an `Object` or a class is written as a
 `fn` with `'js` in its signature.
 
+## Workers
+
+`new Worker` of `node:worker_threads` is refused until the host says how many there may be:
+
+```rust,no_run
+# async fn start() -> Result<(), ferrijs::ScriptError> {
+use ferrijs::{Runtime, Workers};
+
+let workers = Workers::up_to(8);
+let rt = Runtime::builder().workers(workers.clone()).build().await?;
+assert_eq!(workers.live(), 0);
+# Ok(())
+# }
+```
+
+- Each is a realm on a thread of its own, built from the same configuration: extensions,
+  modules, limits, and the policy as it is at that moment. It ends with the realm that
+  started it.
+- A clone of `Workers` counts with the one it is of. Give the same one to every realm to
+  set one limit for the process.
+- `loading` has the host make a module of a worker's file, for TypeScript say.
+  `configured` changes the builder of each, to leave out an extension that is for one
+  realm alone.
+- An `ArrayBuffer` in the transfer list is moved, whoever allocated it, and what plain data
+  costs is about what making the objects does. `SharedArrayBuffer` costs nothing.
+
 ## Host state
 
 `ferrijs::host` keeps any `'static` value in the realm, found by its

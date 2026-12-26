@@ -53,6 +53,9 @@ async fn whatever_its_script_did() {
     "await new Response('x').text()",
     "new CompressionStream('gzip').writable.getWriter().write(new Uint8Array(9))",
     "await crypto.subtle.digest('SHA-256', new Uint8Array(1))",
+    "const { port1, port2 } = new MessageChannel(); port1.onmessage = () => hold(); port2.onmessage = () => hold();
+     const room = new BroadcastChannel('room'); room.onmessage = () => hold(); const { port1: a, port2: b } = new MessageChannel();
+     a.postMessage({ b }, [b]); port1.postMessage(1); Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0).value.then(() => hold())",
     "for (const name of ['assert', 'async_hooks', 'child_process', 'crypto', 'diagnostics_channel', 'dns', 'events',
        'fs', 'http', 'https', 'net', 'os', 'perf_hooks', 'stream', 'timers/promises', 'tls', 'url', 'util', 'zlib',
        'http2', 'v8', 'worker_threads'])

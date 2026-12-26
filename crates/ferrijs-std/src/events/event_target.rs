@@ -3,7 +3,6 @@ use std::rc::Rc;
 
 use rquickjs::atom::PredefinedAtom;
 use rquickjs::class::{Trace, Tracer};
-use rquickjs::function::Rest;
 use rquickjs::{Class, Ctx, JsLifetime, Object, Result, Value};
 
 use super::Event;
@@ -91,6 +90,9 @@ impl<'js> Listeners<'js> {
     if let Some(target) = Class::<EventTarget<'js>>::from_object(target) {
       return Some(target.borrow().listeners.clone());
     }
+    if let Some(port) = Class::<crate::web::messaging::Port<'js>>::from_object(target) {
+      return Some(port.borrow().listeners());
+    }
     let signal = Class::<crate::abort::AbortSignal<'js>>::from_object(target)?;
     Some(signal.borrow().listeners())
   }
@@ -173,6 +175,19 @@ impl<'js> Listeners<'js> {
       }
     }
     self.insert(kind, callback, Wanted::default(), true, None);
+  }
+
+  /// The names of the events that anybody listens to.
+  pub(crate) fn kinds(&self) -> Vec<String> {
+    let table = self.table.borrow();
+    table.kinds.iter().map(|(kind, _)| kind.to_string()).collect()
+  }
+
+  /// Whether `callback` is to be told once.
+  pub(crate) fn is_once(&self, kind: &str, callback: &Value<'js>) -> bool {
+    let table = self.table.borrow();
+    let known = table.kinds.iter().find(|(known, _)| **known == *kind);
+    known.is_some_and(|(_, list)| list.iter().any(|one| one.callback == *callback && one.wanted.once))
   }
 
   pub fn callbacks(&self, kind: &str) -> Vec<Value<'js>> {
@@ -312,7 +327,7 @@ fn can_listen<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<bool> {
   ))
 }
 
-fn add<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
+pub(crate) fn add<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
   let ctx = call.ctx();
   let known = listeners(&call)?;
   if call.count() < 2 {
@@ -392,7 +407,7 @@ fn warn_of_leak(call: &Call<'_, '_>, kind: &str, count: usize) -> Result<()> {
   crate::node::events::warn_for_target(ctx, &call.this(), kind, count, most)
 }
 
-fn remove<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
+pub(crate) fn remove<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
   let ctx = call.ctx();
   let known = listeners(&call)?;
   if call.count() < 2 {
@@ -454,14 +469,4 @@ pub(crate) fn follow_abort<'js>(signal: &Object<'js>, listener: &Value<'js>, on:
   let abort = rquickjs::String::from_str(signal.ctx().clone(), "abort")?.into_value();
   apply(&signal.get(method)?, signal.as_value(), &[abort, listener.clone()])?;
   Ok(())
-}
-
-/// Run `body` as a task of its own, after every microtask already queued. A
-/// realm built without timers has only the microtask queue.
-pub(crate) fn task<'js>(ctx: &Ctx<'js>, body: Value<'js>) -> Result<()> {
-  let timer: Value<'js> = ctx.globals().get("setTimeout")?;
-  match timer.as_function() {
-    Some(timer) => timer.call::<_, Value<'js>>((body, 0)).map(|_| ()),
-    None => crate::node::process::next_tick(ctx.clone(), body, Rest(vec![])),
-  }
 }

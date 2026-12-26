@@ -17,12 +17,14 @@ pub(crate) mod sysinfo;
 #[doc(hidden)]
 pub mod harden;
 #[doc(hidden)]
+pub(crate) mod inside;
 pub mod instance;
 pub(crate) mod iterate;
 pub(crate) mod kept;
 pub mod layout;
 #[doc(hidden)]
 pub mod literal;
+pub mod loose;
 /// For the crates beside this one, which make functions of their own.
 #[doc(hidden)]
 pub mod native;

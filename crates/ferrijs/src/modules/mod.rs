@@ -14,11 +14,13 @@ pub mod require;
 pub mod staged;
 
 pub use cjs::{CJS_PREFIX, RUNTIME as CJS_RUNTIME};
+pub(crate) use esm::run_file;
 #[doc(hidden)]
 pub use ferrijs_std::lowered::SPECIFIER as LOWERED;
 pub use file::{FileLoader, FileResolver, ModulePolicy};
 pub use registry::{DeclareFn, ModuleRegistry, NamespaceFn, NativeLoader, NativeModule, NativeResolver, ObjectModule};
 pub use require::RequireHook;
+pub(crate) use require::admit;
 pub use staged::{ModuleGraph, StagedLoader, StagedModule, StagedResolver, stage_graph};
 
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};

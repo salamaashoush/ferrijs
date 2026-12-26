@@ -23,6 +23,10 @@
   wait for the deadline and end as `Timeout`.
 - **mimalloc is 3.7.** Cargo links one copy of it, so a host that depends on
   `mimalloc` or `libmimalloc-sys` itself has to ask for `3.7` as well.
+- **Workers are off** until `Builder::workers` says how many there may be. See
+  [Workers](EMBEDDING.md#workers).
+- **`weight::buffer` and `weight::view`** ask for bytes that are `Send`, since a buffer may
+  leave with a message.
 - **Children end with their realm** unless the script detached or `unref`'d them.
 - **Features.** With `default-features = false`, name what you use: `crypto`,
   `brotli`, `zstd`, `net`, `tls`, `fetch`, `napi`, `urlpattern` and `watch` are each
@@ -234,8 +238,12 @@
   and required has two instances.
 - **The conditions of a package's `exports`** count in the order the package has them in,
   `module-sync` among them, and its `imports` (`#name`) are followed.
-- **`http2`, `v8` and `worker_threads`** can be imported, for the libraries that only ask
-  them something. See the gaps in `crates/ferrijs-std/README.md`.
+- **`http2` and `v8`** can be imported, for the libraries that only ask them something. See
+  the gaps in `crates/ferrijs-std/README.md`.
+- **`worker_threads`** has real workers, where the host allows them. Ports can be
+  transferred, `BroadcastChannel` and `Atomics.waitAsync` are there, and a transferred
+  `ArrayBuffer` of 16 KB or more is moved and not copied. A port that is sent over its own
+  channel closes that channel; it used to be refused.
 - **`AsyncLocalStorage`** keeps its store past an `await`.
 - **`console`** writes through `process.stdout.write` where a script put a function of
   its own there. The host's sink does not see those lines.

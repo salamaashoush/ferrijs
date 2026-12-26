@@ -4,6 +4,9 @@
 //! is sent, and one realm posts to another. It is version 16 of the format, and all since
 //! version 13 can be read, as well as what has no version. The bytes may come from
 //! anywhere: no length in them is believed before it is held against what is left.
+//!
+//! What stays in this process has a shorter form for what there is most of: a layout that
+//! objects share is there once, and numbers in a row are as they are in memory.
 
 use rquickjs::atom::PredefinedAtom;
 use rquickjs::function::Constructor;
@@ -14,6 +17,7 @@ use rustc_hash::FxHashMap;
 use crate::node::render::text_of;
 use crate::node::util::types::{Class as Kind, class_of};
 use crate::utils::chars::Text;
+use crate::utils::layout::Layouts;
 use crate::utils::raw::{Engine, Id, Key, Name, Own, Ref, Stack};
 
 const VERSION: u32 = 16;
@@ -21,10 +25,18 @@ const VERSION: u32 = 16;
 const OLDEST: u32 = 13;
 
 /// What each value starts with.
-mod tag {
+pub(super) mod tag {
   pub const VERSION: u8 = 0xff;
   pub const PADDING: u8 = 0;
   pub const COUNT: u8 = b'?';
+  /// Only within a process: an array in runs, the layout that objects are of from then
+  /// on, and an object of one.
+  pub const RUNS: u8 = 1;
+  pub const LAYOUT: u8 = 2;
+  pub const LAID_OUT: u8 = 3;
+  /// A string that is there again, and one that will be.
+  pub const TEXT_AGAIN: u8 = 4;
+  pub const KEPT_TEXT: u8 = 5;
   pub const HOLE: u8 = b'-';
   pub const UNDEFINED: u8 = b'_';
   pub const NULL: u8 = b'0';
@@ -107,19 +119,45 @@ const FOLLOWS: u32 = 1;
 /// The buffer under the view may grow.
 const GROWS: u32 = 2;
 
+/// What a run of an array is of.
+pub(super) mod run {
+  pub const INTS: u8 = 0;
+  pub const DOUBLES: u8 = 1;
+  pub const VALUES: u8 = 2;
+}
+
+/// The most names in a layout, and the most layouts, that are remembered. An object used
+/// as a table has a layout that no other has.
+pub(super) const LAYOUT_NAMES: usize = 32;
+pub(super) const LAYOUTS: usize = 256;
+
 /// What has been written so far, between one value and the next.
 #[derive(Default)]
 pub(crate) struct Written {
   pub bytes: Vec<u8>,
   /// The number of each object that was written, by where it is.
   numbers: FxHashMap<usize, u32>,
+  /// How many objects were written.
+  pub(super) count: u32,
   /// Buffers that go another way, by where they are, and what each is called there.
   pub transfers: FxHashMap<usize, u32>,
   /// Have the host write views, and not the buffers under them.
   pub views_are_hosts: bool,
+  /// Whether it is read in this process, by this version of it.
+  is_near: bool,
+  /// Whether any object was mentioned again.
+  pub has_repeats: bool,
 }
 
 impl Written {
+  /// To be read by [`Unread::near`].
+  pub fn near() -> Self {
+    Self {
+      is_near: true,
+      ..Self::default()
+    }
+  }
+
   /// Make room for `more` bytes. How many there will be is up to the script: it may name
   /// one long string a thousand times.
   pub fn room(&mut self, ctx: &Ctx<'_>, more: usize) -> Result<()> {
@@ -163,7 +201,64 @@ impl Written {
     Ok(())
   }
 
-  fn tag(&mut self, ctx: &Ctx<'_>, tag: u8) -> Result<()> {
+  /// The number of the object that is there, if it was written before. It has one from
+  /// now on.
+  pub(super) fn know(&mut self, address: usize) -> Option<u32> {
+    match self.numbers.entry(address) {
+      std::collections::hash_map::Entry::Occupied(known) => {
+        self.has_repeats = true;
+        Some(*known.get())
+      },
+      std::collections::hash_map::Entry::Vacant(place) => {
+        place.insert(self.count);
+        self.count += 1;
+        None
+      },
+    }
+  }
+
+  /// Be as before anything was written, but for what is transferred.
+  pub(super) fn forget(&mut self) {
+    self.bytes.clear();
+    self.numbers.clear();
+    self.count = 0;
+    self.has_repeats = false;
+  }
+
+  /// Start a run of an array. The answer is for [`Self::end_run`].
+  pub(super) fn begin_run(&mut self, ctx: &Ctx<'_>, kind: u8) -> Result<usize> {
+    self.room(ctx, 5)?;
+    self.bytes.push(kind);
+    self.bytes.extend_from_slice(&[0; 4]);
+    Ok(self.bytes.len() - 4)
+  }
+
+  pub(super) fn end_run(&mut self, place: usize, count: u32) {
+    self.bytes[place..place + 4].copy_from_slice(&count.to_ne_bytes());
+  }
+
+  /// One item of a run, with room for all of the `left` when there is none for it.
+  pub(super) fn item(&mut self, ctx: &Ctx<'_>, bytes: &[u8], left: u32) -> Result<()> {
+    if self.bytes.capacity() - self.bytes.len() < bytes.len() {
+      self.room(ctx, bytes.len() * left as usize)?;
+    }
+    self.bytes.extend_from_slice(bytes);
+    Ok(())
+  }
+
+  pub(super) fn plain_number(&mut self, ctx: &Ctx<'_>, number: f64) -> Result<()> {
+    self.room(ctx, 11)?;
+    if let Some(whole) = small(number) {
+      self.bytes.push(tag::INT);
+      // The sign at the lowest bit, so that what is near zero is short.
+      let folded = (whole.cast_unsigned() << 1) ^ (whole >> 31).cast_unsigned();
+      return self.number(ctx, u64::from(folded));
+    }
+    self.bytes.push(tag::DOUBLE);
+    self.double(ctx, number)
+  }
+
+  pub(super) fn tag(&mut self, ctx: &Ctx<'_>, tag: u8) -> Result<()> {
     self.room(ctx, 1)?;
     self.bytes.push(tag);
     Ok(())
@@ -258,6 +353,12 @@ pub(crate) trait WriteHost<'js> {
     Ok(None)
   }
 
+  /// The number that a buffer of `length` bytes goes by, for a host that sends it beside
+  /// the rest.
+  fn beside(&mut self, _ctx: &Ctx<'js>, _value: &Value<'js>, _length: usize) -> Result<Option<u32>> {
+    Ok(None)
+  }
+
   /// The error for what cannot be written.
   fn refuse(&mut self, ctx: &Ctx<'js>, message: String) -> Error;
 }
@@ -274,10 +375,28 @@ struct Writer<'c, 'js, 'h> {
   /// Where the names last written are, each at its atom's place: the objects of a list
   /// mostly have the same ones.
   names: [Option<(Key<'c>, usize, usize)>; NAMES],
+  /// The layouts there are so far, each by its names.
+  layouts: Vec<Box<[Key<'c>]>>,
+  by_names: FxHashMap<Box<[u32]>, usize>,
+  /// The one last used, which mostly is the next as well.
+  last: usize,
 }
 
 /// How many names are remembered.
 const NAMES: usize = 32;
+
+/// Write `value` for this process alone. What is plain data needs no host.
+pub(crate) fn write_near<'js>(
+  ctx: &Ctx<'js>,
+  to: &mut Written,
+  value: &Value<'js>,
+  host: &mut dyn WriteHost<'js>,
+) -> Result<()> {
+  if super::near::write(ctx, to, value)? {
+    return Ok(());
+  }
+  write(ctx, to, value, host, &mut Vec::new())
+}
 
 /// Write `value`. Every object in it goes to `kept`, where it is to stay for as long as
 /// more is written to the same place.
@@ -297,6 +416,9 @@ pub(crate) fn write<'c, 'js>(
     stack: Stack::new(engine),
     host,
     names: [const { None }; NAMES],
+    layouts: Vec::new(),
+    by_names: FxHashMap::default(),
+    last: 0,
   };
   // SAFETY: the value outlives the call.
   #[allow(unsafe_code)]
@@ -305,7 +427,7 @@ pub(crate) fn write<'c, 'js>(
 }
 
 /// The whole number that `number` is, unless it is a zero below zero.
-fn small(number: f64) -> Option<i32> {
+pub(super) fn small(number: f64) -> Option<i32> {
   #[allow(clippy::cast_possible_truncation)] // It is held against the number itself.
   let whole = number as i32;
   (f64::from(whole).to_bits() == number.to_bits()).then_some(whole)
@@ -353,15 +475,7 @@ impl<'c, 'js> Writer<'c, 'js, '_> {
   }
 
   fn plain_number(&mut self, number: f64) -> Result<()> {
-    self.to.room(self.ctx, 11)?;
-    if let Some(whole) = small(number) {
-      self.to.bytes.push(tag::INT);
-      // The sign at the lowest bit, so that what is near zero is short.
-      let folded = (whole.cast_unsigned() << 1) ^ (whole >> 31).cast_unsigned();
-      return self.to.number(self.ctx, u64::from(folded));
-    }
-    self.to.bytes.push(tag::DOUBLE);
-    self.to.double(self.ctx, number)
+    self.to.plain_number(self.ctx, number)
   }
 
   /// How long it is and its sign, then the digits, of 64 bits each.
@@ -390,20 +504,13 @@ impl<'c, 'js> Writer<'c, 'js, '_> {
 
   /// Whether an object was written before, which then is a mention of it.
   fn mention(&mut self, value: Ref<'_, 'c>) -> Result<bool> {
-    let next = u32::try_from(self.to.numbers.len()).map_err(|_| no_memory(self.ctx))?;
-    match self.to.numbers.entry(value.address() as usize) {
-      std::collections::hash_map::Entry::Occupied(known) => {
-        let known = *known.get();
-        self.tag(tag::AGAIN)?;
-        self.count(known as usize)?;
-        Ok(true)
-      },
-      std::collections::hash_map::Entry::Vacant(place) => {
-        place.insert(next);
-        self.kept.push(value.to_own());
-        Ok(false)
-      },
+    if let Some(known) = self.to.know(value.address() as usize) {
+      self.tag(tag::AGAIN)?;
+      self.count(known as usize)?;
+      return Ok(true);
     }
+    self.kept.push(value.to_own());
+    Ok(false)
   }
 
   fn object(&mut self, value: Ref<'_, 'c>) -> Result<()> {
@@ -432,6 +539,9 @@ impl<'c, 'js> Writer<'c, 'js, '_> {
       Kind::Object | Kind::Arguments | Kind::Namespace => {
         if self.host.is_host(&value.to_value(self.ctx))? {
           return self.host_object(value);
+        }
+        if self.to.is_near && self.laid_out(value)? {
+          return Ok(());
         }
         self.tag(tag::OBJECT)?;
         let count = self.properties(value, 0)?;
@@ -526,13 +636,126 @@ impl<'c, 'js> Writer<'c, 'js, '_> {
     Ok(())
   }
 
+  /// An object by its layout, where that is one to remember.
+  fn laid_out(&mut self, value: Ref<'_, 'c>) -> Result<bool> {
+    let keys = value.keys(false)?;
+    if keys.is_empty() || keys.len() > LAYOUT_NAMES || keys.iter().any(Id::is_index) {
+      return Ok(false);
+    }
+    let is_last = self.layouts.get(self.last).is_some_and(|names| {
+      names.len() == keys.len() && names.iter().zip(keys.iter()).all(|(name, id)| name.id() == id)
+    });
+    if !is_last {
+      let names: Box<[u32]> = keys.iter().map(Id::raw).collect();
+      if let Some(known) = self.by_names.get(&names) {
+        self.last = *known;
+      } else {
+        if self.layouts.len() == LAYOUTS {
+          return Ok(false);
+        }
+        self.tag(tag::LAYOUT)?;
+        self.count(keys.len())?;
+        for id in keys.iter() {
+          self.name(id)?;
+        }
+        self.last = self.layouts.len();
+        self.by_names.insert(names, self.last);
+        self.layouts.push(keys.iter().map(|id| id.hold(self.engine)).collect());
+      }
+    }
+    self.tag(tag::LAID_OUT)?;
+    self.count(self.last)?;
+    for id in keys.iter() {
+      let property = value.get(id)?;
+      if property.by_ref().is_undefined() && value.own(id)?.is_none() {
+        self.tag(tag::HOLE)?;
+      } else {
+        self.value(property.by_ref())?;
+      }
+    }
+    Ok(true)
+  }
+
+  /// The items of an array that has them all, in runs of a kind. The answer is whether
+  /// anything but numbers was among them.
+  fn runs(&mut self, value: Ref<'_, 'c>, length: u32) -> Result<bool> {
+    let mut has_values = false;
+    let mut at = 0;
+    let mut next = if length > 0 { Some(value.at(0)?) } else { None };
+    while let Some(first) = next.take() {
+      let number = first.by_ref().as_number();
+      let kind = match number {
+        Some(number) if small(number).is_some() => run::INTS,
+        Some(_) => run::DOUBLES,
+        None => run::VALUES,
+      };
+      let place = self.to.begin_run(self.ctx, kind)?;
+      let start = at;
+      let mut item = first;
+      loop {
+        let is_of_it = match (kind, item.by_ref().as_number()) {
+          (run::VALUES, None) => {
+            has_values = true;
+            // One that a getter took away since.
+            if item.by_ref().is_undefined() && value.len()? <= at {
+              self.tag(tag::HOLE)?;
+            } else {
+              self.value(item.by_ref())?;
+            }
+            true
+          },
+          (run::INTS, Some(number)) => match small(number) {
+            Some(whole) => {
+              self.to.item(self.ctx, &whole.to_ne_bytes(), length - at)?;
+              true
+            },
+            None => false,
+          },
+          (run::DOUBLES, Some(number)) => {
+            self.to.item(self.ctx, &number.to_ne_bytes(), length - at)?;
+            true
+          },
+          _ => false,
+        };
+        if !is_of_it {
+          next = Some(item);
+          break;
+        }
+        at += 1;
+        if at == length {
+          break;
+        }
+        item = value.at(at)?;
+      }
+      self.to.end_run(place, at - start);
+    }
+    Ok(has_values)
+  }
+
   fn array(&mut self, value: Ref<'_, 'c>) -> Result<()> {
     let length = value.len()?;
-    let indices = {
+    let (indices, all) = {
       let keys = value.keys(false)?;
-      keys.iter().take_while(|id| id.is_index()).count()
+      (keys.iter().take_while(|id| id.is_index()).count(), keys.len())
     };
     let is_dense = indices == length as usize;
+    if is_dense && self.to.is_near {
+      self.tag(tag::RUNS)?;
+      self.count(length as usize)?;
+      let has_values = self.runs(value, length)?;
+      // Nothing ran that could have changed it where all are numbers.
+      let count = if all == indices && !has_values {
+        0
+      } else {
+        let still = {
+          let keys = value.keys(false)?;
+          keys.iter().take_while(|id| id.is_index()).count()
+        };
+        self.properties(value, still)?
+      };
+      self.tag(tag::DENSE_END)?;
+      return self.count(count);
+    }
     self.tag(if is_dense { tag::DENSE } else { tag::SPARSE })?;
     self.count(length as usize)?;
     let count = if is_dense {
@@ -653,6 +876,13 @@ impl<'c, 'js> Writer<'c, 'js, '_> {
     #[allow(unsafe_code)]
     let is_fixed = unsafe { qjs::JS_IsImmutableArrayBuffer(value.raw()) } > 0;
     let buffer = ArrayBuffer::from_object(object).ok_or(Error::Unknown)?;
+    if limit.is_none()
+      && !is_fixed
+      && let Some(number) = self.host.beside(self.ctx, &value.to_value(self.ctx), buffer.len())?
+    {
+      self.tag(tag::TRANSFERRED)?;
+      return self.count(number as usize);
+    }
     self.tag(match limit {
       Some(_) => tag::GROWING_BUFFER,
       None if is_fixed => tag::FIXED_BUFFER,
@@ -699,6 +929,17 @@ impl<'c, 'js> Writer<'c, 'js, '_> {
     self.count(if follows { 0 } else { length })?;
     self.count(flags as usize)
   }
+}
+
+/// An `ArrayBuffer` of these bytes that may grow as far as `limit`.
+pub(crate) fn growing<'js>(ctx: &Ctx<'js>, bytes: &[u8], limit: usize) -> Result<Value<'js>> {
+  let class: Constructor<'js> = ctx.globals().get("ArrayBuffer")?;
+  let options = Object::new(ctx.clone())?;
+  #[allow(clippy::cast_precision_loss)] // One past 2^53 is refused all the same.
+  options.set("maxByteLength", limit as f64)?;
+  let made: Object<'js> = class.construct((bytes.len(), options))?;
+  fill(&made, bytes);
+  Ok(made.into_value())
 }
 
 /// Fill the memory of a buffer of just that length.
@@ -764,9 +1005,23 @@ pub(crate) struct Unread {
   count: u32,
   /// Read a view as version 13 may have it, which was wrong for a while.
   is_broken: bool,
+  /// Whether it was written by [`Written::near`].
+  is_near: bool,
+  /// Whether an object may be mentioned again, and is to be found then.
+  has_repeats: bool,
 }
 
 impl Unread {
+  /// What [`Written::near`] has become in another realm.
+  pub fn near(bytes: Vec<u8>, has_repeats: bool) -> Self {
+    Self {
+      version: VERSION,
+      is_near: true,
+      has_repeats,
+      ..Self::new(bytes)
+    }
+  }
+
   pub fn new(bytes: Vec<u8>) -> Self {
     Self {
       bytes,
@@ -774,6 +1029,8 @@ impl Unread {
       version: 0,
       count: 0,
       is_broken: false,
+      is_near: false,
+      has_repeats: true,
     }
   }
 
@@ -878,6 +1135,10 @@ struct Reader<'c, 'js, 'h> {
   objects: Own<'c>,
   stack: Stack<'c>,
   host: &'h mut dyn ReadHost<'js>,
+  /// The names of each layout, and how often there was an object of it.
+  layouts: Vec<(Box<[Key<'c>]>, usize)>,
+  held: Layouts,
+  texts: Vec<Own<'c>>,
 }
 
 /// Read the next value. `objects` is an array for those in it, which is to be the same
@@ -897,6 +1158,11 @@ pub(crate) fn read<'js>(
     objects: Own::from_value(objects.clone(), engine),
     stack: Stack::new(engine),
     host,
+    layouts: Vec::new(),
+    // SAFETY: the context outlives the call.
+    #[allow(unsafe_code)]
+    held: unsafe { Layouts::new(engine.raw()) },
+    texts: Vec::new(),
   };
   let mut read = reader.value();
   if matches!(read, Err(Error::Unknown)) && reader.from.version == 13 && !reader.from.is_broken {
@@ -929,6 +1195,9 @@ impl<'c, 'js> Reader<'c, 'js, '_> {
   }
 
   fn remember(&self, number: u32, object: Ref<'_, 'c>) -> Result<()> {
+    if !self.from.has_repeats {
+      return Ok(());
+    }
     self.objects.by_ref().put(number, object.to_own())
   }
 
@@ -995,6 +1264,21 @@ impl<'c, 'js> Reader<'c, 'js, '_> {
           return Err(Error::Unknown);
         }
         object
+      },
+      tag::RUNS if self.from.is_near => return self.runs(),
+      tag::LAYOUT if self.from.is_near => {
+        self.layout()?;
+        return self.any();
+      },
+      tag::LAID_OUT if self.from.is_near => return self.laid_out(),
+      tag::TEXT_AGAIN if self.from.is_near => {
+        let number = wrong(self.from.size())?;
+        wrong(self.texts.get(number))?.by_ref().to_own()
+      },
+      tag::KEPT_TEXT if self.from.is_near => {
+        let text = self.any()?;
+        self.texts.push(text.by_ref().to_own());
+        text
       },
       tag::SPARSE | tag::DENSE => return self.array(tag == tag::DENSE),
       tag::DATE => {
@@ -1195,6 +1479,125 @@ impl<'c, 'js> Reader<'c, 'js, '_> {
     Ok(None)
   }
 
+  fn layout(&mut self) -> Result<()> {
+    let count = wrong(self.from.size())?;
+    let mut names = Vec::with_capacity(count.min(LAYOUT_NAMES));
+    for _ in 0..count {
+      names.push(match self.plain_key()? {
+        Some(key) => key,
+        None => self.value()?.by_ref().key()?,
+      });
+    }
+    self.layouts.push((names.into(), 0));
+    Ok(())
+  }
+
+  fn laid_out(&mut self) -> Result<Own<'c>> {
+    let layout = wrong(self.from.size())?;
+    let (names, seen) = wrong(self.layouts.get_mut(layout))?;
+    let count = names.len();
+    *seen += 1;
+    if *seen == count * 2 && self.held.pays(count, *seen) {
+      let names: Vec<_> = names.iter().map(|name| name.id().raw()).collect();
+      // SAFETY: names that are held for as long as this reads.
+      #[allow(unsafe_code)]
+      unsafe {
+        self.held.hold(&names);
+      }
+    }
+    let object = self.engine.plain(new_object(self.engine));
+    let number = self.next();
+    self.remember(number, object.by_ref())?;
+    for at in 0..count {
+      if self.from.bytes.get(self.from.at) == Some(&tag::HOLE) {
+        self.from.at += 1;
+        continue;
+      }
+      let value = self.value()?;
+      object.by_ref().define(self.layouts[layout].0[at].id(), value)?;
+    }
+    Ok(object)
+  }
+
+  /// The numbers of a run, as an array.
+  fn numbers(&mut self, kind: u8, count: usize) -> Result<Own<'c>> {
+    let width = if kind == run::DOUBLES { 8 } else { 4 };
+    let at = wrong(self.from.skip(wrong(count.checked_mul(width))?))?;
+    crate::utils::weight::check_room(self.ctx, count.saturating_mul(size_of::<qjs::JSValue>()))?;
+    let bytes = &self.from.bytes[at..at + count * width];
+    if kind == run::DOUBLES {
+      let (numbers, _) = bytes.as_chunks();
+      self
+        .engine
+        .number_list(numbers.iter().map(|number| f64::from_ne_bytes(*number)))
+    } else {
+      let (numbers, _) = bytes.as_chunks();
+      self
+        .engine
+        .number_list(numbers.iter().map(|number| f64::from(i32::from_ne_bytes(*number))))
+    }
+  }
+
+  fn runs(&mut self) -> Result<Own<'c>> {
+    let length = wrong(self.from.small())?;
+    let number = self.next();
+    let mut array = None;
+    let mut at = 0;
+    while at < length {
+      let head = wrong(self.from.skip(5))?;
+      let kind = self.from.bytes[head];
+      let count = u32::from_ne_bytes(wrong(self.from.bytes[head + 1..head + 5].try_into().ok())?);
+      if count == 0 || count > length - at {
+        return Err(Error::Unknown);
+      }
+      if kind == run::VALUES {
+        let list = match &array {
+          Some(array) => array,
+          None => array.insert(self.engine.list(&[])?),
+        };
+        if at == 0 {
+          self.remember(number, list.by_ref())?;
+        }
+        for at in at..at + count {
+          if self.from.bytes.get(self.from.at) == Some(&tag::HOLE) {
+            self.from.at += 1;
+          } else {
+            let item = self.value()?;
+            list.by_ref().put(at, item)?;
+          }
+        }
+      } else {
+        let numbers = self.numbers(kind, count as usize)?;
+        if let Some(list) = &array {
+          for item in 0..count {
+            list.by_ref().put(at + item, numbers.by_ref().at(item)?)?;
+          }
+        } else {
+          self.remember(number, numbers.by_ref())?;
+          array = Some(numbers);
+        }
+      }
+      at += count;
+    }
+    let array = if let Some(array) = array {
+      array
+    } else {
+      let array = self.engine.list(&[])?;
+      self.remember(number, array.by_ref())?;
+      array
+    };
+    let list = array.by_ref();
+    if list.len()? != length {
+      list.cut(length)?;
+    }
+    let count = self.properties(list, tag::DENSE_END)?;
+    if wrong(self.from.small())? == count {
+      Ok(array)
+    } else {
+      Err(Error::Unknown)
+    }
+  }
+
   fn array(&mut self, is_dense: bool) -> Result<Own<'c>> {
     let length = wrong(self.from.small())?;
     // Each item takes a byte at least.
@@ -1286,17 +1689,11 @@ impl<'c, 'js> Reader<'c, 'js, '_> {
     let at = wrong(self.from.skip(length))?;
     let bytes = &self.from.bytes[at..at + length];
     let made = if let Some(limit) = limit {
-      let class: Constructor<'js> = self.ctx.globals().get("ArrayBuffer")?;
-      let options = Object::new(self.ctx.clone())?;
-      #[allow(clippy::cast_precision_loss)] // One past 2^53 is refused all the same.
-      options.set("maxByteLength", limit as f64)?;
-      let made: Object<'js> = class.construct((length, options))?;
-      fill(&made, bytes);
-      made
+      growing(self.ctx, bytes, limit)?
     } else {
-      ArrayBuffer::new_copy(self.ctx.clone(), bytes)?.into_object()
+      ArrayBuffer::new_copy(self.ctx.clone(), bytes)?.into_value()
     };
-    let made = Own::from_value(made.into_value(), self.engine);
+    let made = Own::from_value(made, self.engine);
     if tag == tag::FIXED_BUFFER {
       // SAFETY: a live buffer, that nobody has written to yet.
       #[allow(unsafe_code)]

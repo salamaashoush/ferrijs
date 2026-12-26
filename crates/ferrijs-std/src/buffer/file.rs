@@ -120,6 +120,10 @@ impl<'js> File<'js> {
     self.blob.clone()
   }
 
+  pub(crate) fn set_last_modified(&mut self, at: i64) {
+    self.last_modified = at;
+  }
+
   pub fn set_filename(&mut self, filename: String) {
     self.filename = filename;
   }

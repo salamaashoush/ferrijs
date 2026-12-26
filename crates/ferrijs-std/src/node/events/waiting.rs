@@ -50,8 +50,10 @@ fn listen<'js>(target: &Value<'js>, name: &Value<'js>, listener: &Value<'js>, on
 fn unlisten<'js>(target: &Value<'js>, name: &Value<'js>, listener: &Value<'js>) -> Result<()> {
   let remove = if method(target, "removeListener")?.is_some() {
     "removeListener"
-  } else {
+  } else if method(target, "removeEventListener")?.is_some() {
     "removeEventListener"
+  } else {
+    return Ok(());
   };
   invoke(target, remove, &[name.clone(), listener.clone()])?;
   Ok(())

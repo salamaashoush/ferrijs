@@ -1179,6 +1179,17 @@ impl Container {
     self
   }
 
+  /// A container of the policy in force, with the same hook and audit, for another realm.
+  /// Either is narrowed from then on without the other.
+  #[must_use]
+  pub fn fork(&self) -> Self {
+    Self {
+      policy: std::sync::RwLock::new(self.permissions()),
+      hook: self.hook.clone(),
+      audit: self.audit.clone(),
+    }
+  }
+
   /// The policy in force. A snapshot: a later [`Self::revoke`] does not
   /// change the `Arc` handed out.
   #[must_use]

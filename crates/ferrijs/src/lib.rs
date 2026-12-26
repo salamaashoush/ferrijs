@@ -60,6 +60,7 @@ pub mod modules;
 pub mod node;
 mod params;
 pub mod pool;
+pub mod program;
 pub mod realm;
 pub mod redact;
 pub mod result;
@@ -75,6 +76,7 @@ pub mod vm;
 mod watchdog;
 #[cfg(feature = "fetch")]
 pub mod web;
+pub mod worker;
 
 pub use ferrijs_macros::{class, methods, mixin};
 /// What the attributes write names the engine by.
@@ -110,6 +112,7 @@ pub use sharded::{ShardedRuntime, ShardedRuntimeBuilder};
 pub use source_map::{CompiledModule, LazyMap, SourceMapper};
 pub use uncaught::UncaughtHook;
 pub use vm::VmHandle;
+pub use worker::Workers;
 
 /// The guides, whose examples are to compile.
 #[cfg(doctest)]

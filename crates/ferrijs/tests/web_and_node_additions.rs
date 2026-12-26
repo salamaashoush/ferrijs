@@ -172,7 +172,7 @@ async fn messages_cross_a_channel_in_order_as_tasks_of_their_own() {
       const errors = [];
       for (const attempt of [
         () => port1.postMessage(() => {}),
-        () => port1.postMessage(port2, [port2]),
+        () => port2.postMessage(port2, [port2]),
         () => port1.postMessage(1, [new ArrayBuffer(0), buffer]),
         () => new MessagePort(),
         () => port1.postMessage(),

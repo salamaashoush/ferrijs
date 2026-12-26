@@ -144,6 +144,8 @@ pub(crate) fn any_bytes(value: &Value<'_>) -> Result<Option<(*mut u8, usize)>> {
     }
   }
   let bytes = crate::utils::bytes::ObjectBytes::from(value.ctx(), value)?;
+  // rquickjs asks whether it is this or that, and leaves the engine's answer pending.
+  value.ctx().catch();
   let Some((memory, length, start)) = bytes.get_array_buffer()? else {
     return Ok(Some(nothing));
   };

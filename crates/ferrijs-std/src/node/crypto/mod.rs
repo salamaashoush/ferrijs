@@ -419,6 +419,37 @@ pub(crate) fn cloned_key<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Opti
   }
 }
 
+/// A `KeyObject` or a `CryptoKey`, by what it takes to make another in any realm.
+#[derive(Clone)]
+pub(crate) enum AnyKey {
+  Object(keys::Key),
+  Web(crate::crypto::web::Made),
+}
+
+pub(crate) fn any_key(value: &Value<'_>) -> Option<AnyKey> {
+  if let Some(key) = objects::key_of(value) {
+    return Some(AnyKey::Object(key));
+  }
+  let key = rquickjs::Class::<crate::crypto::web::CryptoKey<'_>>::from_value(value).ok()?;
+  let made = key.borrow().made();
+  Some(AnyKey::Web(made))
+}
+
+impl AnyKey {
+  pub fn value<'js>(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+    match self {
+      Self::Object(key) => {
+        namespace(ctx)?;
+        objects::wrap(ctx, key)
+      },
+      Self::Web(made) => {
+        crate::lazy::ensure(ctx, "CryptoKey")?;
+        made.into_js(ctx)
+      },
+    }
+  }
+}
+
 /// `require('crypto')`.
 pub(crate) fn namespace<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   match loaded(ctx) {

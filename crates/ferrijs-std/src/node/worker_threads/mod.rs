@@ -1,16 +1,17 @@
-//! `node:worker_threads`, as the main thread of a program without workers sees it.
-//!
-//! Libraries ask it which thread they are on, and keep objects of theirs from being
-//! cloned or transferred. A realm is one thread with one policy, so making a `Worker`
-//! is refused: `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
+//! `node:worker_threads`: workers where the host allows any, the ports between them, and
+//! what may not go over those.
+
+mod thread;
+
+pub use thread::{Entry, Events, Input, Order, OwnInput, Running, Seed, Threads, allow, tell_error};
 
 use rquickjs::atom::PredefinedAtom;
 use rquickjs::function::{Constructor, This};
 use rquickjs::{Ctx, Function, JsLifetime, Object, Result, Value};
 
 use super::bundled::bundled_module;
-use super::{check, coded, unavailable};
-use crate::utils::native::{Call, Native, class, methods, native};
+use super::{coded, unavailable};
+use crate::utils::native::{Call, Native, methods, native};
 use crate::web::messaging;
 
 /// What was marked, weakly.
@@ -115,22 +116,12 @@ const MEMBERS: &[(&str, i32, Native)] = &[
   }),
 ];
 
-fn make_worker<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
-  call.needs_new("Worker")?;
-  let (ctx, file) = (call.ctx(), call.arg(0));
-  if !file.is_string() && !file.is_object() {
-    let expected = "of type string or an instance of URL";
-    return Err(check::invalid_type(ctx, "filename", expected, &file));
-  }
-  Err(unavailable(ctx, "Worker"))
-}
-
 fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   let (globals, exports) = (ctx.globals(), Object::new(ctx.clone())?);
   let null = || Value::new_null(ctx.clone());
   exports.set("isInternalThread", false)?;
   exports.set("isMainThread", true)?;
-  for name in ["MessagePort", "MessageChannel"] {
+  for name in ["MessagePort", "MessageChannel", "BroadcastChannel"] {
     exports.set(name, globals.get::<_, Value<'js>>(name)?)?;
   }
   methods(&exports, true, MEMBERS)?;
@@ -143,23 +134,18 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
   )?;
   exports.set("threadId", 0)?;
   exports.set("threadName", "")?;
-  let events = super::events::namespace(ctx)?;
-  let emitter: Object<'js> = events.get("EventEmitter")?;
-  let base: Object<'js> = emitter.get(PredefinedAtom::Prototype)?;
-  let prototype = Object::new_proto(ctx.clone(), Some(&base))?;
-  let worker = class(ctx, "Worker", 1, &prototype, &[], make_worker)?;
-  worker.set_prototype(Some(&emitter))?;
-  exports.set("Worker", worker)?;
+  let map: Object<'js> = globals.get::<_, Constructor<'js>>("Map")?.construct(())?;
+  exports.set("Worker", thread::define(ctx, &map)?)?;
   exports.set("parentPort", null())?;
   exports.set("workerData", null())?;
-  let map: Object<'js> = globals.get::<_, Constructor<'js>>("Map")?.construct(())?;
   for (name, length, body) in ENVIRONMENT {
     exports.set(*name, native(ctx, name, *length, &[map.clone().into_value()], *body)?)?;
   }
+  thread::describe(&exports, &map)?;
   Ok(exports)
 }
 
-/// What a program shares with the workers it makes, which here is with itself.
+/// What a program gives the workers that it starts from then on.
 const ENVIRONMENT: &[(&str, i32, Native)] = &[
   ("setEnvironmentData", 2, |call| {
     let (map, value): (Object<'_>, _) = (call.held_as(0)?, call.arg(1));
@@ -207,6 +193,7 @@ bundled_module!(
     "parentPort",
     "workerData",
     "setEnvironmentData",
-    "getEnvironmentData"
+    "getEnvironmentData",
+    "BroadcastChannel"
   ]
 );

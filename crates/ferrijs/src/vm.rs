@@ -133,6 +133,11 @@ impl VmHandle {
     self.tx.is_closed()
   }
 
+  /// Until the loop has ended.
+  pub(crate) async fn closed(&self) {
+    self.tx.closed().await;
+  }
+
   /// Wait for what a job sends, or for the loop to end.
   ///
   /// The loop can end under a job: a native function that panics inside a promise takes it
@@ -475,7 +480,7 @@ fn ending<'js>(ctx: &Ctx<'js>, thrown: Value<'js>) -> ScriptError {
     ScriptError::internal("out of memory")
   } else {
     let error = ctx.throw(thrown);
-    ScriptError::from_caught(ctx, rquickjs::CaughtError::from_error(ctx, error), "")
+    ScriptError::from_caught_unmapped(rquickjs::CaughtError::from_error(ctx, error), "", 0)
   };
   if error.message.contains("out of memory") {
     error.kind = ScriptErrorKind::MemoryLimit;

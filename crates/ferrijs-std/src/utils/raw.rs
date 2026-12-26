@@ -103,6 +103,11 @@ impl Id {
     self.0 >> 31 != 0
   }
 
+  /// The index `index`, unless it is one that takes a text.
+  pub(crate) fn at(index: u32) -> Option<Self> {
+    (index >> 31 == 0).then_some(Self(index | 1 << 31))
+  }
+
   /// Which, for one that is.
   #[must_use]
   pub fn index(self) -> u32 {
@@ -231,6 +236,26 @@ impl<'c> Engine<'c> {
       let count = i32::try_from(values.len()).unwrap_or(i32::MAX);
       self.own(qjs::JS_NewArrayFrom(self.ctx, count, values.as_ptr()))
     }
+  }
+
+  /// An array of numbers, each whole where it can be, as the engine has them.
+  pub(crate) fn number_list(self, numbers: impl Iterator<Item = f64>) -> Result<Own<'c>> {
+    let values: Vec<qjs::JSValue> = numbers
+      .map(|number| {
+        #[allow(clippy::cast_possible_truncation)] // It is held against the number itself.
+        let whole = number as i32;
+        if f64::from(whole).to_bits() == number.to_bits() {
+          qjs::JS_MKVAL(qjs::JS_TAG_INT, whole)
+        } else {
+          qjs::__JS_NewFloat64(number)
+        }
+      })
+      .collect();
+    let Ok(count) = i32::try_from(values.len()) else {
+      return Err(Error::Unknown);
+    };
+    // SAFETY: a live context. Numbers are references to nothing.
+    self.own(unsafe { qjs::JS_NewArrayFrom(self.ctx, count, values.as_ptr()) })
   }
 
   #[must_use]
@@ -504,6 +529,15 @@ impl<'a, 'c> Ref<'a, 'c> {
     } else {
       std::ptr::null_mut()
     }
+  }
+
+  /// Where a string is, which tells it from every other for as long as it lives. Two with
+  /// the same text may be in two places.
+  pub(crate) fn text_address(self) -> Option<usize> {
+    // SAFETY: a string is a pointer, of which only the place is read.
+    self
+      .is_string()
+      .then(|| unsafe { qjs::JS_VALUE_GET_PTR(self.value) } as usize)
   }
 
   #[must_use]
@@ -796,6 +830,26 @@ impl<'a, 'c> Ref<'a, 'c> {
       table,
       count,
     })
+  }
+
+  /// The value of a property of its own, unless there is none or it has a getter, which
+  /// is not called.
+  pub(crate) fn data(self, name: Id) -> Result<Option<Own<'c>>> {
+    let mut found = std::mem::MaybeUninit::<qjs::JSPropertyDescriptor>::uninit();
+    unsafe {
+      let raw = self.engine.ctx;
+      match qjs::JS_GetOwnProperty(raw, found.as_mut_ptr(), self.value, name.0) {
+        0 => Ok(None),
+        got if got < 0 => Err(Error::Exception),
+        _ => {
+          let found = found.assume_init();
+          qjs::JS_FreeValue(raw, found.getter);
+          qjs::JS_FreeValue(raw, found.setter);
+          let value = self.engine.plain(found.value);
+          Ok((found.flags & qjs::JS_PROP_GETSET.cast_signed() == 0).then_some(value))
+        },
+      }
+    }
   }
 
   /// Whether it has that property of its own, and then whether it is

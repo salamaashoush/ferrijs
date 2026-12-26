@@ -76,12 +76,16 @@ make aborts the process, which no script may do to its host.
   other end, or V8's format with `serialization: 'advanced'`, and passes no sockets
   over it. A host says what `process.execPath` is, whether `process.stdin` is
   its own, and whether the realm has a channel to whoever forked the process.
-- `http2`, `v8` and `worker_threads` are there for the libraries that load them, not
-  for what they are named after. `http2` has its constants, `v8` its format for values and
-  the numbers of the heap, and `worker_threads` says that this is the main thread, moves messages between
-  ports and marks what may not be cloned. `http2.connect`, `v8.writeHeapSnapshot`, `new Worker`
-  and the like throw `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. A `tls` client that offers
-  `http/1.1` does not offer `h2` beside it, as nothing here could go on in that.
+- `worker_threads` starts workers where the host allows any (`Builder::workers`), and
+  otherwise `new Worker` throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. `SHARE_ENV` gives a
+  worker a copy. `resourceLimits` can only lower what the realm has. A `SharedArrayBuffer`
+  that grows in one realm keeps its old length in the others. The inspector, heap
+  snapshots and `moveMessagePortToContext` are missing.
+- `http2` and `v8` are there for the libraries that load them, not for what they are
+  named after. `http2` has its constants, `v8` its format for values and the numbers of
+  the heap. `http2.connect`, `v8.writeHeapSnapshot` and the like throw
+  `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. A `tls` client that offers `http/1.1` does not
+  offer `h2` beside it, as nothing here could go on in that.
 - `tls` speaks TLS 1.2 and 1.3 with PEM keys, not PFX. A certificate from
   before X.509 version 3 is never `authorized`, though a socket with
   `rejectUnauthorized: false` still talks to whoever has its key.

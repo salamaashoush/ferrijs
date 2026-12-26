@@ -58,6 +58,16 @@ unsafe impl Allocator for MiAllocator {
   }
 }
 
+/// Free a block of either allocator, whose realm may be on another thread or gone.
+///
+/// # Safety
+///
+/// It is one that they answered with, and that was not freed.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn free_block(block: *mut u8) {
+  unsafe { libmimalloc_sys::mi_free(block.cast::<c_void>()) }
+}
+
 /// A dedicated per-realm mimalloc heap (`mi_heap_t`) for realms pinned to a
 /// single OS thread (such as those spawned on [`crate::VmCluster`]).
 ///

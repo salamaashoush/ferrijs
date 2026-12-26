@@ -661,6 +661,18 @@ pub(super) fn require<'js>(ctx: &Ctx<'js>, path: &Path) -> rquickjs::Result<Valu
   super::cjs::as_required(ctx, graph.namespace(ctx, &name)?)
 }
 
+/// Run the file at `path` as the program that a realm is for. The promise is kept when it
+/// has run to its end.
+pub(crate) fn run_file<'js>(ctx: &Ctx<'js>, path: &Path) -> rquickjs::Result<Promise<'js>> {
+  if !path.is_file() {
+    return Err(require::not_found(ctx, &path.to_string_lossy()));
+  }
+  require::admit(ctx, path)?;
+  let graph = graph(ctx);
+  let name = graph.load(ctx, path)?;
+  graph.run(ctx, &name)
+}
+
 /// `import(specifier)` in the file `base`, where that is of this graph and the specifier
 /// is a file: a promise of the namespace.
 fn import_from<'js>(

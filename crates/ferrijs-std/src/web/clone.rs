@@ -6,7 +6,7 @@ use rquickjs::object::Property;
 use rquickjs::{ArrayBuffer, Class, Ctx, Function, Object, Result, Value};
 use rustc_hash::FxHashMap;
 
-use super::{messaging, wire};
+use super::{messaging, post, wire};
 use crate::buffer::{Blob, File};
 use crate::exceptions::{DOMException, DOMExceptionName};
 use crate::node::render::text_of;
@@ -24,11 +24,18 @@ pub(super) fn structured_clone<'js>(
     return Err(crate::node::check::missing(&ctx, &["value"]));
   };
   let given = match options.0.as_ref().and_then(Value::as_object) {
-    Some(options) => messaging::transferred(&ctx, &options.get("transfer")?)?,
-    None => Vec::new(),
+    Some(options) => {
+      let transfer = Object::new(ctx.clone())?;
+      transfer.set("transfer", options.get::<_, Value<'js>>("transfer")?)?;
+      messaging::given(&ctx, transfer.as_value())?
+    },
+    None => post::Given::default(),
   };
+  if !given.ports.is_empty() {
+    return Ok(post::message(&ctx, &value, &given)?.open(&ctx)?.0);
+  }
   let clone = clone(&ctx, &value)?;
-  messaging::give_up(&given)?;
+  given.buffers.iter().try_for_each(messaging::give_up)?;
   Ok(clone)
 }
 
@@ -62,7 +69,7 @@ pub(super) fn unsupported(ctx: &Ctx<'_>, verb: &str) -> rquickjs::Error {
   data_clone(ctx, format!("Cannot {verb} object of unsupported type."))
 }
 
-fn data_clone(ctx: &Ctx<'_>, message: String) -> rquickjs::Error {
+pub(super) fn data_clone(ctx: &Ctx<'_>, message: String) -> rquickjs::Error {
   let error = DOMException::new_with_name(ctx, DOMExceptionName::DataCloneError, message)
     .and_then(|error| Class::instance(ctx.clone(), error));
   match error {
