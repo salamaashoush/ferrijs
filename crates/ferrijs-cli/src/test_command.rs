@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use clap::Args;
 use ferrijs_test::JsFrontend;
-use ferrijs_test_runner::config::{CliOverrides, Retries, ShardArg, TestConfig, TestLocation, resolve_config_from};
+use ferrijs_test_runner::config::{
+  CliOverrides, IgnoredTests, Retries, ShardArg, TestConfig, TestLocation, resolve_config_from,
+};
 use ferrijs_test_runner::exit;
 use ferrijs_test_runner::model::TestPlan;
 use ferrijs_test_runner::runner::TestRunner;
@@ -58,6 +60,12 @@ pub struct TestArgs {
   /// Run only what failed last time.
   #[arg(long)]
   last_failed: bool,
+  /// Run the tests that say they are to be skipped, and no others.
+  #[arg(long)]
+  ignored: bool,
+  /// Run them with the others.
+  #[arg(long, conflicts_with = "ignored")]
+  include_ignored: bool,
   /// Fail if a test is marked `only`.
   #[arg(long)]
   forbid_only: bool,
@@ -100,6 +108,11 @@ impl TestArgs {
       update_snapshots: self.update_snapshots,
       forbid_only: self.forbid_only,
       last_failed: self.last_failed,
+      ignored: match (self.ignored, self.include_ignored) {
+        (true, _) => IgnoredTests::Only,
+        (_, true) => IgnoredTests::Include,
+        _ => IgnoredTests::Skip,
+      },
       max_failures: self.max_failures,
       repeat_each: self.repeat_each,
       pass_with_no_tests: self.pass_with_no_tests,

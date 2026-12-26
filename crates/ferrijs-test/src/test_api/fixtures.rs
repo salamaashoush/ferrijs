@@ -43,6 +43,7 @@ pub(crate) fn fixture_table(reg: &TestRegistry) -> Vec<CollectedFixture> {
       auto: f.auto,
       option: f.option,
       deps: f.deps.clone(),
+      needs: f.host.map_or(&[], |host| host.needs),
     })
     .collect()
 }
@@ -147,11 +148,14 @@ async fn resolve_one_fixture<'js>(
       factory: Persistent<Function<'static>>,
       worker_scoped: bool,
     },
+    Host(crate::host::HostFixture),
   }
   let (name, option, plan, setup) = with_test_registry(ctx, |r| {
     let f = &r.fixtures[reg_idx];
     let plan = if let Some(cached) = r.worker_fixtures.get(&reg_idx) {
       Plan::CachedWorker(cached.value.clone())
+    } else if let Some(host) = f.host {
+      Plan::Host(host)
     } else if let Some(factory) = &f.factory {
       Plan::Factory {
         factory: factory.clone(),
@@ -197,6 +201,12 @@ async fn resolve_one_fixture<'js>(
       world_obj.set(name.as_str(), v).map_err(se)?;
       Ok(())
     },
+    (Plan::Host(host), None) => {
+      Box::pin(setup.around(ctx, &name, || {
+        make_host_fixture(ctx, world_obj, reg_idx, host, source_label)
+      }))
+      .await
+    },
     (Plan::Factory { factory, worker_scoped }, None) => {
       Box::pin(setup.around(ctx, &name, || {
         run_fixture_factory(ctx, world_obj, reg_idx, &name, factory, worker_scoped, source_label)
@@ -204,6 +214,39 @@ async fn resolve_one_fixture<'js>(
       .await
     },
   }
+}
+
+async fn make_host_fixture<'js>(
+  ctx: &Ctx<'js>,
+  world_obj: &Object<'js>,
+  reg_idx: usize,
+  host: crate::host::HostFixture,
+  source_label: &str,
+) -> Result<(), Thrown> {
+  let (pool, use_options) = with_test_registry(ctx, |r| {
+    let current = r.current.as_ref();
+    current.map_or_default(|current| (current.pool.clone(), Arc::clone(&current.use_options)))
+  })?;
+  let made = (host.make)(crate::host::FixtureRequest {
+    ctx: ctx.clone(),
+    fixtures: world_obj.clone(),
+    pool,
+    use_options,
+  });
+  let value = made
+    .await
+    .catch(ctx)
+    .map_err(|e| Thrown::caught(ctx, e, source_label))?;
+  if host.scope == FixtureScope::Worker {
+    let kept = WorkerFixture {
+      value: Persistent::save(ctx, value.clone()),
+      gate_resolve: None,
+      done_rx: None,
+    };
+    with_test_registry(ctx, |r| r.worker_fixtures.insert(reg_idx, kept))?;
+  }
+  world_obj.set(host.name, value).map_err(se)?;
+  Ok(())
 }
 
 /// What a fixture's step is called: `{ title }` when it has one, the

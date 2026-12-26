@@ -257,6 +257,7 @@ pub(super) fn open_current(
     annotations,
     fixture_set: super::builders::BASE_FIXTURE_SET,
     use_options: world.use_options,
+    pool: world.pool,
     resolved: Vec::new(),
   };
   with_test_registry(ctx, |r| {

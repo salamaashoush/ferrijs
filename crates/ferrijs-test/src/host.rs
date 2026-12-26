@@ -1,0 +1,77 @@
+//! What a host adds to the test API of its realms: fixtures, options, exports.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use ferrijs_test_runner::FixturePool;
+use ferrijs_test_runner::fixture::FixtureScope;
+use rquickjs::{Ctx, Object, Value};
+
+/// What a [`HostFixture`] is made from.
+pub struct FixtureRequest<'js> {
+  pub ctx: Ctx<'js>,
+  /// The fixtures of the test that are there already.
+  pub fixtures: Object<'js>,
+  /// The runner's fixtures of the test, those of its [`WorkerHost`] and [`AttemptHost`]
+  /// among them. What is resolved here is torn down by the runner.
+  ///
+  /// [`WorkerHost`]: ferrijs_test_runner::host::WorkerHost
+  /// [`AttemptHost`]: ferrijs_test_runner::host::AttemptHost
+  pub pool: Option<FixturePool>,
+  /// The `use` options in effect for the test.
+  pub use_options: Arc<serde_json::Value>,
+}
+
+pub type FixtureFuture<'js> = Pin<Box<dyn Future<Output = rquickjs::Result<Value<'js>>> + 'js>>;
+
+/// A fixture of `test` itself that is made in Rust, most often what a script is to see of
+/// one of the runner's. A suite asks for it, overrides it and extends it like any other.
+#[derive(Clone, Copy)]
+pub struct HostFixture {
+  pub name: &'static str,
+  pub scope: FixtureScope,
+  /// Whether setting it up is a step of the test that reports show.
+  pub is_step: bool,
+  /// The fixtures of the runner that it takes. Those that a worker keeps are set up before
+  /// the time of the first test that asks for this one begins.
+  pub needs: &'static [&'static str],
+  pub make: for<'js> fn(FixtureRequest<'js>) -> FixtureFuture<'js>,
+}
+
+/// The test API of a realm that no test file has seen yet.
+pub struct TestApi<'a, 'js> {
+  pub(crate) ctx: &'a Ctx<'js>,
+  pub(crate) test: Object<'js>,
+}
+
+impl<'js> TestApi<'_, 'js> {
+  #[must_use]
+  pub fn ctx(&self) -> &Ctx<'js> {
+    self.ctx
+  }
+
+  /// `test`, which is the module as well: what is set on it can be imported, if
+  /// [`RealmFactory::test_exports`](crate::RealmFactory::test_exports) names it.
+  #[must_use]
+  pub fn test(&self) -> &Object<'js> {
+    &self.test
+  }
+
+  /// Add fixtures as `test.extend` takes them, `[value, { option: true }]` for an option,
+  /// but to `test` itself.
+  ///
+  /// # Errors
+  ///
+  /// Throws what `test.extend` does for an entry that is none.
+  pub fn add_fixtures(&self, fixtures: &Object<'js>) -> rquickjs::Result<()> {
+    crate::test_api::add_base_fixtures(self.ctx, fixtures)
+  }
+
+  /// # Errors
+  ///
+  /// When the scope is another than that of a fixture of this name.
+  pub fn add_fixture(&self, fixture: HostFixture) -> rquickjs::Result<()> {
+    crate::test_api::add_host_fixture(self.ctx, fixture)
+  }
+}

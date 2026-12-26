@@ -141,6 +141,7 @@ pub struct TestRunner {
   /// The fixtures the host provides to every test, beside the ones its
   /// frontend defines.
   fixtures: FxHashMap<String, FixtureDef>,
+  global_values: Arc<FxHashMap<String, crate::fixture::ArcValue>>,
   /// What the tests run on besides the runner's own.
   host: Arc<dyn TestHost>,
   /// Why the host cannot run with `config`.
@@ -321,6 +322,23 @@ impl TestRunner {
     self
   }
 
+  /// Give the run values that are there already, by the names that fixtures and tests ask
+  /// for them. All of it shares them, and nothing here takes them down.
+  #[must_use]
+  pub fn with_global_values(mut self, values: FxHashMap<String, crate::fixture::ArcValue>) -> Self {
+    self.global_values = Arc::new(values);
+    self
+  }
+
+  /// A pool for the `Global` fixtures of a run.
+  fn new_globals(&self) -> FixturePool {
+    let globals = FixturePool::new(self.fixtures.clone(), FixtureScope::Global);
+    for (name, value) in &*self.global_values {
+      globals.inject_any(name, Arc::clone(value));
+    }
+    globals
+  }
+
   /// Run the tests on `host`.
   #[must_use]
   pub fn with_host(mut self, host: Arc<dyn TestHost>) -> Self {
@@ -345,6 +363,7 @@ impl TestRunner {
       reporters,
       overrides,
       fixtures: FxHashMap::default(),
+      global_values: Arc::default(),
       host: Arc::new(NoHost),
       misconfigured: None,
       settled: Arc::default(),
@@ -479,6 +498,7 @@ impl TestRunner {
       reporters: ReporterSet::default(),
       overrides,
       fixtures: self.fixtures.clone(),
+      global_values: Arc::clone(&self.global_values),
       host: Arc::clone(&self.host),
       run_globals: self.run_globals.clone(),
       suppress_run_boundary: self.suppress_run_boundary,
@@ -843,7 +863,7 @@ impl TestRunner {
       .iter()
       .filter(|idx| plans.get(idx).is_some_and(|plan| plan.total_tests > 0));
     let configs = with_tests.filter_map(|idx| planning.merged.get(idx).cloned()).collect();
-    let globals = FixturePool::new(self.fixtures.clone(), FixtureScope::Global);
+    let globals = self.new_globals();
     let scope = match self.set_up_run(&globals, configs, &bus).await {
       Ok(scope) => scope,
       Err(failed) => return Self::report_failed_setup(failed, &bus, reporting_enabled, total_tests, run_start),
@@ -1391,6 +1411,9 @@ impl TestRunner {
     if let Some(tag) = &self.overrides.tag {
       crate::discovery::filter_by_tag(plan, tag);
     }
+    if self.config.ignored == crate::config::IgnoredTests::Only {
+      crate::discovery::filter_by_ignored(plan, &self.config);
+    }
   }
 
   /// Leave the tests of this shard, and answer how many there were.
@@ -1494,7 +1517,7 @@ impl TestRunner {
 
     // Custom `#[fixture]` definitions, collected once and seeded into every
     // worker's fixture pool so tests can resolve them via `ctx.get`.
-    if let Err(summary) = Self::check_fixtures(&self.fixtures, &event_bus, total_tests) {
+    if let Err(summary) = self.check_fixtures(&event_bus, total_tests) {
       return summary;
     }
 
@@ -1518,7 +1541,7 @@ impl TestRunner {
 
     let globals = match &self.run_globals {
       Some(shared) => shared.clone(),
-      None => FixturePool::new(self.fixtures.clone(), FixtureScope::Global),
+      None => self.new_globals(),
     };
     let scope = if self.run_globals.is_some() {
       None
@@ -1721,12 +1744,8 @@ impl TestRunner {
   ///
   /// Returns the summary of a run that cannot start: fixtures that do not
   /// form a DAG.
-  fn check_fixtures(
-    custom_fixtures: &FxHashMap<String, crate::fixture::FixtureDef>,
-    event_bus: &EventBus,
-    total_tests: usize,
-  ) -> Result<(), ExecuteSummary> {
-    if let Err(e) = validate_dag(custom_fixtures) {
+  fn check_fixtures(&self, event_bus: &EventBus, total_tests: usize) -> Result<(), ExecuteSummary> {
+    if let Err(e) = validate_dag(&self.fixtures, self.global_values.keys()) {
       tracing::error!(target: "ferrijs_test_runner::fixture", "fixture DAG error: {e}");
       // Nothing has run yet; without this the run exits non-zero with
       // no output at all, the reason only reachable through RUST_LOG.

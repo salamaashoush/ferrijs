@@ -2,12 +2,13 @@
 //! compiled to bytecode, a collection realm that snapshots registrations,
 //! and one realm per worker that runs bodies by index.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dashmap::DashMap;
 use ferrijs::js::{Ctx, Object, Value};
-use ferrijs::modules::{ModuleRegistry, NativeModule, ObjectModule};
+use ferrijs::modules::{ModuleRegistry, NativeModule};
 use ferrijs::{ConsoleEntry, ConsoleLevel, ConsoleOptions, ConsoleSink, Extension, ScriptError};
 use ferrijs_bundle::{Bundler, BundlerOptions, BytecodeCache, CompiledModule};
 use ferrijs_test_runner::config::TestConfig;
@@ -16,6 +17,7 @@ use ferrijs_test_runner::git_ignore::GitIgnore;
 use ferrijs_test_runner::model::{TestInfo, TestPlan};
 use tokio::sync::OnceCell;
 
+use crate::host::TestApi;
 use crate::test_api::{CollectedTests, Interrupt, collect_tests, count_registered, follow_plan};
 use crate::translate::translate_tests;
 
@@ -35,6 +37,27 @@ const DEFAULT_TEST_MATCH: &[&str] = &["**/*.spec.ts", "**/*.test.ts", "**/*.spec
 /// permissions. The frontend adds the test surface to it.
 pub trait RealmFactory: Send + Sync + 'static {
   fn builder(&self) -> ferrijs::Builder;
+
+  /// Names that the test module is imported by besides [`TEST_MODULE_SPECIFIERS`].
+  fn test_specifiers(&self) -> Vec<String> {
+    Vec::new()
+  }
+
+  /// What the test module exports besides the API: members that [`Self::install_test`] sets
+  /// on `test`.
+  fn test_exports(&self) -> &'static [&'static str] {
+    &[]
+  }
+
+  /// Add to the test API of a realm, before any test file runs in it. The realms that tests
+  /// are collected in and run in are to get the same.
+  ///
+  /// # Errors
+  ///
+  /// Whatever it throws, with which the realm is not made.
+  fn install_test(&self, _api: &TestApi<'_, '_>) -> ferrijs::js::Result<()> {
+    Ok(())
+  }
 }
 
 impl<F> RealmFactory for F
@@ -52,41 +75,96 @@ where
 /// work.
 struct TestModule;
 
-impl ObjectModule for TestModule {
-  const EXPORTS: &'static [&'static str] = &["test", "describe", "expect", "mergeExpects", "mergeTests", "_baseTest"];
+const EXPORTS: [&str; 6] = ["test", "describe", "expect", "mergeExpects", "mergeTests", "_baseTest"];
 
-  fn build<'js>(ctx: &Ctx<'js>) -> ferrijs::js::Result<Object<'js>> {
+thread_local! {
+  /// The host's exports of the module that is being declared: a declaration is told nothing
+  /// of the realm it is for.
+  static DECLARING: Cell<&'static [&'static str]> = const { Cell::new(&[]) };
+}
+
+/// The host's exports in this realm.
+#[derive(rquickjs::JsLifetime)]
+struct HostExports(&'static [&'static str]);
+
+impl TestModule {
+  fn members<'js>(ctx: &Ctx<'js>) -> ferrijs::js::Result<Object<'js>> {
     let ns = crate::test_api::namespace(ctx)?;
     let test: Value<'js> = ns.get("test")?;
     let module = test.as_object().cloned().unwrap_or(Object::new(ctx.clone())?);
-    module.set("test", test)?;
-    module.set("describe", ns.get::<_, Value<'js>>("describe")?)?;
-    module.set("expect", ns.get::<_, Value<'js>>("expect")?)?;
-    module.set("mergeExpects", ns.get::<_, Value<'js>>("mergeExpects")?)?;
-    module.set("mergeTests", ns.get::<_, Value<'js>>("mergeTests")?)?;
-    module.set("_baseTest", ns.get::<_, Value<'js>>("baseTest")?)?;
+    if !module.contains_key("test")? {
+      module.set("test", test)?;
+      for name in ["describe", "expect", "mergeExpects", "mergeTests"] {
+        module.set(name, ns.get::<_, Value<'js>>(name)?)?;
+      }
+      module.set("_baseTest", ns.get::<_, Value<'js>>("baseTest")?)?;
+    }
     Ok(module)
+  }
+}
+
+impl rquickjs::module::ModuleDef for TestModule {
+  fn declare(declare: &rquickjs::module::Declarations<'_>) -> ferrijs::js::Result<()> {
+    for name in EXPORTS.iter().chain(DECLARING.get()).chain(&["default"]) {
+      declare.declare(*name)?;
+    }
+    Ok(())
+  }
+
+  fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> ferrijs::js::Result<()> {
+    let members = Self::members(ctx)?;
+    let own = ctx.userdata::<HostExports>().map_or(&[][..], |own| own.0);
+    for name in EXPORTS.iter().chain(own) {
+      exports.export(*name, members.get::<_, Value<'js>>(*name)?)?;
+    }
+    exports.export("default", members)?;
+    Ok(())
   }
 }
 
 /// The test surface as a realm extension: the module, and `test` /
 /// `expect` installed before any test file runs.
-pub struct TestExtension;
+pub struct TestExtension {
+  host: Arc<dyn RealmFactory>,
+}
+
+impl TestExtension {
+  /// With what `host` adds to the test API.
+  #[must_use]
+  pub fn new(host: Arc<dyn RealmFactory>) -> Self {
+    Self { host }
+  }
+}
 
 impl Extension for TestExtension {
   fn name(&self) -> &'static str {
-    "ferrijs-test-runner"
+    "ferrijs-test"
   }
 
   fn modules(&self, registry: &mut ModuleRegistry) -> Result<(), String> {
-    registry.register(NativeModule::from_object::<TestModule>(
-      TEST_MODULE_SPECIFIERS.iter().copied(),
-    ))
+    let names = TEST_MODULE_SPECIFIERS.iter().map(|name| (*name).to_owned());
+    let own = self.host.test_exports();
+    registry.register(NativeModule {
+      specifiers: names.chain(self.host.test_specifiers()).collect(),
+      declare: Arc::new(move |ctx, name| {
+        let around = DECLARING.replace(own);
+        let declared = rquickjs::Module::declare_def::<TestModule, _>(ctx, name);
+        DECLARING.set(around);
+        declared
+      }),
+      namespace: Arc::new(TestModule::members),
+    })
   }
 
   fn install(&self, ctx: &Ctx<'_>) -> ferrijs::js::Result<()> {
     crate::test_api::install_test(ctx)?;
-    crate::expect_api::install_expect(ctx)
+    crate::expect_api::install_expect(ctx)?;
+    let _ = ctx.store_userdata(HostExports(self.host.test_exports()));
+    let api = TestApi {
+      ctx,
+      test: TestModule::members(ctx)?,
+    };
+    self.host.install_test(&api)
   }
 }
 
@@ -153,11 +231,11 @@ impl Registrations {
 /// Build a realm from the host's factory with the test surface and
 /// `console`'s sink.
 async fn build_realm(
-  realm: &dyn RealmFactory,
+  realm: &Arc<dyn RealmFactory>,
   console: Option<Arc<TestConsole>>,
   interrupt: Interrupt,
 ) -> Result<ferrijs::Runtime, ScriptError> {
-  let builder = realm.builder().extension(TestExtension);
+  let builder = realm.builder().extension(TestExtension::new(Arc::clone(realm)));
   let of_host = builder.uncaught_hook();
   let mut builder = builder.fail_on_unhandled_rejection(true).on_uncaught(move |error| {
     let Err(error) = interrupt.raise(error) else { return };
@@ -208,7 +286,7 @@ impl JsTestSession {
   /// register nondeterministically (inside conditionals on ambient state),
   /// which would desync body indices from the plan.
   async fn load(
-    realm: &dyn RealmFactory,
+    realm: &Arc<dyn RealmFactory>,
     bundle: &CompiledModule,
     planned: &Arc<CollectedTests>,
   ) -> anyhow::Result<Self> {
@@ -329,7 +407,7 @@ impl SessionPool {
     cell
       .get_or_try_init(|| async {
         let session = Arc::new(
-          JsTestSession::load(self.realm.as_ref(), &self.bundle, &self.planned)
+          JsTestSession::load(&self.realm, &self.bundle, &self.planned)
             .await
             .map_err(|e| e.to_string())?,
         );
@@ -447,13 +525,26 @@ impl JsFrontend {
   /// When bundling, building the collection realm, or evaluating the
   /// bundle fails.
   pub async fn load(&self, config: &TestConfig, cwd: &Path) -> anyhow::Result<Option<TsTestSource>> {
-    let files = Self::discover(config, cwd);
+    self.load_files(Self::discover(config, cwd), config, cwd).await
+  }
+
+  /// [`Self::load`] for `files` and no others, whatever `config` names.
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::load`].
+  pub async fn load_files(
+    &self,
+    files: Vec<PathBuf>,
+    config: &TestConfig,
+    cwd: &Path,
+  ) -> anyhow::Result<Option<TsTestSource>> {
     if files.is_empty() {
       return Ok(None);
     }
     // The collection realm is built exactly as a worker's is: a realm that
     // differs is how the two come to disagree about what was registered.
-    let collection = build_realm(self.realm.as_ref(), None, Interrupt::default())
+    let collection = build_realm(&self.realm, None, Interrupt::default())
       .await
       .map_err(|e| anyhow::anyhow!("build the collection realm: {}", e.message))?;
     let mut options = self.bundler.clone();
@@ -491,7 +582,22 @@ impl JsFrontend {
   ///
   /// As [`Self::load`], and when the collected tests cannot be translated.
   pub async fn plan(&self, config: &TestConfig, cwd: &Path) -> anyhow::Result<Option<(TestPlan, Arc<SessionPool>)>> {
-    let Some(source) = self.load(config, cwd).await? else {
+    self.plan_files(Self::discover(config, cwd), config, cwd).await
+  }
+
+  /// [`Self::plan`] for `files` and no others: those of one project, say, for
+  /// [`TestRunner::set_project_plans`](ferrijs_test_runner::runner::TestRunner::set_project_plans).
+  ///
+  /// # Errors
+  ///
+  /// As [`Self::plan`].
+  pub async fn plan_files(
+    &self,
+    files: Vec<PathBuf>,
+    config: &TestConfig,
+    cwd: &Path,
+  ) -> anyhow::Result<Option<(TestPlan, Arc<SessionPool>)>> {
+    let Some(source) = self.load_files(files, config, cwd).await? else {
       return Ok(None);
     };
     let pool = Arc::new(SessionPool {

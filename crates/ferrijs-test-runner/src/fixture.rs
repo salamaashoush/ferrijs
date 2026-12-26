@@ -65,7 +65,8 @@ impl FixtureScope {
 }
 
 /// Type-erased fixture value stored in the pool.
-type ArcValue = Arc<dyn Any + Send + Sync>;
+/// A fixture's value, of whatever type it is.
+pub type ArcValue = Arc<dyn Any + Send + Sync>;
 
 /// Async setup function: receives the `FixturePool` (to resolve deps), returns the value.
 pub type SetupFn =
@@ -382,6 +383,11 @@ impl FixturePool {
     self.inner.values.insert(name.to_string(), value as ArcValue);
   }
 
+  /// [`Self::inject`] a value whose type only its users know.
+  pub fn inject_any(&self, name: &str, value: ArcValue) {
+    self.inner.values.insert(name.to_string(), value);
+  }
+
   /// Resolve a fixture by name without knowing its concrete type.
   ///
   /// # Errors
@@ -659,16 +665,24 @@ const INJECTED_FIXTURES: &[(&str, FixtureScope)] =
 ///
 /// The reason from [`crate::fixture_graph`], which is the same text a JS
 /// chain or a BDD scenario would report for the same shape.
-pub(crate) fn validate_dag(defs: &FxHashMap<String, FixtureDef>) -> Result<(), String> {
+pub(crate) fn validate_dag<'a>(
+  defs: &FxHashMap<String, FixtureDef>,
+  given: impl Iterator<Item = &'a String>,
+) -> Result<(), String> {
   let mut slots = slots_of(defs);
-  for (name, scope) in INJECTED_FIXTURES {
-    if !defs.contains_key(*name) {
+  let given = given.map(|name| (name.as_str(), FixtureScope::Global));
+  for (name, scope) in INJECTED_FIXTURES
+    .iter()
+    .map(|(name, scope)| (*name, *scope))
+    .chain(given)
+  {
+    if !defs.contains_key(name) {
       slots.push(crate::fixture_graph::FixtureSlot {
         reg: slots.len(),
-        name: (*name).to_string(),
+        name: name.to_string(),
         deps: Vec::new(),
         auto: false,
-        scope: *scope,
+        scope,
         option: false,
       });
     }
@@ -753,13 +767,13 @@ mod setup_tests {
         def("titled", FixtureScope::Test, &["test_info", "app_version"]),
       ),
     ]);
-    assert_eq!(validate_dag(&defs), Ok(()));
+    assert_eq!(validate_dag(&defs, std::iter::empty()), Ok(()));
   }
 
   #[test]
   fn a_worker_fixture_cannot_take_test_info() {
     let defs = FxHashMap::from_iter([("bad".into(), def("bad", FixtureScope::Worker, &["test_info"]))]);
-    let err = validate_dag(&defs).unwrap_err();
+    let err = validate_dag(&defs, std::iter::empty()).unwrap_err();
     assert!(err.contains("\"bad\"") && err.contains("\"test_info\""), "{err}");
   }
 
@@ -767,7 +781,7 @@ mod setup_tests {
   fn an_unknown_dependency_is_still_named() {
     let defs = FxHashMap::from_iter([("lonely".into(), def("lonely", FixtureScope::Test, &["nobody"]))]);
     assert_eq!(
-      validate_dag(&defs).unwrap_err(),
+      validate_dag(&defs, std::iter::empty()).unwrap_err(),
       "Fixture \"lonely\" has unknown parameter \"nobody\"."
     );
   }

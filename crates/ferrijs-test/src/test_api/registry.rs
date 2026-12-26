@@ -109,6 +109,8 @@ pub(crate) struct FixtureReg {
   pub(crate) boxed: Option<FixtureBox>,
   pub(crate) factory: Option<Persistent<Function<'static>>>,
   pub(crate) static_value: Option<Persistent<Value<'static>>>,
+  /// Made in Rust, in place of either.
+  pub(crate) host: Option<crate::host::HostFixture>,
   /// Destructured dependency names from the factory's first parameter.
   pub(crate) deps: Vec<String>,
 }
@@ -164,6 +166,7 @@ pub(crate) struct CurrentTest {
   /// The `test.extend` chain its fixtures are of.
   pub(crate) fixture_set: usize,
   pub(crate) use_options: Arc<serde_json::Value>,
+  pub(crate) pool: Option<ferrijs_test_runner::FixturePool>,
   /// The registrations it has set up already.
   pub(crate) resolved: Vec<usize>,
 }

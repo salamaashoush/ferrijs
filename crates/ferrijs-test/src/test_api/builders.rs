@@ -517,6 +517,7 @@ fn parse_fixture_entry<'js>(ctx: &Ctx<'js>, name: &str, v: Value<'js>) -> Result
       boxed,
       factory,
       static_value,
+      host: None,
       deps,
     },
     explicit_options: opts.is_some(),
@@ -697,26 +698,55 @@ fn define_fixtures<'js>(
     ));
   }
 
+  add_base_fixtures(&ctx, &fixtures)?;
+  namespace(&ctx)?.get::<_, Value<'js>>("test")
+}
+
+/// Add `fixtures` to the base chain in place, as `test.extend` would to a chain of its own.
+pub(crate) fn add_base_fixtures<'js>(ctx: &Ctx<'js>, fixtures: &Object<'js>) -> rquickjs::Result<()> {
   let mut parsed = Vec::new();
   for key in fixtures.keys::<String>() {
     let key = key?;
     let v: Value<'js> = fixtures.get(key.as_str())?;
-    parsed.push(parse_fixture_entry(&ctx, &key, v)?);
+    parsed.push(parse_fixture_entry(ctx, &key, v)?);
   }
-  with_test_registry(&ctx, |r| {
+  append_to_base(ctx, parsed)
+}
+
+pub(crate) fn add_host_fixture(ctx: &Ctx<'_>, fixture: crate::host::HostFixture) -> rquickjs::Result<()> {
+  let parsed = ParsedFixture {
+    reg: FixtureReg {
+      name: fixture.name.to_owned(),
+      scope: fixture.scope,
+      auto: false,
+      option: false,
+      timeout_ms: None,
+      title: None,
+      boxed: (!fixture.is_step).then_some(FixtureBox::SelfOnly),
+      factory: None,
+      static_value: None,
+      host: Some(fixture),
+      deps: Vec::new(),
+    },
+    explicit_options: true,
+    option_specified: false,
+  };
+  append_to_base(ctx, vec![parsed])
+}
+
+fn append_to_base(ctx: &Ctx<'_>, fixtures: Vec<ParsedFixture>) -> rquickjs::Result<()> {
+  with_test_registry(ctx, |r| {
     let mut visible = r.fixture_sets.get(BASE_FIXTURE_SET).cloned().unwrap_or_default();
-    for entry in parsed {
-      append_fixture(r, &mut visible, entry)?;
+    for fixture in fixtures {
+      append_fixture(r, &mut visible, fixture)?;
     }
     if let Some(base) = r.fixture_sets.get_mut(BASE_FIXTURE_SET) {
       *base = visible;
     }
     Ok(())
   })
-  .map_err(|e| throw_script_error(&ctx, &e))?
-  .map_err(|e: ScriptError| throw_script_error(&ctx, &e))?;
-
-  namespace(&ctx)?.get::<_, Value<'js>>("test")
+  .map_err(|e| throw_script_error(ctx, &e))?
+  .map_err(|e: ScriptError| throw_script_error(ctx, &e))
 }
 
 /// Seal the base fixture chain — every extension has been installed, so

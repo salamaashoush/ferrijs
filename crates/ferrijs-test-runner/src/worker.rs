@@ -28,7 +28,7 @@ use crate::scope::{ScopeLifetime, SuiteScope};
 
 use scopes::ActiveScopes;
 pub use verdict::RUNTIME_SKIP_MARKER;
-pub(crate) use verdict::run_caught;
+pub(crate) use verdict::{is_ignored, run_caught};
 pub use warm::{WarmRun, WarmWorker};
 
 /// How a worker came to stop.
@@ -494,7 +494,7 @@ impl Worker {
   fn skipped(&self, assignment: &TestAssignment) -> Arc<TestOutcome> {
     let outcome = Arc::new(TestOutcome {
       status: TestStatus::Skipped,
-      expected_status: if verdict::should_skip(&assignment.test, &self.config().use_options) {
+      expected_status: if verdict::should_skip(&assignment.test, self.config()) {
         ExpectedStatus::Skip
       } else {
         assignment.test.expected_status

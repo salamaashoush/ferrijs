@@ -64,6 +64,9 @@ fn apply_run_overrides(config: &mut TestConfig, overrides: &CliOverrides) {
   if overrides.shard.is_some() {
     config.shard.clone_from(&overrides.shard);
   }
+  if overrides.ignored != IgnoredTests::Skip {
+    config.ignored = overrides.ignored;
+  }
   if overrides.forbid_only {
     config.forbid_only = true;
   }

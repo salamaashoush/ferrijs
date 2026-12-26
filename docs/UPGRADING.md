@@ -123,6 +123,21 @@
 - **A run without tests fails**, unless `passWithNoTests` is set or another shard has them.
 - **`--shard` comes after** `--grep`, `.only` and `--last-failed`, and a project that others
   depend on runs whole on every shard.
+- **A failure in Rust names its line.** `TestFailure::msg`, `?`, `context` and
+  `with_context` keep where they were called, unless that is in a library's own sources.
+  `Product::is_own_source` says which files are a host's own, and `Product::describe_error`
+  makes the failure of its errors. Build a `Product` with `..Product::default()`.
+- **`IntoTestResult`** is what a test in Rust may return: `()`, or a `Result` with any error
+  that can be shown.
+- **`RealmFactory`** has hooks for a host: `install_test` adds to the test API, with
+  `HostFixture`s made in Rust and options, `test_exports` and `test_specifiers` name more
+  exports and more modules. `TestExtension::new` takes the factory.
+  `JsFrontend::plan_files` takes the files as they are.
+- **`TestRunner::with_global_values`** gives a run fixtures that are there already.
+- **`IgnoredTests`**, `--ignored` and `--include-ignored`, picks tests that are skipped
+  otherwise.
+- **A worker's fixtures are set up before the time of its first test begins**, for the ones
+  that `TestCase::fixture_requests` names.
 - **A listing** has the tests in the order they are declared, by file. `print_terse` writes
   one name a line, for a tool that runs them one by one.
 

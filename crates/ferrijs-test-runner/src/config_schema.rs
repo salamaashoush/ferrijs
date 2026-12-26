@@ -97,6 +97,9 @@ pub struct TestConfig {
   /// `<secret>NAME</secret>` in everything the run writes. Set by the host.
   #[serde(skip)]
   pub secrets: Vec<(String, String)>,
+  /// What becomes of tests that say they are to be skipped. Set by the command line.
+  #[serde(skip)]
+  pub ignored: IgnoredTests,
   /// What the host made of this config. See [`TestHost::configure`](crate::host::TestHost::configure).
   #[serde(skip)]
   pub host: HostValue,
@@ -149,6 +152,7 @@ impl Default for TestConfig {
       metadata: serde_json::Value::Null,
       module_aliases: BTreeMap::new(),
       secrets: Vec::new(),
+      ignored: IgnoredTests::default(),
       host: HostValue::default(),
       project: None,
     }
@@ -364,6 +368,7 @@ pub struct CliOverrides {
   pub update_snapshots: Option<UpdateSnapshotsMode>,
   pub forbid_only: bool,
   pub last_failed: bool,
+  pub ignored: IgnoredTests,
   pub max_failures: Option<u32>,
   pub repeat_each: Option<u32>,
   pub global_timeout: Option<u64>,
@@ -673,6 +678,18 @@ impl<'de> Deserialize<'de> for CaptureGitInfo {
   }
 }
 
+/// Which tests a run takes by whether they are to be skipped, as `cargo test` has it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IgnoredTests {
+  /// They are skipped.
+  #[default]
+  Skip,
+  /// `--include-ignored`: they run with the others.
+  Include,
+  /// `--ignored`: they run alone.
+  Only,
+}
+
 /// A value of the host's own type that goes with a config, shared by its clones.
 #[derive(Clone, Default)]
 pub struct HostValue(Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>);
@@ -766,10 +783,28 @@ impl Default for ReportSlowTestsConfig {
   }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ShardArg {
   pub current: u32,
   pub total: u32,
+}
+
+impl<'de> Deserialize<'de> for ShardArg {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Shard {
+      current: u32,
+      total: u32,
+    }
+    let Shard { current, total } = Shard::deserialize(deserializer)?;
+    if current == 0 || current > total {
+      return Err(serde::de::Error::custom(format!(
+        "shard.current must be between 1 and shard.total ({total}), got {current}"
+      )));
+    }
+    Ok(Self { current, total })
+  }
 }
 
 impl ShardArg {
@@ -1042,6 +1077,19 @@ mod embedding_tests {
       .as_deref()
       .map(|project: &ProjectConfig| project.name.as_str());
     assert_eq!(project, Some("firefox"));
+  }
+
+  #[test]
+  fn a_shard_that_is_none_of_the_shards_is_refused() {
+    let read = |shard: serde_json::Value| serde_json::from_value::<TestConfig>(serde_json::json!({ "shard": shard }));
+    assert!(read(serde_json::json!({ "current": 2, "total": 2 })).is_ok());
+    for wrong in [
+      serde_json::json!({ "current": 0, "total": 2 }),
+      serde_json::json!({ "current": 3, "total": 2 }),
+      serde_json::json!({ "current": 1, "total": 2, "of": 3 }),
+    ] {
+      assert!(read(wrong.clone()).is_err(), "{wrong}");
+    }
   }
 
   #[test]

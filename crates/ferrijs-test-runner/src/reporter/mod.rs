@@ -75,6 +75,45 @@ pub struct Product {
   pub env: &'static str,
   /// The command that opens a trace, if there is one, which its path is put behind.
   pub show_trace: Option<&'static str>,
+  /// Whether a source file is the runner's own, which a failure raised there is not to be
+  /// shown at: `library/src/lib.rs` is, and a file of the suite is not.
+  pub is_own_source: fn(&str) -> bool,
+  /// The failure that an error of the runner's own makes, for one that knows more than its
+  /// message, such as the class of it.
+  pub describe_error: fn(ErrorRef<'_>) -> Option<crate::model::TestFailure>,
+}
+
+impl Default for Product {
+  fn default() -> Self {
+    Self {
+      name: "ferrijs",
+      version: env!("CARGO_PKG_VERSION"),
+      env: "FERRIJS",
+      show_trace: None,
+      is_own_source: |_| false,
+      describe_error: |_| None,
+    }
+  }
+}
+
+/// An error that failed a test, by whichever way it came.
+#[derive(Clone, Copy)]
+pub enum ErrorRef<'a> {
+  /// What a test or a helper of it returned.
+  Value(&'a (dyn std::any::Any + 'static)),
+  /// What was in a `Box<dyn Error>`.
+  Boxed(&'a (dyn std::error::Error + 'static)),
+}
+
+impl<'a> ErrorRef<'a> {
+  /// The error, if it is a `T`.
+  #[must_use]
+  pub fn downcast_ref<T: std::error::Error + 'static>(self) -> Option<&'a T> {
+    match self {
+      Self::Value(value) => value.downcast_ref(),
+      Self::Boxed(error) => error.downcast_ref(),
+    }
+  }
 }
 
 static PRODUCT: std::sync::OnceLock<Product> = std::sync::OnceLock::new();
@@ -86,12 +125,7 @@ pub fn set_product(product: Product) {
 
 #[must_use]
 pub fn product() -> Product {
-  PRODUCT.get().copied().unwrap_or(Product {
-    name: "ferrijs",
-    version: env!("CARGO_PKG_VERSION"),
-    env: "FERRIJS",
-    show_trace: None,
-  })
+  PRODUCT.get().copied().unwrap_or_default()
 }
 
 // ── Events ──

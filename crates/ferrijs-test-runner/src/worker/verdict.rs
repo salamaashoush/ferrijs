@@ -5,7 +5,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use super::Cut;
-use crate::config::UseOptions;
+use crate::config::{IgnoredTests, TestConfig, UseOptions};
 use crate::host::AttemptEnd;
 use crate::model::{ExpectedStatus, TestAnnotation, TestCase, TestFailure, TestInfo, TestStatus};
 
@@ -115,8 +115,13 @@ impl Verdict {
   }
 }
 
+/// Whether the test is skipped in this run.
+pub(super) fn should_skip(test: &TestCase, config: &TestConfig) -> bool {
+  config.ignored == IgnoredTests::Skip && is_ignored(test, &config.use_options)
+}
+
 /// Whether a `skip` or `fixme` annotation applies to this run.
-pub(super) fn should_skip(test: &TestCase, use_options: &UseOptions) -> bool {
+pub(crate) fn is_ignored(test: &TestCase, use_options: &UseOptions) -> bool {
   test.annotations.iter().any(|annotation| match annotation {
     TestAnnotation::Skip { condition, .. } | TestAnnotation::Fixme { condition, .. } => condition
       .as_ref()

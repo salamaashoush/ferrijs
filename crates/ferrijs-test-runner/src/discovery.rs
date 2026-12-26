@@ -56,6 +56,17 @@ pub fn filter_by_grep(plan: &mut TestPlan, pattern: &str, invert: bool) {
   plan.total_tests = plan.suites.iter().map(|s| s.tests.len()).sum();
 }
 
+/// Keep only the tests that a run under `config` would skip.
+pub fn filter_by_ignored(plan: &mut TestPlan, config: &crate::config::TestConfig) {
+  for suite in &mut plan.suites {
+    suite
+      .tests
+      .retain(|test| crate::worker::is_ignored(test, &config.use_options));
+  }
+  plan.suites.retain(|s| !s.tests.is_empty());
+  plan.total_tests = plan.suites.iter().map(|s| s.tests.len()).sum();
+}
+
 /// The grep predicate [`filter_by_grep`] applies to a test's full name:
 /// case-insensitive regex, falling back to case-insensitive literal
 /// substring match when the pattern has invalid regex syntax. Exposed

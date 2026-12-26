@@ -2131,6 +2131,19 @@ impl fmt::Display for TestFailure {
   }
 }
 
+/// The stack frame of `location`, if it is in the suite: a failure that a library raised of
+/// its own, such as a fixture that timed out, has no line of the suite to show. The standard
+/// library is the caller in `map_err(TestFailure::msg)`.
+fn suite_frame(location: &std::panic::Location<'_>) -> Option<String> {
+  let parts: Vec<&str> = location.file().split(['/', '\\']).collect();
+  let is_library = parts.windows(2).any(|pair| {
+    (pair[0].starts_with("ferrijs-") && pair[1] == "src")
+      || (pair[0] == "library" && matches!(pair[1], "core" | "alloc" | "std"))
+  });
+  let is_shown = !is_library && !(crate::reporter::product().is_own_source)(location.file());
+  is_shown.then(|| format!("at {location}"))
+}
+
 impl TestFailure {
   /// The message after the class of the error, as Playwright has it: `TypeError: no`.
   #[must_use]
@@ -2141,14 +2154,15 @@ impl TestFailure {
     }
   }
 
-  /// A failure carrying only a message: what `throw new Error(message)`
-  /// is in a Playwright test.
+  /// A failure carrying only a message, raised at the calling line: what
+  /// `throw new Error(message)` is in a Playwright test.
   #[must_use]
+  #[track_caller]
   pub fn msg(message: impl fmt::Display) -> Self {
     Self {
       name: None,
       message: message.to_string(),
-      stack: None,
+      stack: suite_frame(std::panic::Location::caller()),
       diff: None,
       snippet: None,
       screenshot: None,
@@ -2164,7 +2178,44 @@ impl TestFailure {
     self
   }
 
+  /// What an error of the host's own comes to, if it is one.
+  #[track_caller]
+  fn described(error: crate::reporter::ErrorRef<'_>) -> Option<Self> {
+    let caller = std::panic::Location::caller();
+    let failure = (crate::reporter::product().describe_error)(error);
+    failure.map(|failure| failure.located_at(caller))
+  }
+
+  /// Point a failure that names no line at `location`.
+  fn located_at(mut self, location: &std::panic::Location<'_>) -> Self {
+    if self.stack.is_none() {
+      self.stack = suite_frame(location);
+    }
+    self
+  }
+
+  fn of_assertion(assertion: ferrijs_expect::AssertionFailure) -> Self {
+    Self {
+      name: None,
+      message: assertion.message,
+      stack: assertion.location.map(|location| format!("at {location}")),
+      diff: assertion.diff,
+      snippet: None,
+      screenshot: None,
+      error_context: assertion.error_context,
+    }
+  }
+
+  #[track_caller]
+  fn of_boxed(error: &(dyn std::error::Error + 'static)) -> Self {
+    match Self::described(crate::reporter::ErrorRef::Boxed(error)) {
+      Some(failure) => failure,
+      None => Self::from_error(error),
+    }
+  }
+
   /// Any other error: its message, then each `source()` underneath it.
+  #[track_caller]
   fn from_error(err: &(dyn std::error::Error + 'static)) -> Self {
     let mut message = err.to_string();
     let mut source = err.source();
@@ -2189,6 +2240,7 @@ impl<E> From<E> for TestFailure
 where
   E: std::error::Error + Send + Sync + 'static,
 {
+  #[track_caller]
   fn from(err: E) -> Self {
     let mut slot = Some(err);
     let any: &mut dyn std::any::Any = &mut slot;
@@ -2196,20 +2248,63 @@ where
       .downcast_mut::<Option<ferrijs_expect::AssertionFailure>>()
       .and_then(Option::take)
     {
-      return Self {
-        name: None,
-        message: assertion.message,
-        stack: assertion.location.map(|loc| format!("at {loc}")),
-        diff: assertion.diff,
-        snippet: None,
-        screenshot: None,
-        error_context: assertion.error_context,
-      };
+      return Self::of_assertion(assertion).located_at(std::panic::Location::caller());
     }
-    match slot {
-      Some(err) => Self::from_error(&err),
-      None => Self::msg(""),
+    let Some(err) = slot else { return Self::msg("") };
+    match Self::described(crate::reporter::ErrorRef::Value(&err)) {
+      Some(failure) => failure,
+      None => Self::from_error(&err),
     }
+  }
+}
+
+/// What a test written in Rust may return: nothing, or a `Result` with any error that can
+/// be shown, such as a [`TestFailure`], an `anyhow::Error`, a `Box<dyn Error>` or a text.
+pub trait IntoTestResult {
+  /// # Errors
+  ///
+  /// Returns the failure when the test returned an `Err`.
+  fn into_test_result(self) -> std::result::Result<(), TestFailure>;
+}
+
+impl IntoTestResult for () {
+  fn into_test_result(self) -> std::result::Result<(), TestFailure> {
+    Ok(())
+  }
+}
+
+impl<E: fmt::Display + 'static> IntoTestResult for std::result::Result<(), E> {
+  #[track_caller]
+  fn into_test_result(self) -> std::result::Result<(), TestFailure> {
+    type Boxed = Box<dyn std::error::Error>;
+    type Shared = Box<dyn std::error::Error + Send + Sync>;
+
+    let Err(error) = self else { return Ok(()) };
+    let mut slot = Some(error);
+    let any: &mut dyn std::any::Any = &mut slot;
+    if let Some(failure) = any.downcast_mut::<Option<TestFailure>>().and_then(Option::take) {
+      return Err(failure);
+    }
+    if let Some(assertion) = any
+      .downcast_mut::<Option<ferrijs_expect::AssertionFailure>>()
+      .and_then(Option::take)
+    {
+      return Err(TestFailure::of_assertion(assertion).located_at(std::panic::Location::caller()));
+    }
+    if let Some(error) = any.downcast_mut::<Option<Boxed>>().and_then(Option::take) {
+      return Err(TestFailure::of_boxed(error.as_ref()));
+    }
+    if let Some(error) = any.downcast_mut::<Option<Shared>>().and_then(Option::take) {
+      return Err(TestFailure::of_boxed(error.as_ref()));
+    }
+    let Some(error) = slot else {
+      return Err(TestFailure::msg(""));
+    };
+    Err(match TestFailure::described(crate::reporter::ErrorRef::Value(&error)) {
+      Some(failure) => failure,
+      // The long form, in which `anyhow::Error` has its causes.
+      None => TestFailure::msg(format!("{error:#}")),
+    })
   }
 }
 
@@ -2235,26 +2330,43 @@ pub trait Context<T> {
   fn with_context<C: fmt::Display>(self, context: impl FnOnce() -> C) -> std::result::Result<T, TestFailure>;
 }
 
+// Written out rather than with `map_err`, whose caller is the standard library.
 impl<T, E> Context<T> for std::result::Result<T, E>
 where
   TestFailure: From<E>,
 {
+  #[track_caller]
   fn context(self, context: impl fmt::Display) -> std::result::Result<T, TestFailure> {
-    self.map_err(|e| TestFailure::from(e).context(context))
+    match self {
+      Ok(value) => Ok(value),
+      Err(e) => Err(TestFailure::from(e).context(context)),
+    }
   }
 
+  #[track_caller]
   fn with_context<C: fmt::Display>(self, context: impl FnOnce() -> C) -> std::result::Result<T, TestFailure> {
-    self.map_err(|e| TestFailure::from(e).context(context()))
+    match self {
+      Ok(value) => Ok(value),
+      Err(e) => Err(TestFailure::from(e).context(context())),
+    }
   }
 }
 
 impl<T> Context<T> for Option<T> {
+  #[track_caller]
   fn context(self, context: impl fmt::Display) -> std::result::Result<T, TestFailure> {
-    self.ok_or_else(|| TestFailure::msg(context))
+    match self {
+      Some(value) => Ok(value),
+      None => Err(TestFailure::msg(context)),
+    }
   }
 
+  #[track_caller]
   fn with_context<C: fmt::Display>(self, context: impl FnOnce() -> C) -> std::result::Result<T, TestFailure> {
-    self.ok_or_else(|| TestFailure::msg(context()))
+    match self {
+      Some(value) => Ok(value),
+      None => Err(TestFailure::msg(context())),
+    }
   }
 }
 

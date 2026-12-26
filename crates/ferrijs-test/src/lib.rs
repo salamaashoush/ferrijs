@@ -12,6 +12,7 @@ pub(crate) mod call_site;
 pub(crate) mod convert;
 pub mod expect_api;
 pub mod frontend;
+pub mod host;
 pub mod test_api;
 pub mod translate;
 
@@ -22,6 +23,7 @@ pub const TYPES: &str = include_str!("../types/test.d.ts");
 pub use frontend::{
   JsFrontend, JsTestSession, RealmFactory, SessionPool, TEST_MODULE_SPECIFIERS, TestExtension, TsTestSource,
 };
+pub use host::{FixtureFuture, FixtureRequest, HostFixture, TestApi};
 
 /// A caught JS error as a [`ferrijs::ScriptError`], with no source map applied.
 pub(crate) fn caught_to_script_error(caught: rquickjs::CaughtError<'_>, source: &str) -> ferrijs::ScriptError {

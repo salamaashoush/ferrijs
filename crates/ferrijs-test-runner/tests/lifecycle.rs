@@ -335,3 +335,40 @@ async fn a_run_without_tests_fails_unless_another_shard_has_them() {
     assert_eq!(code(shard).await, exit::PASSED, "shard {current}");
   }
 }
+
+#[tokio::test]
+async fn values_given_to_a_run_are_fixtures_of_all_its_projects() {
+  use ferrijs_test_runner::fixture::ArcValue;
+
+  let seen = Arc::new(Mutex::new(Vec::new()));
+  let mut builder = TestPlanBuilder::new();
+  let id = TestId {
+    file: "f".into(),
+    name: "test".into(),
+    ..TestId::default()
+  };
+  builder.add_suite(SuiteDef {
+    id: "f".into(),
+    name: "f".into(),
+    file: "f".into(),
+    ..SuiteDef::default()
+  });
+  let id = TestId {
+    suite: Some("f".into()),
+    ..id
+  };
+  let log = Arc::clone(&seen);
+  builder.add_test(TestCase::new(id, move |pool| {
+    let log = Arc::clone(&log);
+    async move {
+      let port = pool.get::<u16>("port").await?;
+      log.lock().unwrap().push(*port);
+      Ok(())
+    }
+  }));
+  let values = [("port".to_owned(), Arc::new(8080_u16) as ArcValue)];
+  let mut runner =
+    TestRunner::new(elsewhere(projects()), CliOverrides::default()).with_global_values(values.into_iter().collect());
+  assert_eq!(Box::pin(runner.run(builder.build())).await, exit::PASSED);
+  assert_eq!(*seen.lock().unwrap(), [8080, 8080]);
+}

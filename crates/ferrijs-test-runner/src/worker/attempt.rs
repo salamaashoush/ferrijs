@@ -94,7 +94,7 @@ impl Worker {
     if !tracing::Span::current().is_disabled() {
       tracing::Span::current().record("test", test.id.full_name().as_str());
     }
-    if should_skip(test, &self.config().use_options) {
+    if should_skip(test, self.config()) {
       let left = Box::pin(self.leave_scopes(active, None, stays)).await;
       return Ran {
         outcome: self.skipped(assignment),
@@ -121,6 +121,17 @@ impl Worker {
       fallen = failed.scope;
     }
 
+    // What its worker has for all tests does not count for this one's time, as in Playwright.
+    if !test.fixture_requests.is_empty() {
+      let ready = run_caught(run.pool.resolve_worker_dependencies(&test.fixture_requests));
+      let ready = async {
+        tokio::select! {
+          ended = ready => Ok(ended),
+          () = self.interrupted.wait() => Err(Cut::Interrupted),
+        }
+      };
+      before.then(FIXTURES, ready).await;
+    }
     let budget = BudgetStart::watched_by(Arc::clone(&self.watchdog));
     let has_hooks = Box::pin(self.set_up(&run, assignment, &budget, &mut before)).await;
     let (ended, phase) = match before {
@@ -218,9 +229,8 @@ impl Worker {
     }
   }
 
-  /// Set up what the body runs with, and run its `beforeEach` hooks. What its worker has
-  /// for all tests does not count for this one's time, as in Playwright. Answers whether it
-  /// got to the hooks: otherwise there is nothing for the `afterEach` ones to undo.
+  /// Set up what the body runs with, and run its `beforeEach` hooks. Answers whether it got
+  /// to the hooks: otherwise there is nothing for the `afterEach` ones to undo.
   async fn set_up(
     &self,
     run: &AttemptRun,
@@ -229,10 +239,6 @@ impl Worker {
     before: &mut BeforeBody,
   ) -> bool {
     let test = &assignment.test;
-    if !test.fixture_requests.is_empty() {
-      let ready = run.pool.resolve_worker_dependencies(&test.fixture_requests);
-      before.then(FIXTURES, async { Ok(run_caught(ready).await) }).await;
-    }
     run.info.progress.start_phase(run.info.timeout);
     let auto = run.pool.auto_fixture_names_for(FixtureScope::Test);
     if !auto.is_empty() {
@@ -438,10 +444,11 @@ impl Worker {
         .modifiers
         .expected_failure
         .load(std::sync::atomic::Ordering::Relaxed);
-    let expected_status = if fails {
-      ExpectedStatus::Fail
-    } else {
-      test.expected_status
+    let expected_status = match test.expected_status {
+      _ if fails => ExpectedStatus::Fail,
+      // It says to skip it, and the run says to run it.
+      ExpectedStatus::Skip => ExpectedStatus::Pass,
+      expected => expected,
     };
 
     let is_unexpected = |status| outcome_kind(&[status], expected_status) == TestOutcomeKind::Unexpected;

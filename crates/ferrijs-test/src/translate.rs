@@ -2,6 +2,7 @@
 //! locations to source files, lower each file and `describe` to a suite with its hooks, and
 //! have every body and hook run in the realm of its worker.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -634,6 +635,8 @@ struct Lowering<'a> {
   sources: Sources<'a>,
   declared: Scopes,
   names: Names<'a>,
+  /// By fixture chain and what is asked of it: many tests ask for the same.
+  needs: FxHashMap<(usize, Vec<String>), Vec<String>>,
   realm: Arc<Realm>,
   builder: TestPlanBuilder,
   suites: FxHashMap<usize, Rc<Scope>>,
@@ -648,7 +651,7 @@ fn lower_mode(mode: &str) -> SuiteMode {
   }
 }
 
-impl Lowering<'_> {
+impl<'a> Lowering<'a> {
   /// Whether hooks of `kind` are declared right in a scope.
   fn declares(&self, at: &Declared, kind: &str) -> bool {
     let hooks = self.declared.hooks.get(at);
@@ -764,27 +767,66 @@ impl Lowering<'_> {
   /// Why a test cannot run: it, or something that runs with it, asks for a fixture nobody
   /// has.
   fn refused(&mut self, test: &CollectedTest, scope: &Scope) -> Option<String> {
-    let set = test.fixture_set;
+    let functions = self.functions_of(test, scope);
+    let mut checked = functions
+      .iter()
+      .map(|(function, requested)| self.names.check(test.fixture_set, function, *requested));
+    checked.find_map(Result::err)
+  }
+
+  /// The functions that run for a test, as an error names them, and what each asks for.
+  fn functions_of(&self, test: &'a CollectedTest, scope: &Scope) -> Vec<(Cow<'static, str>, Option<&'a Vec<String>>)> {
     let collected = self.collected;
-    let mut check = |function: &str, requested: Option<&Vec<String>>| self.names.check(set, function, requested).err();
-    if let Some(refused) = check("Test", test.requested.as_ref()) {
-      return Some(refused);
-    }
+    let mut functions = vec![(Cow::Borrowed("Test"), test.requested.as_ref())];
     if scope.has_before_each || scope.has_after_each {
       let around = scopes_around(collected, &scope.file, test.suite);
       let hooks = around.iter().filter_map(|at| self.declared.hooks.get(at)).flatten();
       for hook in hooks.map(|hook| &collected.hooks[*hook]) {
-        if hook.kind.ends_with("Each")
-          && let Some(refused) = check(&format!("{} hook", hook.kind), hook.requested.as_ref())
-        {
-          return Some(refused);
+        if hook.kind.ends_with("Each") {
+          functions.push((format!("{} hook", hook.kind).into(), hook.requested.as_ref()));
         }
       }
     }
-    scope.modifiers.iter().find_map(|modifier| {
-      let modifier = &collected.modifiers[*modifier];
-      check(&format!("{} modifier", modifier.kind), modifier.requested.as_ref())
-    })
+    for modifier in scope.modifiers.iter().map(|modifier| &collected.modifiers[*modifier]) {
+      functions.push((
+        format!("{} modifier", modifier.kind).into(),
+        modifier.requested.as_ref(),
+      ));
+    }
+    functions
+  }
+
+  /// The runner's fixtures that the host's fixtures among those of a test take.
+  fn needs_of(&mut self, test: &'a CollectedTest, scope: &Scope) -> Vec<String> {
+    let table = &self.collected.fixtures;
+    if table.iter().all(|fixture| fixture.needs.is_empty()) {
+      return Vec::new();
+    }
+    let functions = self.functions_of(test, scope);
+    let asked: Vec<String> = functions
+      .iter()
+      .filter_map(|(_, asked)| *asked)
+      .flatten()
+      .cloned()
+      .collect();
+    let of = (test.fixture_set, asked);
+    if let Some(known) = self.needs.get(&of) {
+      return known.clone();
+    }
+    let slots = self.collected.fixture_slots(of.0);
+    let automatic = slots.iter().filter(|slot| slot.auto).map(|slot| &slot.name);
+    let names: Vec<String> = automatic.chain(&of.1).cloned().collect();
+    // One that does not resolve refuses the test, which says so better.
+    let is_there = |name: &str| name == "testInfo";
+    let order = ferrijs_test_runner::fixture_graph::dependency_order(&slots, &names, &is_there).unwrap_or_default();
+    let mut needs: Vec<String> = Vec::new();
+    for need in order.into_iter().flat_map(|at| table[slots[at].reg].needs) {
+      if !needs.iter().any(|known| known == need) {
+        needs.push((*need).to_owned());
+      }
+    }
+    self.needs.insert(of, needs.clone());
+    needs
   }
 
   fn test(&mut self, index: usize) -> anyhow::Result<()> {
@@ -838,6 +880,7 @@ impl Lowering<'_> {
       is_last: !scope.has_after_each,
       refused: self.refused(test, &scope),
     });
+    let fixture_requests = self.needs_of(test, &scope);
     let has_hooks = scope.has_before_each || scope.has_after_each;
     let case = TestCase {
       id,
@@ -847,7 +890,7 @@ impl Lowering<'_> {
         before_body: None,
       }),
       test_fn: test_body(params),
-      fixture_requests: Vec::new(),
+      fixture_requests,
       annotations: meta.annotations,
       timeout: meta.timeout_ms.map(Duration::from_millis),
       retries: meta.retries,
@@ -899,6 +942,7 @@ pub fn translate_tests(
   let cwd: Arc<Path> = Arc::from(cwd);
   let mut lowering = Lowering {
     collected,
+    needs: FxHashMap::default(),
     declared: Scopes::of(collected, &sources),
     sources,
     names: Names {

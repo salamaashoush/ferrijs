@@ -78,6 +78,8 @@ pub struct CollectedFixture {
   /// `[value, { option: true }]` form — overridable via `use` bags.
   pub option: bool,
   pub deps: Vec<String>,
+  /// The runner's fixtures that it takes, for one of a host.
+  pub needs: &'static [&'static str],
 }
 
 #[derive(Debug, Clone)]
@@ -316,6 +318,7 @@ mod tests {
       boxed,
       factory: None,
       static_value: None,
+      host: None,
       deps: Vec::new(),
     }
   }
