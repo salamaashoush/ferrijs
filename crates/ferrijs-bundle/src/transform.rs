@@ -20,9 +20,23 @@ use oxc::transformer::{TransformOptions, Transformer};
 const HELPERS: &str = ferrijs::modules::LOWERED;
 const HELPER_PREFIX: &str = "/helpers/";
 
+/// Whether `word` is anywhere in a module but in its comments, which may well say more
+/// about syntax than there is of it.
+pub(crate) fn mentions(program: &Program<'_>, source: &str, word: &str) -> bool {
+  memchr::memmem::find_iter(source.as_bytes(), word).any(|at| {
+    let before = program
+      .comments
+      .partition_point(|comment| comment.span.start as usize <= at);
+    let last = before
+      .checked_sub(1)
+      .map(|index| program.comments[index].span.end as usize);
+    last.is_none_or(|end| end <= at)
+  })
+}
+
 /// Whether a JavaScript module, which is otherwise compiled as it is, has syntax to lower.
 pub(crate) fn needs_lowering(program: &Program<'_>, source: &str) -> bool {
-  if !source.contains('@') && !source.contains("accessor") {
+  if !mentions(program, source, "@") && !mentions(program, source, "accessor") {
     return false;
   }
   let mut found = Lowered(false);

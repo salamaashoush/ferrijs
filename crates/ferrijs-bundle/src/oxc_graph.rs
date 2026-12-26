@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::crew::Crew;
+use crate::transform::mentions;
 use ferrijs::ScriptError;
 use ferrijs::modules::{CJS_PREFIX, CJS_RUNTIME, ModuleGraph, ModuleRegistry, StagedModule};
 use ferrijs::source_map::{CompiledModule, LazyMap, SourceMapper};
@@ -86,6 +88,16 @@ enum NodeKind {
   File(PathBuf),
   Virtual { specifier: String, source: String },
   SyntheticMultiEntry(String),
+}
+
+impl NodeKind {
+  /// How much text it has.
+  fn size(&self) -> u64 {
+    match self {
+      Self::File(path) => std::fs::metadata(path).map_or(0, |file| file.len()),
+      Self::Virtual { source, .. } | Self::SyntheticMultiEntry(source) => source.len() as u64,
+    }
+  }
 }
 
 /// Which exports of a target module are needed by its importers:
@@ -366,50 +378,43 @@ impl OxcGraphCompiler {
       FxHashMap::default()
     };
 
-    let (nodes, edges) = self.walk_graph(&entry_paths, &cwd, module_name, &prev_modules, &mut stats)?;
-
-    // Compile every cache-miss module to QuickJS bytecode in parallel across
-    // cores using minimal synchronous `Context::custom::<(Eval, RegExpCompiler)>`
-    // runtimes (no async overhead, no O(N^2) single-context `loaded_modules`).
-    let t_bc = Instant::now();
-    let mut compiled_bytecodes: Vec<Option<Arc<[u8]>>> = nodes.iter().map(|n| n.cached_bytecode.clone()).collect();
-    let to_compile: Vec<(usize, String, String)> = nodes
-      .iter()
-      .enumerate()
-      .filter_map(|(idx, node)| {
-        if node.cached_bytecode.is_some() {
-          return None;
-        }
-        let code = node.js_code.clone()?;
-        Some((idx, node.id.clone(), code))
-      })
-      .collect();
-
-    if !to_compile.is_empty() {
-      let stub_specs: Arc<FxHashSet<String>> = {
-        let mut set = FxHashSet::default();
-        set.insert(CJS_RUNTIME.to_string());
-        for ext in &self.options.externals {
-          set.insert(ext.clone());
-        }
-        for node in &nodes {
-          set.insert(node.id.clone());
-          for imp in &node.imports {
-            set.insert(imp.raw_spec.clone());
-            set.insert(imp.target_id.clone());
-          }
-        }
-        Arc::new(set)
+    let resolver = build_resolver(&self.options, &cwd);
+    let (nodes, edges, mut compiled_bytecodes) = std::thread::scope(|scope| {
+      let crew = Crew::new(scope);
+      let walk = Walk {
+        cwd: &cwd,
+        entry_id: module_name,
+        prev_modules: &prev_modules,
+        resolver: &resolver,
       };
+      let (nodes, edges) = self.walk_graph(&crew, &entry_paths, walk, &mut stats)?;
 
-      let written = compile_all(&self.registry, &stub_specs, &to_compile)
-        .map_err(|(idx, error)| located(error, &nodes[idx].id, nodes[idx].source_map_json.as_deref(), &cwd))?;
-
-      for (idx, bytes) in written {
-        compiled_bytecodes[idx] = Some(Arc::from(bytes.into_boxed_slice()));
+      let started = Instant::now();
+      let mut stub_specs = FxHashSet::default();
+      stub_specs.insert(CJS_RUNTIME.to_string());
+      stub_specs.extend(self.options.externals.iter().cloned());
+      for node in &nodes {
+        stub_specs.insert(node.id.clone());
+        for import in &node.imports {
+          stub_specs.insert(import.raw_spec.clone());
+          stub_specs.insert(import.target_id.clone());
+        }
       }
-    }
-    stats.bytecode_ms = t_bc.elapsed().as_secs_f64() * 1000.0;
+      // A module is compiled from its text, which nothing after this needs.
+      let nodes = Arc::new(nodes);
+      let to_compile = (0..nodes.len())
+        .filter(|index| nodes[*index].cached_bytecode.is_none() && nodes[*index].js_code.is_some())
+        .collect();
+      let compiled = compile_all(&crew, &self.registry, stub_specs, to_compile, Arc::clone(&nodes));
+      let mut bytecodes: Vec<Option<Arc<[u8]>>> = nodes.iter().map(|node| node.cached_bytecode.clone()).collect();
+      for (index, bytecode) in compiled
+        .map_err(|(index, error)| located(error, &nodes[index].id, nodes[index].source_map_json.as_deref(), &cwd))?
+      {
+        bytecodes[index] = Some(Arc::from(bytecode.into_boxed_slice()));
+      }
+      stats.bytecode_ms = started.elapsed().as_secs_f64() * 1000.0;
+      Ok::<_, ScriptError>((nodes, edges, bytecodes))
+    })?;
 
     // Assemble the `CompiledModule` (entry is index 0; remaining nodes become
     // staged dependencies in `ModuleGraph`).
@@ -526,13 +531,16 @@ impl OxcGraphCompiler {
 
     let empty_prev: FxHashMap<String, PrevCachedNode> = FxHashMap::default();
     let mut stats = GraphCompileStats::default();
-    let (nodes, edges) = self.walk_graph(
-      &entry_paths,
-      &cwd,
-      SERIALIZED_ENTRY_PLACEHOLDER,
-      &empty_prev,
-      &mut stats,
-    )?;
+    let resolver = build_resolver(&self.options, &cwd);
+    let (nodes, edges) = std::thread::scope(|scope| {
+      let walk = Walk {
+        cwd: &cwd,
+        entry_id: SERIALIZED_ENTRY_PLACEHOLDER,
+        prev_modules: &empty_prev,
+        resolver: &resolver,
+      };
+      self.walk_graph(&Crew::new(scope), &entry_paths, walk, &mut stats)
+    })?;
 
     let modules: Vec<PathBuf> = nodes.iter().filter_map(|n| n.cache_path.clone()).collect();
     let config_inputs: Vec<PathBuf> = tsconfig_path.into_iter().collect();
@@ -590,10 +598,10 @@ impl OxcGraphCompiler {
     let envelope: SerializedSourceGraph =
       serde_json::from_str(json_payload).map_err(|e| ScriptError::internal(format!("decode oxc source graph: {e}")))?;
     let cwd = envelope.cwd.map(PathBuf::from);
-    let mut to_compile: Vec<(usize, String, String)> = Vec::with_capacity(1 + envelope.staged.len());
-    to_compile.push((0, module_name.to_string(), envelope.entry_js));
-    for (i, m) in envelope.staged.iter().enumerate() {
-      to_compile.push((i + 1, m.id.clone(), m.js.clone()));
+    let mut to_compile: Vec<(String, String)> = Vec::with_capacity(1 + envelope.staged.len());
+    to_compile.push((module_name.to_string(), envelope.entry_js));
+    for m in &envelope.staged {
+      to_compile.push((m.id.clone(), m.js.clone()));
     }
     let mut stub_specs = FxHashSet::default();
     stub_specs.insert(CJS_RUNTIME.to_string());
@@ -615,13 +623,23 @@ impl OxcGraphCompiler {
       stub_specs.insert(target.clone());
       edges.push(((mapped_base, raw), target));
     }
-    let stub_specs = Arc::new(stub_specs);
-    let written = compile_all(&self.registry, &stub_specs, &to_compile).map_err(|(idx, error)| {
+    let to_compile = Arc::new(to_compile);
+    let written = std::thread::scope(|scope| {
+      let all = (0..to_compile.len()).collect();
+      compile_all(
+        &Crew::new(scope),
+        &self.registry,
+        stub_specs,
+        all,
+        Arc::clone(&to_compile),
+      )
+    })
+    .map_err(|(idx, error)| {
       let map = match idx.checked_sub(1) {
         Some(staged) => envelope.staged[staged].map.as_deref(),
         None => source_map_override.or(envelope.entry_map.as_deref()),
       };
-      located(error, &to_compile[idx].1, map, cwd.as_deref().unwrap_or(Path::new("")))
+      located(error, &to_compile[idx].0, map, cwd.as_deref().unwrap_or(Path::new("")))
     })?;
 
     let mut bytecodes: Vec<Option<Arc<[u8]>>> = vec![None; to_compile.len()];
@@ -663,15 +681,19 @@ impl OxcGraphCompiler {
   /// - Incremental bytecode + resolved-edge reuse via `prev_modules`
   /// - Pure barrel re-export pruning (with diamond-widening on demand)
   /// - Optional `shim_missing_exports`
-  fn walk_graph(
-    &self,
+  fn walk_graph<'scope, 'env: 'scope>(
+    &'env self,
+    crew: &Crew<'scope, 'env>,
     entry_paths: &[PathBuf],
-    cwd: &Path,
-    entry_id: &str,
-    prev_modules: &FxHashMap<String, PrevCachedNode>,
+    walk: Walk<'env>,
     stats: &mut GraphCompileStats,
   ) -> Result<(Vec<ParsedNode>, Vec<GraphEdge>), ScriptError> {
-    let resolver = build_resolver(&self.options, cwd);
+    let Walk {
+      cwd,
+      entry_id,
+      prev_modules,
+      resolver,
+    } = walk;
     let t_resolve_start = Instant::now();
     let mut transpile_secs = 0.0f64;
 
@@ -698,7 +720,6 @@ impl OxcGraphCompiler {
 
     let mut nodes: Vec<ParsedNode> = Vec::new();
     let mut id_to_idx: FxHashMap<String, usize> = FxHashMap::default();
-    let max_threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
 
     while !frontier.is_empty() {
       let prune = self.options.prune_unused_exports;
@@ -725,37 +746,21 @@ impl OxcGraphCompiler {
         Vec::new()
       };
       let wave_t0 = Instant::now();
-      let wave_results: Vec<WaveItemResult> = if wave.len() <= 4 || max_threads <= 1 {
-        let mut out = Vec::with_capacity(wave.len());
-        for (id, kind, demand) in wave {
-          out.push(self.process_wave_item(&id, kind, &demand, cwd, &resolver, prev_modules)?);
-        }
-        out
+      let size = if wave.len() > 4 {
+        u64::MAX
       } else {
-        let workers = wave.len().div_ceil(4).min(max_threads);
-        let chunk_size = wave.len().div_ceil(workers);
-        std::thread::scope(|scope| {
-          let mut handles = Vec::with_capacity(workers);
-          for chunk in wave.chunks(chunk_size) {
-            let resolver_ref = &resolver;
-            handles.push(scope.spawn(move || {
-              let mut part = Vec::with_capacity(chunk.len());
-              for (id, kind, demand) in chunk {
-                part.push(self.process_wave_item(id, kind.clone(), demand, cwd, resolver_ref, prev_modules)?);
-              }
-              Ok::<_, ScriptError>(part)
-            }));
-          }
-          let mut merged = Vec::with_capacity(wave.len());
-          for handle in handles {
-            let part = handle
-              .join()
-              .map_err(|_| ScriptError::internal("oxc transpile worker panicked"))??;
-            merged.extend(part);
-          }
-          Ok::<_, ScriptError>(merged)
-        })?
+        wave.iter().map(|(_, kind, _)| kind.size()).sum()
       };
+      let answers = crew.map(
+        wave,
+        size,
+        || (),
+        move |(), (id, kind, demand)| self.process_wave_item(&id, kind, &demand, cwd, resolver, prev_modules),
+      );
+      let mut wave_results: Vec<WaveItemResult> = Vec::with_capacity(answers.len());
+      for answer in answers {
+        wave_results.push(answer.ok_or_else(|| ScriptError::internal("the oxc transpiler panicked"))??);
+      }
       let wave_wall = wave_t0.elapsed().as_secs_f64();
       if wave_results.iter().any(|r| !r.cache_hit) {
         transpile_secs += wave_wall;
@@ -1797,77 +1802,111 @@ fn located(mut error: ScriptError, id: &str, map: Option<&str>, cwd: &Path) -> S
   error
 }
 
-type Compiled = Vec<(usize, Vec<u8>)>;
-
-/// The bytecode of every one of `modules`, or the first that failed.
-fn compile_all(
-  registry: &Arc<ModuleRegistry>,
-  stub_specs: &Arc<FxHashSet<String>>,
-  modules: &[(usize, String, String)],
-) -> Result<Compiled, (usize, ScriptError)> {
-  let max_threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-  let workers = if modules.len() <= 12 {
-    1
-  } else {
-    modules.len().div_ceil(16).min(max_threads)
-  };
-  if workers == 1 {
-    return compile_batch_sync(registry, stub_specs, modules);
-  }
-  std::thread::scope(|scope| {
-    let handles: Vec<_> = modules
-      .chunks(modules.len().div_ceil(workers))
-      .map(|chunk| scope.spawn(move || compile_batch_sync(registry, stub_specs, chunk)))
-      .collect();
-    let mut merged = Vec::with_capacity(modules.len());
-    for handle in handles {
-      let part = handle
-        .join()
-        .map_err(|_| (0, ScriptError::internal("oxc bytecode worker panicked")))??;
-      merged.extend(part);
-    }
-    Ok(merged)
-  })
+/// Modules to compile, by their index.
+trait Texts: Send + Sync {
+  /// Its name and its text.
+  fn text(&self, index: usize) -> (&str, &str);
 }
 
-fn compile_batch_sync(
+impl Texts for Vec<ParsedNode> {
+  fn text(&self, index: usize) -> (&str, &str) {
+    (&self[index].id, self[index].js_code.as_deref().unwrap_or_default())
+  }
+}
+
+impl Texts for Vec<(String, String)> {
+  fn text(&self, index: usize) -> (&str, &str) {
+    (&self[index].0, &self[index].1)
+  }
+}
+
+/// A module's index, and what it was compiled to.
+type Bytecode = (usize, Vec<u8>);
+
+/// The bytecode of each of `modules` of `source`, or the first that failed.
+fn compile_all<'scope>(
+  crew: &Crew<'scope, '_>,
   registry: &Arc<ModuleRegistry>,
-  stub_specs: &Arc<FxHashSet<String>>,
-  batch: &[(usize, String, String)],
-) -> Result<Compiled, (usize, ScriptError)> {
-  let first = batch.first().map_or(0, |(idx, ..)| *idx);
-  let at_start = |what: &str, e: rquickjs::Error| (first, ScriptError::internal(format!("bytecode {what}: {e}")));
-  let runtime = SyncRuntime::new_with_alloc(ferrijs::alloc::MiAllocator).map_err(|e| at_start("runtime", e))?;
-  let (native_resolver, native_loader) = registry.loader();
-  let stubs = CompileTimeStubs {
-    allowed: Arc::clone(stub_specs),
-  };
-  runtime.set_loader((native_resolver, stubs.clone()), (native_loader, stubs));
-  let ctx = Context::custom::<(
-    rquickjs::context::intrinsic::Eval,
-    rquickjs::context::intrinsic::RegExpCompiler,
-  )>(&runtime)
-  .map_err(|e| at_start("context", e))?;
-  ctx.with(|ctx| {
-    let mut out = Vec::with_capacity(batch.len());
-    for (idx, name, code) in batch {
+  stub_specs: FxHashSet<String>,
+  mut modules: Vec<usize>,
+  source: Arc<impl Texts + 'scope>,
+) -> Result<Vec<Bytecode>, (usize, ScriptError)> {
+  // The longest first, for none to be left to one thread at the end.
+  modules.sort_by_key(|index| std::cmp::Reverse(source.text(*index).1.len()));
+  let registry = Arc::clone(registry);
+  let stub_specs = Arc::new(stub_specs);
+  let order = modules.clone();
+  let size = modules.iter().map(|index| source.text(*index).1.len() as u64).sum();
+  let answers = crew.map(
+    modules,
+    size,
+    move || Compiler::new(&registry, &stub_specs),
+    move |compiler, index| {
+      let (name, code) = source.text(index);
+      compiler.as_ref().map_err(Clone::clone)?.compile(name, code)
+    },
+  );
+  let mut compiled = Vec::with_capacity(order.len());
+  let mut failed: Option<(usize, ScriptError)> = None;
+  for (index, answer) in order.into_iter().zip(answers) {
+    match answer.unwrap_or_else(|| Err(ScriptError::internal("the bytecode compiler panicked"))) {
+      Ok(bytecode) => compiled.push((index, bytecode)),
+      Err(error) if failed.as_ref().is_none_or(|(first, _)| index < *first) => failed = Some((index, error)),
+      Err(_) => {},
+    }
+  }
+  failed.map_or(Ok(compiled), Err)
+}
+
+/// An engine that compiles modules, and runs none.
+struct Compiler {
+  context: Context,
+}
+
+impl Compiler {
+  fn new(registry: &Arc<ModuleRegistry>, stub_specs: &Arc<FxHashSet<String>>) -> Result<Self, ScriptError> {
+    let failed = |what: &str, error: rquickjs::Error| ScriptError::internal(format!("bytecode {what}: {error}"));
+    let runtime = SyncRuntime::new_with_alloc(ferrijs::alloc::MiAllocator).map_err(|error| failed("runtime", error))?;
+    // Nothing is run, so there is next to no garbage, and looking for it takes longer the
+    // more is compiled.
+    runtime.set_gc_threshold(usize::MAX);
+    let (native_resolver, native_loader) = registry.loader();
+    let stubs = CompileTimeStubs {
+      allowed: Arc::clone(stub_specs),
+    };
+    runtime.set_loader((native_resolver, stubs.clone()), (native_loader, stubs));
+    let context = Context::custom::<(
+      rquickjs::context::intrinsic::Eval,
+      rquickjs::context::intrinsic::RegExpCompiler,
+    )>(&runtime)
+    .map_err(|error| failed("context", error))?;
+    Ok(Self { context })
+  }
+
+  fn compile(&self, name: &str, code: &str) -> Result<Vec<u8>, ScriptError> {
+    self.context.with(|ctx| {
       if let Some(path) = name.strip_prefix(CJS_PREFIX) {
-        out.push((*idx, compile_script(&ctx, path, code).map_err(|e| (*idx, e))?));
-        continue;
+        return compile_script(&ctx, path, code);
       }
-      let module = Module::declare(ctx.clone(), name.as_bytes(), code.as_bytes())
+      Module::declare(ctx.clone(), name.as_bytes(), code.as_bytes())
         .catch(&ctx)
-        .map_err(|e| (*idx, ScriptError::from_caught_unmapped(e, code, 0)))?;
-      let bytes = module
+        .map_err(|error| ScriptError::from_caught_unmapped(error, code, 0))?
         .write(WriteOptions {
           endianness: WriteOptionsEndianness::Native,
           ..Default::default()
         })
-        .map_err(|e| (*idx, ScriptError::internal(format!("module write: {e}"))))?;
-      out.push((*idx, bytes));
-    }
-    Ok(out)
-  })
+        .map_err(|error| ScriptError::internal(format!("module write: {error}")))
+    })
+  }
+}
+
+/// What stays the same for a whole walk of a graph.
+#[derive(Clone, Copy)]
+struct Walk<'a> {
+  cwd: &'a Path,
+  entry_id: &'a str,
+  prev_modules: &'a FxHashMap<String, PrevCachedNode>,
+  resolver: &'a OxcResolver,
 }
 
 enum ResolvedTarget {
@@ -1999,9 +2038,9 @@ fn transpile_module_source(
 
   let needs_ts_or_jsx = matches!(ext, "ts" | "tsx" | "mts" | "cts" | "jsx");
   let is_cjs_ext = matches!(ext, "cjs" | "cts");
-  let has_import_meta = is_file && source.contains("import.meta");
+  let has_import_meta = is_file && mentions(&program, source, "import.meta");
   let may_need_meta_rewrite =
-    is_file && (has_import_meta || source.contains("__dirname") || source.contains("__filename"));
+    is_file && (has_import_meta || mentions(&program, source, "__dirname") || mentions(&program, source, "__filename"));
 
   // Optimization #1: Plain JS zero-transform fast path!
   // - Plain ESM `.js`/`.mjs` with no TS/JSX and no `import.meta`/`__dirname`/`__filename`

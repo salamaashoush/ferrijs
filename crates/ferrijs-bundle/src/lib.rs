@@ -8,6 +8,7 @@
 
 pub mod bundle;
 pub mod cache;
+mod crew;
 mod import_meta;
 pub mod oxc_graph;
 mod strip;
