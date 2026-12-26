@@ -665,6 +665,11 @@ impl Wanted {
       None => builder.with_no_client_auth(),
     };
     config.alpn_protocols.clone_from(&self.alpn);
+    // A client that can do with HTTP/1.1 leaves HTTP/2 to `node:http2`, which does not
+    // speak it here, and most servers would choose it.
+    if self.alpn.iter().any(|name| name == b"http/1.1") {
+      config.alpn_protocols.retain(|name| name != b"h2");
+    }
     if !self.reject {
       // Nothing is verified when a session is taken up again, and one that
       // was not to be believed would pass for one that was.

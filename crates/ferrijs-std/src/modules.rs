@@ -605,6 +605,22 @@ pub fn modules() -> Vec<NodeModule> {
     declare: declare_fn::<crate::node::http::HttpModule>(),
     namespace: crate::node::http::namespace,
   });
+  #[cfg(feature = "net")]
+  modules.push(NodeModule {
+    specifiers: &["http2", "node:http2"],
+    declare: declare_fn::<crate::node::http2::Http2Module>(),
+    namespace: crate::node::http2::namespace,
+  });
+  modules.push(NodeModule {
+    specifiers: &["v8", "node:v8"],
+    declare: declare_fn::<crate::node::v8::V8Module>(),
+    namespace: crate::node::v8::namespace,
+  });
+  modules.push(NodeModule {
+    specifiers: &["worker_threads", "node:worker_threads"],
+    declare: declare_fn::<crate::node::worker_threads::WorkerThreadsModule>(),
+    namespace: crate::node::worker_threads::namespace,
+  });
   #[cfg(feature = "crypto")]
   modules.push(NodeModule {
     specifiers: &["crypto", "node:crypto"],

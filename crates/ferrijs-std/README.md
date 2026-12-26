@@ -76,6 +76,12 @@ make aborts the process, which no script may do to its host.
   other end, and passes no sockets over it. `serialization: 'advanced'` is
   refused. A host says what `process.execPath` is, whether `process.stdin` is
   its own, and whether the realm has a channel to whoever forked the process.
+- `http2`, `v8` and `worker_threads` are there for the libraries that load them, not
+  for what they are named after. `http2` has its constants, `v8` the numbers of the
+  heap, and `worker_threads` says that this is the main thread, moves messages between
+  ports and marks what may not be cloned. `http2.connect`, `v8.serialize`, `new Worker`
+  and the like throw `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. A `tls` client that offers
+  `http/1.1` does not offer `h2` beside it, as nothing here could go on in that.
 - `tls` speaks TLS 1.2 and 1.3 with PEM keys, not PFX. A certificate from
   before X.509 version 3 is never `authorized`, though a socket with
   `rejectUnauthorized: false` still talks to whoever has its key.

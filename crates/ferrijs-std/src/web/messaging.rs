@@ -14,6 +14,7 @@ use rquickjs::{ArrayBuffer, Class, Ctx, Function, JsLifetime, Object, Result, Va
 use crate::events::event_target::task;
 use crate::events::extended::{define, hidden, tag};
 use crate::events::{Event, Listeners};
+use crate::node::worker_threads::{Mark, Marked, not_a_port};
 use crate::utils::native::{Call, Native, apply, class, methods, native};
 
 pub(crate) const NAMES: &[&str] = &[
@@ -72,6 +73,7 @@ pub(super) fn transferred<'js>(ctx: &Ctx<'js>, options: &Value<'js>) -> Result<V
     return Ok(Vec::new());
   }
   let from: Function<'js> = ctx.globals().get::<_, Object<'js>>("Array")?.get("from")?;
+  let kept = Marked::of(ctx, Mark::Untransferable);
   let mut buffers: Vec<Object<'js>> = Vec::new();
   for item in from.call::<_, Vec<Value<'js>>>((list,))? {
     let buffer = item
@@ -80,6 +82,11 @@ pub(super) fn transferred<'js>(ctx: &Ctx<'js>, options: &Value<'js>) -> Result<V
     let Some(buffer) = buffer else {
       return Err(uncloneable(ctx, "a value that is not a live ArrayBuffer"));
     };
+    if let Some(kept) = &kept
+      && kept.has(buffer.as_value())?
+    {
+      return Err(super::clone::unsupported(ctx, "transfer"));
+    }
     if buffer.get::<_, bool>("detached")? {
       return Err(uncloneable(ctx, "a value that is not a live ArrayBuffer"));
     }
@@ -97,6 +104,18 @@ pub(super) fn give_up(buffers: &[Object<'_>]) -> Result<()> {
     apply(&buffer.get("transfer")?, buffer.as_value(), &[])?;
   }
   Ok(())
+}
+
+/// The next message that waits at `target`, without an event.
+pub(crate) fn take<'js>(target: &Value<'js>) -> Result<Option<Value<'js>>> {
+  let ctx = target.ctx();
+  let port = match target.as_object() {
+    Some(object) => object.get::<_, Option<Class<'js, Port<'js>>>>(hidden(ctx, PORT)?)?,
+    None => None,
+  };
+  let port = port.ok_or_else(|| not_a_port(ctx))?;
+  let message = port.borrow_mut().queue.pop_front();
+  Ok(message)
 }
 
 /// Deliver one message, as a task of its own.

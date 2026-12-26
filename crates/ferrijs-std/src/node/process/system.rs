@@ -55,7 +55,7 @@ const METHODS: &[(&str, i32, Native)] = &[
 ];
 
 /// The realm's own memory, which is all that a script has.
-fn heap(ctx: &Ctx<'_>) -> rquickjs::qjs::JSMemoryUsage {
+pub(in crate::node) fn heap(ctx: &Ctx<'_>) -> rquickjs::qjs::JSMemoryUsage {
   // SAFETY: the runtime is the live context's own, and the struct is plain
   // counters that the call fills in.
   #[allow(unsafe_code)]

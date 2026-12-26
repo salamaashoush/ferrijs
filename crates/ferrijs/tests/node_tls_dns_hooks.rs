@@ -87,6 +87,20 @@ async fn a_certificate_is_believed_only_when_it_holds() {
   );
 }
 
+/// Nothing here speaks HTTP/2, which a server would choose of the two.
+#[tokio::test]
+async fn http2_is_not_offered_beside_what_can_be_spoken() {
+  let source = format!(
+    "{TLS} const server = await serve({{ ...good, ALPNProtocols: ['h2', 'http/1.1'] }}, (socket) => socket.end(String(socket.alpnProtocol)));
+     const said = async (ALPNProtocols) => (await dial(server, {{ ca, ALPNProtocols }}))[2];
+     const answers = [await said(['h2', 'http/1.1']), await said(['http/1.1', 'h2']), await said(['h2']), await said([])]; server.close(); return answers"
+  );
+  assert_eq!(
+    eval(loopback(), &source, &[certificates()]).await,
+    json!(["http/1.1", "http/1.1", "h2", "false"])
+  );
+}
+
 #[tokio::test]
 async fn a_plain_connection_goes_on_in_tls() {
   let source = format!(

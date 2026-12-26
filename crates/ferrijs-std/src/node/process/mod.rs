@@ -17,7 +17,7 @@
 mod capture;
 #[cfg(unix)]
 mod signals;
-mod system;
+pub(super) mod system;
 
 pub(crate) use capture::is_captured;
 

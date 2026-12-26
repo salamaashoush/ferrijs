@@ -19,6 +19,8 @@ pub mod events;
 pub mod host_streams;
 #[cfg(feature = "net")]
 pub mod http;
+#[cfg(feature = "net")]
+pub mod http2;
 pub mod inspect;
 pub mod named_error;
 pub mod net;
@@ -37,6 +39,8 @@ mod timers_promises;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod util;
+pub mod v8;
+pub mod worker_threads;
 
 /// Throw the [`error`](named_error::error) of this name.
 pub fn throw_named(ctx: &Ctx<'_>, name: &str, message: impl Into<String>) -> rquickjs::Error {
@@ -93,4 +97,11 @@ pub(crate) fn make_error<'js>(
 /// [`throw_error`] with Node's `code`.
 pub(crate) fn coded(ctx: &Ctx<'_>, kind: &str, code: &str, message: &str) -> rquickjs::Error {
   throw_error(ctx, kind, Some(code), message)
+}
+
+/// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, for what a module here has only the name of.
+pub(crate) fn unavailable(ctx: &Ctx<'_>, feature: &str) -> rquickjs::Error {
+  let message =
+    format!("The feature {feature} is unavailable on the current platform, which is being used to run Node.js");
+  coded(ctx, "Error", "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", &message)
 }

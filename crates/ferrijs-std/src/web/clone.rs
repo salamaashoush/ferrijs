@@ -11,6 +11,7 @@ use crate::buffer::{Blob, File};
 use crate::exceptions::{DOMException, DOMExceptionName};
 use crate::node::render::text_of;
 use crate::node::util::types::{Class as Kind, class_of};
+use crate::node::worker_threads::{Mark, Marked};
 use crate::utils::raw::{Engine, Id, Own, Ref, Stack};
 
 /// `structuredClone(value[, { transfer }])`.
@@ -47,12 +48,21 @@ pub(crate) fn clone<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Value<'js
     engine,
     made: FxHashMap::default(),
     stack: Stack::new(engine),
+    kept: Marked::of(ctx, Mark::Uncloneable),
   };
   Ok(cloning.copy(Ref::of(value))?.into_value(ctx))
 }
 
 fn refuse(ctx: &Ctx<'_>, what: &str) -> rquickjs::Error {
-  let message = format!("{what} could not be cloned.");
+  data_clone(ctx, format!("{what} could not be cloned."))
+}
+
+/// For an object that `node:worker_threads` was told to keep where it is.
+pub(super) fn unsupported(ctx: &Ctx<'_>, verb: &str) -> rquickjs::Error {
+  data_clone(ctx, format!("Cannot {verb} object of unsupported type."))
+}
+
+fn data_clone(ctx: &Ctx<'_>, message: String) -> rquickjs::Error {
   let error = DOMException::new_with_name(ctx, DOMExceptionName::DataCloneError, message)
     .and_then(|error| Class::instance(ctx.clone(), error));
   match error {
@@ -68,6 +78,8 @@ struct Cloning<'c, 'js> {
   /// same one in the copy. The original is held so that its place stays its own.
   made: FxHashMap<usize, (Own<'c>, Own<'c>)>,
   stack: Stack<'c>,
+  /// Tells what may not be copied, in a realm where anything may not.
+  kept: Option<Marked<'js>>,
 }
 
 impl<'c, 'js> Cloning<'c, 'js> {
@@ -145,6 +157,11 @@ impl<'c, 'js> Cloning<'c, 'js> {
       return Err(refuse(self.ctx, &self.shown(value)));
     }
     let is_plain = matches!(kind, Kind::Object | Kind::Arguments | Kind::Namespace);
+    if let Some(kept) = self.kept.as_ref().filter(|_| is_plain || kind == Kind::Other)
+      && kept.has(&value.to_value(self.ctx))?
+    {
+      return Err(unsupported(self.ctx, "clone"));
+    }
     let copy = match kind {
       _ if is_plain || kind == Kind::Other && crate::node::environment::is_one(&value.to_value(self.ctx)) => {
         let copy = self.own(Object::new(self.ctx.clone())?.into_value());
