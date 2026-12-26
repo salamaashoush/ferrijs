@@ -49,7 +49,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toBeNull")]
@@ -70,7 +70,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toBeUndefined")]
@@ -91,7 +91,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toBeDefined")]
@@ -112,7 +112,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toBeTruthy")]
@@ -133,7 +133,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toBeFalsy")]
@@ -154,7 +154,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toBeNaN")]
@@ -177,7 +177,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toBe")]
@@ -199,7 +199,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toEqual")]
@@ -221,7 +221,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toStrictEqual")]
@@ -243,7 +243,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toMatchObject")]
@@ -267,7 +267,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toContain")]
@@ -287,7 +287,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toContainEqual")]
@@ -309,7 +309,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toBeGreaterThan")]
@@ -331,7 +331,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toBeGreaterThanOrEqual")]
@@ -353,7 +353,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toBeLessThan")]
@@ -373,7 +373,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toBeLessThanOrEqual")]
@@ -395,7 +395,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toMatch")]
@@ -417,7 +417,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toBeInstanceOf")]
@@ -439,7 +439,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toBeCloseTo")]
@@ -468,7 +468,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
   #[qjs(rename = "toHaveLength")]
@@ -488,7 +488,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// Throws an `Error` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a
   /// malformed property path or a value the matcher cannot compare.
   #[qjs(rename = "toHaveProperty")]
@@ -522,7 +522,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` when the function's outcome does not
+  /// Throws an `Error` when the function's outcome does not
   /// match, or a `TypeError` when the subject is not a function or `matcher`
   /// is nothing that an error can be compared with.
   #[qjs(rename = "toThrow")]
@@ -570,7 +570,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Rejects with an `AssertionError` when the callback is still throwing
+  /// Rejects with an `Error` when the callback is still throwing
   /// (or, with `.not`, still passing) at the timeout, or a `TypeError` when the
   /// subject is not a function.
   #[qjs(rename = "toPass")]
@@ -661,7 +661,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `Error` outside a running test, an `AssertionError` on a
+  /// Throws an `Error` outside a running test, an `Error` on a
   /// mismatch (a soft assertion records it instead), or a `TypeError` for an
   /// unresolved promise, an unsupported subject or a malformed `options`; for a
   /// `Locator` the returned promise rejects with those instead.

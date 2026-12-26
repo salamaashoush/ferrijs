@@ -546,7 +546,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` unless the assertion is soft and a host is active.
+  /// Throws an `Error` unless the assertion is soft and a host is active.
   pub fn fail(&self, ctx: &Ctx<'_>, err: AssertionFailure) -> rquickjs::Result<()> {
     let stack = self.stack_for_failure(ctx);
     report(ctx, err, stack.as_deref())
@@ -557,7 +557,7 @@ impl ExpectJs {
   ///
   /// # Errors
   ///
-  /// Throws an `AssertionError` unless the assertion is soft and a host is active.
+  /// Throws an `Error` unless the assertion is soft and a host is active.
   pub fn fail_with_stack(
     &self,
     ctx: &Ctx<'_>,
@@ -569,7 +569,7 @@ impl ExpectJs {
   }
 
   /// Map a live-matcher outcome onto the JS error it throws: an assertion
-  /// failure becomes an `AssertionError`, a misuse becomes a real
+  /// failure becomes a thrown `Error`, a misuse becomes a real
   /// `TypeError` (Playwright throws those and `.not` does not flip them),
   /// and a JS exception raised while reading the value propagates as-is.
   fn live_fail<'js>(
@@ -658,7 +658,7 @@ fn snapshot_failure(ctx: &Ctx<'_>, is_soft: bool, message: String, stack: Option
 ///
 /// # Errors
 ///
-/// Throws an `AssertionError` unless `err.soft` and a running test host absorbs it.
+/// Throws an `Error` unless `err.soft` and a running test host absorbs it.
 pub fn report(ctx: &Ctx<'_>, err: AssertionFailure, stack: Option<&str>) -> rquickjs::Result<()> {
   report_with(ctx, err, stack, None)
 }
@@ -675,13 +675,20 @@ fn report_with<'js>(
   {
     host.record_soft_error(ferrijs_test_runner::TestFailure {
       name: Some("Error".to_owned()),
-      stack: stack.map(|stack| ferrijs::source_map::remap_stack(ctx, stack)),
+      stack: stack.map(|stack| ferrijs::source_map::remap_stack(ctx, of_caller(stack))),
       error_context: err.error_context.clone(),
       ..ferrijs_test_runner::TestFailure::msg(assertion_text(&err))
     });
     return Ok(());
   }
   Err(assertion_error(ctx, err, stack, result))
+}
+
+/// `stack` from the line that calls `expect` on, without what that does inside.
+fn of_caller(stack: &str) -> &str {
+  let is_native = |line: &&str| line.trim_end().ends_with("(native)");
+  let inside: usize = stack.split_inclusive('\n').take_while(is_native).map(str::len).sum();
+  if inside < stack.len() { &stack[inside..] } else { stack }
 }
 
 /// The same one-string rendering the thrown error carries.
@@ -692,7 +699,7 @@ fn assertion_text(err: &AssertionFailure) -> String {
   }
 }
 
-/// Convert an [`AssertionFailure`] into a thrown JS `AssertionError`.
+/// Convert an [`AssertionFailure`] into a thrown JS `Error`.
 #[must_use]
 pub fn assertion_to_rq(ctx: &Ctx<'_>, err: AssertionFailure, stack: Option<&str>) -> rquickjs::Error {
   assertion_error(ctx, err, stack, None)
@@ -754,18 +761,19 @@ fn assertion_error<'js>(
   result: Option<Object<'js>>,
 ) -> rquickjs::Error {
   // Concatenate title + body for the JS-thrown message so the JS stack
-  // shows the full failure on one Error. Thrown as a real `Error` with
-  // `name = "AssertionError"` so `e.name` checks match.
+  // shows the full failure on one Error.
   let full = assertion_text(&err);
   let built: rquickjs::Result<Value<'js>> = (|| {
     let ctor: rquickjs::function::Constructor<'js> = ctx.globals().get("Error")?;
     let error: Object<'js> = ctor.construct((full.as_str(),))?;
-    error.set("name", "AssertionError")?;
     let own_stack: Option<String> = error.get("stack")?;
-    if let Some(stack) = stack
-      && own_stack.is_none_or(|s| s.trim().is_empty())
-    {
-      error.set("stack", stack)?;
+    let own_stack = own_stack.filter(|own| !own.trim().is_empty());
+    if let Some(whole) = own_stack.as_deref().or(stack) {
+      let of_caller = of_caller(whole);
+      if own_stack.is_none() || of_caller.len() < whole.len() {
+        let stack = rquickjs::object::Property::from(of_caller).writable().configurable();
+        error.prop("stack", stack)?;
+      }
     }
     if result.is_some() || err.details.is_some() || err.error_context.is_some() {
       let result = matcher_result(ctx, result, err.details, &full, err.error_context)?;
@@ -775,7 +783,7 @@ fn assertion_error<'js>(
   })();
   match built {
     Ok(error) => ctx.throw(error),
-    Err(_) => crate::convert::throw_named(ctx, "AssertionError", full),
+    Err(_) => crate::convert::throw_named(ctx, "Error", full),
   }
 }
 

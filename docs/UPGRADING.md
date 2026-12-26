@@ -161,6 +161,8 @@
 - **`TestPlan::keeps_order`** starts tests in the order of the plan, not the longest first.
 - **`TestHost::snapshot_template`** says where screenshots or aria snapshots go by the config.
 - **`testInfo.project`** is the whole project, and a failure tells what caused it.
+- **The error of an `expect`** has the name `Error`, as Playwright's has. It was
+  `AssertionError`, though not for `expect.soft`.
 - **`TestInfo::running_step`** is what `attach_to_step` takes for the step that runs.
 - **`testInfo.locks`** and `TestInfo::locks` name the locks that a test declares.
 - **`TestRunner::with_global_values`** gives a run fixtures that are there already.

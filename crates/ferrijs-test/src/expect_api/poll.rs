@@ -58,7 +58,7 @@ impl ExpectPollJs {
   ///
   /// # Errors
   ///
-  /// Rejects with an `AssertionError` when `predicate` still fails at the
+  /// Rejects with an `Error` when `predicate` still fails at the
   /// timeout, or with whatever the generator or `predicate` throws.
   #[qjs(rename = "toSatisfy")]
   pub async fn to_satisfy<'js>(&self, ctx: Ctx<'js>, predicate: Function<'js>) -> rquickjs::Result<()> {

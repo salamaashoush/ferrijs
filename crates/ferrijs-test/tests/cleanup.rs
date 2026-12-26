@@ -139,6 +139,13 @@ test('caused', () => {
 });
 test('round', () => { const error = new Error('a'); error.cause = error; throw error });
 test('expects', () => { expect(1).toBe(2) });
+test('softly', () => { expect.soft(1).toBe(2) });
+test('caught', () => {
+  let error: any;
+  try { expect(1).toBe(2) } catch (thrown) { error = thrown }
+  expect([error.name, Object.keys(error)]).toEqual(['Error', ['matcherResult']]);
+  expect(error.stack.trim().split('\\n')[0]).not.toContain('native');
+});
 test('parses', () => { JSON.parse('{') });
 ";
   let outcomes = Box::pin(run(dir.path(), spec, TestConfig::default())).await;
@@ -163,8 +170,18 @@ test('parses', () => { JSON.parse('{') });
   );
   assert!(stack("round").1.matches("[cause]").count() < 10);
 
-  let (_, expects) = stack("expects");
-  assert!(expects.lines().next().unwrap().contains("a.test.ts:7:"), "{expects}");
+  for (name, line) in [("expects", "a.test.ts:7:"), ("softly", "a.test.ts:8:")] {
+    let (_, expects) = stack(name);
+    assert!(expects.lines().next().unwrap().contains(line), "{name}: {expects}");
+    let outcome = outcomes.iter().find(|outcome| outcome.test_id.name == name).unwrap();
+    let headline = outcome.error.as_ref().unwrap().headline().into_owned();
+    assert!(headline.starts_with("Error: expect("), "{name}: {headline}");
+  }
+  let caught = outcomes
+    .iter()
+    .find(|outcome| outcome.test_id.name == "caught")
+    .unwrap();
+  assert_eq!(caught.status, TestStatus::Passed, "{:?}", caught.error);
   let (_, parses) = stack("parses");
   assert!(
     parses.contains("native"),
