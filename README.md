@@ -138,7 +138,7 @@ table. A host with per-run globals installs them in the body it hands to
 [docs/EMBEDDING.md](docs/EMBEDDING.md) covers the rest of the host API:
 classes, state kept in the realm, callbacks and event pumps, errors, value
 conversions and bundles. [docs/UPGRADING.md](docs/UPGRADING.md) says what a new
-version asks of a host.
+version asks of a host, and [docs/ROADMAP.md](docs/ROADMAP.md) what is to come.
 
 ## Building
 
