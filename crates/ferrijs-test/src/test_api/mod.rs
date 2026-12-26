@@ -51,7 +51,7 @@ mod test_info;
 mod thrown;
 
 pub(crate) use builders::optional_bridge;
-pub(crate) use builders::{BASE_FIXTURE_SET, add_base_fixtures, add_host_fixture};
+pub(crate) use builders::{BASE_FIXTURE_SET, add_base_fixtures, add_host_fixture, may_extend_base};
 pub use builders::{base_is_sealed, current_test, fixture_set_of, install_test, namespace, seal_base_fixtures};
 pub use collect::{
   CollectedFileAnnotation, CollectedFileConfigure, CollectedFileUse, CollectedFixture, CollectedModifier,

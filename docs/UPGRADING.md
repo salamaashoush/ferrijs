@@ -144,6 +144,11 @@
   `current_test` finds the test that a realm is in, and `fixture_set_of` the fixtures of a
   `test` object. A host that builds the realm itself adds the test API with
   `TestExtension::add_to`, or `without_tests` where only scripts run.
+- **`TestApi::of`** is the test API for an extension that is installed after `ferrijs-test`.
+  `test` itself takes no more fixtures once test files run: `defineFixtures` threw nothing
+  there and reached some suites only.
+- **`JsFrontend::with_cache`** takes the bytecode cache of a host.
+- **`testInfo.locks`** and `TestInfo::locks` name the locks that a test declares.
 - **`TestRunner::with_global_values`** gives a run fixtures that are there already.
 - **`IgnoredTests`**, `--ignored` and `--include-ignored`, picks tests that are skipped
   otherwise.

@@ -198,6 +198,7 @@ impl Worker {
     let info = Arc::new(TestInfo {
       retry: assignment.attempt.saturating_sub(1),
       tags: tags.collect(),
+      locks: crate::locks::declared(&test.annotations),
       ..self.test_info(test.id.clone(), timeout)
     });
     let host = self.means.host.start_attempt(&AttemptStart {

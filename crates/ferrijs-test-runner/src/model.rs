@@ -646,6 +646,8 @@ pub struct TestInfo {
   pub timeout: Duration,
   /// Tags from annotations.
   pub tags: Vec<String>,
+  /// The locks that the test and its suites declare, whether they are held or not.
+  pub locks: Vec<String>,
   /// Test start time.
   pub start_time: Instant,
   /// Event bus for real-time step event emission (set by worker).
@@ -830,6 +832,7 @@ impl TestInfo {
       aria_snapshot_names: Arc::default(),
       timeout: Duration::from_secs(30),
       tags: Vec::new(),
+      locks: Vec::new(),
       start_time: Instant::now(),
       event_bus: None,
       annotations: Arc::new(Mutex::new(Vec::new())),

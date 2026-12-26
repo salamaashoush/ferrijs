@@ -264,6 +264,70 @@ globalThis.stuck = function () { setTimeout(() => { throw new Error("in a timer"
 globalThis.late = async function () { Promise.reject(new Error("at the end")) };
 "#;
 
+/// Brings a fixture once the test API is there, though it is added before.
+struct Late;
+
+impl ferrijs::Extension for Late {
+  fn name(&self) -> &'static str {
+    "late"
+  }
+
+  fn requires(&self) -> &[&str] {
+    &["ferrijs-test"]
+  }
+
+  fn install_async<'js>(
+    &self,
+    ctx: ferrijs::js::Ctx<'js>,
+  ) -> std::pin::Pin<Box<dyn Future<Output = ferrijs::js::Result<()>> + 'js>> {
+    Box::pin(async move {
+      tokio::task::yield_now().await;
+      let late: Object<'js> = ctx.eval("({ late: ['of the extension', { option: true }] })")?;
+      TestApi::of(&ctx)?.add_fixtures(&late)
+    })
+  }
+}
+
+struct WithLate;
+
+impl RealmFactory for WithLate {
+  fn builder(&self) -> ferrijs::Builder {
+    ferrijs::Runtime::builder().extension(Late)
+  }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extension_adds_fixtures_until_test_files_run() {
+  let dir = tempfile::tempdir().unwrap();
+  let spec = r#"
+import { test, expect } from "ferrijs/test";
+test.describe.configure({ lock: ["db", "port"] });
+test("has them", { lock: "db" }, ({ late }) => {
+  expect(late).toBe("of the extension");
+  expect(test.info().locks).toEqual(["db", "port"]);
+});
+let refused = "";
+try { defineFixtures({ later: 1 }) } catch (error) { refused = error.message }
+test("no more", () => { expect(refused).toContain("sealed") });
+"#;
+  let files = write(dir.path(), &[("a.test.ts", spec)]);
+  let cache = dir.path().join("cache");
+  let frontend = JsFrontend::new(Arc::new(WithLate), "ferrijs-test-host");
+  let frontend = frontend.with_cache(ferrijs_bundle::BytecodeCache::at(&cache));
+  let config = config(dir.path());
+  let (plan, sessions) = frontend.plan_files(files, &config, dir.path()).await.unwrap().unwrap();
+  let outcomes = Outcomes::default();
+  let mut runner = TestRunner::new(config, CliOverrides::default());
+  runner.add_reporter(Box::new(outcomes.clone()));
+  let code = Box::pin(runner.run(plan)).await;
+  sessions.teardown().await;
+  assert_eq!(code, exit::PASSED, "{:?}", outcomes.0.lock().unwrap());
+  assert!(
+    std::fs::read_dir(&cache).unwrap().next().is_some(),
+    "the bundle is kept there"
+  );
+}
+
 async fn realm(extension: TestExtension) -> ferrijs::Runtime {
   extension.add_to(ferrijs::Runtime::builder()).build().await.unwrap()
 }

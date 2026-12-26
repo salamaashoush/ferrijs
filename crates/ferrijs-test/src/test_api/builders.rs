@@ -700,17 +700,7 @@ fn define_fixtures<'js>(
   )]
   fixtures: Object<'js>,
 ) -> rquickjs::Result<Value<'js>> {
-  if with_test_registry(&ctx, |r| r.base_sealed).map_err(|e| throw_script_error(&ctx, &e))? {
-    return Err(throw_script_error(
-      &ctx,
-      &ScriptError::internal(
-        "defineFixtures() can only be called while an extension is loading. The base `test` chain \
-         is sealed once every extension has been installed, because a `test.extend()` chain copies \
-         the base chain at the moment it is built — a contribution made now would reach some \
-         suites and not others. Use `test.extend()` to build a chain of your own instead.",
-      ),
-    ));
-  }
+  may_extend_base(&ctx)?;
   if fixture_set_of(&ctx, fixtures.as_value()).is_some() {
     return Err(throw_script_error(
       &ctx,
@@ -723,6 +713,22 @@ fn define_fixtures<'js>(
 
   add_base_fixtures(&ctx, &fixtures)?;
   namespace(&ctx)?.get::<_, Value<'js>>("test")
+}
+
+/// Refuse to add to the base chain once a test file may have made a chain from it.
+pub(crate) fn may_extend_base(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+  if !with_test_registry(ctx, |r| r.base_sealed).map_err(|e| throw_script_error(ctx, &e))? {
+    return Ok(());
+  }
+  Err(throw_script_error(
+    ctx,
+    &ScriptError::internal(
+      "defineFixtures() can only be called while an extension is loading. The base `test` chain \
+       is sealed once every extension has been installed, because a `test.extend()` chain copies \
+       the base chain at the moment it is built — a contribution made now would reach some \
+       suites and not others. Use `test.extend()` to build a chain of your own instead.",
+    ),
+  ))
 }
 
 /// Add `fixtures` to the base chain in place, as `test.extend` would to a chain of its own.
@@ -758,6 +764,7 @@ pub(crate) fn add_host_fixture(ctx: &Ctx<'_>, fixture: crate::host::HostFixture)
 }
 
 fn append_to_base(ctx: &Ctx<'_>, fixtures: Vec<ParsedFixture>) -> rquickjs::Result<()> {
+  may_extend_base(ctx)?;
   with_test_registry(ctx, |r| {
     let mut visible = r.fixture_sets.get(BASE_FIXTURE_SET).cloned().unwrap_or_default();
     for fixture in fixtures {

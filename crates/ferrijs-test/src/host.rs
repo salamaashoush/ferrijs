@@ -48,7 +48,22 @@ pub struct TestApi<'a, 'js> {
   pub(crate) test: Object<'js>,
 }
 
-impl<'js> TestApi<'_, 'js> {
+impl<'a, 'js> TestApi<'a, 'js> {
+  /// The test API of the realm of `ctx`, for an extension that is installed after
+  /// `ferrijs-test`, which it says with
+  /// [`Extension::requires`](ferrijs::Extension::requires).
+  ///
+  /// # Errors
+  ///
+  /// When the realm has no test API, or test files have seen it already.
+  pub fn of(ctx: &'a Ctx<'js>) -> rquickjs::Result<Self> {
+    crate::test_api::may_extend_base(ctx)?;
+    Ok(Self {
+      ctx,
+      test: crate::frontend::TestModule::members(ctx)?,
+    })
+  }
+
   #[must_use]
   pub fn ctx(&self) -> &Ctx<'js> {
     self.ctx

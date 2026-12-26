@@ -64,6 +64,12 @@ impl<'js> TestInfoJs {
     errors.iter().map(|error| shown_error(&ctx, error)).collect()
   }
 
+  #[js(get)]
+  fn locks(&self) -> Vec<String> {
+    let info = self.bridge.test_info();
+    info.map_or_default(|info| info.locks.clone())
+  }
+
   /// `undefined` while the body runs.
   #[js(get)]
   fn status(&self) -> Option<&'static str> {

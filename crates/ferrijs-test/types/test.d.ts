@@ -52,6 +52,8 @@ declare module "ferrijs/test" {
     readonly timeout: number;
     readonly expectedStatus: 'passed' | 'failed' | 'timedOut' | 'skipped';
     readonly tags: string[];
+    /** The locks that the test and its suites declare, whether they are held or not. */
+    readonly locks: string[];
     readonly outputDir: string;
     readonly snapshotDir: string;
     readonly snapshotSuffix: string;

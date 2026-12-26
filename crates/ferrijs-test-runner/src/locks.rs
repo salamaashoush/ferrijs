@@ -65,6 +65,17 @@ pub fn names(annotations: &[TestAnnotation]) -> impl Iterator<Item = &str> {
   })
 }
 
+/// Those of [`names`], each once.
+pub(crate) fn declared(annotations: &[TestAnnotation]) -> Vec<String> {
+  let mut declared: Vec<String> = Vec::new();
+  for name in names(annotations) {
+    if !declared.iter().any(|known| known == name) {
+      declared.push(name.to_owned());
+    }
+  }
+  declared
+}
+
 /// Take every lock in `names`, waiting for whoever holds one: of this process, and under
 /// nextest of any that works under `root`.
 pub async fn acquire<'a>(names: impl Iterator<Item = &'a str>, root: &Path) -> Held {

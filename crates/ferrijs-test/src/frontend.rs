@@ -149,7 +149,7 @@ where
 /// property (Playwright's `module.exports = Object.assign(test, exports)`),
 /// so `import test, { expect } from …` and `import { test } from …` both
 /// work.
-struct TestModule;
+pub(crate) struct TestModule;
 
 const EXPORTS: [&str; 6] = ["test", "describe", "expect", "mergeExpects", "mergeTests", "_baseTest"];
 
@@ -164,7 +164,7 @@ thread_local! {
 struct HostExports(&'static [&'static str]);
 
 impl TestModule {
-  fn members<'js>(ctx: &Ctx<'js>) -> ferrijs::js::Result<Object<'js>> {
+  pub(crate) fn members<'js>(ctx: &Ctx<'js>) -> ferrijs::js::Result<Object<'js>> {
     let ns = crate::test_api::namespace(ctx)?;
     let test: Value<'js> = ns.get("test")?;
     let module = test.as_object().cloned().unwrap_or(Object::new(ctx.clone())?);
@@ -375,6 +375,7 @@ async fn eval_bundle(vm: &ferrijs::VmHandle, bundle: &CompiledModule) -> Result<
   let label = bundle.module_name.clone();
   let mapper = bundle.mapper();
   ferrijs::vm_with!(vm => |ctx| {
+    crate::test_api::seal_base_fixtures(&ctx)?;
     if let Some(graph) = &graph {
       ferrijs::modules::stage_graph(&ctx, graph);
     }
@@ -664,6 +665,13 @@ impl JsFrontend {
   #[must_use]
   pub fn with_bundler_options(mut self, options: BundlerOptions) -> Self {
     self.bundler = options;
+    self
+  }
+
+  /// Keep bundles in `cache`, for a host that has one for what it bundles itself.
+  #[must_use]
+  pub fn with_cache(mut self, cache: BytecodeCache) -> Self {
+    self.cache = cache;
     self
   }
 
