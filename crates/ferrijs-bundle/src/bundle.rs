@@ -333,6 +333,26 @@ impl Bundler {
     self.compile_oxc_graph(entry_paths, cwd, module_name)
   }
 
+  /// [`Self::compile`], with what each module took. The time of a whole is less than that of
+  /// its modules together, since they are shared among threads.
+  ///
+  /// # Errors
+  ///
+  /// The same.
+  pub fn compile_with_stats(
+    &self,
+    entry_paths: &[PathBuf],
+    cwd: &Path,
+    module_name: &str,
+  ) -> Result<(CompiledModule, crate::GraphCompileStats), ScriptError> {
+    crate::oxc_graph::OxcGraphCompiler::from_arc(
+      Arc::clone(&self.options),
+      Arc::clone(&self.registry),
+      self.cache.clone(),
+    )
+    .compile_with_stats(entry_paths, cwd, module_name)
+  }
+
   /// Compile many entry groups concurrently across CPU cores (up to
   /// `concurrency` in flight, defaulting to `min(cores, 8)` when `0`),
   /// returning results in the exact order of `jobs`.

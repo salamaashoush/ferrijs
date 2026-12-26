@@ -13,7 +13,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::crew::Crew;
 use crate::transform::mentions;
@@ -196,6 +196,20 @@ pub struct GraphCompileStats {
   pub resolve_ms: f64,
   pub transpile_ms: f64,
   pub bytecode_ms: f64,
+  /// Each module, in no order that means anything.
+  pub modules: Vec<ModuleCompile>,
+}
+
+/// What it took to make bytecode of one module, on whichever thread that was.
+#[derive(Debug, Clone, Default)]
+pub struct ModuleCompile {
+  /// The file, or what the bundler calls something that is none.
+  pub id: String,
+  /// Whether its bytecode was there from an earlier time, and nothing was done.
+  pub is_cached: bool,
+  /// To read it, transform it, and find what it imports.
+  pub transform: Duration,
+  pub bytecode: Duration,
 }
 
 /// One resolved graph edge `((importer_id, raw_specifier), target_id)`.
@@ -247,7 +261,7 @@ impl OxcGraphCompiler {
   /// Returns [`ScriptError`] on unresolved imports, syntax/transform errors,
   /// or `QuickJS` module declaration failures.
   pub fn compile(&self, entry_paths: &[PathBuf], cwd: &Path, module_name: &str) -> Result<CompiledModule, ScriptError> {
-    let (compiled, _stats) = self.compile_with_stats(entry_paths, cwd, module_name)?;
+    let (compiled, _stats) = self.compile_counted(entry_paths, cwd, module_name, false)?;
     Ok(compiled)
   }
 
@@ -262,6 +276,16 @@ impl OxcGraphCompiler {
     entry_paths: &[PathBuf],
     cwd: &Path,
     module_name: &str,
+  ) -> Result<(CompiledModule, GraphCompileStats), ScriptError> {
+    self.compile_counted(entry_paths, cwd, module_name, true)
+  }
+
+  fn compile_counted(
+    &self,
+    entry_paths: &[PathBuf],
+    cwd: &Path,
+    module_name: &str,
+    lists_modules: bool,
   ) -> Result<(CompiledModule, GraphCompileStats), ScriptError> {
     if entry_paths.is_empty() {
       return Err(ScriptError::internal("no entry files".to_string()));
@@ -315,6 +339,10 @@ impl OxcGraphCompiler {
       let total = 1 + decoded.staged.len();
       stats.total_modules = total;
       stats.cache_hits = total;
+      if lists_modules {
+        let ids = decoded.staged.iter().map(|module| module.id.as_str());
+        stats.modules = std::iter::once(module_name).chain(ids).map(cached_module).collect();
+      }
       let staged_modules: Vec<StagedModule> = decoded
         .staged
         .into_iter()
@@ -394,6 +422,7 @@ impl OxcGraphCompiler {
         entry_id: module_name,
         prev_modules: &prev_modules,
         resolver: &resolver,
+        lists_modules,
       };
       let (nodes, edges) = self.walk_graph(&crew, &entry_paths, walk, &mut stats)?;
 
@@ -415,10 +444,17 @@ impl OxcGraphCompiler {
         .collect();
       let compiled = compile_all(&crew, &self.registry, stub_specs, to_compile, Arc::clone(&nodes));
       let mut bytecodes: Vec<Option<Arc<[u8]>>> = nodes.iter().map(|node| node.cached_bytecode.clone()).collect();
-      for (index, bytecode) in compiled
+      let mut took: FxHashMap<&str, Duration> = FxHashMap::default();
+      for (index, bytecode, time) in compiled
         .map_err(|(index, error)| located(error, &nodes[index].id, nodes[index].source_map_json.as_deref(), &cwd))?
       {
+        if lists_modules {
+          *took.entry(module_file(&nodes[index].id)).or_default() += time;
+        }
         bytecodes[index] = Some(Arc::from(bytecode.into_boxed_slice()));
+      }
+      for module in &mut stats.modules {
+        module.bytecode = took.get(module.id.as_str()).copied().unwrap_or_default();
       }
       stats.bytecode_ms = started.elapsed().as_secs_f64() * 1000.0;
       Ok::<_, ScriptError>((nodes, edges, bytecodes))
@@ -549,6 +585,7 @@ impl OxcGraphCompiler {
         entry_id: SERIALIZED_ENTRY_PLACEHOLDER,
         prev_modules: &empty_prev,
         resolver: &resolver,
+        lists_modules: false,
       };
       self.walk_graph(&Crew::new(scope), &entry_paths, walk, &mut stats)
     })?;
@@ -654,7 +691,7 @@ impl OxcGraphCompiler {
     })?;
 
     let mut bytecodes: Vec<Option<Arc<[u8]>>> = vec![None; to_compile.len()];
-    for (idx, bytes) in written {
+    for (idx, bytes, _) in written {
       bytecodes[idx] = Some(Arc::from(bytes.into_boxed_slice()));
     }
     let entry_bc = bytecodes[0]
@@ -704,7 +741,9 @@ impl OxcGraphCompiler {
       entry_id,
       prev_modules,
       resolver,
+      lists_modules,
     } = walk;
+    let mut modules: FxHashMap<String, ModuleCompile> = FxHashMap::default();
     let t_resolve_start = Instant::now();
     let mut transpile_secs = 0.0f64;
 
@@ -766,11 +805,25 @@ impl OxcGraphCompiler {
         wave,
         size,
         || (),
-        move |(), (id, kind, demand)| self.process_wave_item(&id, kind, &demand, cwd, resolver, prev_modules),
+        move |(), (id, kind, demand)| {
+          let started = Instant::now();
+          let done = self.process_wave_item(&id, kind, &demand, cwd, resolver, prev_modules);
+          done.map(|done| (done, started.elapsed()))
+        },
       );
       let mut wave_results: Vec<WaveItemResult> = Vec::with_capacity(answers.len());
       for answer in answers {
-        wave_results.push(answer.ok_or_else(|| ScriptError::internal("the oxc transpiler panicked"))??);
+        let (item, took) = answer.ok_or_else(|| ScriptError::internal("the oxc transpiler panicked"))??;
+        if lists_modules {
+          let id = item.node.id.clone();
+          let known = modules.entry(id.clone()).or_default();
+          known.id = id;
+          known.is_cached = item.cache_hit;
+          if !item.cache_hit {
+            known.transform += took;
+          }
+        }
+        wave_results.push(item);
       }
       let wave_wall = wave_t0.elapsed().as_secs_f64();
       if wave_results.iter().any(|r| !r.cache_hit) {
@@ -860,6 +913,7 @@ impl OxcGraphCompiler {
     stats.resolve_ms = (total_walk_secs - transpile_secs).max(0.0) * 1000.0;
     stats.transpile_ms = transpile_secs * 1000.0;
     stats.total_modules = nodes.len();
+    stats.modules = modules.into_values().collect();
     stats.pruned_barrels = nodes.iter().filter(|n| n.is_pruned_barrel).count();
 
     // Optional `shim_missing_exports`: append synthetic `undefined` exports
@@ -1130,7 +1184,9 @@ impl OxcGraphCompiler {
       prev_modules,
       &self.external_exports,
       &mut |spec, wanted| {
-        if is_node_addon_specifier(spec) {
+        if is_node_addon_specifier(spec)
+          && !is_script_named_as_addon(resolver, importer_file.as_deref(), &base_dir, spec, wanted.form())
+        {
           let addon_path = if Path::new(spec).is_absolute() {
             spec.to_string()
           } else if spec.starts_with("./") || spec.starts_with("../") {
@@ -1267,7 +1323,9 @@ impl OxcGraphCompiler {
       return Ok(ResolvedTarget::File(canonical));
     }
     // Native addon `.node` files stay external for runtime `require()` / dlopen.
-    if is_node_addon_specifier(specifier) {
+    if is_node_addon_specifier(specifier)
+      && !is_script_named_as_addon(resolver, importer_file, base_dir, specifier, form)
+    {
       return Ok(ResolvedTarget::External(specifier.to_string()));
     }
     match resolver.resolve(importer_file, base_dir, specifier, form) {
@@ -1497,6 +1555,19 @@ struct SerializedSourceGraph {
   entry_map: Option<String>,
   staged: Vec<SerializedStagedSource>,
   edges: Vec<(String, String, String)>,
+}
+
+/// The file that a module was made of, whichever way it is run.
+fn module_file(id: &str) -> &str {
+  id.strip_prefix(CJS_PREFIX).unwrap_or(id)
+}
+
+fn cached_module(id: &str) -> ModuleCompile {
+  ModuleCompile {
+    id: module_file(id).to_owned(),
+    is_cached: true,
+    ..ModuleCompile::default()
+  }
 }
 
 struct WaveItemResult {
@@ -1820,8 +1891,8 @@ impl Texts for Vec<(String, String)> {
   }
 }
 
-/// A module's index, and what it was compiled to.
-type Bytecode = (usize, Vec<u8>);
+/// A module's index, what it was compiled to, and how long that took.
+type Bytecode = (usize, Vec<u8>, Duration);
 
 /// The bytecode of each of `modules` of `source`, or the first that failed.
 fn compile_all<'scope>(
@@ -1843,14 +1914,16 @@ fn compile_all<'scope>(
     move || Compiler::new(&registry, &stub_specs),
     move |compiler, index| {
       let (name, code) = source.text(index);
-      compiler.as_ref().map_err(Clone::clone)?.compile(name, code)
+      let started = Instant::now();
+      let bytecode = compiler.as_ref().map_err(Clone::clone)?.compile(name, code)?;
+      Ok((bytecode, started.elapsed()))
     },
   );
   let mut compiled = Vec::with_capacity(order.len());
   let mut failed: Option<(usize, ScriptError)> = None;
   for (index, answer) in order.into_iter().zip(answers) {
     match answer.unwrap_or_else(|| Err(ScriptError::internal("the bytecode compiler panicked"))) {
-      Ok(bytecode) => compiled.push((index, bytecode)),
+      Ok((bytecode, took)) => compiled.push((index, bytecode, took)),
       Err(error) if failed.as_ref().is_none_or(|(first, _)| index < *first) => failed = Some((index, error)),
       Err(_) => {},
     }
@@ -1907,6 +1980,8 @@ struct Walk<'a> {
   entry_id: &'a str,
   prev_modules: &'a FxHashMap<String, PrevCachedNode>,
   resolver: &'a Resolvers,
+  /// Whether [`GraphCompileStats::modules`] is wanted.
+  lists_modules: bool,
 }
 
 enum ResolvedTarget {
@@ -3232,6 +3307,19 @@ fn is_node_addon_specifier(spec: &str) -> bool {
   Path::new(spec)
     .extension()
     .is_some_and(|ext| ext.eq_ignore_ascii_case("node"))
+}
+
+/// Whether `spec`, which ends as an addon's name does, is found to be a script: `./a.node`
+/// may be `./a.node.js`.
+fn is_script_named_as_addon(
+  resolver: &Resolvers,
+  importer: Option<&Path>,
+  base_dir: &Path,
+  spec: &str,
+  form: Form,
+) -> bool {
+  let found = resolver.resolve(importer, base_dir, spec, form);
+  found.is_ok_and(|path| !path.to_str().is_none_or(is_node_addon_specifier))
 }
 
 fn is_empty_asset_ext(ext: &str) -> bool {

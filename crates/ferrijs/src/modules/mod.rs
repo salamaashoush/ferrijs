@@ -12,6 +12,7 @@ pub mod file;
 pub mod registry;
 pub mod require;
 pub mod staged;
+mod times;
 
 pub use cjs::{CJS_PREFIX, RUNTIME as CJS_RUNTIME};
 pub(crate) use esm::run_file;
@@ -22,6 +23,7 @@ pub use registry::{DeclareFn, ModuleRegistry, NamespaceFn, NativeLoader, NativeM
 pub use require::RequireHook;
 pub(crate) use require::admit;
 pub use staged::{ModuleGraph, StagedLoader, StagedModule, StagedResolver, stage_graph};
+pub use times::{ModuleTime, eval_timed};
 
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{Ctx, Module};

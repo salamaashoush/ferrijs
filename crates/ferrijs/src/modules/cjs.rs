@@ -50,7 +50,7 @@ fn hoisted<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
   Ok(object)
 }
 
-fn script_path(id: &str) -> &str {
+pub(super) fn script_path(id: &str) -> &str {
   id.strip_prefix(CJS_PREFIX).unwrap_or(id)
 }
 
@@ -111,6 +111,7 @@ fn run<'js>(ctx: &Ctx<'js>, id: &str, main: bool) -> rquickjs::Result<Value<'js>
   // Cached before it runs, for a cycle to find.
   cache.set(path, module.clone())?;
 
+  let time = super::times::start(ctx, id);
   let outcome = wrapper(ctx, id).and_then(|body| {
     body.call::<_, Value<'js>>((
       This(exports.clone()),
@@ -121,6 +122,7 @@ fn run<'js>(ctx: &Ctx<'js>, id: &str, main: bool) -> rquickjs::Result<Value<'js>
       dirname.as_str(),
     ))
   });
+  drop(time);
   if let Err(error) = outcome {
     let _ = cache.remove(path);
     return Err(error);

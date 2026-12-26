@@ -47,7 +47,7 @@ fn git(within: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
   Err(failed(said + hint))
 }
 
-fn real_path(file: &Path) -> PathBuf {
+pub(crate) fn real_path(file: &Path) -> PathBuf {
   let real = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
   // `\\?\C:\…`, which a bundler does not write.
   match real.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {

@@ -20,6 +20,7 @@ use ferrijs_test_runner::model::{TestInfo, TestPlan};
 use tokio::sync::OnceCell;
 
 use crate::host::TestApi;
+use crate::loads::LoadReport;
 use crate::test_api::{
   CollectedTests, Interrupt, collect_tests, count_registered, follow_plan, teardown_worker_fixtures_within,
 };
@@ -384,7 +385,11 @@ impl Registrations {
 /// Evaluate `bundle` in the realm `vm` drives, staging any multi-file
 /// `ModuleGraph` and registering its source map first so every import links
 /// natively and every error names the authored file.
-async fn eval_bundle(vm: &ferrijs::VmHandle, bundle: &CompiledModule) -> Result<(), ScriptError> {
+async fn eval_bundle(
+  vm: &ferrijs::VmHandle,
+  bundle: &CompiledModule,
+  is_timed: bool,
+) -> Result<Vec<ferrijs::modules::ModuleTime>, ScriptError> {
   let bytecode = Arc::clone(&bundle.bytecode);
   let graph = bundle.graph.clone();
   let label = bundle.module_name.clone();
@@ -395,7 +400,10 @@ async fn eval_bundle(vm: &ferrijs::VmHandle, bundle: &CompiledModule) -> Result<
       ferrijs::modules::stage_graph(&ctx, graph);
     }
     ferrijs::source_map::register_bundle(&ctx, mapper);
-    ferrijs::eval_bytecode(&ctx, &bytecode, &label).await.map(drop)
+    if is_timed {
+      return Box::pin(ferrijs::modules::eval_timed(&ctx, &bytecode, &label)).await;
+    }
+    ferrijs::eval_bytecode(&ctx, &bytecode, &label).await.map(|_| Vec::new())
   })
   .await?
 }
@@ -489,7 +497,7 @@ impl JsTestSession {
     follow_plan(vm, Arc::clone(planned))
       .await
       .map_err(|e| anyhow::anyhow!("prepare the worker realm: {}", e.message))?;
-    eval_bundle(vm, bundle).await.map_err(|e| {
+    eval_bundle(vm, bundle, false).await.map_err(|e| {
       anyhow::anyhow!(
         "test bundle failed to load: {}",
         crate::bundle::format_error(bundle, &e)
@@ -757,6 +765,8 @@ pub struct JsFrontend {
   realm: Arc<dyn RealmFactory>,
   bundler: BundlerOptions,
   cache: BytecodeCache,
+  /// What the last load took, for whoever wants to know.
+  loads: Option<std::sync::Mutex<Option<LoadReport>>>,
 }
 
 impl JsFrontend {
@@ -768,6 +778,7 @@ impl JsFrontend {
       realm,
       bundler: BundlerOptions::default(),
       cache: BytecodeCache::for_app(app),
+      loads: None,
     }
   }
 
@@ -784,6 +795,28 @@ impl JsFrontend {
   pub fn with_cache(mut self, cache: BytecodeCache) -> Self {
     self.cache = cache;
     self
+  }
+
+  /// Time each module as the test files are loaded, for [`Self::load_report`]. A module that
+  /// waits at its top level is then waited for before the next runs.
+  #[must_use]
+  pub fn with_load_report(mut self) -> Self {
+    self.loads = Some(std::sync::Mutex::default());
+    self
+  }
+
+  /// What the last [`Self::load`] or [`Self::plan`] took. `None` when it failed, before the
+  /// first, and where [`Self::with_load_report`] did not ask for it.
+  #[must_use]
+  pub fn load_report(&self) -> Option<LoadReport> {
+    let loads = self.loads.as_ref()?;
+    loads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+  }
+
+  fn keep_report(&self, report: Option<LoadReport>) {
+    if let Some(loads) = &self.loads {
+      *loads.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = report;
+    }
   }
 
   /// The test files `config` names, resolved against `cwd` (and
@@ -937,20 +970,32 @@ impl JsFrontend {
       options.prune_unused_exports = false;
     }
     let bundler = Bundler::new(options, Arc::clone(collection.registry()), self.cache.clone());
+    self.keep_report(None);
+    let mut stats = None;
     let bundle = if files.tests.is_empty() {
       bundler.compile_source("export {};\n", BUNDLE_NAME, None).await
+    } else if self.loads.is_some() {
+      let started = std::time::Instant::now();
+      let compiled = bundler.compile_with_stats(&files.tests, cwd, BUNDLE_NAME);
+      compiled.map(|(bundle, counted)| {
+        stats = Some((started.elapsed(), counted));
+        bundle
+      })
     } else {
       bundler.compile(&files.tests, cwd, BUNDLE_NAME).await
     };
     let bundle = Arc::new(bundle.map_err(|e| anyhow::anyhow!("bundle test files: {}", e.message))?);
     let scripts = compile_scripts(&bundler, files.scripts, cwd).await?;
     let vm = collection.handle();
-    eval_bundle(&vm, &bundle).await.map_err(|e| {
+    let times = eval_bundle(&vm, &bundle, stats.is_some()).await.map_err(|e| {
       anyhow::anyhow!(
         "test bundle failed to load: {}",
         crate::bundle::format_error(&bundle, &e)
       )
     })?;
+    if let Some((took, stats)) = &stats {
+      self.keep_report(Some(crate::loads::report(&files.tests, &bundle, *took, stats, &times)));
+    }
     let collected = collect_tests(&vm)
       .await
       .map_err(|e| anyhow::anyhow!("collect tests: {}", e.message))?;

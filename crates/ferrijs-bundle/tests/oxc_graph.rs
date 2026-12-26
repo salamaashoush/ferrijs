@@ -952,3 +952,28 @@ async fn positions_are_the_authored_ones_however_a_module_was_compiled() {
     }
   }
 }
+
+/// `./a.node` is an addon only where no script goes by that name.
+#[tokio::test]
+async fn a_script_may_be_named_as_an_addon_is() {
+  let tmp = tempfile::tempdir().expect("tempdir");
+  let dir = dunce::canonicalize(tmp.path()).expect("canonical");
+  let entry = dir.join("main.ts");
+  for (name, text) in [
+    (
+      "main.ts",
+      "import cjs from './outer'; import esm from './esm.node'; export default [cjs, esm];",
+    ),
+    ("outer.js", "module.exports = require('./inner.node');"),
+    ("inner.node.js", "module.exports = 'inner';"),
+    ("esm.node.js", "export default 'esm';"),
+  ] {
+    std::fs::write(dir.join(name), text).expect("write");
+  }
+  let registry = Arc::new(ModuleRegistry::with_std());
+  let compiler = OxcGraphCompiler::new(BundlerOptions::default(), registry, BytecodeCache::disabled());
+  let module = compiler.compile(&[entry], &dir, "main.ts").expect("compile");
+  let rt = ferrijs::Runtime::builder().build().await.expect("runtime");
+  let run = rt.eval_module(&module, &[], ferrijs::RunOptions::default()).await;
+  assert_eq!(run.result.expect("runs"), serde_json::json!(["inner", "esm"]));
+}

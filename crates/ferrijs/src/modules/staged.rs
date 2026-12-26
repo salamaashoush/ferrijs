@@ -210,6 +210,7 @@ impl Resolver for StagedResolver {
     let graphs = table.graphs.borrow();
     for graph in graphs.iter().rev() {
       if let Some(target) = graph.resolve(base, name) {
+        super::times::asked(ctx, base, target);
         return Ok(target.to_string());
       }
     }

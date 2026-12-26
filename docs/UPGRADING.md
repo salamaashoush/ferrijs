@@ -23,6 +23,8 @@
   wait for the deadline and end as `Timeout`.
 - **mimalloc is 3.7.** Cargo links one copy of it, so a host that depends on
   `mimalloc` or `libmimalloc-sys` itself has to ask for `3.7` as well.
+- **`JsFrontend::with_load_report`** times each module as test files are loaded, and
+  `load_report` has the result by file, package and module.
 - **Workers are off** until `Builder::workers` says how many there may be. See
   [Workers](EMBEDDING.md#workers).
 - **`weight::buffer` and `weight::view`** ask for bytes that are `Send`, since a buffer may

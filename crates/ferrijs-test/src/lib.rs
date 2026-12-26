@@ -14,6 +14,7 @@ pub(crate) mod convert;
 pub mod expect_api;
 pub mod frontend;
 pub mod host;
+pub mod loads;
 pub mod test_api;
 pub mod translate;
 
@@ -26,6 +27,7 @@ pub use frontend::{
   TestExtension, TestFiles, TsTestSource,
 };
 pub use host::{FixtureFuture, FixtureRequest, HostFixture, ParkedClock, TestApi};
+pub use loads::LoadReport;
 
 /// A caught JS error as a [`ferrijs::ScriptError`], with no source map applied.
 pub(crate) fn caught_to_script_error(caught: rquickjs::CaughtError<'_>, source: &str) -> ferrijs::ScriptError {
