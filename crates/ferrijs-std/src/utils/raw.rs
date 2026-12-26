@@ -102,6 +102,12 @@ impl Id {
   pub fn is_index(self) -> bool {
     self.0 >> 31 != 0
   }
+
+  /// Which, for one that is.
+  #[must_use]
+  pub fn index(self) -> u32 {
+    self.0 & !(1 << 31)
+  }
 }
 
 impl<'js> Name<'js> {

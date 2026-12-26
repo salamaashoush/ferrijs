@@ -171,7 +171,13 @@ unsafe impl rquickjs::JsLifetime<'_> for Output {
 /// One end of the channel between a program and one it forked. The first realm
 /// that is built with it has it.
 #[derive(Clone)]
-pub struct Channel(#[cfg(unix)] Arc<std::sync::Mutex<Option<std::os::fd::OwnedFd>>>);
+pub struct Channel {
+  #[cfg(unix)]
+  own: Arc<std::sync::Mutex<Option<std::os::fd::OwnedFd>>>,
+  /// Whether messages are in V8's format, and not JSON.
+  #[cfg(unix)]
+  advanced: bool,
+}
 
 impl Channel {
   /// The one that whoever started this process left for it, by the name Node
@@ -201,7 +207,10 @@ impl Channel {
       let own = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
       // No program this one starts is to have it as well.
       let own = own.as_fd().try_clone_to_owned().ok()?;
-      Some(Self(Arc::new(std::sync::Mutex::new(Some(own)))))
+      Some(Self {
+        own: Arc::new(std::sync::Mutex::new(Some(own))),
+        advanced: std::env::var("NODE_CHANNEL_SERIALIZATION_MODE").is_ok_and(|mode| mode == "advanced"),
+      })
     }
     #[cfg(not(unix))]
     None
@@ -209,12 +218,16 @@ impl Channel {
 
   #[cfg(unix)]
   fn open(&self, process: &Object<'_>) -> Result<()> {
-    let taken = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let taken = self
+      .own
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .take();
     let Some(own) = taken else { return Ok(()) };
     let stream = std::os::unix::net::UnixStream::from(own);
     stream.set_nonblocking(true)?;
     let stream = super::net::Stream::Unix(tokio::net::UnixStream::from_std(stream)?);
-    super::child_process::ipc::open(process, stream, false)
+    super::child_process::ipc::open(process, stream, false, self.advanced)
   }
 
   #[cfg(not(unix))]

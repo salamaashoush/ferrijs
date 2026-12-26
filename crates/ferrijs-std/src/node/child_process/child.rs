@@ -14,9 +14,9 @@ use super::spec::{Spec, errno_of, failure, whole};
 use super::stdio::{self, Slot};
 use super::{Loaded, ipc, loaded, signal};
 use crate::events::event_target::follow_abort;
+use crate::node::check;
 use crate::node::net::args::{emit, invoke, is, made, once, this};
 use crate::node::net::{self, Shared, Stream};
-use crate::node::{check, coded};
 use crate::uncaught::tick;
 use crate::utils::native::{Call, Native, class, methods, native};
 use crate::utils::raw::Ref;
@@ -521,7 +521,7 @@ fn launch<'js>(child: &Object<'js>, mut command: Command, slots: Vec<Slot<'js>>,
         if let Some(end) = end {
           let needed: i32 = child.get("_closesNeeded")?;
           child.set("_closesNeeded", needed + 1)?;
-          ipc::open(child, end, true)?;
+          ipc::open(child, end, true, how.advanced)?;
         }
         None
       },
@@ -657,10 +657,6 @@ pub(super) fn spawn<'js>(
     text
   };
   let slots = stdio::read(ctx, &spec.options.get("stdio")?, false)?;
-  if mode == "advanced" && slots.iter().any(|slot| matches!(slot, Slot::Channel)) {
-    let message = "The feature advanced serialization is unavailable on the current platform";
-    return Err(coded(ctx, "Error", "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", message));
-  }
   let command = spec.command(ctx)?;
   let child = new_child(ctx)?;
   child.set("spawnfile", spec.file.as_str())?;

@@ -74,6 +74,11 @@ fn view<'js>(ctx: &Ctx<'js>, memory: Ref<'_, '_>, part: Option<(usize, usize)>) 
   }
 }
 
+/// A `Buffer` over part of the memory of `memory`, an `ArrayBuffer` of either kind.
+pub(crate) fn over_part<'js>(ctx: &Ctx<'js>, memory: &Value<'js>, start: usize, length: usize) -> Result<Value<'js>> {
+  view(ctx, Ref::of(memory), Some((start, length)))
+}
+
 fn copied<'js>(ctx: &Ctx<'js>, bytes: &[u8]) -> Result<Value<'js>> {
   if bytes.len() < weight::SMALL {
     // The engine has room for so little, and counts it itself.

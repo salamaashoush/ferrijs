@@ -283,7 +283,7 @@ const MEMBERS: &[(&str, i32, Native)] = &[
     settings.set("enablePush", true)?;
     settings.set("initialWindowSize", 4_194_304)?;
     settings.set("maxFrameSize", 16_384)?;
-    settings.set("maxConcurrentStreams", u32::MAX)?;
+    settings.set("maxConcurrentStreams", f64::from(u32::MAX))?;
     settings.set("maxHeaderSize", 65_535)?;
     settings.set("maxHeaderListSize", 65_535)?;
     settings.set("enableConnectProtocol", false)?;

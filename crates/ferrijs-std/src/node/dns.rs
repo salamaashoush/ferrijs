@@ -311,12 +311,12 @@ fn record<'js>(ctx: &Ctx<'js>, reader: &mut Reader<'_>, kind: u16, end: usize, t
         "address",
         Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]).to_string(),
       )?;
-      object.set("ttl", ttl)?;
+      object.set("ttl", f64::from(ttl))?;
     },
     AAAA => {
       let bytes: [u8; 16] = read!(reader.take(16).and_then(|bytes| bytes.try_into().ok()));
       object.set("address", Ipv6Addr::from(bytes).to_string())?;
-      object.set("ttl", ttl)?;
+      object.set("ttl", f64::from(ttl))?;
     },
     NS | CNAME | PTR => return read!(reader.name()).into_js(ctx).map(Some),
     MX => {
@@ -341,7 +341,7 @@ fn record<'js>(ctx: &Ctx<'js>, reader: &mut Reader<'_>, kind: u16, end: usize, t
       object.set("nsname", read!(reader.name()))?;
       object.set("hostmaster", read!(reader.name()))?;
       for name in ["serial", "refresh", "retry", "expire", "minttl"] {
-        object.set(name, read!(reader.u32()))?;
+        object.set(name, f64::from(read!(reader.u32())))?;
       }
     },
     NAPTR => {

@@ -1456,7 +1456,11 @@ impl<'js> Printer<'js> {
     let mut printed = if stack.is_empty() {
       format!("[{title}]")
     } else if !stack.trim_start().starts_with("at ") {
-      stack.to_owned()
+      if stack.contains("\n    at") {
+        stack.to_owned()
+      } else {
+        format!("[{stack}]")
+      }
     } else {
       format!("{title}\n{stack}")
     };

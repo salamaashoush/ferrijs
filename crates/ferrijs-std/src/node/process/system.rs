@@ -188,14 +188,15 @@ mod unix {
     }),
     ("getgroups", 0, |call| {
       check_sys(call.ctx(), SysInfo::Gid)?;
-      call.answer(groups())
+      call.answer(groups().into_iter().map(f64::from).collect::<Vec<_>>())
     }),
     ("kill", 2, kill),
   ];
 
   fn id<'js>(call: &Call<'_, 'js>, what: SysInfo, read: fn() -> u32) -> Result<Value<'js>> {
     check_sys(call.ctx(), what)?;
-    call.answer(read())
+    // As a double: rquickjs makes a negative number of one past 2^31, as `nobody` is.
+    call.answer(f64::from(read()))
   }
 
   fn groups() -> Vec<u32> {

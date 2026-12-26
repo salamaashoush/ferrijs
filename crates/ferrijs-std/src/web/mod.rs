@@ -18,6 +18,7 @@ pub mod timers;
 #[cfg(feature = "urlpattern")]
 pub mod url_pattern;
 pub mod websocket;
+pub(crate) mod wire;
 
 use base64::Engine as _;
 use base64::engine::GeneralPurpose;

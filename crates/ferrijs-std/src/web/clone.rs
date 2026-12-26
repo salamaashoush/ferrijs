@@ -6,7 +6,7 @@ use rquickjs::object::Property;
 use rquickjs::{ArrayBuffer, Class, Ctx, Function, Object, Result, Value};
 use rustc_hash::FxHashMap;
 
-use super::messaging;
+use super::{messaging, wire};
 use crate::buffer::{Blob, File};
 use crate::exceptions::{DOMException, DOMExceptionName};
 use crate::node::render::text_of;
@@ -106,25 +106,7 @@ impl<'c, 'js> Cloning<'c, 'js> {
   }
 
   fn shown(&self, value: Ref<'_, 'c>) -> String {
-    let value = value.to_value(self.ctx);
-    if value.is_symbol() || value.is_function() {
-      let shown = self
-        .global("String")
-        .and_then(|string| string.call::<_, Value<'js>>((value,)))
-        .and_then(|shown| text_of(&shown));
-      return shown.unwrap_or_else(|_| {
-        self.ctx.catch();
-        "The value".to_owned()
-      });
-    }
-    let name = value.as_object().and_then(|object| {
-      let class = crate::node::async_context::constructor_of(object).ok()?.into_object()?;
-      class.get::<_, String>(PredefinedAtom::Name).ok()
-    });
-    if name.is_none() {
-      self.ctx.catch();
-    }
-    format!("#<{}>", name.as_deref().unwrap_or("Object"))
+    wire::shown(self.ctx, &value.to_value(self.ctx))
   }
 
   fn global(&self, name: &str) -> Result<Function<'js>> {
@@ -215,30 +197,14 @@ impl<'c, 'js> Cloning<'c, 'js> {
     let into: Object<'js> = into.get()?;
     let add: Function<'js> = into.get(if is_map { "set" } else { "add" })?;
     // All of it is read first: a getter further in could change it.
-    let from: Object<'js> = value.to_value(self.ctx).get()?;
-    let entries: Function<'js> = from.get(if is_map { "entries" } else { "values" })?;
-    let iterator: Object<'js> = entries.call((This(from),))?;
-    let next: Function<'js> = iterator.get(PredefinedAtom::Next)?;
-    let mut found = Vec::new();
-    loop {
-      let step: Object<'js> = next.call((This(iterator.clone()),))?;
-      if step.get(PredefinedAtom::Done)? {
-        break;
-      }
-      let entry: Value<'js> = step.get(PredefinedAtom::Value)?;
-      found.push(match entry.as_array().filter(|_| is_map) {
-        Some(pair) => (pair.get::<Value<'js>>(0)?, Some(pair.get::<Value<'js>>(1)?)),
-        None => (entry, None),
-      });
-    }
-    for (key, item) in found {
+    let mut entries = wire::entries(&value.to_value(self.ctx), is_map)?.into_iter();
+    while let Some(key) = entries.next() {
       let key = self.copy(self.own(key).by_ref())?.into_value(self.ctx);
-      match item {
-        Some(item) => {
-          let item = self.copy(self.own(item).by_ref())?.into_value(self.ctx);
-          add.call::<_, ()>((This(into.clone()), key, item))?;
-        },
-        None => add.call::<_, ()>((This(into.clone()), key))?,
+      if is_map && let Some(item) = entries.next() {
+        let item = self.copy(self.own(item).by_ref())?.into_value(self.ctx);
+        add.call::<_, ()>((This(into.clone()), key, item))?;
+      } else {
+        add.call::<_, ()>((This(into.clone()), key))?;
       }
     }
     Ok(copy)

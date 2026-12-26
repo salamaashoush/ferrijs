@@ -24,7 +24,7 @@ async fn http2_has_its_constants_and_refuses_to_connect() {
   let out = eval(
     "const http2 = require('http2'); const { constants } = http2; const imported = await import('node:http2');
      return [Object.keys(constants).length, constants.HTTP2_HEADER_STATUS, constants.HTTP2_HEADER_CONTENT_TYPE, constants.HTTP2_METHOD_VERSION_CONTROL,
-       constants.HTTP_STATUS_TEAPOT, constants.NGHTTP2_CANCEL, constants.DEFAULT_SETTINGS_MAX_CONCURRENT_STREAMS, http2.getDefaultSettings().maxFrameSize,
+       constants.HTTP_STATUS_TEAPOT, constants.NGHTTP2_CANCEL, constants.DEFAULT_SETTINGS_MAX_CONCURRENT_STREAMS, http2.getDefaultSettings().maxConcurrentStreams,
        code(() => http2.connect('http://localhost')), code(() => http2.createServer()), {} instanceof http2.Http2ServerRequest, imported.default === http2]",
   )
   .await;
@@ -38,7 +38,7 @@ async fn http2_has_its_constants_and_refuses_to_connect() {
       418,
       8,
       4_294_967_295_u32,
-      16_384,
+      4_294_967_295_u32,
       UNAVAILABLE,
       UNAVAILABLE,
       false,
@@ -53,7 +53,7 @@ async fn v8_tells_of_the_heap() {
     "const v8 = require('v8'); const heap = v8.getHeapStatistics();
      return [heap.used_heap_size > 0, heap.heap_size_limit >= heap.total_heap_size, Number.isInteger(v8.cachedDataVersionTag()), v8.startupSnapshot.isBuildingSnapshot(),
        code(() => v8.startupSnapshot.addSerializeCallback(() => {})), code(() => v8.setFlagsFromString(1)), v8.isStringOneByteRepresentation('\\u00e9'),
-       v8.isStringOneByteRepresentation('\\u20ac'), code(() => v8.serialize({}))]",
+       v8.isStringOneByteRepresentation('\\u20ac'), code(() => v8.writeHeapSnapshot())]",
   )
   .await;
   assert_eq!(

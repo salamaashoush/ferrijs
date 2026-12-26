@@ -73,13 +73,13 @@ make aborts the process, which no script may do to its host.
   throws. What the script's own body throws goes to the host as the run's
   result.
 - `child_process.fork` speaks Node's JSON channel with either runtime at the
-  other end, and passes no sockets over it. `serialization: 'advanced'` is
-  refused. A host says what `process.execPath` is, whether `process.stdin` is
+  other end, or V8's format with `serialization: 'advanced'`, and passes no sockets
+  over it. A host says what `process.execPath` is, whether `process.stdin` is
   its own, and whether the realm has a channel to whoever forked the process.
 - `http2`, `v8` and `worker_threads` are there for the libraries that load them, not
-  for what they are named after. `http2` has its constants, `v8` the numbers of the
-  heap, and `worker_threads` says that this is the main thread, moves messages between
-  ports and marks what may not be cloned. `http2.connect`, `v8.serialize`, `new Worker`
+  for what they are named after. `http2` has its constants, `v8` its format for values and
+  the numbers of the heap, and `worker_threads` says that this is the main thread, moves messages between
+  ports and marks what may not be cloned. `http2.connect`, `v8.writeHeapSnapshot`, `new Worker`
   and the like throw `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. A `tls` client that offers
   `http/1.1` does not offer `h2` beside it, as nothing here could go on in that.
 - `tls` speaks TLS 1.2 and 1.3 with PEM keys, not PFX. A certificate from

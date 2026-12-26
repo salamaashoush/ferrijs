@@ -1,5 +1,6 @@
 //! The channel messages go over between a program and one it forked: a line of
-//! JSON for each, as Node has it, so that either end may be Node's.
+//! JSON for each, or with `serialization: 'advanced'` its length and V8's format, as
+//! Node has it, so that either end may be Node's.
 
 use rquickjs::class::Trace;
 use rquickjs::object::Property;
@@ -21,7 +22,9 @@ const MANY: usize = 128 * 1024;
 #[derive(Trace, JsLifetime)]
 pub struct Channel<'js> {
   handle: Class<'js, Handle<'js>>,
-  /// What has come of a line that is not yet whole.
+  /// Whether messages are more than JSON holds.
+  advanced: bool,
+  /// What has come of a message that is not yet whole.
   #[qjs(skip_trace)]
   part: Vec<u8>,
   /// What came while nobody listened.
@@ -91,29 +94,51 @@ fn deliver<'js>(target: &Object<'js>, message: Value<'js>) -> Result<()> {
   Ok(())
 }
 
-/// Take the whole lines out of what came.
+/// Take the whole messages out of what came.
 fn came<'js>(target: &Object<'js>, own: &Own<'js>, bytes: &[u8]) -> Result<()> {
   let ctx = target.ctx();
-  let lines = {
+  let is_advanced = own.borrow().advanced;
+  let whole = {
     let mut own = own.borrow_mut();
     own.part.extend_from_slice(bytes);
-    match own.part.iter().rposition(|byte| *byte == b'\n') {
-      Some(end) => {
-        let rest = own.part.split_off(end + 1);
-        std::mem::replace(&mut own.part, rest)
-      },
-      None => return Ok(()),
+    let end = if is_advanced {
+      framed(&own.part).last().map_or(0, |(_, end)| end)
+    } else {
+      own.part.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1)
+    };
+    if end == 0 {
+      return Ok(());
     }
+    let rest = own.part.split_off(end);
+    std::mem::replace(&mut own.part, rest)
   };
-  for line in lines.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
-    let message: Value<'js> = crate::json::parse(ctx, line)?;
+  let tell = |message: Value<'js>| {
     tick(
       ctx,
       |ctx, args| deliver(&args[0].to_value(ctx).get()?, args[1].to_value(ctx)),
       &[Ref::of(target.as_value()), Ref::of(&message)],
-    )?;
+    )
+  };
+  if is_advanced {
+    return framed(&whole)
+      .try_for_each(|(start, end)| tell(crate::node::v8::serdes::from_message(ctx, &whole[start..end])?));
+  }
+  for line in whole.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+    tell(crate::json::parse(ctx, line)?)?;
   }
   Ok(())
+}
+
+/// Where each message in `bytes` starts and ends that is there whole, by the length of
+/// 32 bits before it.
+fn framed(bytes: &[u8]) -> impl Iterator<Item = (usize, usize)> {
+  let mut at = 0;
+  std::iter::from_fn(move || {
+    let length = u32::from_be_bytes(*bytes[at..].first_chunk()?) as usize;
+    let start = at + 4;
+    at = start.checked_add(length).filter(|end| *end <= bytes.len())?;
+    Some((start, at))
+  })
 }
 
 /// The other end has gone, or this one is done with it.
@@ -189,8 +214,16 @@ fn send<'js>(call: Call<'_, 'js>) -> Result<Value<'js>> {
     let message = "This handle type cannot be sent";
     return Err(coded(ctx, "TypeError", "ERR_INVALID_HANDLE_TYPE", message));
   }
-  let mut line = crate::json::stringify(ctx, &message)?.unwrap_or_else(|| b"null".to_vec());
-  line.push(b'\n');
+  let is_advanced = own.borrow().advanced;
+  let mut line = if is_advanced {
+    let written = crate::node::v8::serdes::to_message(ctx, &message)?;
+    let length = u32::try_from(written.len()).map_err(|_| rquickjs::Error::Unknown)?;
+    [&length.to_be_bytes()[..], &written].concat()
+  } else {
+    let mut line = crate::json::stringify(ctx, &message)?.unwrap_or_else(|| b"null".to_vec());
+    line.push(b'\n');
+    line
+  };
   let channel = own.borrow().handle.clone();
   let sent = channel.borrow().send_now(&line);
   if sent == line.len() {
@@ -278,7 +311,7 @@ fn hold(call: &Call<'_, '_>, on: bool) -> Result<()> {
 }
 
 /// Give `target`, a child or the `process` of one, its end of a channel.
-pub(in crate::node) fn open<'js>(target: &Object<'js>, end: Stream, is_parent: bool) -> Result<()> {
+pub(in crate::node) fn open<'js>(target: &Object<'js>, end: Stream, is_parent: bool, advanced: bool) -> Result<()> {
   let ctx = target.ctx();
   net::namespace(ctx)?;
   let hears = native(ctx, "", 2, &[target.clone().into_value()], |call| {
@@ -308,6 +341,7 @@ pub(in crate::node) fn open<'js>(target: &Object<'js>, end: Stream, is_parent: b
     ctx.clone(),
     Channel {
       handle,
+      advanced,
       part: Vec::new(),
       waiting: Vec::new(),
       is_parent,

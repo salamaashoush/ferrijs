@@ -278,6 +278,23 @@ async fn a_forked_program_is_spoken_to_in_lines() {
   );
 }
 
+/// `cat` answers with the bytes it was sent, whole or in parts.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_forked_program_may_be_sent_more_than_json_holds() {
+  let value = run(
+    r"const { fork } = require('child_process'); const { once } = require('events');
+      const child = fork('cat <&$NODE_CHANNEL_FD >&$NODE_CHANNEL_FD', [], { execPath: '/bin/sh', execArgv: ['-c'], cwd: '/', serialization: 'advanced' });
+      const heard = []; const done = new Promise((resolve) => child.on('message', (message) => { heard.push(message); if (heard.length === 5) resolve() }));
+      const loop = { big: 5n }; loop.loop = loop; const long = 'z'.repeat(300000);
+      child.send(loop); child.send(new Map([[1, new Set(['x'])]])); child.send(Buffer.from('raw')); child.send(long); child.send([new Float64Array([1.5]), undefined]);
+      await done; child.disconnect(); await once(child, 'close'); const [first, map, buffer, text, list] = heard;
+      return [first.loop === first && first.big === 5n, map.get(1).has('x'), Buffer.isBuffer(buffer) && buffer.toString(), text === long, list[0] instanceof Float64Array && list[0][0], list.length]",
+  )
+  .await;
+  assert_eq!(value, serde_json::json!([true, true, "raw", true, 1.5, 2]));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn who_keeps_a_pipe_open_does_not_hold_up_a_timeout() {

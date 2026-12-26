@@ -52,8 +52,8 @@ pub fn get_user_info<'js>(ctx: Ctx<'js>, _options: Opt<Value<'_>>) -> Result<Obj
 
   // SAFETY: `getuid`/`getgid` take no arguments and cannot fail.
   let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-  obj.set("uid", uid)?;
-  obj.set("gid", gid)?;
+  obj.set("uid", f64::from(uid))?;
+  obj.set("gid", f64::from(gid))?;
 
   let (username, shell) = match passwd_entry(uid) {
     Some((name, shell)) => (name.into_js(&ctx)?, shell.into_js(&ctx)?),

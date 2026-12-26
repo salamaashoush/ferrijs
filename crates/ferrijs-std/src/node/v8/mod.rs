@@ -1,7 +1,9 @@
-//! `node:v8`, of which this engine has the numbers of its heap.
+//! `node:v8`: V8's format for values, and the numbers of this engine's heap.
 //!
-//! What is V8's own (its wire format, its snapshots) is refused with
+//! What only V8 has, such as its snapshots, is refused with
 //! `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
+
+pub(crate) mod serdes;
 
 use rquickjs::{Array, Ctx, Object, Result, Value};
 
@@ -17,7 +19,7 @@ const MEMBERS: &[(&str, i32, Native)] = &[
     let tag = version.fold(2_166_136_261_u32, |tag, byte| {
       (tag ^ u32::from(byte)).wrapping_mul(16_777_619)
     });
-    call.answer(tag)
+    call.answer(f64::from(tag))
   }),
   ("getHeapStatistics", 0, heap_statistics),
   ("getHeapSpaceStatistics", 0, |call| {
@@ -44,8 +46,8 @@ const MEMBERS: &[(&str, i32, Native)] = &[
   }),
   ("takeCoverage", 0, |call| call.undefined()),
   ("stopCoverage", 0, |call| call.undefined()),
-  ("serialize", 1, |call| Err(unavailable(call.ctx(), "v8.serialize"))),
-  ("deserialize", 1, |call| Err(unavailable(call.ctx(), "v8.deserialize"))),
+  ("serialize", 1, serdes::serialize),
+  ("deserialize", 1, serdes::deserialize),
   ("getHeapSnapshot", 1, |call| {
     Err(unavailable(call.ctx(), "v8.getHeapSnapshot"))
   }),
@@ -103,6 +105,7 @@ fn build<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     ],
   )?;
   exports.set("startupSnapshot", snapshot)?;
+  serdes::install(&exports)?;
   Ok(exports)
 }
 
@@ -123,6 +126,10 @@ bundled_module!(
     "deserialize",
     "getHeapSnapshot",
     "writeHeapSnapshot",
-    "startupSnapshot"
+    "startupSnapshot",
+    "Serializer",
+    "Deserializer",
+    "DefaultSerializer",
+    "DefaultDeserializer"
   ]
 );

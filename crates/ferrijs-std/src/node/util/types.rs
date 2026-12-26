@@ -54,6 +54,8 @@ pub enum Class {
   Float64Array,
   BigInt64Array,
   BigUint64Array,
+  /// Another of the language's own that nobody asks about by name.
+  Language,
 }
 
 impl Class {
@@ -106,6 +108,19 @@ const NAMED: &[(&str, Class)] = &[
   ("Float64Array", C::Float64Array),
   ("BigInt64Array", C::BigInt64Array),
   ("BigUint64Array", C::BigUint64Array),
+  ("ForInIterator", C::Language),
+  ("Iterator", C::Language),
+  ("Iterator Concat", C::Language),
+  ("Iterator Helper", C::Language),
+  ("Iterator Wrap", C::Language),
+  ("Array Iterator", C::Language),
+  ("String Iterator", C::Language),
+  ("RegExp String Iterator", C::Language),
+  ("WeakRef", C::Language),
+  ("FinalizationRegistry", C::Language),
+  ("DisposableStack", C::Language),
+  ("AsyncDisposableStack", C::Language),
+  ("CallSite", C::Language),
 ];
 
 const TYPED: &[Class] = &[
