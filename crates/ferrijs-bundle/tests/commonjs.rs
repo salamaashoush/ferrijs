@@ -273,3 +273,39 @@ async fn a_tsconfig_that_is_new_counts_for_what_is_cached() {
   std::fs::write(dir.path().join("tsconfig.json"), paths).expect("write");
   assert_eq!(run_with(dir.path(), "main.ts", cache()).await, Ok(json!("tsconfig")));
 }
+
+#[tokio::test]
+async fn an_import_passed_on_by_two_modules_is_one_export() {
+  let passed_on = "import own, { x, y as z, 'a b' as c } from './leaf.mjs'; import { sep } from 'node:path';
+    const here = x; export { x, own as d, z, c as 'c d', sep, here as '%' }; export const used = x + z;";
+  let out = run(
+    &[
+      (
+        "main.mjs",
+        "import * as all from './all.mjs'; import * as typed from './typed.ts'; import { x } from './one.mjs';
+         export default [Object.keys(all), all.x, all.d, all.z, all['c d'], x, Object.keys(typed)];",
+      ),
+      ("all.mjs", "export * from './one.mjs'; export * from './two.mjs';"),
+      ("one.mjs", &passed_on.replace('%', "one")),
+      ("two.mjs", &passed_on.replace('%', "two").replace("used", "unused")),
+      (
+        "leaf.mjs",
+        "export const x = 1; export const y = 2; export default 3; const q = 4; export { q as 'a b' };",
+      ),
+      ("typed.ts", "export * from './left'; export * from './right';"),
+      (
+        "left.ts",
+        "import { x, type T } from './shape'; export { x, type T }; export type { T as U };",
+      ),
+      (
+        "right.ts",
+        "import { x, type T } from './shape'; export { x, type T }; export type { T as U };",
+      ),
+      ("shape.ts", "export type T = number; export const x: T = 1;"),
+    ],
+    "main.mjs",
+  )
+  .await;
+  let names = json!(["c d", "d", "one", "sep", "two", "unused", "used", "x", "z"]);
+  assert_eq!(out, json!([names, 1, 3, 2, 4, 1, ["x"]]));
+}

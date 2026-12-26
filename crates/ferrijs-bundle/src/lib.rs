@@ -11,6 +11,7 @@ pub mod cache;
 mod crew;
 mod import_meta;
 pub mod oxc_graph;
+mod reexport;
 mod strip;
 mod transform;
 pub mod transpile;

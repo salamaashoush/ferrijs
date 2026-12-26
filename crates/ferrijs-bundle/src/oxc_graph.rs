@@ -52,7 +52,7 @@ const GRAPH_BLOB_MAGIC: &[u8; 5] = b"FJSG\x05";
 /// Version tag folded into [`crate::Bundler::env_fingerprint`] and
 /// [`OxcGraphCompiler::env_fingerprint`]. Bump whenever emitted JS/wrapper
 /// semantics change so stale disk caches are invalidated automatically.
-pub(crate) const OXC_GRAPH_CACHE_VERSION: &str = "oxc-graph-v8";
+pub(crate) const OXC_GRAPH_CACHE_VERSION: &str = "oxc-graph-v9";
 
 /// Have the parser say what a file imports and whether it is a module.
 pub(crate) fn module_record_options() -> ParseOptions {
@@ -2136,7 +2136,10 @@ fn transpile_module_source(
       let map = source_map_path.as_deref().map(|p| identity_source_map_json(p, source));
       return commonjs_script(id, source, map, cjs_scan, cache_path, cache_stamp, resolve_cjs);
     }
-    if !may_need_meta_rewrite && !has_missing_external_binding(&program, external_exports) {
+    if !may_need_meta_rewrite
+      && !has_missing_external_binding(&program, external_exports)
+      && !crate::reexport::has_any(&program)
+    {
       let esm_info = collect_runtime_esm(&program);
       let imports = esm_info
         .specifiers
@@ -2171,6 +2174,7 @@ fn transpile_module_source(
   // gone, which takes no semantic analysis, transform or printing.
   let must_print = may_need_meta_rewrite
     || has_missing_external_binding(&program, external_exports)
+    || crate::reexport::has_any(&program)
     || matches!(demand, RequestedExports::Named(needed)
       if program.body.iter().any(|statement| prunable_export_name(statement, needed).is_some()));
   if has_esm
@@ -2234,6 +2238,10 @@ fn transpile_module_source(
   } else {
     drop_missing_external_imports(&mut program, external_exports)
   };
+
+  if !is_cjs {
+    crate::reexport::rewrite(&mut program, &allocator);
+  }
 
   let pruned_exports = if !is_cjs && let RequestedExports::Named(needed) = demand {
     prune_unused_pure_exports(&mut program, needed)
