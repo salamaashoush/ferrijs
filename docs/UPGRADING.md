@@ -29,6 +29,20 @@
   optional. `net` and `tls` are new and on by default, which makes a default build
   larger. See [What to link](EMBEDDING.md#what-to-link).
 
+### Test runners
+
+- **`ferrijs-expect` compares a host's own values.** `LiveValue` has a `Key` type and
+  asks for `get_prop` and `get_key`. `enter` may refuse what is nested too deep for the
+  stack. `Asymmetric`, `CustomAsymmetric` and `Evaluator` are generic over the value and
+  mean JSON where they name none.
+- **`Reporter::follows_steps`** says whether a reporter wants `StepStarted` and
+  `StepFinished`. It answers yes unless it is overridden. Subscribe with
+  `EventBusBuilder::subscribe_reporters`, and where nobody follows them they are not made.
+- **`StepParams`** is what `StepOptions::params` and `TestStep::params` hold. It comes
+  from a `serde_json::Value`, and `to_value` makes one.
+- **`BudgetStart`** is passed by reference and is no longer `Copy`.
+- **A `timeout` of 0 in the config** is no limit, where it ended a test at once.
+
 ### Scripts
 
 - **`Headers`, `Request` and `Response`** follow Node 27. A bad header or a body chunk
@@ -48,3 +62,10 @@
 - **`AsyncLocalStorage`** keeps its store past an `await`.
 - **`console`** writes through `process.stdout.write` where a script put a function of
   its own there. The host's sink does not see those lines.
+- **`expect` compares what a script has**, not a JSON copy of it: functions, `undefined`,
+  `Infinity`, bigints, symbols and class instances are told apart. An assertion that
+  only passed because the copy had lost the difference fails now.
+- **`toThrow`** answers at once, and with a promise only for an async function. One that
+  was not waited for used to pass whatever happened.
+- **Decorators and `accessor`** can be used in every module that is bundled. They follow
+  the standard, not TypeScript's `experimentalDecorators`.
