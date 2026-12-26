@@ -321,6 +321,18 @@ pub struct Stack<'c> {
   probe: Option<Own<'c>>,
 }
 
+impl Engine<'_> {
+  /// [`Stack::enter`] for what counts its levels itself.
+  pub fn enter(self, level: usize) -> Result<()> {
+    if !level.is_multiple_of(Stack::UNSEEN) {
+      return Ok(());
+    }
+    let mut stack = Stack::new(self);
+    stack.level = Stack::UNSEEN - 1;
+    stack.enter()
+  }
+}
+
 impl<'c> Stack<'c> {
   /// How many levels go by between two looks at what is left.
   const UNSEEN: usize = 8;

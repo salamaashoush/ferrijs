@@ -181,6 +181,16 @@ pub trait LiveValue: Sized {
   /// identity.
   fn ref_id(&self) -> Option<u64>;
 
+  /// Whether a comparison that is `level` objects deep may go into this one. What a script
+  /// makes can be nested without end, which the stack is not.
+  ///
+  /// # Errors
+  ///
+  /// The host's error where there is no room.
+  fn enter(&self, _level: usize) -> Result<(), Self::Error> {
+    Ok(())
+  }
+
   /// The structural view, for the matchers that still compare JSON and
   /// for rendering. `None` when the value has no such form.
   fn as_json(&self) -> Option<serde_json::Value>;

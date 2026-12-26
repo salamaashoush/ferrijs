@@ -362,7 +362,11 @@ impl Drop for SlotLease {
 /// a worker finding the queue empty and leaving it, and the estimates
 /// stay in step with the queue.
 pub struct WorkerRoster {
-  state: std::sync::Mutex<RosterState>,
+  /// Held for a moment by every worker for every test. One that has to wait tries again
+  /// before it sleeps, which the system's own lock does not.
+  state: parking_lot::Mutex<RosterState>,
+  /// `live` has come up to `cap`: nobody can be enlisted, which is asked after each result.
+  is_full: std::sync::atomic::AtomicBool,
   /// Slots in the run: a project allowed fewer runs its queue partly in
   /// series.
   run_slots: usize,
@@ -403,7 +407,8 @@ impl WorkerRoster {
   pub(crate) fn planned(cap: usize, run_slots: usize, after: u64, mut planned: Vec<u64>) -> Arc<Self> {
     planned.sort_unstable_by(|a, b| b.cmp(a));
     Arc::new(Self {
-      state: std::sync::Mutex::new(RosterState {
+      is_full: std::sync::atomic::AtomicBool::new(false),
+      state: parking_lot::Mutex::new(RosterState {
         live: 0,
         cap: cap.max(1),
         pending_grants: 0,
@@ -429,6 +434,7 @@ impl WorkerRoster {
     let mut state = self.lock();
     state.cap = cap.max(1);
     state.queued.clear();
+    self.note(&state);
   }
 
   /// Queue an item expected to take `estimate` milliseconds; `send` puts
@@ -461,7 +467,10 @@ impl WorkerRoster {
   /// by hand rather than by the runner.
   #[must_use]
   pub fn join(self: &Arc<Self>) -> RosterPlace {
-    self.lock().live += 1;
+    let mut state = self.lock();
+    state.live += 1;
+    self.note(&state);
+    drop(state);
     RosterPlace {
       roster: Arc::clone(self),
       present: std::sync::atomic::AtomicBool::new(true),
@@ -473,9 +482,16 @@ impl WorkerRoster {
   /// the project's cap. Every live worker is busy (an idle one leaves),
   /// so each queued item past them wants a worker of its own.
   pub(crate) fn enlist(self: &Arc<Self>, rx: &async_channel::Receiver<WorkItem>) -> Vec<RosterPlace> {
+    // A worker leaves only where it found the queue empty, so whatever is queued now was
+    // queued after that, by whoever asks: it sees that there is a place.
+    if rx.is_empty() || self.is_full.load(std::sync::atomic::Ordering::Acquire) {
+      return Vec::new();
+    }
     let mut state = self.lock();
     let wanted = state.cap.saturating_sub(state.live).min(rx.len());
     state.live += wanted;
+    self.note(&state);
+    drop(state);
     (0..wanted)
       .map(|_| RosterPlace {
         roster: Arc::clone(self),
@@ -501,15 +517,21 @@ impl WorkerRoster {
     }
   }
 
-  fn leave(state: &mut RosterState, emptied: &tokio::sync::Notify) {
+  fn leave(&self, state: &mut RosterState) {
     state.live = state.live.saturating_sub(1);
+    self.note(state);
     if state.live == 0 {
-      emptied.notify_waiters();
+      self.emptied.notify_waiters();
     }
   }
 
-  fn lock(&self) -> std::sync::MutexGuard<'_, RosterState> {
-    self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+  fn note(&self, state: &RosterState) {
+    let is_full = state.live >= state.cap;
+    self.is_full.store(is_full, std::sync::atomic::Ordering::Release);
+  }
+
+  fn lock(&self) -> parking_lot::MutexGuard<'_, RosterState> {
+    self.state.lock()
   }
 }
 
@@ -532,7 +554,7 @@ impl RosterPlace {
       return Some(item);
     }
     if self.present.swap(false, std::sync::atomic::Ordering::SeqCst) {
-      WorkerRoster::leave(&mut state, &self.roster.emptied);
+      self.roster.leave(&mut state);
     }
     None
   }
@@ -541,7 +563,7 @@ impl RosterPlace {
 impl Drop for RosterPlace {
   fn drop(&mut self) {
     if self.present.swap(false, std::sync::atomic::Ordering::SeqCst) {
-      WorkerRoster::leave(&mut self.roster.lock(), &self.roster.emptied);
+      self.roster.leave(&mut self.roster.lock());
     }
   }
 }

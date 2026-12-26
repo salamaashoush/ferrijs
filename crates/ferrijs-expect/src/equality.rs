@@ -106,6 +106,7 @@ impl<V: LiveValue> Comparison<'_, V> {
     if let Some((x, y)) = self.within.iter().rev().find(|(x, y)| *x == a || *y == b) {
       return Ok(*x == a && *y == b);
     }
+    actual.enter(self.within.len())?;
     self.within.push((a, b));
     let is_equal = self.structures(actual, expected);
     self.within.pop();

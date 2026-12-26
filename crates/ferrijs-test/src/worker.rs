@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 use rustc_hash::FxHashMap;
 use tokio::sync::{Mutex, mpsc};
 
-use crate::budget::{BudgetStart, Timedout, run_within_updates_from};
+use crate::budget::{BudgetStart, Timedout, Watchdog, run_within_updates_from};
 use crate::config::TestConfig;
 use crate::dispatcher::{SerialBatch, TestAssignment, WorkItem};
 use crate::fixture::{FixturePool, FixtureScope};
@@ -86,6 +86,7 @@ pub struct Worker {
   config_document: Arc<std::sync::OnceLock<Arc<serde_json::Value>>>,
   event_bus: Option<EventBus>,
   hook: Option<Arc<dyn AttemptHook>>,
+  watchdog: Arc<Watchdog>,
 }
 
 pub(crate) fn test_artifact_dir_name(id: &crate::model::TestId, project: &str) -> String {
@@ -169,6 +170,7 @@ impl Worker {
       config_document: Arc::default(),
       event_bus,
       hook,
+      watchdog: Arc::default(),
     }
   }
 
@@ -751,7 +753,7 @@ impl Worker {
       // Soft assertions raised anywhere in the body land on this test's
       // own collector and fail it at the end, instead of stopping here.
       run_within_updates_from(
-        budget,
+        &budget,
         run.modifiers.timeout_updates.subscribe(),
         run.in_test_scope(run_caught((test.test_fn)(run.test_pool.clone()))),
       )
@@ -759,7 +761,7 @@ impl Worker {
     };
     let timeout_dur = *run.modifiers.timeout_updates.borrow();
 
-    let after = AfterBudget::new(&self.config, timeout_dur);
+    let after = AfterBudget::new(&self.config, timeout_dur, Arc::clone(&self.watchdog));
     let mut teardown_stuck = Box::pin(run.run_after_each(&hooks.after_each, &after)).await;
 
     let test_failed =
@@ -772,7 +774,7 @@ impl Worker {
     };
     let evidence = match &self.hook {
       Some(hook) => after_hooks_step(
-        after.start,
+        &after.start,
         &after.updates,
         &mut teardown_stuck,
         "keeping the attempt's evidence",
@@ -818,16 +820,16 @@ impl Worker {
     // Test-scoped fixture setup, beforeEach and the body then spend one
     // budget, as they do in Playwright (`workerMain.ts` runs them in the
     // test's default slot).
-    let budget = BudgetStart::now();
+    let budget = BudgetStart::watched_by(Arc::clone(&self.watchdog));
     let mut timed_out_while: Option<&'static str> = None;
     if before_each_err.is_none() {
-      match run.set_up_auto_fixtures(budget).await {
+      match run.set_up_auto_fixtures(&budget).await {
         Ok(result) => before_each_err = result.err(),
         Err(Timedout) => timed_out_while = Some("setting up fixtures"),
       }
     }
     if before_each_err.is_none() && timed_out_while.is_none() {
-      match Box::pin(run.run_before_each(before_each, budget)).await {
+      match Box::pin(run.run_before_each(before_each, &budget)).await {
         Ok(Ok(())) => {},
         Ok(Err(e)) => before_each_err = Some(e),
         Err(Timedout) => timed_out_while = Some("running beforeEach hooks"),
@@ -1022,7 +1024,7 @@ impl AttemptRun {
   /// Playwright `auto: true` fixtures resolve regardless of whether the
   /// test body destructured them. Walk the full def graph for this scope
   /// (and any narrower parents) and pre-resolve.
-  async fn set_up_auto_fixtures(&self, budget: BudgetStart) -> Result<crate::Result<()>, Timedout> {
+  async fn set_up_auto_fixtures(&self, budget: &BudgetStart) -> Result<crate::Result<()>, Timedout> {
     run_within_updates_from(budget, self.modifiers.timeout_updates.subscribe(), async {
       for name in self.test_pool.auto_fixture_names_for(FixtureScope::Test) {
         self.test_pool.resolve(&name).await?;
@@ -1037,7 +1039,7 @@ impl AttemptRun {
   async fn run_before_each(
     &self,
     hooks: &[crate::model::HookFn],
-    budget: BudgetStart,
+    budget: &BudgetStart,
   ) -> Result<Result<(), TestFailure>, Timedout> {
     for (i, hook) in hooks.iter().enumerate() {
       let step_handle = self
@@ -1073,7 +1075,7 @@ impl AttemptRun {
         .begin_step(&hook_title("afterEach", i, hooks.len()), StepCategory::Hook)
         .await;
       let Ok(result) = run_within_updates_from(
-        after.start,
+        &after.start,
         after.updates.clone(),
         self.in_test_scope(run_caught(hook(self.test_pool.clone(), Arc::clone(&self.test_info)))),
       )
@@ -1108,7 +1110,7 @@ struct AfterBudget {
 }
 
 impl AfterBudget {
-  fn new(config: &TestConfig, test_timeout: Duration) -> Self {
+  fn new(config: &TestConfig, test_timeout: Duration, watchdog: Arc<Watchdog>) -> Self {
     let configured = Duration::from_millis(config.timeout);
     let limit = if configured.is_zero() || test_timeout.is_zero() {
       Duration::ZERO
@@ -1118,7 +1120,7 @@ impl AfterBudget {
     let (sender, updates) = tokio::sync::watch::channel(limit);
     Self {
       limit,
-      start: BudgetStart::now(),
+      start: BudgetStart::watched_by(watchdog),
       updates,
       _limit: sender,
     }
@@ -1339,7 +1341,7 @@ fn judge(
 /// budget out, the steps after it are skipped rather than started on
 /// nothing.
 async fn after_hooks_step<F: std::future::Future>(
-  budget: BudgetStart,
+  budget: &BudgetStart,
   limit: &tokio::sync::watch::Receiver<Duration>,
   stuck: &mut Option<&'static str>,
   phase: &'static str,
@@ -1470,7 +1472,7 @@ mod tests {
     let budget = BudgetStart::now();
     let mut stuck = None;
     assert_eq!(
-      after_hooks_step(budget, &limit, &mut stuck, "capturing the failure screenshot", async {
+      after_hooks_step(&budget, &limit, &mut stuck, "capturing the failure screenshot", async {
         1
       })
       .await,
@@ -1478,7 +1480,7 @@ mod tests {
     );
     assert_eq!(
       after_hooks_step(
-        budget,
+        &budget,
         &limit,
         &mut stuck,
         "saving the trace",
@@ -1491,7 +1493,7 @@ mod tests {
     let polled = std::sync::atomic::AtomicBool::new(false);
     let close = async { polled.store(true, std::sync::atomic::Ordering::SeqCst) };
     assert_eq!(
-      after_hooks_step(budget, &limit, &mut stuck, "closing the browser context", close).await,
+      after_hooks_step(&budget, &limit, &mut stuck, "closing the browser context", close).await,
       None
     );
     assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));

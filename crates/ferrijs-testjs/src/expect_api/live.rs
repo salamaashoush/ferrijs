@@ -343,6 +343,10 @@ impl<'a> LiveValue for JsLive<'a, '_> {
     self.is_object().then(|| self.as_ref().address() as u64)
   }
 
+  fn enter(&self, level: usize) -> rquickjs::Result<()> {
+    self.as_ref().engine().enter(level)
+  }
+
   fn as_json(&self) -> Option<JsonValue> {
     serde_from_js(self.ctx, self.value()).ok().or_else(|| {
       let _ = self.ctx.catch();

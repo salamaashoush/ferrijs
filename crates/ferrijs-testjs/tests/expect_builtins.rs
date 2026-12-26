@@ -241,3 +241,30 @@ test("has the words for it", () => {
   assert_eq!(total, 3);
   assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+
+/// What a script nests without end fails its assertion, or passes it, and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_nested_too_deep_is_an_error_like_another() {
+  let spec = r#"
+import { test, expect } from "ferrijs/test";
+const deep = (n: number, end = {}) => { let o: any = end; for (let i = 0; i < n; i++) o = { o }; return o };
+const list = (n: number) => { let o: any = []; for (let i = 0; i < n; i++) o = [o]; return o };
+const refused = (run: () => void) => { let said: any; try { run() } catch (e) { said = e } if (!said) throw new Error("passed"); return said.name };
+const far = 200000;
+test("too deep", () => {
+  refused(() => expect(deep(far)).toEqual(deep(far)));
+  refused(() => expect(list(far)).toStrictEqual(list(far)));
+  refused(() => expect(deep(far)).toMatchObject(deep(far)));
+  refused(() => expect([deep(far)]).toContainEqual(deep(far)));
+  refused(() => expect(deep(far)).toBe(deep(far)));
+  refused(() => expect(deep(far)).toEqual({ o: { o: 1 } }));
+  refused(() => expect(new Map([[1, deep(far)]])).toEqual(new Map([[1, deep(far)]])));
+  refused(() => expect({ a: deep(far) }).toEqual({ a: expect.objectContaining(deep(far)) }));
+});
+test("deep enough", () => { expect(deep(150, { a: 1 })).toEqual(deep(150, { a: 1 })) });
+test("goes on after", () => { expect(1).toBe(1) });
+"#;
+  let (failed, total) = run("ferrijs-testjs-deep", &[("deep.test.ts", spec)]).await;
+  assert_eq!(total, 3);
+  assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

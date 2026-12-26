@@ -18,6 +18,7 @@ const made = (id: number) => ({
 });
 const one = made(1), same = made(1);
 const rows = Array.from({ length: 100 }, (_, id) => made(id)), others = Array.from({ length: 100 }, (_, id) => made(id));
+const deep = (end: number) => { let o: any = { end }; for (let i = 0; i < DEPTH; i++) o = { o }; return o; };
 const own = expect.extend({ toBeEven: (n: number) => ({ pass: n % 2 === 0, message: () => "odd" }) });
 const fails = () => { throw new TypeError("no such thing"); };
 "#;
@@ -32,6 +33,7 @@ const MATCHERS: &[(&str, &str)] = &[
   ("greater", "expect(i).toBeGreaterThan(-1);"),
   ("to_equal", "expect(one).toEqual(same);"),
   ("to_equal_rows", "expect(rows).toEqual(others);"),
+  ("to_equal_deep", "expect(deep(1)).toEqual(deep(1));"),
   ("to_strict_equal", "expect(one).toStrictEqual(same);"),
   (
     "to_match_object",
@@ -61,6 +63,11 @@ test.describe("group", () => {
 });
 test("alone", async () => { expect(await Promise.resolve(double(2))).toEqual(4) });
 "#;
+
+/// How deep `to_equal_deep` goes.
+fn depth() -> String {
+  std::env::var("DEPTH").unwrap_or_else(|_| "300".to_owned())
+}
 
 fn spec(workload: &str, count: usize) -> String {
   let body = match workload {
@@ -106,7 +113,8 @@ async fn main() {
       std::fs::write(dir.path().join(format!("f{file}.test.ts")), FILE).expect("write spec");
     }
   } else {
-    std::fs::write(dir.path().join("bench.test.ts"), spec(workload, count)).expect("write spec");
+    let spec = spec(workload, count).replace("DEPTH", &depth());
+    std::fs::write(dir.path().join("bench.test.ts"), spec).expect("write spec");
   }
   let config = TestConfig {
     test_dir: Some(dir.path().display().to_string()),
