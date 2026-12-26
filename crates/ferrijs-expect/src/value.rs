@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::asymmetric::{deep_equal, float_bit_eq, json_short};
 use crate::diff::json_diff;
-use crate::{AssertionFailure, CallerLocation};
+use crate::{AssertionFailure, CallerLocation, PropSegment};
 
 pub use crate::pattern::{StringOrRegex, normalize_white_space};
 
@@ -39,7 +39,12 @@ pub fn format_failure(
     Some(d) => format!("{summary_diff}\n\nDiff:\n{d}"),
     None => summary_diff,
   };
-  AssertionFailure::new(message, Some(body))
+  AssertionFailure::new(message, Some(body)).with_details(crate::MatcherDetails {
+    name: method.to_owned(),
+    // It is a failure, so without `.not` the matcher did not pass.
+    pass: is_not,
+    ..crate::MatcherDetails::default()
+  })
 }
 
 /// The shared engine, over JSON's own `LiveValue` view. JSON cannot
@@ -758,15 +763,9 @@ fn primitive_strict_equal(a: &Value, b: &Value) -> bool {
   }
 }
 
-#[derive(Debug, Clone)]
-enum PropSegment {
-  Key(String),
-  Index(usize),
-}
-
 fn parse_property_path(path: &Value) -> Result<Vec<PropSegment>, String> {
   match path {
-    Value::String(s) => Ok(s.split('.').map(|seg| PropSegment::Key(seg.to_string())).collect()),
+    Value::String(s) => Ok(crate::property_path(s)),
     Value::Array(arr) => arr
       .iter()
       .map(|seg| match seg {

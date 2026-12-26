@@ -2,19 +2,28 @@
 //! Wire-encoded as a tagged JSON object so the script layer can produce
 //! them in JS and have them round-trip through `serde_json::Value`.
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
+use crate::equality::{Mode, equals};
+use crate::subject::{JsType, LiveValue, Shape};
 use crate::value::StringOrRegex;
 
 /// Wire-protocol marker key shared with the `QuickJS` binding.
 pub const ASYM_TAG_KEY: &str = "@@asym";
 
+/// A value that says itself whether another matches. `V` is what it was given: JSON
+/// here, a script's own values in a host.
 #[derive(Debug, Clone)]
-pub enum Asymmetric {
+pub enum Asymmetric<V = Value> {
   Anything,
   Any(TypeTag),
-  ArrayContaining(Vec<Value>),
-  ObjectContaining(Map<String, Value>),
+  /// `expect.any(SomeClass)`.
+  InstanceOf {
+    name: String,
+    class: V,
+  },
+  ArrayContaining(Vec<V>),
+  ObjectContaining(Vec<(String, V)>),
   StringContaining(String),
   StringMatching(StringOrRegex),
   CloseTo {
@@ -22,33 +31,35 @@ pub enum Asymmetric {
     digits: i32,
   },
   /// `expect.arrayOf(sample)` — an array whose EVERY item matches.
-  ArrayOf(Box<Value>),
+  ArrayOf(Box<V>),
   /// A matcher registered through `expect.extend`, used as an expected
   /// value. Core cannot run it: the body belongs to the host, which
   /// installs an evaluator for the duration of the comparison.
   Custom {
     name: String,
-    args: Vec<Value>,
+    args: Vec<V>,
   },
-  Not(Box<Asymmetric>),
+  Not(Box<Asymmetric<V>>),
 }
 
 /// Runs a host-registered matcher during a structural comparison.
-pub trait CustomAsymmetric {
+pub trait CustomAsymmetric<V = Value> {
   /// `expect.<name>(...args)` as an expected value: does `actual` match?
-  fn matches(&self, name: &str, args: &[Value], actual: &Value) -> bool;
+  fn matches(&self, name: &str, args: &[V], actual: &V) -> bool;
 }
 
 /// The evaluator a comparison carries, if the caller has one. Passed
 /// explicitly rather than kept ambient: it borrows the host's context,
 /// and a comparison must never outlive it.
-pub type Evaluator<'a> = Option<&'a dyn CustomAsymmetric>;
+pub type Evaluator<'a, V = Value> = Option<&'a dyn CustomAsymmetric<V>>;
 
 #[derive(Debug, Clone)]
 pub enum TypeTag {
   String,
   Number,
   Boolean,
+  BigInt,
+  Symbol,
   Object,
   Array,
   Function,
@@ -63,6 +74,8 @@ impl TypeTag {
       "String" => Self::String,
       "Number" => Self::Number,
       "Boolean" => Self::Boolean,
+      "BigInt" => Self::BigInt,
+      "Symbol" => Self::Symbol,
       "Object" => Self::Object,
       "Array" => Self::Array,
       "Function" => Self::Function,
@@ -70,32 +83,48 @@ impl TypeTag {
     }
   }
 
+  /// `typeof value` is this type's, which for `Object` is so of `null` and lists too.
+  #[must_use]
+  pub fn matches_type(&self, found: JsType) -> bool {
+    match self {
+      Self::String => found == JsType::String,
+      Self::Number => found == JsType::Number,
+      Self::Boolean => found == JsType::Boolean,
+      Self::BigInt => found == JsType::BigInt,
+      Self::Symbol => found == JsType::Symbol,
+      Self::Object => matches!(found, JsType::Object | JsType::Array | JsType::Null),
+      // The class is known by its name alone: that it is an object is all there is to see.
+      Self::Custom(_) => found == JsType::Object,
+      Self::Array => found == JsType::Array,
+      Self::Function => found == JsType::Function,
+      Self::Null => found == JsType::Null,
+    }
+  }
+
   #[must_use]
   pub fn matches_value(&self, v: &Value) -> bool {
+    self.matches_type(v.js_type())
+  }
+
+  #[must_use]
+  pub fn name(&self) -> &str {
     match self {
-      Self::String => v.is_string(),
-      Self::Number => v.is_number(),
-      Self::Boolean => v.is_boolean(),
-      Self::Object | Self::Custom(_) => v.is_object(),
-      Self::Array => v.is_array(),
-      // Functions don't survive JSON serialization.
-      Self::Function => false,
-      Self::Null => v.is_null(),
+      Self::String => "String",
+      Self::Number => "Number",
+      Self::Boolean => "Boolean",
+      Self::BigInt => "BigInt",
+      Self::Symbol => "Symbol",
+      Self::Object => "Object",
+      Self::Array => "Array",
+      Self::Function => "Function",
+      Self::Null => "Null",
+      Self::Custom(name) => name,
     }
   }
 
   #[must_use]
   pub fn description(&self) -> String {
-    match self {
-      Self::String => "Any<String>".into(),
-      Self::Number => "Any<Number>".into(),
-      Self::Boolean => "Any<Boolean>".into(),
-      Self::Object => "Any<Object>".into(),
-      Self::Array => "Any<Array>".into(),
-      Self::Function => "Any<Function>".into(),
-      Self::Null => "Any<Null>".into(),
-      Self::Custom(n) => format!("Any<{n}>"),
-    }
+    format!("Any<{}>", self.name())
   }
 }
 
@@ -117,20 +146,17 @@ impl Asymmetric {
       },
       "objectContaining" => {
         let map = obj.get("subset")?.as_object()?.clone();
-        Some(Self::ObjectContaining(map))
+        Some(Self::ObjectContaining(map.into_iter().collect()))
       },
       "stringContaining" => {
         let s = obj.get("substring")?.as_str()?.to_string();
         Some(Self::StringContaining(s))
       },
       "stringMatching" => {
-        if let Some(s) = obj.get("substring").and_then(Value::as_str) {
-          Some(Self::StringMatching(StringOrRegex::String(s.to_string())))
-        } else {
-          let pat = obj.get("regex")?.as_str()?;
-          let flags = obj.get("flags").and_then(Value::as_str).unwrap_or("");
-          Some(Self::StringMatching(StringOrRegex::regex(pat, flags)))
-        }
+        // A string is the source of an expression too: `new RegExp(sample)`.
+        let source = obj.get("regex").or_else(|| obj.get("substring"))?.as_str()?;
+        let flags = obj.get("flags").and_then(Value::as_str).unwrap_or("");
+        Some(Self::StringMatching(StringOrRegex::regex(source, flags)))
       },
       "closeTo" => {
         let value = obj.get("value")?.as_f64()?;
@@ -163,112 +189,98 @@ impl Asymmetric {
 
   #[must_use]
   pub fn matches_with(&self, actual: &Value, ev: Evaluator<'_>) -> bool {
-    match self {
-      Self::Anything => !actual.is_null(),
-      Self::Any(tag) => tag.matches_value(actual),
-      Self::ArrayContaining(items) => {
-        let Some(arr) = actual.as_array() else { return false };
-        items
-          .iter()
-          .all(|expected| arr.iter().any(|act| deep_equal_with(act, expected, ev)))
-      },
-      Self::ObjectContaining(subset) => {
-        let Some(obj) = actual.as_object() else { return false };
-        subset.iter().all(|(k, expected)| match obj.get(k) {
-          Some(act) => deep_equal_with(act, expected, ev),
-          None => false,
-        })
-      },
-      Self::StringContaining(needle) => actual.as_str().is_some_and(|s| s.contains(needle.as_str())),
-      Self::StringMatching(pat) => actual.as_str().is_some_and(|s| pat.matches(s)),
-      Self::CloseTo { value, digits } => actual.as_f64().is_some_and(|a| close_enough(a, *value, *digits)),
-      Self::ArrayOf(sample) => actual
-        .as_array()
-        .is_some_and(|arr| arr.iter().all(|item| deep_equal_with(item, sample, ev))),
-      Self::Custom { name, args } => ev.is_some_and(|e| e.matches(name, args, actual)),
-      Self::Not(inner) => !inner.matches_with(actual, ev),
-    }
+    let Ok(is_match) = self.matches_live(actual, ev);
+    is_match
   }
+}
 
-  /// Match against a LIVE value rather than its JSON view — the same
-  /// rules, over whatever the host can describe.
+impl<V: LiveValue> Asymmetric<V> {
+  /// Whether `actual` matches.
   ///
   /// # Errors
   ///
   /// Propagates the host's error when reading `actual` throws (a getter or an iterator).
-  pub fn matches_live<V: crate::subject::LiveValue>(&self, actual: &V, ev: Evaluator<'_>) -> Result<bool, V::Error> {
-    use crate::subject::{JsType, Shape};
+  pub fn matches_live(&self, actual: &V, ev: Evaluator<'_, V>) -> Result<bool, V::Error> {
+    let same = |found: &V, wanted: &V| equals(found, wanted, Mode::Loose, ev);
     Ok(match self {
-      Self::Anything => !matches!(actual.js_type(), JsType::Null | JsType::Undefined),
-      Self::Any(tag) => match actual.as_json() {
-        Some(json) => tag.matches_value(&json),
-        None => false,
+      Self::Anything => !actual.js_type().is_nullish(),
+      Self::Any(tag) => match actual.js_type() {
+        kind if tag.matches_type(kind) => true,
+        // `new String('a')` is any `String` as well.
+        JsType::Object => matches!(actual.shape()?, Shape::Boxed(value) if tag.matches_type(value.js_type())),
+        _ => false,
       },
+      Self::InstanceOf { class, .. } => actual.instance_of(class)?,
       Self::ArrayContaining(items) => {
-        let Shape::Array(arr) = actual.shape()? else {
+        let Shape::Array(found, _) = actual.shape()? else {
           return Ok(false);
         };
-        let present: Vec<&V> = arr.iter().flatten().collect();
-        items.iter().all(|expected| {
-          present
-            .iter()
-            .any(|act| act.as_json().is_some_and(|j| deep_equal_with(&j, expected, ev)))
-        })
+        for wanted in items {
+          if !any(found.iter().flatten(), |found| same(found, wanted))? {
+            return Ok(false);
+          }
+        }
+        true
       },
       Self::ObjectContaining(subset) => {
-        let Shape::Object(entries) = actual.shape()? else {
-          return Ok(false);
-        };
-        subset.iter().all(|(k, expected)| {
-          entries
-            .iter()
-            .find(|(key, _)| key == k)
-            .and_then(|(_, v)| v.as_json())
-            .is_some_and(|j| deep_equal_with(&j, expected, ev))
-        })
+        if !matches!(actual.js_type(), JsType::Object | JsType::Array | JsType::Function) {
+          return Ok(subset.is_empty());
+        }
+        for (name, wanted) in subset {
+          // One that is there and `undefined` is not one that is missing.
+          let Some(found) = actual.get_prop(name)? else {
+            return Ok(false);
+          };
+          if !same(&found, wanted)? {
+            return Ok(false);
+          }
+        }
+        true
       },
       Self::StringContaining(needle) => actual.text().is_some_and(|s| s.contains(needle.as_str())),
       Self::StringMatching(pat) => actual.text().is_some_and(|s| pat.matches(&s)),
       Self::CloseTo { value, digits } => actual.number().is_some_and(|a| close_enough(a, *value, *digits)),
       Self::ArrayOf(sample) => {
-        let Shape::Array(arr) = actual.shape()? else {
+        let Shape::Array(found, _) = actual.shape()? else {
           return Ok(false);
         };
-        let mut all = true;
-        for item in arr.iter().flatten() {
-          // Compared through the item's structural view: the sample
-          // itself came off the wire as JSON.
-          let matched = item.as_json().is_some_and(|j| deep_equal_with(&j, sample, ev));
-          if !matched {
-            all = false;
-            break;
-          }
-        }
-        all
+        !any(found.iter().flatten(), |found| Ok(!same(found, sample)?))?
       },
-      Self::Custom { name, args } => match actual.as_json() {
-        Some(json) => ev.is_some_and(|e| e.matches(name, args, &json)),
-        None => false,
-      },
+      Self::Custom { name, args } => ev.is_some_and(|e| e.matches(name, args, actual)),
       Self::Not(inner) => !inner.matches_live(actual, ev)?,
     })
   }
 
   #[must_use]
   pub fn description(&self) -> String {
+    let list = |items: &[V]| items.iter().map(V::describe).collect::<Vec<_>>().join(",");
     match self {
       Self::Anything => "Anything".into(),
       Self::Any(tag) => tag.description(),
-      Self::ArrayContaining(items) => format!("ArrayContaining({})", json_short(&Value::Array(items.clone()))),
-      Self::ObjectContaining(map) => format!("ObjectContaining({})", json_short(&Value::Object(map.clone()))),
+      Self::InstanceOf { name, .. } => format!("Any<{name}>"),
+      Self::ArrayContaining(items) => format!("ArrayContaining([{}])", list(items)),
+      Self::ObjectContaining(subset) => {
+        let entries: Vec<_> = subset
+          .iter()
+          .map(|(name, value)| format!("{name:?}:{}", value.describe()))
+          .collect();
+        format!("ObjectContaining({{{}}})", entries.join(","))
+      },
       Self::StringContaining(s) => format!("StringContaining({s:?})"),
       Self::StringMatching(p) => format!("StringMatching({})", p.description()),
       Self::CloseTo { value, digits } => format!("CloseTo({value}, {digits})"),
-      Self::ArrayOf(sample) => format!("ArrayOf({})", json_short(sample)),
-      Self::Custom { name, args } => format!("{name}({})", json_short(&Value::Array(args.clone()))),
+      Self::ArrayOf(sample) => format!("ArrayOf({})", sample.describe()),
+      Self::Custom { name, args } => format!("{name}([{}])", list(args)),
       Self::Not(inner) => format!("Not({})", inner.description()),
     }
   }
+}
+
+fn any<'a, V: 'a, E>(
+  mut items: impl Iterator<Item = &'a V>,
+  mut is_it: impl FnMut(&V) -> Result<bool, E>,
+) -> Result<bool, E> {
+  items.try_fold(false, |found, item| Ok(found || is_it(item)?))
 }
 
 /// Whether `a` is within half of `10^-digits` of `b`. Negative `digits` count left of the

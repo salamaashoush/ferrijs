@@ -1,8 +1,8 @@
 use super::promise::SettledFuture;
 use super::steps::matcher_step_wrapper;
 use super::{
-  Arc, Array, Class, Ctx, ExpectJs, Function, IntoJs, JsLive, LiveValue, Object, PromiseMode, Value, capture_stack,
-  create_expect, define_hidden, type_error, with_expect_cache,
+  Arc, Array, Class, Ctx, ExpectJs, Function, IntoJs, Object, PromiseMode, Value, capture_stack, create_expect,
+  define_hidden, describe, report_with, type_error, with_expect_cache,
 };
 
 /// `mergeExpects(...expects)` — fold every argument's matchers into one
@@ -154,7 +154,7 @@ fn matcher_utils<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
   for name in ["printReceived", "printExpected", "stringify"] {
     let render = Function::new(
       ctx.clone(),
-      |_ctx: Ctx<'js>, value: Value<'js>| -> rquickjs::Result<String> { Ok(JsLive(value).describe()) },
+      |ctx: Ctx<'js>, value: Value<'js>| -> rquickjs::Result<String> { Ok(describe(&ctx, value)) },
     )?;
     utils.set(name, render)?;
   }
@@ -177,14 +177,13 @@ pub(super) fn parse_property_path<'js>(
 ) -> rquickjs::Result<Vec<ferrijs_expect::PropSegment>> {
   use ferrijs_expect::PropSegment;
   if let Some(s) = path.as_string() {
-    return Ok(
-      s.to_string()?
-        .split('.')
-        .map(|p| PropSegment::Key(p.to_string()))
-        .collect(),
-    );
+    return Ok(ferrijs_expect::property_path(&s.to_string()?));
   }
   if let Some(arr) = path.as_array() {
+    if arr.is_empty() {
+      let message = "property path must not be an empty array".to_string();
+      return Err(crate::convert::throw_named(ctx, "TypeError", message));
+    }
     let mut out = Vec::with_capacity(arr.len());
     for item in arr.iter::<Value<'js>>() {
       let item = item?;
@@ -226,7 +225,7 @@ pub(super) fn parse_matcher_result<'js>(
     crate::convert::throw_named(
       ctx,
       "Error",
-      ferrijs_expect::invalid_result_message(&JsLive(raw.clone()).describe()),
+      ferrijs_expect::invalid_result_message(&describe(ctx, raw.clone())),
     )
   };
   let Some(obj) = raw.as_object() else {
@@ -251,14 +250,14 @@ pub(super) fn parse_matcher_result<'js>(
   let expected = obj.get::<_, Value<'js>>("expected")?;
   let received = obj.get::<_, Value<'js>>("actual")?;
   if !expected.is_undefined() || !received.is_undefined() {
-    out.expected = Some(JsLive(expected).describe());
-    out.received = Some(JsLive(received).describe());
+    out.expected = Some(describe(ctx, expected));
+    out.received = Some(describe(ctx, received));
   }
   if let Some(log) = obj.get::<_, Value<'js>>("log")?.as_array() {
     out.log = log
       .iter::<Value<'js>>()
       .filter_map(std::result::Result::ok)
-      .map(|v| JsLive(v).describe())
+      .map(|value| describe(ctx, value))
       .collect();
   }
   let _ = matcher;
@@ -297,6 +296,35 @@ pub(super) fn install_user_matchers<'js>(ctx: &Ctx<'js>, instance: &Value<'js>) 
   Ok(())
 }
 
+/// Settle what a matcher of the script's own answered. Its answer is the error's
+/// `matcherResult`, whatever else is in it.
+fn own_verdict<'js>(
+  ctx: &Ctx<'js>,
+  base: &ExpectJs,
+  cx: &ferrijs_expect::MatcherContext,
+  name: &str,
+  result: &ferrijs_expect::MatcherResult,
+  answer: &Value<'js>,
+) -> rquickjs::Result<()> {
+  let Err(failure) = ferrijs_expect::finalize(cx, result) else {
+    return Ok(());
+  };
+  let copy = Object::new(ctx.clone())?;
+  if let Some(answer) = answer.as_object() {
+    for member in answer.props::<String, Value<'js>>() {
+      let (name, value) = member?;
+      copy.set(name, value)?;
+    }
+  }
+  let failure = failure.with_details(ferrijs_expect::MatcherDetails {
+    name: name.to_owned(),
+    pass: result.pass,
+    ..ferrijs_expect::MatcherDetails::default()
+  });
+  let stack = base.stack_for_failure(ctx);
+  report_with(ctx, failure, stack.as_deref(), Some(copy))
+}
+
 fn call_user_matcher<'js>(
   ctx: &Ctx<'js>,
   this: &Value<'js>,
@@ -317,7 +345,7 @@ fn call_user_matcher<'js>(
     custom_message: base.message.clone(),
   };
   let body: Function<'js> = matcher_table(ctx, table)?.get(name)?;
-  let receiver = base.live(ctx)?.0;
+  let receiver = base.subject_value(ctx)?;
   let outcome: Value<'js> = body.call((
     rquickjs::function::This(matcher_context(ctx, &cx)?),
     receiver,
@@ -336,11 +364,11 @@ fn call_user_matcher<'js>(
     let fut: SettledFuture<'js> = Box::pin(async move {
       let settled: Value<'js> = promise.into_future().await?;
       let result = parse_matcher_result(&ctx_owned, &name, &settled)?;
-      ferrijs_expect::finalize(&cx, &result).or_else(|e| base.fail(&ctx_owned, e))
+      own_verdict(&ctx_owned, &base, &cx, &name, &result, &settled)
     });
     return rquickjs::promise::Promised::from(fut).into_js(ctx);
   }
   let result = parse_matcher_result(ctx, name, &outcome)?;
-  ferrijs_expect::finalize(&cx, &result).or_else(|e| base.fail(ctx, e))?;
+  own_verdict(ctx, &base, &cx, name, &result, &outcome)?;
   Ok(Value::new_undefined(ctx.clone()))
 }

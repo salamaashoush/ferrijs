@@ -1,7 +1,9 @@
+use ferrijs_std::utils::native::caught;
+
+use super::promise::SettledFuture;
 use super::{
-  AssertionFailure, CallStack, Ctx, Duration, ExpectJs, JsLive, JsonValue, Opt, POLL_INTERVALS, Persistent,
-  StringOrRegex, ThrowMatcher, ThrownError, Value, expect_defaults, opts_obj, parse_property_path,
-  parse_string_or_regex, report, serde_from_js, snapshot_failure, snapshot_name, type_error, u64_array_field,
+  AssertionFailure, CallStack, Ctx, Duration, ExpectJs, IntoJs, Opt, POLL_INTERVALS, Persistent, Value, capture_stack,
+  expect_defaults, opts_obj, parse_property_path, report, snapshot_failure, snapshot_name, type_error, u64_array_field,
   u64_field,
 };
 
@@ -43,6 +45,132 @@ impl ExpectJs {
 
   // ── value matchers ───────────────────────────────────────────────
 
+  /// Playwright: `toBeNull`.
+  ///
+  /// # Errors
+  ///
+  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// records the failure and returns instead), or a `TypeError` for a value
+  /// the matcher cannot compare.
+  #[qjs(rename = "toBeNull")]
+  pub fn to_be_null<'js>(
+    &self,
+    #[expect(
+      clippy::needless_pass_by_value,
+      reason = "rquickjs hands a method its `Ctx` by value"
+    )]
+    ctx: Ctx<'js>,
+    nothing: Opt<Value<'js>>,
+  ) -> rquickjs::Result<()> {
+    refuse_expected(&ctx, nothing)?;
+    self.judge_alone(&ctx, |subject| subject.to_be_null())
+  }
+
+  /// Playwright: `toBeUndefined`.
+  ///
+  /// # Errors
+  ///
+  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// records the failure and returns instead), or a `TypeError` for a value
+  /// the matcher cannot compare.
+  #[qjs(rename = "toBeUndefined")]
+  pub fn to_be_undefined<'js>(
+    &self,
+    #[expect(
+      clippy::needless_pass_by_value,
+      reason = "rquickjs hands a method its `Ctx` by value"
+    )]
+    ctx: Ctx<'js>,
+    nothing: Opt<Value<'js>>,
+  ) -> rquickjs::Result<()> {
+    refuse_expected(&ctx, nothing)?;
+    self.judge_alone(&ctx, |subject| subject.to_be_undefined())
+  }
+
+  /// Playwright: `toBeDefined`.
+  ///
+  /// # Errors
+  ///
+  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// records the failure and returns instead), or a `TypeError` for a value
+  /// the matcher cannot compare.
+  #[qjs(rename = "toBeDefined")]
+  pub fn to_be_defined<'js>(
+    &self,
+    #[expect(
+      clippy::needless_pass_by_value,
+      reason = "rquickjs hands a method its `Ctx` by value"
+    )]
+    ctx: Ctx<'js>,
+    nothing: Opt<Value<'js>>,
+  ) -> rquickjs::Result<()> {
+    refuse_expected(&ctx, nothing)?;
+    self.judge_alone(&ctx, |subject| subject.to_be_defined())
+  }
+
+  /// Playwright: `toBeTruthy`.
+  ///
+  /// # Errors
+  ///
+  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// records the failure and returns instead), or a `TypeError` for a value
+  /// the matcher cannot compare.
+  #[qjs(rename = "toBeTruthy")]
+  pub fn to_be_truthy<'js>(
+    &self,
+    #[expect(
+      clippy::needless_pass_by_value,
+      reason = "rquickjs hands a method its `Ctx` by value"
+    )]
+    ctx: Ctx<'js>,
+    nothing: Opt<Value<'js>>,
+  ) -> rquickjs::Result<()> {
+    refuse_expected(&ctx, nothing)?;
+    self.judge_alone(&ctx, |subject| subject.to_be_truthy())
+  }
+
+  /// Playwright: `toBeFalsy`.
+  ///
+  /// # Errors
+  ///
+  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// records the failure and returns instead), or a `TypeError` for a value
+  /// the matcher cannot compare.
+  #[qjs(rename = "toBeFalsy")]
+  pub fn to_be_falsy<'js>(
+    &self,
+    #[expect(
+      clippy::needless_pass_by_value,
+      reason = "rquickjs hands a method its `Ctx` by value"
+    )]
+    ctx: Ctx<'js>,
+    nothing: Opt<Value<'js>>,
+  ) -> rquickjs::Result<()> {
+    refuse_expected(&ctx, nothing)?;
+    self.judge_alone(&ctx, |subject| subject.to_be_falsy())
+  }
+
+  /// Playwright: `toBeNaN`.
+  ///
+  /// # Errors
+  ///
+  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// records the failure and returns instead), or a `TypeError` for a value
+  /// the matcher cannot compare.
+  #[qjs(rename = "toBeNaN")]
+  pub fn to_be_nan<'js>(
+    &self,
+    #[expect(
+      clippy::needless_pass_by_value,
+      reason = "rquickjs hands a method its `Ctx` by value"
+    )]
+    ctx: Ctx<'js>,
+    nothing: Opt<Value<'js>>,
+  ) -> rquickjs::Result<()> {
+    refuse_expected(&ctx, nothing)?;
+    self.judge_alone(&ctx, |subject| subject.to_be_nan())
+  }
+
   /// Playwright: `Object.is` equality (jest `expectLibrary.ts:623`) —
   /// two structurally equal objects are NOT `toBe`-equal, and a
   /// reference IS `toBe`-equal to itself.
@@ -62,12 +190,7 @@ impl ExpectJs {
     ctx: Ctx<'js>,
     expected: Value<'js>,
   ) -> rquickjs::Result<()> {
-    let actual = self.live(&ctx)?;
-    let expected = JsLive(expected);
-    self
-      .live_expect(&actual)
-      .to_be(&expected)
-      .or_else(|e| self.live_fail(&ctx, e))
+    self.judge(&ctx, expected, |subject, expected, _| subject.to_be(expected))
   }
 
   /// Playwright: `toEqual`.
@@ -87,15 +210,9 @@ impl ExpectJs {
     ctx: Ctx<'js>,
     expected: Value<'js>,
   ) -> rquickjs::Result<()> {
-    let (actual, expected) = (self.live(&ctx)?, JsLive(expected));
-    let ev = self.evaluator(&ctx);
-    self
-      .live_expect(&actual)
-      .to_equal(
-        &expected,
-        ev.as_ref().map(|e| e as &dyn ferrijs_expect::CustomAsymmetric),
-      )
-      .or_else(|e| self.live_fail(&ctx, e))
+    self.judge(&ctx, expected, |subject, expected, custom| {
+      subject.to_equal(expected, custom)
+    })
   }
 
   /// Playwright: `toStrictEqual`.
@@ -115,273 +232,31 @@ impl ExpectJs {
     ctx: Ctx<'js>,
     expected: Value<'js>,
   ) -> rquickjs::Result<()> {
-    let (actual, expected) = (self.live(&ctx)?, JsLive(expected));
-    let ev = self.evaluator(&ctx);
-    self
-      .live_expect(&actual)
-      .to_strict_equal(
-        &expected,
-        ev.as_ref().map(|e| e as &dyn ferrijs_expect::CustomAsymmetric),
-      )
-      .or_else(|e| self.live_fail(&ctx, e))
+    self.judge(&ctx, expected, |subject, expected, custom| {
+      subject.to_strict_equal(expected, custom)
+    })
   }
 
-  /// Playwright: `toBeNull`.
+  /// Playwright: `toMatchObject`.
   ///
   /// # Errors
   ///
   /// Throws an `AssertionError` when the assertion fails (a soft assertion
   /// records the failure and returns instead), or a `TypeError` for a value
   /// the matcher cannot compare.
-  #[qjs(rename = "toBeNull")]
-  pub fn to_be_null(
+  #[qjs(rename = "toMatchObject")]
+  pub fn to_match_object<'js>(
     &self,
     #[expect(
       clippy::needless_pass_by_value,
       reason = "rquickjs hands a method its `Ctx` by value"
     )]
-    ctx: Ctx<'_>,
+    ctx: Ctx<'js>,
+    expected: Value<'js>,
   ) -> rquickjs::Result<()> {
-    let actual = self.live(&ctx)?;
-    self
-      .live_expect(&actual)
-      .to_be_null()
-      .or_else(|e| self.live_fail(&ctx, e))
-  }
-
-  /// Playwright: `toBeUndefined`.
-  ///
-  /// # Errors
-  ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
-  /// records the failure and returns instead), or a `TypeError` for a value
-  /// the matcher cannot compare.
-  #[qjs(rename = "toBeUndefined")]
-  pub fn to_be_undefined(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
-    ctx: Ctx<'_>,
-  ) -> rquickjs::Result<()> {
-    let actual = self.live(&ctx)?;
-    self
-      .live_expect(&actual)
-      .to_be_undefined()
-      .or_else(|e| self.live_fail(&ctx, e))
-  }
-
-  /// Playwright: `toBeDefined`.
-  ///
-  /// # Errors
-  ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
-  /// records the failure and returns instead), or a `TypeError` for a value
-  /// the matcher cannot compare.
-  #[qjs(rename = "toBeDefined")]
-  pub fn to_be_defined(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
-    ctx: Ctx<'_>,
-  ) -> rquickjs::Result<()> {
-    let actual = self.live(&ctx)?;
-    self
-      .live_expect(&actual)
-      .to_be_defined()
-      .or_else(|e| self.live_fail(&ctx, e))
-  }
-
-  /// Playwright: `toBeTruthy`.
-  ///
-  /// # Errors
-  ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
-  /// records the failure and returns instead), or a `TypeError` for a value
-  /// the matcher cannot compare.
-  #[qjs(rename = "toBeTruthy")]
-  pub fn to_be_truthy(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
-    ctx: Ctx<'_>,
-  ) -> rquickjs::Result<()> {
-    let actual = self.live(&ctx)?;
-    self
-      .live_expect(&actual)
-      .to_be_truthy()
-      .or_else(|e| self.live_fail(&ctx, e))
-  }
-
-  /// Playwright: `toBeFalsy`.
-  ///
-  /// # Errors
-  ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
-  /// records the failure and returns instead), or a `TypeError` for a value
-  /// the matcher cannot compare.
-  #[qjs(rename = "toBeFalsy")]
-  pub fn to_be_falsy(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
-    ctx: Ctx<'_>,
-  ) -> rquickjs::Result<()> {
-    let actual = self.live(&ctx)?;
-    self
-      .live_expect(&actual)
-      .to_be_falsy()
-      .or_else(|e| self.live_fail(&ctx, e))
-  }
-
-  /// Playwright: `toBeNaN`.
-  ///
-  /// # Errors
-  ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
-  /// records the failure and returns instead), or a `TypeError` for a value
-  /// the matcher cannot compare.
-  #[qjs(rename = "toBeNaN")]
-  pub fn to_be_nan(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
-    ctx: Ctx<'_>,
-  ) -> rquickjs::Result<()> {
-    let actual = self.live(&ctx)?;
-    self
-      .live_expect(&actual)
-      .to_be_nan()
-      .or_else(|e| self.live_fail(&ctx, e))
-  }
-
-  /// Playwright: `toBeCloseTo`.
-  ///
-  /// # Errors
-  ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
-  /// records the failure and returns instead), or a `TypeError` when the
-  /// subject cannot be serialized.
-  #[qjs(rename = "toBeCloseTo")]
-  pub fn to_be_close_to(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
-    ctx: Ctx<'_>,
-    expected: f64,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs extracts JS arguments by value; a `&T` parameter would mean a borrowed class instance"
-    )]
-    digits: Opt<i32>,
-  ) -> rquickjs::Result<()> {
-    self
-      .build_value_expect(&ctx)?
-      .to_be_close_to(expected, digits.0)
-      .or_else(|e| self.fail(&ctx, e))
-  }
-
-  /// Playwright: `toBeGreaterThan`.
-  ///
-  /// # Errors
-  ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
-  /// records the failure and returns instead), or a `TypeError` when the
-  /// subject cannot be serialized.
-  #[qjs(rename = "toBeGreaterThan")]
-  pub fn to_be_greater_than(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
-    ctx: Ctx<'_>,
-    expected: f64,
-  ) -> rquickjs::Result<()> {
-    self
-      .build_value_expect(&ctx)?
-      .to_be_greater_than(expected)
-      .or_else(|e| self.fail(&ctx, e))
-  }
-
-  /// Playwright: `toBeGreaterThanOrEqual`.
-  ///
-  /// # Errors
-  ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
-  /// records the failure and returns instead), or a `TypeError` when the
-  /// subject cannot be serialized.
-  #[qjs(rename = "toBeGreaterThanOrEqual")]
-  pub fn to_be_greater_than_or_equal(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
-    ctx: Ctx<'_>,
-    expected: f64,
-  ) -> rquickjs::Result<()> {
-    self
-      .build_value_expect(&ctx)?
-      .to_be_greater_than_or_equal(expected)
-      .or_else(|e| self.fail(&ctx, e))
-  }
-
-  /// Playwright: `toBeLessThan`.
-  ///
-  /// # Errors
-  ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
-  /// records the failure and returns instead), or a `TypeError` when the
-  /// subject cannot be serialized.
-  #[qjs(rename = "toBeLessThan")]
-  pub fn to_be_less_than(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
-    ctx: Ctx<'_>,
-    expected: f64,
-  ) -> rquickjs::Result<()> {
-    self
-      .build_value_expect(&ctx)?
-      .to_be_less_than(expected)
-      .or_else(|e| self.fail(&ctx, e))
-  }
-
-  /// Playwright: `toBeLessThanOrEqual`.
-  ///
-  /// # Errors
-  ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
-  /// records the failure and returns instead), or a `TypeError` when the
-  /// subject cannot be serialized.
-  #[qjs(rename = "toBeLessThanOrEqual")]
-  pub fn to_be_less_than_or_equal(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
-    ctx: Ctx<'_>,
-    expected: f64,
-  ) -> rquickjs::Result<()> {
-    self
-      .build_value_expect(&ctx)?
-      .to_be_less_than_or_equal(expected)
-      .or_else(|e| self.fail(&ctx, e))
+    self.judge(&ctx, expected, |subject, expected, custom| {
+      subject.to_match_object(expected, custom)
+    })
   }
 
   /// Playwright: substring for a string receiver, otherwise
@@ -403,12 +278,7 @@ impl ExpectJs {
     ctx: Ctx<'js>,
     expected: Value<'js>,
   ) -> rquickjs::Result<()> {
-    let actual = self.live(&ctx)?;
-    let expected = JsLive(expected);
-    self
-      .live_expect(&actual)
-      .to_contain(&expected)
-      .or_else(|e| self.live_fail(&ctx, e))
+    self.judge(&ctx, expected, |subject, expected, _| subject.to_contain(expected))
   }
 
   /// Playwright: `toContainEqual`.
@@ -428,15 +298,167 @@ impl ExpectJs {
     ctx: Ctx<'js>,
     expected: Value<'js>,
   ) -> rquickjs::Result<()> {
-    let (actual, expected) = (self.live(&ctx)?, JsLive(expected));
-    let ev = self.evaluator(&ctx);
-    self
-      .live_expect(&actual)
-      .to_contain_equal(
-        &expected,
-        ev.as_ref().map(|e| e as &dyn ferrijs_expect::CustomAsymmetric),
-      )
-      .or_else(|e| self.live_fail(&ctx, e))
+    self.judge(&ctx, expected, |subject, expected, custom| {
+      subject.to_contain_equal(expected, custom)
+    })
+  }
+
+  /// Playwright: `toBeGreaterThan`.
+  ///
+  /// # Errors
+  ///
+  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// records the failure and returns instead), or a `TypeError` for a value
+  /// the matcher cannot compare.
+  #[qjs(rename = "toBeGreaterThan")]
+  pub fn to_be_greater_than<'js>(
+    &self,
+    #[expect(
+      clippy::needless_pass_by_value,
+      reason = "rquickjs hands a method its `Ctx` by value"
+    )]
+    ctx: Ctx<'js>,
+    expected: Value<'js>,
+  ) -> rquickjs::Result<()> {
+    self.judge(&ctx, expected, |subject, expected, _| {
+      subject.to_be_greater_than(expected)
+    })
+  }
+
+  /// Playwright: `toBeGreaterThanOrEqual`.
+  ///
+  /// # Errors
+  ///
+  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// records the failure and returns instead), or a `TypeError` for a value
+  /// the matcher cannot compare.
+  #[qjs(rename = "toBeGreaterThanOrEqual")]
+  pub fn to_be_greater_than_or_equal<'js>(
+    &self,
+    #[expect(
+      clippy::needless_pass_by_value,
+      reason = "rquickjs hands a method its `Ctx` by value"
+    )]
+    ctx: Ctx<'js>,
+    expected: Value<'js>,
+  ) -> rquickjs::Result<()> {
+    self.judge(&ctx, expected, |subject, expected, _| {
+      subject.to_be_greater_than_or_equal(expected)
+    })
+  }
+
+  /// Playwright: `toBeLessThan`.
+  ///
+  /// # Errors
+  ///
+  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// records the failure and returns instead), or a `TypeError` for a value
+  /// the matcher cannot compare.
+  #[qjs(rename = "toBeLessThan")]
+  pub fn to_be_less_than<'js>(
+    &self,
+    #[expect(
+      clippy::needless_pass_by_value,
+      reason = "rquickjs hands a method its `Ctx` by value"
+    )]
+    ctx: Ctx<'js>,
+    expected: Value<'js>,
+  ) -> rquickjs::Result<()> {
+    self.judge(&ctx, expected, |subject, expected, _| subject.to_be_less_than(expected))
+  }
+
+  /// Playwright: `toBeLessThanOrEqual`.
+  ///
+  /// # Errors
+  ///
+  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// records the failure and returns instead), or a `TypeError` for a value
+  /// the matcher cannot compare.
+  #[qjs(rename = "toBeLessThanOrEqual")]
+  pub fn to_be_less_than_or_equal<'js>(
+    &self,
+    #[expect(
+      clippy::needless_pass_by_value,
+      reason = "rquickjs hands a method its `Ctx` by value"
+    )]
+    ctx: Ctx<'js>,
+    expected: Value<'js>,
+  ) -> rquickjs::Result<()> {
+    self.judge(&ctx, expected, |subject, expected, _| {
+      subject.to_be_less_than_or_equal(expected)
+    })
+  }
+
+  /// Playwright: `toMatch`.
+  ///
+  /// # Errors
+  ///
+  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// records the failure and returns instead), or a `TypeError` for a value
+  /// the matcher cannot compare.
+  #[qjs(rename = "toMatch")]
+  pub fn to_match<'js>(
+    &self,
+    #[expect(
+      clippy::needless_pass_by_value,
+      reason = "rquickjs hands a method its `Ctx` by value"
+    )]
+    ctx: Ctx<'js>,
+    expected: Value<'js>,
+  ) -> rquickjs::Result<()> {
+    self.judge(&ctx, expected, |subject, expected, _| subject.to_match(expected))
+  }
+
+  /// Playwright: the real `instanceof` operator (jest
+  /// `expectLibrary.ts:789`) — a subclass instance IS an instance of
+  /// its base, which a constructor-name comparison cannot see.
+  ///
+  /// # Errors
+  ///
+  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// records the failure and returns instead), or a `TypeError` for a value
+  /// the matcher cannot compare.
+  #[qjs(rename = "toBeInstanceOf")]
+  pub fn to_be_instance_of<'js>(
+    &self,
+    #[expect(
+      clippy::needless_pass_by_value,
+      reason = "rquickjs hands a method its `Ctx` by value"
+    )]
+    ctx: Ctx<'js>,
+    expected: Value<'js>,
+  ) -> rquickjs::Result<()> {
+    self.judge(&ctx, expected, |subject, expected, _| {
+      subject.to_be_instance_of(expected)
+    })
+  }
+
+  /// Playwright: `toBeCloseTo`.
+  ///
+  /// # Errors
+  ///
+  /// Throws an `AssertionError` when the assertion fails (a soft assertion
+  /// records the failure and returns instead), or a `TypeError` for a value
+  /// the matcher cannot compare.
+  #[qjs(rename = "toBeCloseTo")]
+  pub fn to_be_close_to<'js>(
+    &self,
+    #[expect(
+      clippy::needless_pass_by_value,
+      reason = "rquickjs hands a method its `Ctx` by value"
+    )]
+    ctx: Ctx<'js>,
+    expected: Value<'js>,
+    #[expect(
+      clippy::needless_pass_by_value,
+      reason = "rquickjs extracts JS arguments by value; a `&T` parameter would mean a borrowed class instance"
+    )]
+    digits: Opt<i32>,
+  ) -> rquickjs::Result<()> {
+    let digits = digits.0.unwrap_or(2);
+    self.judge(&ctx, expected, |subject, expected, _| {
+      subject.to_be_close_to(expected, digits)
+    })
   }
 
   /// Playwright reads the receiver's own `.length`, so a function's
@@ -457,11 +479,7 @@ impl ExpectJs {
     ctx: Ctx<'_>,
     expected: f64,
   ) -> rquickjs::Result<()> {
-    let actual = self.live(&ctx)?;
-    self
-      .live_expect(&actual)
-      .to_have_length(expected)
-      .or_else(|e| self.live_fail(&ctx, e))
+    self.judge_alone(&ctx, |subject| subject.to_have_length(expected))
   }
 
   /// Playwright: `toHaveProperty`.
@@ -486,142 +504,48 @@ impl ExpectJs {
     path: Value<'js>,
     expected: Opt<Value<'js>>,
   ) -> rquickjs::Result<()> {
-    let segments = parse_property_path(&ctx, &path)?;
-    let expected = match expected.0 {
-      Some(v) if !v.is_undefined() => Some(JsLive(v)),
-      _ => None,
+    let path = parse_property_path(&ctx, &path)?;
+    // `undefined` is a value to look for, where it is given.
+    let Some(expected) = expected.0 else {
+      return self.judge_alone(&ctx, |subject| subject.to_have_property(&path, None, None));
     };
-    let actual = self.live(&ctx)?;
-    let ev = self.evaluator(&ctx);
-    self
-      .live_expect(&actual)
-      .to_have_property(
-        &segments,
-        expected.as_ref(),
-        ev.as_ref().map(|e| e as &dyn ferrijs_expect::CustomAsymmetric),
-      )
-      .or_else(|e| self.live_fail(&ctx, e))
-  }
-
-  /// Playwright: `toMatch`.
-  ///
-  /// # Errors
-  ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
-  /// records the failure and returns instead), or a `TypeError` when the
-  /// subject cannot be serialized or `pattern` is not a string or `RegExp`.
-  #[qjs(rename = "toMatch")]
-  pub fn to_match<'js>(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
-    ctx: Ctx<'js>,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs extracts JS arguments by value; a `&T` parameter would mean a borrowed class instance"
-    )]
-    pattern: Value<'js>,
-  ) -> rquickjs::Result<()> {
-    let pat = parse_string_or_regex(&ctx, &pattern)?;
-    self
-      .build_value_expect(&ctx)?
-      .to_match(&pat)
-      .or_else(|e| self.fail(&ctx, e))
-  }
-
-  /// Playwright: `toMatchObject`.
-  ///
-  /// # Errors
-  ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
-  /// records the failure and returns instead), or a `TypeError` for a value
-  /// the matcher cannot compare.
-  #[qjs(rename = "toMatchObject")]
-  pub fn to_match_object<'js>(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
-    ctx: Ctx<'js>,
-    subset: Value<'js>,
-  ) -> rquickjs::Result<()> {
-    let (actual, subset) = (self.live(&ctx)?, JsLive(subset));
-    let ev = self.evaluator(&ctx);
-    self
-      .live_expect(&actual)
-      .to_match_object(&subset, ev.as_ref().map(|e| e as &dyn ferrijs_expect::CustomAsymmetric))
-      .or_else(|e| self.live_fail(&ctx, e))
-  }
-
-  /// Playwright: the real `instanceof` operator (jest
-  /// `expectLibrary.ts:789`) — a subclass instance IS an instance of
-  /// its base, which a constructor-name comparison cannot see.
-  ///
-  /// # Errors
-  ///
-  /// Throws an `AssertionError` when the assertion fails (a soft assertion
-  /// records the failure and returns instead), or a `TypeError` for a value
-  /// the matcher cannot compare.
-  #[qjs(rename = "toBeInstanceOf")]
-  pub fn to_be_instance_of<'js>(
-    &self,
-    #[expect(
-      clippy::needless_pass_by_value,
-      reason = "rquickjs hands a method its `Ctx` by value"
-    )]
-    ctx: Ctx<'js>,
-    ctor: Value<'js>,
-  ) -> rquickjs::Result<()> {
-    let actual = self.live(&ctx)?;
-    let ctor = JsLive(ctor);
-    self
-      .live_expect(&actual)
-      .to_be_instance_of(&ctor)
-      .or_else(|e| self.live_fail(&ctx, e))
-  }
-
-  /// Playwright: `toThrow`.
-  ///
-  /// # Errors
-  ///
-  /// Rejects with an `AssertionError` when the function's outcome does not
-  /// match, or a `TypeError` when the subject is not a function or `matcher`
-  /// is an invalid `RegExp` or an unserializable object.
-  #[qjs(rename = "toThrow")]
-  pub async fn to_throw<'js>(&self, ctx: Ctx<'js>, matcher: Opt<Value<'js>>) -> rquickjs::Result<()> {
-    (async move {
-      let f = self.function_target(&ctx, "toThrow")?;
-      let call_outcome: rquickjs::Result<rquickjs::Value<'js>> = f.call(());
-      // If the function returned a Promise (async fn), await it so a
-      // post-microtask throw is captured.
-      let final_outcome = match call_outcome {
-        Ok(v) => match v.as_promise() {
-          Some(p) => p.clone().into_future::<rquickjs::Value<'js>>().await,
-          None => Ok(v),
-        },
-        Err(e) => Err(e),
-      };
-      let caught = match final_outcome {
-        Ok(_) => None,
-        Err(rquickjs::Error::Exception) => {
-          let exc = ctx.catch();
-          let (msg, name) = extract_error(&exc);
-          Some(ThrownError {
-            message: msg,
-            class_name: name,
-          })
-        },
-        Err(other) => Some(ThrownError {
-          message: other.to_string(),
-          class_name: None,
-        }),
-      };
-      self.check_thrown(&ctx, caught, matcher)
+    self.judge(&ctx, expected, |subject, expected, custom| {
+      subject.to_have_property(&path, Some(expected), custom)
     })
-    .await
+  }
+
+  /// Playwright: `toThrow`. It is settled when it returns, as every matcher of a
+  /// function is: a test that does not wait for it is not told of the failure otherwise.
+  /// Only of an async function is there something to wait for.
+  ///
+  /// # Errors
+  ///
+  /// Throws an `AssertionError` when the function's outcome does not
+  /// match, or a `TypeError` when the subject is not a function or `matcher`
+  /// is nothing that an error can be compared with.
+  #[qjs(rename = "toThrow")]
+  pub fn to_throw<'js>(&self, ctx: Ctx<'js>, matcher: Opt<Value<'js>>) -> rquickjs::Result<Value<'js>> {
+    let answer: rquickjs::Result<Value<'js>> = self.function_target(&ctx, "toThrow")?.call(());
+    let thrown = match answer {
+      Ok(answer) => {
+        if let Some(promise) = answer.into_promise() {
+          let base = self.clone_with(|own| own.stack = own.stack.take().or_else(|| capture_stack(&ctx)));
+          let settles_in = ctx.clone();
+          let waits: SettledFuture<'js> = Box::pin(async move {
+            let thrown = match promise.into_future::<Value<'js>>().await {
+              Ok(_) => None,
+              Err(error) => Some(caught(&ctx, error)?),
+            };
+            base.check_thrown(&ctx, thrown, matcher.0)
+          });
+          return rquickjs::promise::Promised::from(waits).into_js(&settles_in);
+        }
+        None
+      },
+      Err(error) => Some(caught(&ctx, error)?),
+    };
+    self.check_thrown(&ctx, thrown, matcher.0)?;
+    Ok(Value::new_undefined(ctx))
   }
 
   /// Jest's other name for `toThrow`.
@@ -630,8 +554,8 @@ impl ExpectJs {
   ///
   /// As `toThrow`.
   #[qjs(rename = "toThrowError")]
-  pub async fn to_throw_error<'js>(&self, ctx: Ctx<'js>, matcher: Opt<Value<'js>>) -> rquickjs::Result<()> {
-    self.to_throw(ctx, matcher).await
+  pub fn to_throw_error<'js>(&self, ctx: Ctx<'js>, matcher: Opt<Value<'js>>) -> rquickjs::Result<Value<'js>> {
+    self.to_throw(ctx, matcher)
   }
 
   // ── Retrying function matcher ──────────────────────────────────────
@@ -771,60 +695,14 @@ impl ExpectJs {
   }
 }
 
-pub(super) fn parse_throw_matcher<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<ThrowMatcher> {
-  if let Some(s) = value.as_string() {
-    return Ok(ThrowMatcher::Substring(s.to_string()?));
+/// `expect(x).toBeNull(y)` is taken for a comparison by whoever writes it, and is none.
+fn refuse_expected<'js>(ctx: &Ctx<'js>, given: Opt<Value<'js>>) -> rquickjs::Result<()> {
+  match given.0.filter(|given| !given.is_undefined()) {
+    None => Ok(()),
+    Some(given) => {
+      let shown = super::describe(ctx, given);
+      let message = format!("this matcher must not have an expected argument\n\nExpected: {shown}");
+      Err(type_error(ctx, message))
+    },
   }
-  if let Some(obj) = value.as_object() {
-    if let Ok(source) = obj.get::<_, rquickjs::Value<'js>>("source")
-      && let Some(s) = source.as_string()
-    {
-      let flags = obj
-        .get::<_, rquickjs::Value<'js>>("flags")
-        .ok()
-        .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
-        .unwrap_or_default();
-      let pat = s.to_string()?;
-      let re = StringOrRegex::regex(pat, flags)
-        .compile()
-        .transpose()
-        .map_err(|e| type_error(ctx, format!("expect: invalid RegExp: {e}")))?
-        .ok_or_else(|| type_error(ctx, "expect: invalid RegExp"))?;
-      return Ok(ThrowMatcher::Regex(re));
-    }
-    // Plain object → treat as match-against-{message,name}
-    let json: JsonValue = serde_from_js(ctx, value)?;
-    return Ok(ThrowMatcher::Object(json));
-  }
-  if let Some(func) = value.as_function() {
-    let name: String = func
-      .get::<_, rquickjs::Value<'js>>("name")
-      .ok()
-      .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
-      .unwrap_or_default();
-    if !name.is_empty() {
-      return Ok(ThrowMatcher::ClassName(name));
-    }
-  }
-  Ok(ThrowMatcher::Any)
-}
-
-pub(super) fn extract_error<'js>(v: &Value<'js>) -> (String, Option<String>) {
-  if let Some(obj) = v.as_object() {
-    let msg = obj
-      .get::<_, rquickjs::Value<'js>>("message")
-      .ok()
-      .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
-      .unwrap_or_default();
-    let name = obj
-      .get::<_, rquickjs::Value<'js>>("name")
-      .ok()
-      .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
-      .filter(|s| !s.is_empty());
-    return (msg, name);
-  }
-  if let Some(s) = v.as_string() {
-    return (s.to_string().unwrap_or_default(), None);
-  }
-  (String::new(), None)
 }

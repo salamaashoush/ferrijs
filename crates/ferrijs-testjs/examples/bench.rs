@@ -1,0 +1,104 @@
+#![allow(clippy::expect_used)]
+//! What a matcher and a test cost, through the whole runner.
+//!
+//! `bench <workload> <count> [workers]` runs one workload so many times. The difference
+//! between two counts, divided by the difference of the counts, is the cost of one.
+
+use std::sync::Arc;
+
+use ferrijs_test::config::{CliOverrides, TestConfig};
+use ferrijs_test::runner::TestRunner;
+use ferrijs_testjs::JsFrontend;
+
+const SETUP: &str = r#"
+import { test, expect } from "ferrijs/test";
+const made = (id: number) => ({
+  id, name: "widget", tags: ["alpha", "beta", "gamma", "delta"],
+  nested: { ok: true, count: 100, list: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+});
+const one = made(1), same = made(1);
+const rows = Array.from({ length: 100 }, (_, id) => made(id)), others = Array.from({ length: 100 }, (_, id) => made(id));
+const fails = () => { throw new TypeError("no such thing"); };
+"#;
+
+/// The body that is repeated, by the name of its workload.
+const MATCHERS: &[(&str, &str)] = &[
+  ("nothing", ""),
+  ("to_be", "expect(i).toBe(i);"),
+  ("to_be_not", "expect(i).not.toBe(-1);"),
+  ("to_be_text", "expect('widget').toBe('widget');"),
+  ("truthy", "expect(one).toBeTruthy();"),
+  ("greater", "expect(i).toBeGreaterThan(-1);"),
+  ("to_equal", "expect(one).toEqual(same);"),
+  ("to_equal_rows", "expect(rows).toEqual(others);"),
+  ("to_strict_equal", "expect(one).toStrictEqual(same);"),
+  (
+    "to_match_object",
+    "expect(one).toMatchObject({ id: 1, nested: { ok: true } });",
+  ),
+  (
+    "asymmetric",
+    "expect(one).toEqual(expect.objectContaining({ id: expect.any(Number), name: expect.stringContaining('wid') }));",
+  ),
+  ("to_match", "expect('item-12345').toMatch(/^[a-z]+-\\d+$/i);"),
+  ("to_contain", "expect(one.tags).toContain('delta');"),
+  ("to_contain_equal", "expect(rows).toContainEqual(one);"),
+  ("to_have_length", "expect(rows).toHaveLength(100);"),
+  ("to_have_property", "expect(one).toHaveProperty('nested.count', 100);"),
+  ("to_throw", "expect(fails).toThrow('no such');"),
+  ("failing", "try { expect(one).toBe(same); } catch {}"),
+];
+
+fn spec(workload: &str, count: usize) -> String {
+  let body = match workload {
+    "tests" => return format!("{SETUP}\nfor (let i = 0; i < {count}; i++) test(`t${{i}}`, () => {{}});"),
+    "async_tests" => {
+      return format!("{SETUP}\nfor (let i = 0; i < {count}; i++) test(`t${{i}}`, async () => {{ await null; }});");
+    },
+    "fixture_tests" => {
+      return format!(
+        "{SETUP}\nconst own = test.extend<{{ thing: number }}>({{ thing: async ({{}}, use) => {{ await use(1); }} }});
+         for (let i = 0; i < {count}; i++) own(`t${{i}}`, ({{ thing }}) => {{ expect(thing).toBe(1); }});"
+      );
+    },
+    name => MATCHERS
+      .iter()
+      .find(|(known, _)| *known == name)
+      .map_or_else(|| panic!("no workload is called {name}"), |(_, body)| *body),
+  };
+  format!("{SETUP}\ntest('all', () => {{ for (let i = 0; i < {count}; i++) {{ {body} }} }});")
+}
+
+#[tokio::main]
+async fn main() {
+  let args: Vec<String> = std::env::args().skip(1).collect();
+  let workload = args.first().map_or("to_be", String::as_str);
+  let count = args.get(1).and_then(|count| count.parse().ok()).unwrap_or(1000);
+  let workers = args.get(2).and_then(|workers| workers.parse().ok()).unwrap_or(1);
+  let dir = tempfile::tempdir().expect("tempdir");
+  std::fs::write(dir.path().join("bench.test.ts"), spec(workload, count)).expect("write spec");
+  let config = TestConfig {
+    test_dir: Some(dir.path().display().to_string()),
+    config_dir: Some(dir.path().to_path_buf()),
+    output_dir: dir.path().join("test-results"),
+    workers: Some(workers),
+    reporter: Vec::new(),
+    timeout: 600_000,
+    ..TestConfig::default()
+  };
+  let started = std::time::Instant::now();
+  let frontend = JsFrontend::new(Arc::new(ferrijs::Runtime::builder), "ferrijs-testjs-bench");
+  let (plan, sessions) = frontend
+    .plan(&config, dir.path())
+    .await
+    .expect("plan")
+    .expect("tests found");
+  let planned = started.elapsed();
+  let code = TestRunner::new(config, CliOverrides::default()).run(plan).await;
+  sessions.teardown().await;
+  assert_eq!(code, 0, "the workload passes");
+  eprintln!(
+    "{workload} x{count}: planned in {planned:?}, done in {:?}",
+    started.elapsed()
+  );
+}

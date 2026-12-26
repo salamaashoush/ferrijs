@@ -3,9 +3,9 @@ use super::extend::{
   refresh_cached_table_names, store_cached_table_names,
 };
 use super::{
-  Arc, Array, Class, Ctx, Duration, ExpectJs, Function, IntoJs, JsLive, JsonValue, LiveValue, Object, Opt, Value,
-  build_expect, custom_message, define_accessor, define_hidden, install_user_matchers, json_to_js, make_asymmetric,
-  make_poll_fn, table_names, type_error,
+  Arc, Array, Class, Ctx, Duration, ExpectJs, Function, IntoJs, JsLive, LiveValue, Object, Opt, Value, build_expect,
+  custom_message, define_accessor, define_hidden, install_user_matchers, live, make_asymmetric, make_poll_fn,
+  table_names, type_error,
 };
 
 pub(super) fn create_expect<'js>(
@@ -71,39 +71,54 @@ pub(super) fn create_expect<'js>(
   Ok(expect_fn)
 }
 
+/// `expect.arrayContaining(sample)` or the one of objects: what it takes, its name and
+/// the place its sample is kept in.
+fn containing<'js>(
+  ctx: &Ctx<'js>,
+  [kind, class, place]: [&'static str; 3],
+  sample: Value<'js>,
+  is_right: bool,
+) -> rquickjs::Result<Object<'js>> {
+  if !is_right {
+    let given = type_name(&sample);
+    let message = format!("You must provide an {kind} to {class}, not '{given}'.");
+    return Err(type_error(ctx, message));
+  }
+  let made = Object::new(ctx.clone())?;
+  made.set(place, sample)?;
+  let tag = if kind == "array" {
+    "arrayContaining"
+  } else {
+    "objectContaining"
+  };
+  make_asymmetric(ctx, tag, made)
+}
+
 pub(super) fn install_asymmetric_factories<'js>(ctx: &Ctx<'js>, target: &Object<'js>) -> rquickjs::Result<()> {
   let any_fn = Function::new(
     ctx.clone(),
-    |ctx: Ctx<'js>, ctor: Value<'js>| -> rquickjs::Result<Object<'js>> {
-      let name = ctor
-        .as_function()
-        .and_then(|f| f.get::<_, rquickjs::Value<'js>>("name").ok())
-        .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
-        .unwrap_or_else(|| "Object".into());
-      let obj = Object::new(ctx.clone())?;
-      obj.set("name", name)?;
-      make_asymmetric(&ctx, "any", obj)
+    |ctx: Ctx<'js>, ctor: Opt<Value<'js>>| -> rquickjs::Result<Object<'js>> {
+      let ctor = ctor.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+      let class = ctor.as_function().ok_or_else(|| {
+        type_error(
+          &ctx,
+          "any() expects to be passed a constructor function. Please pass one or use anything() to match any object.",
+        )
+      })?;
+      make_asymmetric(&ctx, "any", live::any_of(&ctx, class)?)
     },
   )?;
   let anything_fn = Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Object<'js>> {
     make_asymmetric(&ctx, "anything", Object::new(ctx.clone())?)
   })?;
-  let array_containing_fn = Function::new(
-    ctx.clone(),
-    |ctx: Ctx<'js>, items: Array<'js>| -> rquickjs::Result<Object<'js>> {
-      let obj = Object::new(ctx.clone())?;
-      obj.set("items", items)?;
-      make_asymmetric(&ctx, "arrayContaining", obj)
-    },
-  )?;
-  let object_containing_fn = Function::new(
-    ctx.clone(),
-    |ctx: Ctx<'js>, subset: Object<'js>| -> rquickjs::Result<Object<'js>> {
-      let obj = Object::new(ctx.clone())?;
-      obj.set("subset", subset)?;
-      make_asymmetric(&ctx, "objectContaining", obj)
-    },
-  )?;
+  let array_containing_fn = Function::new(ctx.clone(), |ctx: Ctx<'js>, items: Value<'js>| {
+    let is_right = items.is_array();
+    containing(&ctx, ["array", "ArrayContaining", "items"], items, is_right)
+  })?;
+  let object_containing_fn = Function::new(ctx.clone(), |ctx: Ctx<'js>, subset: Value<'js>| {
+    let is_right = subset.is_object();
+    containing(&ctx, ["object", "ObjectContaining", "subset"], subset, is_right)
+  })?;
   let string_containing_fn = Function::new(
     ctx.clone(),
     |ctx: Ctx<'js>, s: String| -> rquickjs::Result<Object<'js>> {
@@ -117,7 +132,10 @@ pub(super) fn install_asymmetric_factories<'js>(ctx: &Ctx<'js>, target: &Object<
     |ctx: Ctx<'js>, pat: Value<'js>| -> rquickjs::Result<Object<'js>> {
       let obj = Object::new(ctx.clone())?;
       if let Some(s) = pat.as_string() {
-        obj.set("substring", s.to_string()?)?;
+        // `new RegExp(sample)`, which throws for one that is none.
+        let class: rquickjs::function::Constructor<'js> = ctx.globals().get("RegExp")?;
+        class.construct::<_, Value<'js>>((s.clone(),))?;
+        obj.set("regex", s.to_string()?)?;
       } else if let Some(re_obj) = pat.as_object() {
         let source = re_obj.get::<_, rquickjs::Value<'js>>("source")?;
         let flags = re_obj
@@ -147,7 +165,10 @@ pub(super) fn install_asymmetric_factories<'js>(ctx: &Ctx<'js>, target: &Object<
   )?;
   let close_to_fn = Function::new(
     ctx.clone(),
-    |ctx: Ctx<'js>, value: f64, digits: Opt<i32>| -> rquickjs::Result<Object<'js>> {
+    |ctx: Ctx<'js>, value: Value<'js>, digits: Opt<i32>| -> rquickjs::Result<Object<'js>> {
+      let value = value
+        .as_number()
+        .ok_or_else(|| crate::convert::throw_named(&ctx, "Error", "Expected is not a Number"))?;
       let obj = Object::new(ctx.clone())?;
       obj.set("value", value)?;
       obj.set("digits", digits.0.unwrap_or(2))?;
@@ -226,7 +247,7 @@ pub(super) fn install_expect_meta<'js>(
 }
 
 fn type_name(value: &Value<'_>) -> String {
-  JsLive(value.clone()).js_type().name().to_string()
+  JsLive::new(value.ctx(), value.clone()).js_type().name().to_string()
 }
 
 /// `expect.configure({ message?, timeout?, soft? })` — presence is what
@@ -368,19 +389,18 @@ fn custom_asym_tag<'js>(ctx: &Ctx<'js>, name: &str, args: Vec<Value<'js>>) -> rq
   make_asymmetric(ctx, "custom", obj)
 }
 
-/// Runs a custom matcher as an asymmetric one, mid-comparison. The
-/// values reaching it are the structural view (JSON), which is what the
-/// comparison itself is working with.
-pub(super) struct TableEvaluator<'js> {
-  ctx: Ctx<'js>,
+/// Runs a custom matcher as an asymmetric one, mid-comparison, on the
+/// values that are being compared.
+pub(super) struct TableEvaluator<'a, 'js> {
+  ctx: &'a Ctx<'js>,
   table: u32,
   timeout: Duration,
 }
 
-impl ferrijs_expect::CustomAsymmetric for TableEvaluator<'_> {
-  fn matches(&self, name: &str, args: &[JsonValue], actual: &JsonValue) -> bool {
+impl<'js> ferrijs_expect::CustomAsymmetric<JsLive<'_, 'js>> for TableEvaluator<'_, 'js> {
+  fn matches(&self, name: &str, args: &[JsLive<'_, 'js>], actual: &JsLive<'_, 'js>) -> bool {
     let run = || -> rquickjs::Result<bool> {
-      let body: Function<'_> = matcher_table(&self.ctx, self.table)?.get(name)?;
+      let body: Function<'_> = matcher_table(self.ctx, self.table)?.get(name)?;
       let cx = ferrijs_expect::MatcherContext {
         is_not: false,
         is_soft: false,
@@ -388,24 +408,21 @@ impl ferrijs_expect::CustomAsymmetric for TableEvaluator<'_> {
         timeout: self.timeout,
         custom_message: None,
       };
-      let mut call_args = vec![json_to_js(&self.ctx, actual)?];
-      for arg in args {
-        call_args.push(json_to_js(&self.ctx, arg)?);
-      }
+      let call_args: Vec<_> = std::iter::once(actual).chain(args).map(JsLive::value).collect();
       let outcome: Value<'_> = body.call((
-        rquickjs::function::This(matcher_context(&self.ctx, &cx)?),
+        rquickjs::function::This(matcher_context(self.ctx, &cx)?),
         rquickjs::function::Rest(call_args),
       ))?;
       if outcome.as_promise().is_some() {
         // An asymmetric matcher is used mid-comparison, where there is
         // nothing to await into — jest's `asymmetricMatch` is sync too.
         return Err(crate::convert::throw_named(
-          &self.ctx,
+          self.ctx,
           "TypeError",
           format!("expect.{name}() is asynchronous and cannot be used as an asymmetric matcher"),
         ));
       }
-      Ok(parse_matcher_result(&self.ctx, name, &outcome)?.pass)
+      Ok(parse_matcher_result(self.ctx, name, &outcome)?.pass)
     };
     run().unwrap_or_else(|_| {
       // The comparison has no way to carry an error; the pending
@@ -416,12 +433,12 @@ impl ferrijs_expect::CustomAsymmetric for TableEvaluator<'_> {
   }
 }
 
-impl<'js> ExpectJs {
+impl ExpectJs {
   /// This assertion's custom matchers, ready to answer as asymmetric
   /// ones inside a structural comparison.
-  pub(super) fn evaluator(&self, ctx: &Ctx<'js>) -> Option<TableEvaluator<'js>> {
-    (!self.matcher_names.is_empty()).then(|| TableEvaluator {
-      ctx: ctx.clone(),
+  pub(super) fn evaluator<'a, 'js>(&self, ctx: &'a Ctx<'js>) -> Option<TableEvaluator<'a, 'js>> {
+    (!self.matcher_names.is_empty()).then_some(TableEvaluator {
+      ctx,
       table: self.matcher_table,
       timeout: self.timeout,
     })

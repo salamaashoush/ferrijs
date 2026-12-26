@@ -39,8 +39,8 @@ pub use poll::{
 };
 pub use soft::{SoftSink, absorb, absorb_result, with_sink};
 pub use subject::{
-  ExpectLive, JsType, LiveError, LiveValue, MatcherInputError, PromiseMismatch, PromiseMode, PropSegment, Shape,
-  expect_live, promise_failure,
+  ExpectLive, JsType, LiveError, LiveValue, MatcherInputError, Members, PromiseMismatch, PromiseMode, PropSegment,
+  Shape, expect_live, promise_failure, property_path,
 };
 pub use throw::{ExpectFn, ThrowMatcher, ThrownError, expect_fn};
 pub use value::{ExpectValue, StringOrRegex, expect_value};
@@ -64,6 +64,51 @@ pub struct AssertionFailure {
   /// What the subject looked like when the assertion failed, for a host
   /// that can describe it (Playwright's `errorContext`).
   pub error_context: Option<String>,
+  /// What the matcher says of its own outcome, for the error's `matcherResult`.
+  pub details: Option<Box<MatcherDetails>>,
+}
+
+/// Playwright's `matcherResult`, as far as a matcher written in Rust fills it. What is
+/// left out is not there on the JavaScript side either.
+#[derive(Debug, Clone, Default)]
+pub struct MatcherDetails {
+  pub name: String,
+  /// What the matcher found, before `.not`.
+  pub pass: bool,
+  pub expected: Option<MatcherValue>,
+  pub actual: Option<MatcherValue>,
+  pub log: Option<Vec<String>>,
+  /// In milliseconds.
+  pub timeout: Option<u64>,
+}
+
+/// A value a matcher compared.
+#[derive(Debug, Clone)]
+pub enum MatcherValue {
+  Json(serde_json::Value),
+  /// It is a `RegExp` on the JavaScript side.
+  RegExp {
+    source: String,
+    flags: String,
+  },
+}
+
+impl From<serde_json::Value> for MatcherValue {
+  fn from(value: serde_json::Value) -> Self {
+    Self::Json(value)
+  }
+}
+
+impl From<&StringOrRegex> for MatcherValue {
+  fn from(value: &StringOrRegex) -> Self {
+    match value {
+      StringOrRegex::String(text) => Self::Json(text.as_str().into()),
+      StringOrRegex::Regex { source, flags } => Self::RegExp {
+        source: source.clone(),
+        flags: flags.clone(),
+      },
+    }
+  }
 }
 
 /// Source location captured at the matcher call site. `'static` strings
@@ -101,7 +146,14 @@ impl AssertionFailure {
       location: None,
       soft: false,
       error_context: None,
+      details: None,
     }
+  }
+
+  #[must_use]
+  pub fn with_details(mut self, details: MatcherDetails) -> Self {
+    self.details = Some(Box::new(details));
+    self
   }
 
   /// Mark it soft only when the assertion was.

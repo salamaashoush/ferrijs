@@ -1,7 +1,8 @@
+use ferrijs_std::utils::native::caught;
+
 use super::{
-  Arc, Class, Ctx, ExpectJs, Function, IntoJs, JsLive, LiveValue, Object, Opt, PromiseMismatch, PromiseMode,
-  ThrownError, Value, assertion_to_rq, capture_stack, define_hidden, extract_error, install_user_matchers, type_error,
-  with_expect_cache,
+  Arc, Class, Ctx, ExpectJs, Function, IntoJs, Object, PromiseMismatch, PromiseMode, Value, assertion_to_rq,
+  capture_stack, define_hidden, describe, install_user_matchers, type_error, with_expect_cache,
 };
 
 // ── .resolves / .rejects ─────────────────────────────────────────────
@@ -128,24 +129,24 @@ async fn settled_call<'js>(
   };
 
   // Playwright accepts a promise OR a function returning one.
-  let mut actual = base.live(&ctx)?.0;
+  let mut actual = base.subject_value(&ctx)?;
   if let Some(f) = actual.as_function().cloned() {
     actual = f.call(())?;
   }
   let Some(promise) = actual.as_promise().cloned() else {
-    return Err(fail(PromiseMismatch::NotAPromise, &JsLive(actual).describe()));
+    return Err(fail(PromiseMismatch::NotAPromise, &describe(&ctx, actual)));
   };
 
   let settled = promise.into_future::<Value<'js>>().await;
   let receiver = match (mode, settled) {
     (PromiseMode::Resolves, Ok(v)) => v,
     (PromiseMode::Rejects, Ok(v)) => {
-      return Err(fail(PromiseMismatch::ResolvedNotRejected, &JsLive(v).describe()));
+      return Err(fail(PromiseMismatch::ResolvedNotRejected, &describe(&ctx, v)));
     },
     (PromiseMode::Rejects, Err(rquickjs::Error::Exception)) => ctx.catch(),
     (PromiseMode::Resolves, Err(rquickjs::Error::Exception)) => {
       let reason = ctx.catch();
-      return Err(fail(PromiseMismatch::RejectedNotResolved, &JsLive(reason).describe()));
+      return Err(fail(PromiseMismatch::RejectedNotResolved, &describe(&ctx, reason)));
     },
     // Not a JS rejection at all: a host-side error, which belongs to the
     // caller unchanged whichever way the chain was pointed.
@@ -157,24 +158,16 @@ async fn settled_call<'js>(
   // instead of calling it (Playwright's `createThrowMatcher(_, true)`).
   if matches!(name.as_str(), "toThrow" | "toThrowError") {
     let thrown = if receiver.is_error() {
-      let (message, class_name) = extract_error(&receiver);
-      Some(ThrownError { message, class_name })
-    } else if let Some(f) = receiver.as_function().cloned() {
-      match f.call::<_, Value<'js>>(()) {
+      Some(receiver)
+    } else if let Some(function) = receiver.as_function() {
+      match function.call::<_, Value<'js>>(()) {
         Ok(_) => None,
-        Err(rquickjs::Error::Exception) => {
-          let (message, class_name) = extract_error(&ctx.catch());
-          Some(ThrownError { message, class_name })
-        },
-        Err(other) => Some(ThrownError {
-          message: other.to_string(),
-          class_name: None,
-        }),
+        Err(error) => Some(caught(&ctx, error)?),
       }
     } else {
       None
     };
-    return settled_expect.check_thrown(&ctx, thrown, Opt(args.into_iter().next()));
+    return settled_expect.check_thrown(&ctx, thrown, args.into_iter().next());
   }
 
   let has_custom = !settled_expect.matcher_names.is_empty();

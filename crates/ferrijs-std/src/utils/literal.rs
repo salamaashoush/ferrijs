@@ -22,7 +22,7 @@ unsafe impl<'js> JsLifetime<'js> for Literals<'js> {
 }
 
 /// The name that `text` spells, which the realm keeps.
-pub(crate) fn literal(ctx: &Ctx<'_>, text: &'static str) -> Result<Id> {
+pub fn literal(ctx: &Ctx<'_>, text: &'static str) -> Result<Id> {
   let place = (text.as_ptr() as usize, text.len());
   if let Some(known) = ctx.userdata::<Literals<'_>>()
     && let Some((id, _)) = known.0.borrow().get(&place)
@@ -45,7 +45,7 @@ fn learn(ctx: &Ctx<'_>, text: &str, place: (usize, usize)) -> Result<Id> {
 }
 
 /// [`Object::get`] and [`Object::set`] for such a name.
-pub(crate) trait Literal<'js> {
+pub trait Literal<'js> {
   fn read<V: FromJs<'js>>(&self, name: &'static str) -> Result<V>;
   fn write(&self, name: &'static str, value: impl IntoJs<'js>) -> Result<()>;
 }

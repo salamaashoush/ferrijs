@@ -4,6 +4,7 @@ extend-exclude = [
   # Corpora run under Node and the answers recorded from it: key
   # material, base64 and operand labels such as `ba`, not prose.
   "crates/ferrijs/tests/fixtures/",
+  "crates/ferrijs-testjs/tests/fixtures/",
 ]
 
 # `ser` is a real module (`crates/ferrijs-serde/src/ser.rs`), the serde

@@ -1,0 +1,389 @@
+{
+ "array extra string key": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "array extra string key strict": {
+  "name": "toStrictEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "object symbol key": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "object symbol key missing": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "subset symbol": {
+  "name": "toMatchObject",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "any Object null": "passes",
+ "any Object array": "passes",
+ "any Object function": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "any String boxed": "passes",
+ "any BigInt": "passes",
+ "any Symbol": "passes",
+ "any Date": "passes",
+ "objectContaining inherited": "passes",
+ "objectContaining error": "passes",
+ "objectContaining 1337": "refuses",
+ "arrayContaining 1": "refuses",
+ "stringMatching bad": "refuses",
+ "stringMatching number": "refuses",
+ "stringContaining number": "refuses",
+ "greater not number": "refuses",
+ "not greater not number": "refuses",
+ "greater arg": "refuses",
+ "greater fails": {
+  "name": "toBeGreaterThan",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "greater bigint": "passes",
+ "closeTo string": "refuses",
+ "closeTo bigint": "refuses",
+ "closeTo fails": {
+  "name": "toBeCloseTo",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "contain number": "refuses",
+ "contain object": "refuses",
+ "contain NaN": {
+  "name": "toContain",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "containEqual null": "refuses",
+ "containEqual object": "refuses",
+ "containEqual text": "passes",
+ "property null": "refuses",
+ "not property null": "refuses",
+ "property []": "refuses",
+ "property number path": "refuses",
+ "property text length": "passes",
+ "property leading dot": "passes",
+ "property undefined missing": {
+  "name": "toHaveProperty",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "property undefined present": "passes",
+ "property undefined wrong": {
+  "name": "toHaveProperty",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "property inherited": "passes",
+ "throw not function": "refuses",
+ "throw fails": {
+  "name": "toThrow",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "throw not fails": {
+  "name": "toThrow",
+  "pass": true,
+  "says": "message,name,pass"
+ },
+ "throw text": {
+  "name": "toThrow",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "throw class": {
+  "name": "toThrow",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "throw parent class": "passes",
+ "throw object": {
+  "name": "toThrow",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "throw object same": "passes",
+ "throw asym": "passes",
+ "throw primitive": "passes",
+ "throw null": "passes",
+ "throw empty message": "passes",
+ "throw number expected": "refuses",
+ "match regex g": "passes",
+ "match lookbehind": "passes",
+ "match non string": "refuses",
+ "match empty": "passes",
+ "toBe fails": {
+  "name": "toBe",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "toEqual fails": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "toBeTruthy fails": {
+  "name": "toBeTruthy",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "toHaveLength fails": {
+  "name": "toHaveLength",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "toBeNull args": "refuses",
+ "message": {
+  "name": "toBe",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "error equality": "passes",
+ "error cause": "passes",
+ "error props": "passes",
+ "iterable equality": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "typed vs array": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "typed vs typed": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "float arrays": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "boxed": "passes",
+ "boxed differ": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "url": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "getter only": "passes",
+ "sparse": "passes",
+ "map order": "passes",
+ "strict class": {
+  "name": "toStrictEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "strict null proto": {
+  "name": "toStrictEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "zero": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "match object array of": "passes",
+ "match object nested undefined": {
+  "name": "toMatchObject",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "custom": {
+  "name": "toBeEven",
+  "pass": false,
+  "says": "extra,message,name,pass"
+ },
+ "custom asym": "passes",
+ "infinity less": "passes",
+ "infinity same": "passes",
+ "nan greater": {
+  "name": "toBeGreaterThan",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "nan not greater": "passes",
+ "bigint and fraction": "passes",
+ "bigint below fraction": "passes",
+ "bigint not equal fraction": {
+  "name": "toBeGreaterThanOrEqual",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "bigint huge": "passes",
+ "bigint infinite": "passes",
+ "bigint past exact": "passes",
+ "bigint negative": "passes",
+ "bigint zero": "passes",
+ "closeTo infinity": "passes",
+ "closeTo infinity other": {
+  "name": "toBeCloseTo",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "any function": "passes",
+ "any class": "passes",
+ "any other class": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "any nothing": "refuses",
+ "objectContaining undefined missing": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "objectContaining undefined there": "passes",
+ "objectContaining function": "passes",
+ "objectContaining nested": "passes",
+ "objectContaining text": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "not objectContaining": "passes",
+ "arrayContaining live": "passes",
+ "arrayContaining undefined": "passes",
+ "arrayOf infinite": "passes",
+ "stringMatching text": "passes",
+ "stringMatching flags": "passes",
+ "closeTo in object": "passes",
+ "asymmetric on the left": "passes",
+ "array symbols same": "passes",
+ "array symbols differ": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "undefined member": "passes",
+ "undefined member strict": {
+  "name": "toStrictEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "hole strict": {
+  "name": "toStrictEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "date": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "invalid dates": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "regexes": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "set of objects": "passes",
+ "set differs": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "map of objects": "passes",
+ "circles": "passes",
+ "circles of another length": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "search params": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "search params same": "passes",
+ "array and object": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "null and object": {
+  "name": "toEqual",
+  "pass": false,
+  "says": "actual,expected,message,name,pass"
+ },
+ "match object not object": "refuses",
+ "match object null": "refuses",
+ "match object error": "passes",
+ "match object length": {
+  "name": "toMatchObject",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "match object inherited": "passes",
+ "contain text not text": "refuses",
+ "contain set": "passes",
+ "contain iterable": "passes",
+ "containEqual iterable": "passes",
+ "length negative": "refuses",
+ "length of nothing": "refuses",
+ "length of function": "passes",
+ "instance of number": {
+  "name": "toBeInstanceOf",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "instance not class": "refuses",
+ "property brackets": "passes",
+ "property array path": "passes",
+ "property dotted key": "passes",
+ "property through undefined": {
+  "name": "toHaveProperty",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "property empty text": "passes",
+ "throw not class": "passes",
+ "throw regex": "passes",
+ "throw cause": {
+  "name": "toThrow",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "throw custom message": "passes",
+ "throw undefined expected": "passes",
+ "nan": {
+  "name": "toBeNaN",
+  "pass": false,
+  "says": "message,name,pass"
+ },
+ "truthy bigint": "passes",
+ "soft property of not": {
+  "name": "toBe",
+  "pass": true,
+  "says": "actual,expected,message,name,pass"
+ },
+ "not equal passes": "passes",
+ "not equal fails": {
+  "name": "toEqual",
+  "pass": true,
+  "says": "actual,expected,message,name,pass"
+ }
+}

@@ -260,8 +260,13 @@ impl JsTestSession {
 pub(crate) struct RealmDeadline(pub(crate) ferrijs::Deadline);
 
 impl ferrijs_test::host::DeadlineControl for RealmDeadline {
+  /// Zero is Playwright's word for no limit.
   fn arm(&self, timeout: std::time::Duration) {
-    self.0.arm(timeout);
+    if timeout.is_zero() {
+      self.0.disarm();
+    } else {
+      self.0.arm(timeout);
+    }
   }
 
   fn disarm(&self) {

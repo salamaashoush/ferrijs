@@ -51,289 +51,197 @@ impl Mode {
 /// # Errors
 ///
 /// Propagates the host's error when reading either value throws (a getter or an iterator).
-pub fn equals<V: LiveValue>(actual: &V, expected: &V, mode: Mode, ev: Evaluator<'_>) -> Result<bool, V::Error> {
-  let mut seen = Vec::new();
-  compare(actual, expected, mode, ev, &mut seen)
+pub fn equals<V: LiveValue>(actual: &V, expected: &V, mode: Mode, ev: Evaluator<'_, V>) -> Result<bool, V::Error> {
+  Comparison {
+    mode,
+    ev,
+    within: Vec::new(),
+  }
+  .compare(actual, expected)
 }
 
-fn compare<V: LiveValue>(
-  actual: &V,
-  expected: &V,
+struct Comparison<'a, V: LiveValue> {
   mode: Mode,
-  ev: Evaluator<'_>,
-  seen: &mut Vec<(u64, u64)>,
-) -> Result<bool, V::Error> {
-  // An asymmetric matcher on either side decides on its own, before any
-  // structural rule — that is what makes `expect.any(Number)` usable
-  // anywhere a value can appear.
-  if let Some(asym) = expected.asymmetric() {
-    return asym.matches_live(actual, ev);
-  }
-  if let Some(asym) = actual.asymmetric() {
-    return asym.matches_live(expected, ev);
-  }
+  ev: Evaluator<'a, V>,
+  /// The pairs of objects that are being compared, the innermost last.
+  within: Vec<(u64, u64)>,
+}
 
-  // Same reference: equal, and the only way a cycle terminates.
-  if let (Some(a), Some(b)) = (actual.ref_id(), expected.ref_id()) {
+/// An object, that is: something with an identity and parts.
+const fn has_parts(kind: JsType) -> bool {
+  matches!(kind, JsType::Object | JsType::Array | JsType::Function)
+}
+
+impl<V: LiveValue> Comparison<'_, V> {
+  fn compare(&mut self, actual: &V, expected: &V) -> Result<bool, V::Error> {
+    let (found, wanted) = (actual.js_type(), expected.js_type());
+    // An asymmetric matcher on either side decides on its own, before any
+    // structural rule — that is what makes `expect.any(Number)` usable
+    // anywhere a value can appear.
+    if wanted == JsType::Object
+      && let Some(asymmetric) = expected.asymmetric()
+    {
+      return asymmetric.matches_live(actual, self.ev);
+    }
+    if found == JsType::Object
+      && let Some(asymmetric) = actual.asymmetric()
+    {
+      return asymmetric.matches_live(expected, self.ev);
+    }
+    if found != wanted {
+      return Ok(false);
+    }
+    if !has_parts(found) {
+      // `Object.is`, which is what jest's `equals` bottoms out in (so `NaN`
+      // equals itself and `0` does not equal `-0`).
+      return actual.same_value(expected);
+    }
+    let (Some(a), Some(b)) = (actual.ref_id(), expected.ref_id()) else {
+      return self.structures(actual, expected);
+    };
     if a == b {
       return Ok(true);
     }
-    if seen.contains(&(a, b)) {
-      // Already comparing this pair further up the walk; assume equal
-      // and let the rest of the structure decide, as jest does.
+    // Two circles are equal if they close at the same place.
+    if let Some((x, y)) = self.within.iter().rev().find(|(x, y)| *x == a || *y == b) {
+      return Ok(*x == a && *y == b);
+    }
+    self.within.push((a, b));
+    let is_equal = self.structures(actual, expected);
+    self.within.pop();
+    is_equal
+  }
+
+  fn structures(&mut self, actual: &V, expected: &V) -> Result<bool, V::Error> {
+    // `toStrictEqual`'s typeEquality: a class instance is not a literal
+    // with the same fields.
+    if self.mode.strict() && actual.class_name() != expected.class_name() {
+      return Ok(false);
+    }
+    let wanted = expected.shape()?;
+    // jest's `subsetEquality`, which `toMatchObject` tries before any
+    // shape or class rule: an expected object with keys (not an Error, an
+    // array or a Date) matches any object that has each of those keys,
+    // read as JS reads them, through the prototype chain. That is how
+    // `expect(error).toMatchObject({ code: 'FORBIDDEN' })` matches an
+    // Error subclass carrying a `code`.
+    if self.mode.subset()
+      && let Shape::Object(wanted) = &wanted
+    {
+      for (key, wanted) in wanted {
+        let Some(found) = actual.get_key(key)? else {
+          return Ok(false);
+        };
+        if !self.compare(&found, wanted)? {
+          return Ok(false);
+        }
+      }
       return Ok(true);
     }
-    seen.push((a, b));
-  }
-  let out = compare_uncycled(actual, expected, mode, ev, seen);
-  if let (Some(a), Some(b)) = (actual.ref_id(), expected.ref_id()) {
-    seen.retain(|pair| *pair != (a, b));
-  }
-  out
-}
-
-fn compare_uncycled<V: LiveValue>(
-  actual: &V,
-  expected: &V,
-  mode: Mode,
-  ev: Evaluator<'_>,
-  seen: &mut Vec<(u64, u64)>,
-) -> Result<bool, V::Error> {
-  let (at, et) = (actual.js_type(), expected.js_type());
-  if at != et {
-    return Ok(false);
-  }
-  if !matches!(
-    at,
-    JsType::Object | JsType::Array | JsType::Function | JsType::Symbol | JsType::BigInt
-  ) {
-    // Primitives: `Object.is`, which is what jest's `equals` bottoms out
-    // in (so `NaN` equals itself and `0` does not equal `-0`).
-    return actual.same_value(expected);
-  }
-
-  let (a_shape, e_shape) = (actual.shape()?, expected.shape()?);
-
-  // `toStrictEqual`'s typeEquality: a class instance is not a literal
-  // with the same fields.
-  if mode.strict() && actual.class_name() != expected.class_name() {
-    return Ok(false);
-  }
-
-  // jest's `subsetEquality`, which `toMatchObject` tries before any
-  // shape or class rule: an expected object with keys (not an Error, an
-  // array or a Date) matches any object that has each of those keys,
-  // read as JS reads them, through the prototype chain. That is how
-  // `expect(error).toMatchObject({ code: 'FORBIDDEN' })` matches an
-  // Error subclass carrying a `code`.
-  if mode.subset()
-    && let Shape::Object(want) = &e_shape
-  {
-    return subset_of(actual, want, mode, ev, seen);
-  }
-
-  match (a_shape, e_shape) {
-    (Shape::Primitive, Shape::Primitive) | (Shape::Function, Shape::Function) => actual.same_value(expected),
-    // Two dates are equal when they name the same instant; two invalid
-    // dates are equal to each other, as `getTime()` NaNs compare in jest.
-    (Shape::Date(a), Shape::Date(b)) => Ok(crate::asymmetric::float_bit_eq(a, b) || (a.is_nan() && b.is_nan())),
-    (
-      Shape::RegExp {
-        source: a_src,
-        flags: a_flags,
+    match (actual.shape()?, wanted) {
+      (Shape::Function, Shape::Function) => actual.same_value(expected),
+      // By their instant, which an invalid one has none of.
+      (Shape::Date(a), Shape::Date(b)) => Ok(a.partial_cmp(&b) == Some(std::cmp::Ordering::Equal)),
+      (Shape::RegExp { source: a, flags: x }, Shape::RegExp { source: b, flags: y }) => Ok(a == b && x == y),
+      // By what they say alone. The class counts where the mode is strict.
+      (Shape::Error { message: a, .. }, Shape::Error { message: b, .. }) | (Shape::Url(a), Shape::Url(b)) => Ok(a == b),
+      (Shape::Bytes { class: x, bytes: a }, Shape::Bytes { class: y, bytes: b }) => Ok(x == y && a == b),
+      (Shape::Boxed(a), Shape::Boxed(b)) => Ok(a.js_type() == b.js_type() && a.same_value(&b)?),
+      (Shape::Array(a, more), Shape::Array(b, wanted)) => Ok(self.arrays(&a, &b)? && self.members(&more, &wanted)?),
+      (Shape::Iterable(a, more), Shape::Iterable(b, wanted)) => {
+        Ok(self.sequences(&a, &b)? && self.members(&more, &wanted)?)
       },
-      Shape::RegExp {
-        source: b_src,
-        flags: b_flags,
-      },
-    ) => Ok(a_src == b_src && a_flags == b_flags),
-    (
-      Shape::Error {
-        name: a_name,
-        message: a_msg,
-      },
-      Shape::Error {
-        name: b_name,
-        message: b_msg,
-      },
-    ) => Ok(a_name == b_name && a_msg == b_msg),
-    (Shape::Bytes(a), Shape::Bytes(b)) => Ok(a == b),
-    (Shape::Array(a), Shape::Array(b)) => compare_arrays(&a, &b, mode, ev, seen),
-    (Shape::Object(a), Shape::Object(b)) => compare_objects(&a, &b, mode, ev, seen),
-    (Shape::Map(a), Shape::Map(b)) => compare_maps(&a, &b, mode, ev, seen),
-    (Shape::Set(a), Shape::Set(b)) => compare_sets(&a, &b, mode, ev, seen),
-    // Different shapes of the same `typeof` — a Map is not a plain
-    // object, a Date is not an Error.
-    _ => Ok(false),
+      (Shape::Object(a), Shape::Object(b)) => self.members(&a, &b),
+      (Shape::Map(a), Shape::Map(b)) => self.unordered(&a, &b, |own, found, wanted| {
+        Ok(own.compare(&found.0, &wanted.0)? && own.compare(&found.1, &wanted.1)?)
+      }),
+      (Shape::Set(a), Shape::Set(b)) => self.unordered(&a, &b, Self::compare),
+      // Different shapes of the same `typeof` — a Map is not a plain
+      // object, a Date is not an Error.
+      _ => Ok(false),
+    }
   }
-}
 
-fn compare_arrays<V: LiveValue>(
-  a: &[Option<V>],
-  b: &[Option<V>],
-  mode: Mode,
-  ev: Evaluator<'_>,
-  seen: &mut Vec<(u64, u64)>,
-) -> Result<bool, V::Error> {
-  if mode.subset() {
-    // `toMatchObject` compares arrays element-wise and requires the same
-    // length, but each element only as a subset.
+  fn arrays(&mut self, a: &[Option<V>], b: &[Option<V>]) -> Result<bool, V::Error> {
     if a.len() != b.len() {
       return Ok(false);
     }
-  } else if a.len() != b.len() {
-    return Ok(false);
-  }
-  for (x, y) in a.iter().zip(b.iter()) {
-    match (x, y) {
-      (Some(x), Some(y)) => {
-        if !compare(x, y, mode, ev, seen)? {
-          return Ok(false);
-        }
-      },
-      // A hole. Strict mode (sparseArrayEquality) says a hole is not an
-      // `undefined` element; loose mode treats them alike.
-      (None, None) => {},
-      (None, Some(v)) | (Some(v), None) => {
-        if mode.strict() || v.js_type() != JsType::Undefined {
-          return Ok(false);
-        }
-      },
-    }
-  }
-  Ok(true)
-}
-
-fn compare_objects<V: LiveValue>(
-  a: &[(String, V)],
-  b: &[(String, V)],
-  mode: Mode,
-  ev: Evaluator<'_>,
-  seen: &mut Vec<(u64, u64)>,
-) -> Result<bool, V::Error> {
-  // jest's `hasKey` vs `hasDefinedKey`: outside strict mode a key whose
-  // value is `undefined` counts as absent, on both sides.
-  let counts = |entries: &[(String, V)]| -> usize {
-    entries
-      .iter()
-      .filter(|(_, v)| mode.strict() || v.js_type() != JsType::Undefined)
-      .count()
-  };
-  if !mode.subset() && counts(a) != counts(b) {
-    return Ok(false);
-  }
-  for (key, want) in b {
-    if !mode.strict() && want.js_type() == JsType::Undefined {
-      // Absent on the expected side; the actual side must not define it
-      // either, which the count check above already settled for the
-      // non-subset modes.
-      if mode.subset()
-        && let Some((_, got)) = a.iter().find(|(k, _)| k == key)
-        && got.js_type() != JsType::Undefined
-      {
+    for pair in a.iter().zip(b) {
+      let is_same = match pair {
+        (Some(x), Some(y)) => self.compare(x, y)?,
+        (None, None) => true,
+        // A hole. Strict mode (sparseArrayEquality) says a hole is not an
+        // `undefined` element; loose mode treats them alike.
+        (None, Some(value)) | (Some(value), None) => !self.mode.strict() && value.js_type() == JsType::Undefined,
+      };
+      if !is_same {
         return Ok(false);
       }
-      continue;
     }
-    let Some((_, got)) = a.iter().find(|(k, _)| k == key) else {
-      return Ok(false);
-    };
-    if !compare(got, want, mode, ev, seen)? {
-      return Ok(false);
-    }
+    Ok(true)
   }
-  Ok(true)
-}
 
-/// `subsetEquality`'s walk: every key of `want` read off `actual`.
-/// Outside strict mode an `undefined` expected value means the key is
-/// absent or `undefined` on `actual` as well.
-fn subset_of<V: LiveValue>(
-  actual: &V,
-  want: &[(String, V)],
-  mode: Mode,
-  ev: Evaluator<'_>,
-  seen: &mut Vec<(u64, u64)>,
-) -> Result<bool, V::Error> {
-  for (key, wanted) in want {
-    let got = actual.get_prop(key)?;
-    if wanted.js_type() == JsType::Undefined {
-      if got.is_some_and(|got| got.js_type() != JsType::Undefined) {
+  fn sequences(&mut self, a: &[V], b: &[V]) -> Result<bool, V::Error> {
+    if a.len() != b.len() {
+      return Ok(false);
+    }
+    for (x, y) in a.iter().zip(b) {
+      if !self.compare(x, y)? {
         return Ok(false);
       }
-      continue;
     }
-    let Some(got) = got else {
-      return Ok(false);
-    };
-    if !compare(&got, wanted, mode, ev, seen)? {
-      return Ok(false);
-    }
+    Ok(true)
   }
-  Ok(true)
-}
 
-/// `iterableEquality` for maps: same size, and every entry has a partner
-/// — by key equality first, falling back to a scan, since a key may
-/// itself be a structure.
-fn compare_maps<V: LiveValue>(
-  a: &[(V, V)],
-  b: &[(V, V)],
-  mode: Mode,
-  ev: Evaluator<'_>,
-  seen: &mut Vec<(u64, u64)>,
-) -> Result<bool, V::Error> {
-  if a.len() != b.len() {
-    return Ok(false);
-  }
-  let mut taken = vec![false; a.len()];
-  for (want_key, want_value) in b {
-    let mut matched = false;
-    for (i, (got_key, got_value)) in a.iter().enumerate() {
-      if taken[i] {
-        continue;
-      }
-      if compare(got_key, want_key, mode, ev, seen)? && compare(got_value, want_value, mode, ev, seen)? {
-        taken[i] = true;
-        matched = true;
-        break;
-      }
-    }
-    if !matched {
+  /// The members of two objects, whichever order they are in.
+  fn members(&mut self, a: &[(V::Key, V)], b: &[(V::Key, V)]) -> Result<bool, V::Error> {
+    // jest's `hasKey` vs `hasDefinedKey`: outside strict mode a key whose
+    // value is `undefined` counts as absent, on both sides.
+    let is_strict = self.mode.strict();
+    let counts = |value: &V| is_strict || value.js_type() != JsType::Undefined;
+    let count = |members: &[(V::Key, V)]| members.iter().filter(|(_, value)| counts(value)).count();
+    if !self.mode.subset() && count(a) != count(b) {
       return Ok(false);
     }
+    for (at, (key, wanted)) in b.iter().enumerate() {
+      // Objects made alike have their members in the same order.
+      let same_place = a.get(at).filter(|(found, _)| found == key);
+      let found = same_place.or_else(|| a.iter().find(|(found, _)| found == key));
+      let is_same = match found {
+        Some((_, found)) => self.compare(found, wanted)?,
+        None => !counts(wanted),
+      };
+      if !is_same {
+        return Ok(false);
+      }
+    }
+    Ok(true)
   }
-  Ok(true)
-}
 
-fn compare_sets<V: LiveValue>(
-  a: &[V],
-  b: &[V],
-  mode: Mode,
-  ev: Evaluator<'_>,
-  seen: &mut Vec<(u64, u64)>,
-) -> Result<bool, V::Error> {
-  if a.len() != b.len() {
-    return Ok(false);
-  }
-  let mut taken = vec![false; a.len()];
-  for want in b {
-    let mut matched = false;
-    for (i, got) in a.iter().enumerate() {
-      if taken[i] {
-        continue;
-      }
-      if compare(got, want, mode, ev, seen)? {
-        taken[i] = true;
-        matched = true;
-        break;
-      }
-    }
-    if !matched {
+  /// Each of `b` has a partner in `a`, of which there are as many. A member of a set or
+  /// a key of a map may be a structure itself, so there is no looking it up.
+  fn unordered<T>(
+    &mut self,
+    a: &[T],
+    b: &[T],
+    mut is_same: impl FnMut(&mut Self, &T, &T) -> Result<bool, V::Error>,
+  ) -> Result<bool, V::Error> {
+    if a.len() != b.len() {
       return Ok(false);
     }
+    let mut taken = vec![false; a.len()];
+    'wanted: for (at, wanted) in b.iter().enumerate() {
+      // What was put in in the same order is found at once.
+      for index in (at..a.len()).chain(0..at) {
+        if !taken[index] && is_same(self, &a[index], wanted)? {
+          taken[index] = true;
+          continue 'wanted;
+        }
+      }
+      return Ok(false);
+    }
+    Ok(true)
   }
-  Ok(true)
 }
 
 // ── serde_json, so a Rust caller runs the same engine ────────────────
@@ -347,6 +255,7 @@ fn js_length(len: usize) -> f64 {
 impl LiveValue for JsonValue {
   /// JSON cannot fail to describe itself.
   type Error = std::convert::Infallible;
+  type Key = String;
 
   fn js_type(&self) -> JsType {
     match self {
@@ -419,7 +328,7 @@ impl LiveValue for JsonValue {
 
   fn shape(&self) -> Result<Shape<Self>, Self::Error> {
     Ok(match self {
-      Self::Array(items) => Shape::Array(items.iter().cloned().map(Some).collect()),
+      Self::Array(items) => Shape::Array(items.iter().cloned().map(Some).collect(), Vec::new()),
       Self::Object(map) => Shape::Object(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
       _ => Shape::Primitive,
     })
@@ -435,6 +344,22 @@ impl LiveValue for JsonValue {
 
   fn ref_id(&self) -> Option<u64> {
     None
+  }
+
+  fn get_prop(&self, key: &str) -> Result<Option<Self>, Self::Error> {
+    Ok(match self {
+      Self::Object(map) => map.get(key).cloned(),
+      Self::Array(items) => key.parse::<usize>().ok().and_then(|at| items.get(at)).cloned(),
+      _ => None,
+    })
+  }
+
+  fn get_key(&self, key: &String) -> Result<Option<Self>, Self::Error> {
+    self.get_prop(key)
+  }
+
+  fn asymmetric(&self) -> Option<crate::Asymmetric> {
+    crate::Asymmetric::from_value(self)
   }
 
   fn as_json(&self) -> Option<JsonValue> {

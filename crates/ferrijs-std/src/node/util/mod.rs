@@ -11,7 +11,8 @@ mod mime;
 mod parse_args;
 mod style;
 mod system;
-pub(crate) mod types;
+#[doc(hidden)]
+pub mod types;
 mod wrap;
 
 #[cfg(feature = "net")]

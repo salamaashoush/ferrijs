@@ -11,11 +11,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrijs_expect::{
-  AssertionFailure, ExpectLive, ExpectValue, JsType, LiveError, LiveValue, POLL_INTERVALS, PromiseMismatch,
-  PromiseMode, StringOrRegex, ThrowMatcher, ThrownError, deep_equal, expect_fn, expect_live, expect_value,
+  AssertionFailure, ExpectLive, JsType, LiveError, LiveValue, MatcherDetails, MatcherValue, POLL_INTERVALS,
+  PromiseMismatch, PromiseMode, StringOrRegex, expect_live,
 };
+use ferrijs_std::utils::raw::{Id, Name};
+use ferrijs_std::utils::userdata::keep;
+use rquickjs::runtime::UserDataGuard;
 use rquickjs::{
-  Array, Atom, Class, Ctx, Function, IntoJs, JsLifetime, Object, Persistent, Value, class::Trace, function::Opt,
+  Array, Class, Ctx, Function, IntoJs, JsLifetime, Object, Persistent, Value, class::Trace, function::Opt,
 };
 use serde_json::Value as JsonValue;
 
@@ -34,7 +37,6 @@ pub use extend::merge_expects;
 use extend::parse_property_path;
 use extend::{install_user_matchers, table_names};
 use live::JsLive;
-use matchers::{extract_error, parse_throw_matcher};
 pub use poll::ExpectPollJs;
 use poll::make_poll_fn;
 use promise::build_settled;
@@ -190,11 +192,7 @@ pub struct ExpectJs {
 /// Eliminates repeated `globalThis.Object` / `Symbol` / `Error` lookups and
 /// per-assertion `Vec<String>` clones on the hot path.
 struct ExpectCache {
-  object_has_own: Persistent<Function<'static>>,
-  object_to_string: Persistent<Function<'static>>,
   error_ctor: Persistent<rquickjs::function::Constructor<'static>>,
-  symbol_iterator: Persistent<Value<'static>>,
-  symbol_has_instance: Persistent<Value<'static>>,
   table_names: Vec<Arc<[String]>>,
   builtin_matcher_names: Option<Arc<[String]>>,
 }
@@ -207,20 +205,20 @@ fn ensure_expect_cache<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     return Ok(());
   }
   let globals = ctx.globals();
-  let object: Object<'js> = globals.get("Object")?;
-  let object_has_own: Function<'js> = object.get("hasOwn")?;
-  let proto: Object<'js> = object.get("prototype")?;
-  let object_to_string: Function<'js> = proto.get("toString")?;
   let error_ctor: rquickjs::function::Constructor<'js> = globals.get("Error")?;
   let symbol: Object<'js> = globals.get("Symbol")?;
-  let symbol_iterator: Value<'js> = symbol.get("iterator")?;
-  let symbol_has_instance: Value<'js> = symbol.get("hasInstance")?;
+  let name = |name: &str| Name::of(&symbol.get(name)?);
+  keep(
+    ctx,
+    Primordials {
+      iterator: name("iterator")?,
+      has_instance: name("hasInstance")?,
+      to_string_tag: name("toStringTag")?,
+      error: error_ctor.get("prototype")?,
+    },
+  );
   let cache = ExpectCache {
-    object_has_own: Persistent::save(ctx, object_has_own),
-    object_to_string: Persistent::save(ctx, object_to_string),
     error_ctor: Persistent::save(ctx, error_ctor),
-    symbol_iterator: Persistent::save(ctx, symbol_iterator),
-    symbol_has_instance: Persistent::save(ctx, symbol_has_instance),
     table_names: vec![Arc::from([])],
     builtin_matcher_names: None,
   };
@@ -234,36 +232,46 @@ fn with_expect_cache<R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut ExpectCache) -> R) ->
   Some(f(&mut cache))
 }
 
-fn cached_object_has_own<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
-  if let Some(saved) = with_expect_cache(ctx, |c| c.object_has_own.clone()) {
-    return saved.restore(ctx);
-  }
-  let object: Object<'js> = ctx.globals().get("Object")?;
-  object.get("hasOwn")
+/// What a script may have put something else in the place of by the time it is looked at.
+struct Primordials<'js> {
+  iterator: Name<'js>,
+  has_instance: Name<'js>,
+  to_string_tag: Name<'js>,
+  error: Value<'js>,
 }
 
-fn cached_object_to_string<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
-  if let Some(saved) = with_expect_cache(ctx, |c| c.object_to_string.clone()) {
-    return saved.restore(ctx);
-  }
-  let object: Object<'js> = ctx.globals().get("Object")?;
-  let proto: Object<'js> = object.get("prototype")?;
-  proto.get("toString")
+// SAFETY: every value in it is of the context the userdata is stored on; `Changed` only
+// renames that lifetime.
+#[expect(unsafe_code, reason = "the derive leaves a lifetime unsaid that the lints want said")]
+unsafe impl<'js> JsLifetime<'js> for Primordials<'js> {
+  type Changed<'to> = Primordials<'to>;
 }
 
-fn cached_symbol_atom<'js>(ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Atom<'js>> {
-  let cached = match name {
-    "iterator" => with_expect_cache(ctx, |c| c.symbol_iterator.clone()),
-    "hasInstance" => with_expect_cache(ctx, |c| c.symbol_has_instance.clone()),
-    _ => None,
+/// `Symbol[name]`, which the realm keeps.
+fn cached_symbol(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<Id> {
+  let kept = primordials(ctx)?;
+  let symbol = match name {
+    "iterator" => &kept.iterator,
+    "hasInstance" => &kept.has_instance,
+    _ => &kept.to_string_tag,
   };
-  let key = if let Some(saved) = cached {
-    saved.restore(ctx)?
-  } else {
-    let symbol: Object<'js> = ctx.globals().get("Symbol")?;
-    symbol.get(name)?
-  };
-  Atom::from_value(ctx.clone(), &key)
+  Ok(symbol.id())
+}
+
+/// `Error.prototype`
+fn cached_error<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+  Ok(primordials(ctx)?.error.clone())
+}
+
+fn primordials<'a, 'js>(ctx: &'a Ctx<'js>) -> rquickjs::Result<UserDataGuard<'a, Primordials<'js>>> {
+  ctx
+    .userdata()
+    .ok_or_else(|| type_error(ctx, "expect is not installed in this context"))
+}
+
+/// A value as failure text shows it.
+fn describe<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> String {
+  JsLive::new(ctx, value).describe()
 }
 
 /// What `expect(...)` was handed.
@@ -362,7 +370,9 @@ impl ExpectJs {
   /// Human-readable description of the live subject for error messages.
   #[must_use]
   pub fn describe_subject(&self, ctx: &Ctx<'_>) -> String {
-    self.live(ctx).map_or_else(|_| "unknown".to_string(), |v| v.describe())
+    self
+      .subject_value(ctx)
+      .map_or_else(|_| "unknown".to_string(), |value| describe(ctx, value))
   }
 
   /// Pre-captured call-site stack, if any.
@@ -399,11 +409,6 @@ impl ExpectJs {
     out
   }
 
-  /// The subject as the live JS value it still is.
-  fn live<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<JsLive<'js>> {
-    Ok(JsLive(self.subject.live.clone().restore(ctx)?))
-  }
-
   /// The same assertion over a different subject — what a settled
   /// `.resolves` / `.rejects` chain runs its matcher against. The new
   /// subject is dispatched afresh, so a promise resolving to a Locator
@@ -420,16 +425,9 @@ impl ExpectJs {
     out
   }
 
-  /// The subject's structural snapshot, taken now rather than at
-  /// `expect(...)` time — a subject that cannot be serialized only
-  /// fails the matchers that actually need a snapshot.
-  fn snapshot(&self, ctx: &Ctx<'_>) -> Result<JsonValue, rquickjs::Error> {
-    serde_from_js(ctx, self.subject.live.clone().restore(ctx)?)
-  }
-
   /// A live-value assertion carrying this assertion's `.not` / `.soft` /
   /// message state.
-  fn live_expect<'a, 'js>(&self, actual: &'a JsLive<'js>) -> ExpectLive<'a, JsLive<'js>> {
+  fn live_expect<'a, 'c, 'js>(&self, actual: &'a JsLive<'c, 'js>) -> ExpectLive<'a, JsLive<'c, 'js>> {
     let mut e = expect_live(actual);
     if self.is_not {
       e = e.not();
@@ -445,17 +443,45 @@ impl ExpectJs {
 
   /// The function a function-only matcher (`toThrow`, `toPass`) needs.
   fn function_target<'js>(&self, ctx: &Ctx<'js>, matcher: &'static str) -> rquickjs::Result<Function<'js>> {
-    let live = self.live(ctx)?;
-    live.0.as_function().cloned().ok_or_else(|| {
-      crate::convert::throw_named(
-        ctx,
-        "TypeError",
-        format!(
-          "expect(received).{matcher}(expected)\n\nreceived value must be a function\n\nReceived: {}",
-          live.describe()
-        ),
-      )
+    let subject = self.subject_value(ctx)?;
+    subject.as_function().cloned().ok_or_else(|| {
+      let shown = describe(ctx, subject);
+      let message =
+        format!("expect(received).{matcher}(expected)\n\nreceived value must be a function\n\nReceived: {shown}");
+      crate::convert::throw_named(ctx, "TypeError", message)
     })
+  }
+
+  /// Run a matcher of the subject alone.
+  fn judge_alone(
+    &self,
+    ctx: &Ctx<'_>,
+    matcher: impl FnOnce(&ExpectLive<'_, JsLive<'_, '_>>) -> Outcome,
+  ) -> rquickjs::Result<()> {
+    let actual = JsLive::new(ctx, self.subject_value(ctx)?);
+    let outcome = matcher(&self.live_expect(&actual));
+    outcome.or_else(|error| self.live_fail(ctx, error, None))
+  }
+
+  /// Run a matcher of the subject and what it is compared with.
+  fn judge<'js>(
+    &self,
+    ctx: &Ctx<'js>,
+    expected: Value<'js>,
+    matcher: impl for<'c> FnOnce(
+      &ExpectLive<'_, JsLive<'c, 'js>>,
+      &JsLive<'c, 'js>,
+      ferrijs_expect::Evaluator<'_, JsLive<'c, 'js>>,
+    ) -> Outcome,
+  ) -> rquickjs::Result<()> {
+    let actual = JsLive::new(ctx, self.subject_value(ctx)?);
+    let expected = JsLive::new(ctx, expected);
+    let evaluator = self.evaluator(ctx);
+    let evaluator = evaluator
+      .as_ref()
+      .map(|own| own as &dyn ferrijs_expect::CustomAsymmetric<_>);
+    let outcome = matcher(&self.live_expect(&actual), &expected, evaluator);
+    outcome.or_else(|error| self.live_fail(ctx, error, Some((&actual, &expected))))
   }
 
   /// The decision half of `toThrow`, shared with the `.rejects` path —
@@ -464,38 +490,20 @@ impl ExpectJs {
   fn check_thrown<'js>(
     &self,
     ctx: &Ctx<'js>,
-    caught: Option<ThrownError>,
-    matcher: Opt<Value<'js>>,
+    thrown: Option<Value<'js>>,
+    expected: Option<Value<'js>>,
   ) -> rquickjs::Result<()> {
-    let matcher = match matcher.0 {
-      Some(v) if !v.is_undefined() => Some(parse_throw_matcher(ctx, v)?),
-      _ => None,
-    };
-    let mut ef = expect_fn(caught);
-    if self.is_not {
-      ef = ef.not();
-    }
-    if let Some(m) = &self.message {
-      ef = ef.with_message(m.clone());
-    }
-    ef.to_throw(matcher.as_ref()).map_err(|e| {
-      let stack = self.stack_for_failure(ctx);
-      assertion_to_rq(ctx, e, stack.as_deref())
-    })
-  }
-
-  fn build_value_expect(&self, ctx: &Ctx<'_>) -> Result<ExpectValue, rquickjs::Error> {
-    let mut ev = expect_value(self.snapshot(ctx)?);
-    if self.is_not {
-      ev = ev.not();
-    }
-    if self.is_soft {
-      ev = ev.soft();
-    }
-    if let Some(m) = &self.message {
-      ev = ev.with_message(m.clone());
-    }
-    Ok(ev)
+    let actual = JsLive::new(ctx, self.subject_value(ctx)?);
+    let live = |value: Option<Value<'js>>| value.map(|value| JsLive::new(ctx, value));
+    let (thrown, expected) = (live(thrown), live(expected.filter(|expected| !expected.is_undefined())));
+    let evaluator = self.evaluator(ctx);
+    let evaluator = evaluator
+      .as_ref()
+      .map(|own| own as &dyn ferrijs_expect::CustomAsymmetric<_>);
+    let outcome = self
+      .live_expect(&actual)
+      .to_throw(thrown.as_ref(), expected.as_ref(), evaluator);
+    outcome.or_else(|error| self.live_fail(ctx, error, None))
   }
 
   /// Return the pre-captured call-site stack (for async paths) or capture it
@@ -535,12 +543,42 @@ impl ExpectJs {
     report(ctx, err, stack)
   }
 
-  /// [`live_report`] under this assertion's call-site stack.
-  fn live_fail(&self, ctx: &Ctx<'_>, err: LiveError<rquickjs::Error>) -> rquickjs::Result<()> {
+  /// Map a live-matcher outcome onto the JS error it throws: an assertion
+  /// failure becomes an `AssertionError`, a misuse becomes a real
+  /// `TypeError` (Playwright throws those and `.not` does not flip them),
+  /// and a JS exception raised while reading the value propagates as-is.
+  fn live_fail<'js>(
+    &self,
+    ctx: &Ctx<'js>,
+    error: LiveError<rquickjs::Error>,
+    compared: Option<(&JsLive<'_, 'js>, &JsLive<'_, 'js>)>,
+  ) -> rquickjs::Result<()> {
+    let failure = match error {
+      LiveError::Failed(failure) => failure,
+      LiveError::BadInput(wrong) => return Err(crate::convert::throw_named(ctx, "TypeError", wrong.to_string())),
+      LiveError::Host(error) => return Err(error),
+    };
+    // Those that Playwright's `matcherResult` has the values of.
+    let compared = compared.filter(|_| {
+      let name = failure.details.as_ref().map(|details| details.name.as_str());
+      matches!(name, Some("toBe" | "toEqual" | "toStrictEqual"))
+    });
     let stack = self.stack_for_failure(ctx);
-    live_report(ctx, err, stack.as_deref())
+    let result = match compared {
+      Some((actual, expected)) if !failure.soft => {
+        let result = Object::new(ctx.clone())?;
+        result.set("actual", actual.value())?;
+        result.set("expected", expected.value())?;
+        Some(result)
+      },
+      _ => None,
+    };
+    report_with(ctx, failure, stack.as_deref(), result)
   }
 }
+
+/// How a live matcher ends.
+type Outcome = Result<(), LiveError<rquickjs::Error>>;
 
 /// A snapshot-matcher failure (message produced runner-side, already
 /// fully formatted), resolved by the same soft rule as every other
@@ -597,13 +635,23 @@ fn snapshot_failure(ctx: &Ctx<'_>, is_soft: bool, message: String, stack: Option
 ///
 /// Throws an `AssertionError` unless `err.soft` and a running test host absorbs it.
 pub fn report(ctx: &Ctx<'_>, err: AssertionFailure, stack: Option<&str>) -> rquickjs::Result<()> {
+  report_with(ctx, err, stack, None)
+}
+
+/// [`report`], where `result` is what there is of the error's `matcherResult` already.
+fn report_with<'js>(
+  ctx: &Ctx<'js>,
+  err: AssertionFailure,
+  stack: Option<&str>,
+  result: Option<Object<'js>>,
+) -> rquickjs::Result<()> {
   if err.soft
     && let Some(host) = optional_expect_host(ctx)
   {
     host.record_soft_error(assertion_text(&err), err.diff, err.error_context);
     return Ok(());
   }
-  Err(assertion_to_rq(ctx, err, stack))
+  Err(assertion_error(ctx, err, stack, result))
 }
 
 /// The same one-string rendering the thrown error carries.
@@ -617,13 +665,71 @@ fn assertion_text(err: &AssertionFailure) -> String {
 /// Convert an [`AssertionFailure`] into a thrown JS `AssertionError`.
 #[must_use]
 pub fn assertion_to_rq(ctx: &Ctx<'_>, err: AssertionFailure, stack: Option<&str>) -> rquickjs::Error {
+  assertion_error(ctx, err, stack, None)
+}
+
+/// A value a matcher in Rust compared, as a script sees it.
+fn matcher_value<'js>(ctx: &Ctx<'js>, value: MatcherValue) -> rquickjs::Result<Value<'js>> {
+  match value {
+    MatcherValue::Json(value) => json_to_js(ctx, &value),
+    MatcherValue::RegExp { source, flags } => {
+      let class: rquickjs::function::Constructor<'js> = ctx.globals().get("RegExp")?;
+      class.construct((source, flags))
+    },
+  }
+}
+
+/// Upstream's `ExpectError.matcherResult`. What a matcher does not say is not there, so
+/// that a test may compare it whole.
+fn matcher_result<'js>(
+  ctx: &Ctx<'js>,
+  known: Option<Object<'js>>,
+  details: Option<Box<MatcherDetails>>,
+  message: &str,
+  aria_snapshot: Option<String>,
+) -> rquickjs::Result<Object<'js>> {
+  let result = match known {
+    Some(known) => known,
+    None => Object::new(ctx.clone())?,
+  };
+  let details = details.map(|details| *details);
+  if let Some(details) = details {
+    for (name, value) in [("actual", details.actual), ("expected", details.expected)] {
+      if let Some(value) = value {
+        result.set(name, matcher_value(ctx, value)?)?;
+      }
+    }
+    result.set("name", details.name)?;
+    result.set("pass", details.pass)?;
+    if let Some(log) = details.log {
+      result.set("log", log)?;
+    }
+    if let Some(timeout) = details.timeout {
+      result.set("timeout", crate::convert::u64_to_f64(timeout))?;
+    }
+  }
+  result.set("message", message)?;
+  // The runner reads the snapshot back off whatever error fails the test, so it
+  // survives a `toPass` retry or a `test.step` rethrow.
+  if let Some(aria_snapshot) = aria_snapshot {
+    result.set("ariaSnapshot", aria_snapshot)?;
+  }
+  Ok(result)
+}
+
+fn assertion_error<'js>(
+  ctx: &Ctx<'js>,
+  err: AssertionFailure,
+  stack: Option<&str>,
+  result: Option<Object<'js>>,
+) -> rquickjs::Error {
   // Concatenate title + body for the JS-thrown message so the JS stack
   // shows the full failure on one Error. Thrown as a real `Error` with
   // `name = "AssertionError"` so `e.name` checks match.
   let full = assertion_text(&err);
-  let built: rquickjs::Result<Value<'_>> = (|| {
-    let ctor: rquickjs::function::Constructor<'_> = ctx.globals().get("Error")?;
-    let error: Object<'_> = ctor.construct((full.as_str(),))?;
+  let built: rquickjs::Result<Value<'js>> = (|| {
+    let ctor: rquickjs::function::Constructor<'js> = ctx.globals().get("Error")?;
+    let error: Object<'js> = ctor.construct((full.as_str(),))?;
     error.set("name", "AssertionError")?;
     let own_stack: Option<String> = error.get("stack")?;
     if let Some(stack) = stack
@@ -631,14 +737,9 @@ pub fn assertion_to_rq(ctx: &Ctx<'_>, err: AssertionFailure, stack: Option<&str>
     {
       error.set("stack", stack)?;
     }
-    // Upstream's `ExpectError.matcherResult`: the runner reads the
-    // snapshot back off whatever error fails the test, so it survives a
-    // `toPass` retry or a `test.step` rethrow.
-    if let Some(aria_snapshot) = err.error_context {
-      let matcher_result = Object::new(ctx.clone())?;
-      matcher_result.set("message", full.as_str())?;
-      matcher_result.set("ariaSnapshot", aria_snapshot)?;
-      error.set("matcherResult", matcher_result)?;
+    if result.is_some() || err.details.is_some() || err.error_context.is_some() {
+      let result = matcher_result(ctx, result, err.details, &full, err.error_context)?;
+      error.set("matcherResult", result)?;
     }
     Ok(error.into_value())
   })();
@@ -765,18 +866,6 @@ fn custom_message<'js>(value: Option<&Value<'js>>) -> rquickjs::Result<Option<St
   let Some(obj) = v.as_object() else { return Ok(None) };
   let message: Value<'js> = obj.get("message")?;
   Ok(message.as_string().and_then(|s| s.to_string().ok()))
-}
-
-/// Map a live-matcher outcome onto the JS error it throws: an assertion
-/// failure becomes an `AssertionError`, a misuse becomes a real
-/// `TypeError` (Playwright throws those and `.not` does not flip them),
-/// and a JS exception raised while reading the value propagates as-is.
-fn live_report(ctx: &Ctx<'_>, err: LiveError<rquickjs::Error>, stack: Option<&str>) -> rquickjs::Result<()> {
-  match err {
-    LiveError::Failed(f) => report(ctx, f, stack),
-    LiveError::BadInput(b) => Err(crate::convert::throw_named(ctx, "TypeError", b.to_string())),
-    LiveError::Host(e) => Err(e),
-  }
 }
 
 fn make_asymmetric<'js>(ctx: &Ctx<'js>, tag: &str, payload: Object<'js>) -> rquickjs::Result<Object<'js>> {

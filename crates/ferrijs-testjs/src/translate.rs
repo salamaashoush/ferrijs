@@ -11,6 +11,7 @@ use ferrijs_bundle::CompiledModule as CompiledBundle;
 
 use crate::test_api::{CollectedAnnotation, CollectedTests};
 use ferrijs_test::config::TestConfig;
+use ferrijs_test::host::DeadlineControl as _;
 use ferrijs_test::model::{
   ExpectedStatus, HookDef, HookKind, SuiteDef, SuiteMode, TestAnnotation, TestCase, TestFailure, TestFn, TestId,
   TestInfo, TestPlan, TestPlanBuilder,
@@ -495,7 +496,7 @@ fn make_test_fn(p: TestFnParams) -> TestFn {
       // What the body prints is this test's output, from here until the
       // binding drops.
       let console = session.capture_console(Arc::clone(&test_info));
-      session.deadline().arm(base_timeout);
+      crate::frontend::RealmDeadline(session.deadline()).arm(base_timeout);
       let mut halt = PoisonUnlessClean {
         sessions: Arc::clone(&p.sessions),
         worker_index: test_info.worker_index,

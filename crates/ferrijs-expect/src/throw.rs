@@ -130,7 +130,12 @@ impl ExpectFn {
     let prefix = self.message.as_ref().map_or_default(|m| format!("{m}: "));
     let title = format!("{prefix}expect(fn){not}.toThrow() failed");
     let body = format!("Expected: {expected_desc}\nReceived: {received_desc}");
-    Err(AssertionFailure::new(title, Some(body)).with_location(CallerLocation::from_std(location)))
+    let failure = AssertionFailure::new(title, Some(body)).with_details(crate::MatcherDetails {
+      name: "toThrow".to_owned(),
+      pass: self.is_not,
+      ..crate::MatcherDetails::default()
+    });
+    Err(failure.with_location(CallerLocation::from_std(location)))
   }
 }
 

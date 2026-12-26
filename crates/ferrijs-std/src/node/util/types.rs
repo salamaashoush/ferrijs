@@ -7,11 +7,12 @@ use rquickjs::{Ctx, Object, Result, Value, qjs};
 
 use crate::exceptions::DOMException;
 use crate::utils::native::{Call, native};
+use crate::utils::raw::Ref;
 
 /// The engine's own classes that somebody asks about.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
-pub(crate) enum Class {
+pub enum Class {
   Other,
   /// A plain object, whatever its prototype.
   Object,
@@ -57,7 +58,8 @@ pub(crate) enum Class {
 
 impl Class {
   /// The name of the constructor, for a view of a buffer.
-  pub(crate) fn view(self) -> Option<&'static str> {
+  #[must_use]
+  pub fn view(self) -> Option<&'static str> {
     if self != Self::DataView && !TYPED.contains(&self) {
       return None;
     }
@@ -160,6 +162,12 @@ fn learn(ctx: &Ctx<'_>) -> [Class; OWN] {
     }
   }
   known
+}
+
+/// What class the engine made a value of, for the crates beside this one.
+#[must_use]
+pub fn kind(ctx: &Ctx<'_>, value: Ref<'_, '_>) -> Class {
+  class_of(ctx, value.raw())
 }
 
 #[allow(unsafe_code)]

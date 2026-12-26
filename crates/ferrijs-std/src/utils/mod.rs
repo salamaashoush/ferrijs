@@ -21,7 +21,8 @@ pub mod instance;
 pub(crate) mod iterate;
 pub(crate) mod kept;
 pub mod layout;
-pub(crate) mod literal;
+#[doc(hidden)]
+pub mod literal;
 /// For the crates beside this one, which make functions of their own.
 #[doc(hidden)]
 pub mod native;

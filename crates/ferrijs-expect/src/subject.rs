@@ -14,6 +14,7 @@
 //! queries the JS semantics need; every decision and every message stays
 //! here.
 
+use std::cmp::Ordering;
 use std::panic::Location;
 
 use crate::asymmetric::float_bit_eq;
@@ -111,6 +112,9 @@ impl<E> From<MatcherInputError> for LiveError<E> {
 pub trait LiveValue: Sized {
   type Error;
 
+  /// The name of a property, a symbol included, as the host compares it best.
+  type Key: PartialEq;
+
   fn js_type(&self) -> JsType;
 
   /// `Object.is(self, other)`.
@@ -186,30 +190,40 @@ pub trait LiveValue: Sized {
   /// no such property at all, which is what `toHaveProperty` reports as
   /// missing.
   ///
-  /// The default derives from [`Self::shape`], which is enough for a
-  /// host whose values are plain data.
+  /// # Errors
+  ///
+  /// The host's error when the read throws (a getter).
+  fn get_prop(&self, key: &str) -> Result<Option<Self>, Self::Error>;
+
+  /// [`Self::get_prop`] by a key that a [`Shape`] had.
   ///
   /// # Errors
   ///
-  /// The host's error when the read throws (a getter); the default propagates [`Self::shape`]'s.
-  fn get_prop(&self, key: &str) -> Result<Option<Self>, Self::Error> {
-    Ok(match self.shape()? {
-      Shape::Object(entries) => entries.into_iter().find(|(k, _)| k == key).map(|(_, v)| v),
-      Shape::Array(items) => match key.parse::<usize>() {
-        Ok(i) => items.into_iter().nth(i).flatten(),
-        Err(_) => None,
-      },
-      _ => None,
-    })
-  }
+  /// The host's error when the read throws (a getter).
+  fn get_key(&self, key: &Self::Key) -> Result<Option<Self>, Self::Error>;
 
   /// The asymmetric matcher this value IS, if any — `expect.any(...)`
-  /// and friends are ordinary objects carrying a tag.
-  fn asymmetric(&self) -> Option<crate::asymmetric::Asymmetric> {
-    self
-      .as_json()
-      .as_ref()
-      .and_then(crate::asymmetric::Asymmetric::from_value)
+  /// and friends are ordinary objects carrying a tag. Asked of objects only, and of each
+  /// that is compared.
+  fn asymmetric(&self) -> Option<crate::asymmetric::Asymmetric<Self>> {
+    None
+  }
+
+  /// How two numbers compare, of which either may be a `bigint`. `None` where one of
+  /// them is `NaN` or no number.
+  fn order(&self, other: &Self) -> Option<Ordering> {
+    self.number()?.partial_cmp(&other.number()?)
+  }
+
+  /// Whether `text` matches `self`: has it in it where it is a string, or is matched by
+  /// it where it is a `RegExp`, which is left as it was. `None` where it is neither.
+  ///
+  /// # Errors
+  ///
+  /// The host's error when it cannot run the expression.
+  fn is_in(&self, text: &Self) -> Result<Option<bool>, Self::Error> {
+    let found = text.text().zip(self.text());
+    Ok(found.map(|(text, wanted)| text.contains(&wanted)))
   }
 
   /// `self === other`. Derived: strict equality differs from
@@ -296,21 +310,28 @@ pub fn promise_failure(
   )
 }
 
+/// Own enumerable properties, in the host's order.
+pub type Members<V> = Vec<(<V as LiveValue>::Key, V)>;
+
 /// What a value looks like to a deep comparison.
 ///
 /// The variants are the ones jest's equality distinguishes: a `Date` is
 /// its instant, a `RegExp` its pattern, a `Map` its entries, and an
 /// array's holes are not the same as `undefined` values.
-#[derive(Debug)]
-pub enum Shape<V> {
+pub enum Shape<V: LiveValue> {
   /// Compared with `Object.is` / type rules rather than by walking.
   Primitive,
-  /// `None` is a hole — an index the array does not have at all.
-  Array(Vec<Option<V>>),
-  /// Own enumerable string-keyed properties, in the host's order.
-  Object(Vec<(String, V)>),
+  /// `None` is a hole — an index the array does not have at all. What it has beside its
+  /// elements comes after them.
+  Array(Vec<Option<V>>, Members<V>),
+  Object(Members<V>),
   Map(Vec<(V, V)>),
   Set(Vec<V>),
+  /// Anything else that can be gone over, with its own properties.
+  Iterable(Vec<V>, Members<V>),
+  /// `new Number(5)`: the value in it.
+  Boxed(V),
+  Url(String),
   /// Epoch milliseconds; `NaN` for an invalid date.
   Date(f64),
   RegExp {
@@ -322,7 +343,10 @@ pub enum Shape<V> {
     message: String,
   },
   /// `ArrayBuffer` / typed array contents.
-  Bytes(Vec<u8>),
+  Bytes {
+    class: String,
+    bytes: Vec<u8>,
+  },
   /// Compared by identity: two functions are equal only if they are the
   /// same function.
   Function,
@@ -343,6 +367,30 @@ impl PropSegment {
       Self::Index(i) => format!("[{i}]"),
     }
   }
+}
+
+/// The steps of a path as text: `a.b[0].c`. A dot too many is a name that is empty.
+#[must_use]
+pub fn property_path(path: &str) -> Vec<PropSegment> {
+  let mut steps = Vec::new();
+  let mut rest = path;
+  if path.is_empty() || path.starts_with('.') {
+    steps.push(PropSegment::Key(String::new()));
+  }
+  while !rest.is_empty() {
+    let end = rest.find(['.', '[', ']']).unwrap_or(rest.len());
+    if end > 0 {
+      steps.push(PropSegment::Key(rest[..end].to_owned()));
+      rest = &rest[end..];
+      continue;
+    }
+    let is_dot = rest.starts_with('.');
+    rest = &rest[1..];
+    if is_dot && (rest.is_empty() || rest.starts_with('.')) {
+      steps.push(PropSegment::Key(String::new()));
+    }
+  }
+  steps
 }
 
 /// Walk `path` through a live value.
@@ -444,15 +492,14 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
     failure
   }
 
+  /// Settle what the matcher found. What it has to say, expected and received, is made
+  /// only where the assertion failed: to describe a value may cost more than to judge it.
   #[track_caller]
-  fn check(
-    &self,
-    pass: bool,
-    method: &str,
-    expected: impl Into<String>,
-    received: impl Into<String>,
-  ) -> Result<(), LiveError<V::Error>> {
-    self.check_with_diff(pass, method, expected, received, None)
+  fn check(&self, pass: bool, method: &str, say: impl FnOnce() -> (String, String)) -> Result<(), LiveError<V::Error>> {
+    self.check_with_diff(pass, method, || {
+      let (expected, received) = say();
+      (expected, received, None)
+    })
   }
 
   #[track_caller]
@@ -460,14 +507,12 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
     &self,
     pass: bool,
     method: &str,
-    expected: impl Into<String>,
-    received: impl Into<String>,
-    diff: Option<String>,
+    say: impl FnOnce() -> (String, String, Option<String>),
   ) -> Result<(), LiveError<V::Error>> {
-    let pass = if self.is_not { !pass } else { pass };
-    if pass {
+    if pass != self.is_not {
       return Ok(());
     }
+    let (expected, received, diff) = say();
     let failure = self.fail(method, expected, received, diff, Some(Location::caller()));
     match crate::soft::absorb(failure) {
       Ok(()) => Ok(()),
@@ -496,9 +541,11 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
   #[track_caller]
   pub fn to_be(&self, expected: &V) -> Result<(), LiveError<V::Error>> {
     let pass = self.actual.same_value(expected).map_err(LiveError::Host)?;
-    let hint = (!pass && !self.is_not && self.actual.structurally_equal(expected))
-      .then(|| "If it should pass with deep equality, replace \"toBe\" with \"toEqual\"".to_string());
-    self.check_with_diff(pass, "toBe", expected.describe(), self.actual.describe(), hint)
+    self.check_with_diff(pass, "toBe", || {
+      let hint = (!self.is_not && self.actual.structurally_equal(expected))
+        .then(|| "If it should pass with deep equality, replace \"toBe\" with \"toEqual\"".to_string());
+      (expected.describe(), self.actual.describe(), hint)
+    })
   }
 
   /// `toBeInstanceOf(ctor)` — the real `instanceof` operator. A
@@ -518,12 +565,9 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
       ));
     }
     let pass = self.actual.instance_of(ctor).map_err(LiveError::Host)?;
-    self.check(
-      pass,
-      "toBeInstanceOf",
-      format!("instance of {}", ctor.describe()),
-      self.actual.describe(),
-    )
+    self.check(pass, "toBeInstanceOf", || {
+      (format!("instance of {}", ctor.describe()), self.actual.describe())
+    })
   }
 
   // ── containment ──────────────────────────────────────────────────
@@ -561,12 +605,9 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
         ));
       };
       let pass = haystack.contains(&needle);
-      return self.check(
-        pass,
-        "toContain",
-        format!("containing {}", expected.describe()),
-        self.actual.describe(),
-      );
+      return self.check(pass, "toContain", || {
+        (format!("containing {}", expected.describe()), self.actual.describe())
+      });
     }
     let Some(items) = self.actual.spread().map_err(LiveError::Host)? else {
       return Err(Self::bad_input(
@@ -584,15 +625,15 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
         break;
       }
     }
-    let suggest = (!pass && !self.is_not && items.iter().any(|i| i.structurally_equal(expected)))
-      .then(|| "If it should pass with deep equality, replace \"toContain\" with \"toContainEqual\"".to_string());
-    self.check_with_diff(
-      pass,
-      "toContain",
-      format!("containing {}", expected.describe()),
-      self.actual.describe(),
-      suggest,
-    )
+    self.check_with_diff(pass, "toContain", || {
+      let suggest = (!self.is_not && items.iter().any(|i| i.structurally_equal(expected)))
+        .then(|| "If it should pass with deep equality, replace \"toContain\" with \"toContainEqual\"".to_string());
+      (
+        format!("containing {}", expected.describe()),
+        self.actual.describe(),
+        suggest,
+      )
+    })
   }
 
   /// `toHaveLength(expected)` — reads the receiver's own `.length`, so a
@@ -621,12 +662,12 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
         ),
       ));
     };
-    self.check(
-      float_bit_eq(len, expected),
-      "toHaveLength",
-      format!("length {expected}"),
-      format!("length {len} ({})", self.actual.describe()),
-    )
+    self.check(float_bit_eq(len, expected), "toHaveLength", || {
+      (
+        format!("length {expected}"),
+        format!("length {len} ({})", self.actual.describe()),
+      )
+    })
   }
 
   // ── structure ────────────────────────────────────────────────────
@@ -642,7 +683,7 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
   /// [`LiveError::Failed`] when `actual` does not deeply equal `expected`; [`LiveError::Host`] when
   /// reading either value throws. See [the failure rules](ExpectLive#failures).
   #[track_caller]
-  pub fn to_equal(&self, expected: &V, ev: crate::asymmetric::Evaluator<'_>) -> Result<(), LiveError<V::Error>> {
+  pub fn to_equal(&self, expected: &V, ev: crate::asymmetric::Evaluator<'_, V>) -> Result<(), LiveError<V::Error>> {
     self.structural(expected, "toEqual", crate::equality::Mode::Loose, ev)
   }
 
@@ -654,7 +695,11 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
   /// [`LiveError::Failed`] when `actual` does not strictly equal `expected`; [`LiveError::Host`]
   /// when reading either value throws. See [the failure rules](ExpectLive#failures).
   #[track_caller]
-  pub fn to_strict_equal(&self, expected: &V, ev: crate::asymmetric::Evaluator<'_>) -> Result<(), LiveError<V::Error>> {
+  pub fn to_strict_equal(
+    &self,
+    expected: &V,
+    ev: crate::asymmetric::Evaluator<'_, V>,
+  ) -> Result<(), LiveError<V::Error>> {
     self.structural(expected, "toStrictEqual", crate::equality::Mode::Strict, ev)
   }
 
@@ -662,10 +707,22 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
   ///
   /// # Errors
   ///
-  /// [`LiveError::Failed`] when `actual` does not contain `subset`; [`LiveError::Host`] when
-  /// reading either value throws. See [the failure rules](ExpectLive#failures).
+  /// [`LiveError::BadInput`] when either is not an object; [`LiveError::Failed`] when `actual`
+  /// does not contain `subset`; [`LiveError::Host`] when reading either value throws. See [the
+  /// failure rules](ExpectLive#failures).
   #[track_caller]
-  pub fn to_match_object(&self, subset: &V, ev: crate::asymmetric::Evaluator<'_>) -> Result<(), LiveError<V::Error>> {
+  pub fn to_match_object(
+    &self,
+    subset: &V,
+    ev: crate::asymmetric::Evaluator<'_, V>,
+  ) -> Result<(), LiveError<V::Error>> {
+    let is_object = |value: &V| matches!(value.js_type(), JsType::Object | JsType::Array);
+    for (value, which) in [(self.actual, "received"), (subset, "expected")] {
+      if !is_object(value) {
+        let message = format!("{which} value must be a non-null object\n\nIt is: {}", value.describe());
+        return Err(Self::bad_input("toMatchObject", message));
+      }
+    }
     self.structural(subset, "toMatchObject", crate::equality::Mode::Subset, ev)
   }
 
@@ -675,48 +732,51 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
     expected: &V,
     method: &'static str,
     mode: crate::equality::Mode,
-    ev: crate::asymmetric::Evaluator<'_>,
+    ev: crate::asymmetric::Evaluator<'_, V>,
   ) -> Result<(), LiveError<V::Error>> {
     let pass = crate::equality::equals(self.actual, expected, mode, ev).map_err(LiveError::Host)?;
-    let diff = (!pass)
-      .then(|| match (expected.as_json(), self.actual.as_json()) {
-        (Some(e), Some(a)) => Some(crate::diff::json_diff(&e, &a)),
-        _ => None,
-      })
-      .flatten();
-    self.check_with_diff(pass, method, expected.describe(), self.actual.describe(), diff)
+    self.check_with_diff(pass, method, || {
+      let json = (!pass).then(|| expected.as_json().zip(self.actual.as_json())).flatten();
+      let diff = json.map(|(expected, actual)| crate::diff::json_diff(&expected, &actual));
+      (expected.describe(), self.actual.describe(), diff)
+    })
   }
 
   /// `toContainEqual(expected)` — deep equality against each item.
   ///
   /// # Errors
   ///
-  /// [`LiveError::Failed`] when no item of `actual` deeply equals `expected`; [`LiveError::Host`]
-  /// when reading a value throws. See [the failure rules](ExpectLive#failures).
+  /// [`LiveError::BadInput`] when `actual` is not iterable; [`LiveError::Failed`] when no item of
+  /// it deeply equals `expected`; [`LiveError::Host`] when reading a value throws. See [the
+  /// failure rules](ExpectLive#failures).
   #[track_caller]
   pub fn to_contain_equal(
     &self,
     expected: &V,
-    ev: crate::asymmetric::Evaluator<'_>,
+    ev: crate::asymmetric::Evaluator<'_, V>,
   ) -> Result<(), LiveError<V::Error>> {
-    let items = match self.actual.shape().map_err(LiveError::Host)? {
-      Shape::Array(items) => items,
-      Shape::Set(values) => values.into_iter().map(Some).collect(),
-      _ => Vec::new(),
+    let Some(items) = self.actual.spread().map_err(LiveError::Host)? else {
+      return Err(Self::bad_input(
+        "toContainEqual",
+        format!(
+          "received value must be iterable\n\nReceived: {}",
+          self.actual.describe()
+        ),
+      ));
     };
     let mut pass = false;
-    for item in items.iter().flatten() {
+    for item in &items {
       if crate::equality::equals(item, expected, crate::equality::Mode::Loose, ev).map_err(LiveError::Host)? {
         pass = true;
         break;
       }
     }
-    self.check(
-      pass,
-      "toContainEqual",
-      format!("containing equal {}", expected.describe()),
-      self.actual.describe(),
-    )
+    self.check(pass, "toContainEqual", || {
+      (
+        format!("containing equal {}", expected.describe()),
+        self.actual.describe(),
+      )
+    })
   }
 
   /// `toHaveProperty(path, value?)` — walks the live value, so a getter
@@ -724,15 +784,25 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
   ///
   /// # Errors
   ///
-  /// [`LiveError::Failed`] when `path` is missing or its value differs from `expected`;
-  /// [`LiveError::Host`] when a property read throws. See [the failure rules](ExpectLive#failures).
+  /// [`LiveError::BadInput`] when `actual` is `null` or `undefined`; [`LiveError::Failed`] when
+  /// `path` is missing or its value differs from `expected`; [`LiveError::Host`] when a property
+  /// read throws. See [the failure rules](ExpectLive#failures).
   #[track_caller]
   pub fn to_have_property(
     &self,
     path: &[PropSegment],
     expected: Option<&V>,
-    ev: crate::asymmetric::Evaluator<'_>,
+    ev: crate::asymmetric::Evaluator<'_, V>,
   ) -> Result<(), LiveError<V::Error>> {
+    if self.actual.js_type().is_nullish() {
+      return Err(Self::bad_input(
+        "toHaveProperty",
+        format!(
+          "received value must not be null nor undefined\n\nReceived: {}",
+          self.actual.describe()
+        ),
+      ));
+    }
     let found = descend_live(self.actual, path).map_err(LiveError::Host)?;
     let pass = match (&found, expected) {
       (Some(_), None) => true,
@@ -741,16 +811,208 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
       },
       (None, _) => false,
     };
-    let described = path.iter().map(PropSegment::describe).collect::<Vec<_>>().join(".");
-    let expectation = match expected {
-      Some(v) => format!("property {described} = {}", v.describe()),
-      None => format!("property {described}"),
+    self.check(pass, "toHaveProperty", || {
+      let path = path.iter().map(PropSegment::describe).collect::<Vec<_>>().join(".");
+      let wanted = match expected {
+        Some(value) => format!("property {path} = {}", value.describe()),
+        None => format!("property {path}"),
+      };
+      let received = match &found {
+        Some(value) => format!("= {}", value.describe()),
+        None => "(missing)".to_string(),
+      };
+      (wanted, received)
+    })
+  }
+
+  // ── what a function throws ───────────────────────────────────────
+
+  /// Whether what was thrown is what was expected: a string is in its message, a `RegExp`
+  /// matches it, an object has the same message, of a class it is an instance.
+  fn is_expected_error(
+    thrown: &V,
+    expected: &V,
+    ev: crate::asymmetric::Evaluator<'_, V>,
+  ) -> Result<bool, LiveError<V::Error>> {
+    if let Some(asymmetric) = expected.asymmetric() {
+      return asymmetric.matches_live(thrown, ev).map_err(LiveError::Host);
+    }
+    if expected.js_type() == JsType::Function {
+      return thrown.instance_of(expected).map_err(LiveError::Host);
+    }
+    let own = thrown.get_prop("message").map_err(LiveError::Host)?;
+    let message = own.as_ref().unwrap_or(thrown);
+    if let Some(is_in) = expected.is_in(message).map_err(LiveError::Host)? {
+      return Ok(is_in);
+    }
+    if expected.js_type() != JsType::Object {
+      let message = format!(
+        "expected value must be a string or regular expression or class or error\n\nExpected: {}",
+        expected.describe()
+      );
+      return Err(Self::bad_input("toThrow", message));
+    }
+    let mut is_told = false;
+    for part in ["message", "name", "cause"] {
+      let Some(wanted) = expected.get_prop(part).map_err(LiveError::Host)? else {
+        continue;
+      };
+      // Every error has a name, so one that is wanted for its message says it unasked.
+      if part == "name" && is_told {
+        continue;
+      }
+      is_told = true;
+      let found = thrown.get_prop(part).map_err(LiveError::Host)?;
+      let is_same = match &found {
+        Some(found) => {
+          crate::equality::equals(found, &wanted, crate::equality::Mode::Loose, ev).map_err(LiveError::Host)?
+        },
+        None => false,
+      };
+      if !is_same {
+        return Ok(false);
+      }
+    }
+    Ok(is_told)
+  }
+
+  /// `toThrow(expected?)`, of a function that has been called: `thrown` is what came of it.
+  ///
+  /// # Errors
+  ///
+  /// [`LiveError::BadInput`] when `expected` is nothing an error is compared with;
+  /// [`LiveError::Failed`] when nothing was thrown, or something else; [`LiveError::Host`] when a
+  /// property read throws. See [the failure rules](ExpectLive#failures).
+  #[track_caller]
+  pub fn to_throw(
+    &self,
+    thrown: Option<&V>,
+    expected: Option<&V>,
+    ev: crate::asymmetric::Evaluator<'_, V>,
+  ) -> Result<(), LiveError<V::Error>> {
+    let pass = match (thrown, expected) {
+      (Some(thrown), Some(expected)) => Self::is_expected_error(thrown, expected, ev)?,
+      (thrown, _) => thrown.is_some(),
     };
-    let received = match &found {
-      Some(v) => format!("= {}", v.describe()),
-      None => "(missing)".to_string(),
+    self.check(pass, "toThrow", || {
+      let expected = expected.map_or_else(
+        || "function to throw".to_owned(),
+        |expected| format!("throw matching {}", expected.describe()),
+      );
+      let received = thrown.map_or_else(|| "function returned without throwing".to_owned(), V::describe);
+      (expected, received)
+    })
+  }
+
+  // ── numbers and text ─────────────────────────────────────────────
+
+  /// Either side may be a `bigint`, and both may be infinite.
+  #[track_caller]
+  fn ordered(
+    &self,
+    expected: &V,
+    matcher: &'static str,
+    sign: &str,
+    is_so: impl FnOnce(Ordering) -> bool,
+  ) -> Result<(), LiveError<V::Error>> {
+    for (value, which) in [(self.actual, "received"), (expected, "expected")] {
+      if !matches!(value.js_type(), JsType::Number | JsType::BigInt) {
+        let message = format!(
+          "{which} value must be a number or bigint\n\nIt is: {}",
+          value.describe()
+        );
+        return Err(Self::bad_input(matcher, message));
+      }
+    }
+    let pass = self.actual.order(expected).is_some_and(is_so);
+    self.check(pass, matcher, || {
+      (format!("{sign} {}", expected.describe()), self.actual.describe())
+    })
+  }
+
+  /// # Errors
+  ///
+  /// [`LiveError::BadInput`] when either is no number; [`LiveError::Failed`] when `actual` is not
+  /// greater than `expected`. See [the failure rules](ExpectLive#failures).
+  #[track_caller]
+  pub fn to_be_greater_than(&self, expected: &V) -> Result<(), LiveError<V::Error>> {
+    self.ordered(expected, "toBeGreaterThan", ">", Ordering::is_gt)
+  }
+
+  /// # Errors
+  ///
+  /// [`LiveError::BadInput`] when either is no number; [`LiveError::Failed`] when `actual` is less
+  /// than `expected`. See [the failure rules](ExpectLive#failures).
+  #[track_caller]
+  pub fn to_be_greater_than_or_equal(&self, expected: &V) -> Result<(), LiveError<V::Error>> {
+    self.ordered(expected, "toBeGreaterThanOrEqual", ">=", Ordering::is_ge)
+  }
+
+  /// # Errors
+  ///
+  /// [`LiveError::BadInput`] when either is no number; [`LiveError::Failed`] when `actual` is not
+  /// less than `expected`. See [the failure rules](ExpectLive#failures).
+  #[track_caller]
+  pub fn to_be_less_than(&self, expected: &V) -> Result<(), LiveError<V::Error>> {
+    self.ordered(expected, "toBeLessThan", "<", Ordering::is_lt)
+  }
+
+  /// # Errors
+  ///
+  /// [`LiveError::BadInput`] when either is no number; [`LiveError::Failed`] when `actual` is
+  /// greater than `expected`. See [the failure rules](ExpectLive#failures).
+  #[track_caller]
+  pub fn to_be_less_than_or_equal(&self, expected: &V) -> Result<(), LiveError<V::Error>> {
+    self.ordered(expected, "toBeLessThanOrEqual", "<=", Ordering::is_le)
+  }
+
+  /// `toBeCloseTo(expected, digits)`. An infinite number is close to itself alone.
+  ///
+  /// # Errors
+  ///
+  /// [`LiveError::BadInput`] when either is not a `number`; [`LiveError::Failed`] when they are not
+  /// within half of `10^-digits`. See [the failure rules](ExpectLive#failures).
+  #[track_caller]
+  pub fn to_be_close_to(&self, expected: &V, digits: i32) -> Result<(), LiveError<V::Error>> {
+    let number = |value: &V, which: &str| {
+      value.number().ok_or_else(|| {
+        let message = format!("{which} value must be a number\n\nIt is: {}", value.describe());
+        Self::bad_input("toBeCloseTo", message)
+      })
     };
-    self.check(pass, "toHaveProperty", expectation, received)
+    let (found, wanted) = (number(self.actual, "received")?, number(expected, "expected")?);
+    let pass = crate::asymmetric::close_enough(found, wanted, digits);
+    self.check(pass, "toBeCloseTo", || {
+      (format!("{wanted} (±{digits} decimal places)"), format!("{found}"))
+    })
+  }
+
+  /// `toMatch(expected)`, with a string to be found in `actual` or a `RegExp`.
+  ///
+  /// # Errors
+  ///
+  /// [`LiveError::BadInput`] when `actual` is not a string or `expected` neither; [`LiveError::Failed`]
+  /// when it does not match; [`LiveError::Host`] when the expression cannot be run. See [the
+  /// failure rules](ExpectLive#failures).
+  #[track_caller]
+  pub fn to_match(&self, expected: &V) -> Result<(), LiveError<V::Error>> {
+    if self.actual.js_type() != JsType::String {
+      let message = format!(
+        "received value must be a string\n\nReceived: {}",
+        self.actual.describe()
+      );
+      return Err(Self::bad_input("toMatch", message));
+    }
+    let Some(pass) = expected.is_in(self.actual).map_err(LiveError::Host)? else {
+      let message = format!(
+        "expected value must be a string or regular expression\n\nExpected: {}",
+        expected.describe()
+      );
+      return Err(Self::bad_input("toMatch", message));
+    };
+    self.check(pass, "toMatch", || {
+      (format!("matching {}", expected.describe()), self.actual.describe())
+    })
   }
 
   // ── type and truthiness ──────────────────────────────────────────
@@ -764,12 +1026,8 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
   /// rules](ExpectLive#failures).
   #[track_caller]
   pub fn to_be_null(&self) -> Result<(), LiveError<V::Error>> {
-    self.check(
-      self.actual.js_type() == JsType::Null,
-      "toBeNull",
-      "null",
-      self.actual.describe(),
-    )
+    let pass = self.actual.js_type() == JsType::Null;
+    self.check(pass, "toBeNull", || ("null".to_owned(), self.actual.describe()))
   }
 
   /// `toBeUndefined()` — `received === undefined`.
@@ -780,12 +1038,10 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
   /// rules](ExpectLive#failures).
   #[track_caller]
   pub fn to_be_undefined(&self) -> Result<(), LiveError<V::Error>> {
-    self.check(
-      self.actual.js_type() == JsType::Undefined,
-      "toBeUndefined",
-      "undefined",
-      self.actual.describe(),
-    )
+    let pass = self.actual.js_type() == JsType::Undefined;
+    self.check(pass, "toBeUndefined", || {
+      ("undefined".to_owned(), self.actual.describe())
+    })
   }
 
   /// `toBeDefined()` — `received !== undefined`. `null` IS defined.
@@ -796,12 +1052,10 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
   /// rules](ExpectLive#failures).
   #[track_caller]
   pub fn to_be_defined(&self) -> Result<(), LiveError<V::Error>> {
-    self.check(
-      self.actual.js_type() != JsType::Undefined,
-      "toBeDefined",
-      "defined value",
-      self.actual.describe(),
-    )
+    let pass = self.actual.js_type() != JsType::Undefined;
+    self.check(pass, "toBeDefined", || {
+      ("defined value".to_owned(), self.actual.describe())
+    })
   }
 
   /// # Errors
@@ -809,7 +1063,9 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
   /// [`LiveError::Failed`] when `actual` is falsy. See [the failure rules](ExpectLive#failures).
   #[track_caller]
   pub fn to_be_truthy(&self) -> Result<(), LiveError<V::Error>> {
-    self.check(self.actual.truthy(), "toBeTruthy", "truthy", self.actual.describe())
+    self.check(self.actual.truthy(), "toBeTruthy", || {
+      ("truthy".to_owned(), self.actual.describe())
+    })
   }
 
   /// # Errors
@@ -817,7 +1073,9 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
   /// [`LiveError::Failed`] when `actual` is truthy. See [the failure rules](ExpectLive#failures).
   #[track_caller]
   pub fn to_be_falsy(&self) -> Result<(), LiveError<V::Error>> {
-    self.check(!self.actual.truthy(), "toBeFalsy", "falsy", self.actual.describe())
+    self.check(!self.actual.truthy(), "toBeFalsy", || {
+      ("falsy".to_owned(), self.actual.describe())
+    })
   }
 
   /// `toBeNaN()` — `Number.isNaN(received)`, so a non-number never
@@ -830,7 +1088,7 @@ impl<'a, V: LiveValue> ExpectLive<'a, V> {
   #[track_caller]
   pub fn to_be_nan(&self) -> Result<(), LiveError<V::Error>> {
     let pass = self.actual.number().is_some_and(f64::is_nan);
-    self.check(pass, "toBeNaN", "NaN", self.actual.describe())
+    self.check(pass, "toBeNaN", || ("NaN".to_owned(), self.actual.describe()))
   }
 }
 
@@ -855,6 +1113,22 @@ mod tests {
 
   impl LiveValue for Mock {
     type Error = String;
+    type Key = String;
+
+    fn get_prop(&self, key: &str) -> Result<Option<Self>, Self::Error> {
+      Ok(match self {
+        Self::Obj { shape, .. } => shape
+          .iter()
+          .find(|(name, _)| name == key)
+          .map(|(_, v)| Self::Str(v.clone())),
+        Self::Arr(items) => key.parse::<usize>().ok().and_then(|at| items.get(at)).cloned(),
+        _ => None,
+      })
+    }
+
+    fn get_key(&self, key: &String) -> Result<Option<Self>, Self::Error> {
+      self.get_prop(key)
+    }
 
     fn js_type(&self) -> JsType {
       match self {
@@ -934,7 +1208,7 @@ mod tests {
 
     fn shape(&self) -> Result<Shape<Self>, Self::Error> {
       Ok(match self {
-        Self::Arr(items) => Shape::Array(items.iter().cloned().map(Some).collect()),
+        Self::Arr(items) => Shape::Array(items.iter().cloned().map(Some).collect(), Vec::new()),
         Self::Obj { shape, .. } => {
           Shape::Object(shape.iter().map(|(k, v)| (k.clone(), Self::Str(v.clone()))).collect())
         },

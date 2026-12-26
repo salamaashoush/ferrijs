@@ -88,6 +88,14 @@ impl Id {
     self.0
   }
 
+  /// Keep it in use. It has to be so still.
+  #[must_use]
+  pub fn hold(self, engine: Engine<'_>) -> Key<'_> {
+    // SAFETY: an atom in use, of which this takes a reference of its own.
+    let id = Id(unsafe { qjs::JS_DupAtom(engine.ctx, self.0) });
+    Key { id, engine }
+  }
+
   /// Whether it is an array's index, which the engine keeps in the atom itself
   /// with its top bit for a mark.
   #[must_use]
@@ -146,6 +154,22 @@ impl Key<'_> {
   #[must_use]
   pub fn id(&self) -> Id {
     self.id
+  }
+
+  /// The name as text, if it is any.
+  pub fn text(&self) -> Result<String> {
+    let raw = self.engine.ctx;
+    let text = super::chars::Text::new(raw, |length| unsafe {
+      qjs::JS_AtomToCStringLen(raw, length, self.id.0)
+    })?;
+    Ok(String::from_utf8_lossy(text.bytes()).into_owned())
+  }
+}
+
+impl PartialEq for Key<'_> {
+  /// A name is one atom for as long as it is in use.
+  fn eq(&self, other: &Self) -> bool {
+    self.id == other.id
   }
 }
 
@@ -544,6 +568,11 @@ impl<'a, 'c> Ref<'a, 'c> {
   }
 
   #[must_use]
+  pub fn is_number(self) -> bool {
+    unsafe { qjs::JS_IsNumber(self.value) }
+  }
+
+  #[must_use]
   pub fn as_number(self) -> Option<f64> {
     if !unsafe { qjs::JS_IsNumber(self.value) } {
       return None;
@@ -689,6 +718,13 @@ impl<'a, 'c> Ref<'a, 'c> {
     self
       .engine
       .own(unsafe { qjs::JS_GetProperty(self.engine.ctx, self.value, name.0) })
+  }
+
+  /// `name in self`
+  pub fn has(self, name: Id) -> Result<bool> {
+    let found = unsafe { qjs::JS_HasProperty(self.engine.ctx, self.value, name.0) };
+    done(found.min(0))?;
+    Ok(found > 0)
   }
 
   pub fn set(self, name: Id, value: Own<'_>) -> Result<()> {
