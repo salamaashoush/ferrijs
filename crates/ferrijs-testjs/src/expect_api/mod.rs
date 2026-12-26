@@ -25,6 +25,7 @@ use serde_json::Value as JsonValue;
 use crate::convert::type_error;
 use crate::convert::{json_to_js, serde_from_js};
 mod asymmetric;
+mod context;
 mod extend;
 mod live;
 mod matchers;
@@ -195,6 +196,10 @@ struct ExpectCache {
   error_ctor: Persistent<rquickjs::function::Constructor<'static>>,
   table_names: Vec<Arc<[String]>>,
   builtin_matcher_names: Option<Arc<[String]>>,
+  /// What `this` inherits in every matcher of a script's own.
+  matcher_context: Option<Persistent<Object<'static>>>,
+  /// What the assertions of an `expect` with matchers of its own inherit, by its table.
+  own_prototypes: rustc_hash::FxHashMap<u32, Persistent<Object<'static>>>,
 }
 
 #[derive(JsLifetime)]
@@ -221,6 +226,8 @@ fn ensure_expect_cache<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     error_ctor: Persistent::save(ctx, error_ctor),
     table_names: vec![Arc::from([])],
     builtin_matcher_names: None,
+    matcher_context: None,
+    own_prototypes: rustc_hash::FxHashMap::default(),
   };
   let _ = ctx.store_userdata(ExpectCacheUd(RefCell::new(cache)));
   Ok(())

@@ -196,3 +196,48 @@ test("is skipped", () => { throw new Error("ran") });
   assert!(unexpected.is_empty(), "{unexpected:?}");
   assert!(!failed.iter().any(|said| said.contains("ran")), "{failed:?}");
 }
+
+/// What a matcher of a script's own has to work with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_matcher_of_ones_own_can_compare_and_say_what_is_wrong() {
+  let spec = r#"
+import { test, expect as base } from "ferrijs/test";
+let seen: any;
+const expect = base.extend({
+  toBeLike(actual: unknown, wanted: unknown) {
+    seen = this;
+    const pass = this.equals(actual, wanted);
+    return { pass, message: () => `${this.utils.matcherHint("toBeLike", undefined, undefined, { isNot: this.isNot })}\n\n${this.utils.diff(wanted, actual)}` };
+  },
+});
+test("compares", () => {
+  expect({ a: 1, f: undefined }).toBeLike({ a: base.any(Number) });
+  expect(new Set([1])).not.toBeLike(new Set([2]));
+  base(() => expect({ a: 1, b: 2 }).toBeLike({ a: 1, b: 3 })).toThrow('expect(received).toBeLike(expected)\n\n- Expected\n+ Received\n\n {\n   "a": 1,\n-  "b": 3\n+  "b": 2\n }');
+  base(seen.equals({ a: 1, f: undefined }, { a: 1 }, undefined, true)).toBe(false);
+  base([seen.title, seen.promise, seen.isNot, seen.customTesters]).toEqual(['Expect "toBeLike"', "", false, []]);
+});
+test("belongs to its own expect", () => {
+  const late = base.extend({ toBeLate: () => ({ pass: true, message: () => "" }), toBe: () => ({ pass: true, message: () => "" }) });
+  late(1).toBeLate(); late(1).not.not.toBeLate(); late(1).toBe(2);
+  base(() => base(1).toBe(2)).toThrow();
+  base((base(1) as any).toBeLate).toBeDefined();
+  base((expect(1) as any).toBeLate).toBeUndefined();
+  base(late(1)).toBeInstanceOf(Object.getPrototypeOf(base(1)).constructor);
+  base(typeof (late(1) as any).toEqual).toBe("function");
+});
+test("has the words for it", () => {
+  expect(1).toBeLike(1);
+  const { utils } = seen;
+  base(utils.matcherHint("toShow", "one", "two", { isNot: true, comment: "why", promise: "resolves", secondArgument: "three" })).toBe("expect(one).resolves.not.toShow(two, three) // why");
+  base(utils.matcherHint(".toShow", undefined, "")).toBe("expect(received).toShow()");
+  base([utils.pluralize("cat", 1), utils.pluralize("cat", 2), utils.pluralize("cat", 20)]).toEqual(["one cat", "two cats", "20 cats"]);
+  base(utils.printWithType("Received", 5, utils.printReceived)).toBe("Received has type:  number\nReceived has value: 5");
+  base(utils.matcherErrorMessage("hint", "generic", "specific")).toBe("hint\n\nMatcher error: generic\n\nspecific");
+  base([utils.diff({ a: 1 }, { a: 1 }), utils.EXPECTED_COLOR("x")]).toEqual(["Compared values have no visual difference.", "x"]);
+});
+"#;
+  let (failed, total) = run("ferrijs-testjs-own", &[("own.test.ts", spec)]).await;
+  assert_eq!(total, 3);
+  assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

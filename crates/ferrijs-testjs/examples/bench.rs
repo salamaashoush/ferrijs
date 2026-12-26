@@ -18,6 +18,7 @@ const made = (id: number) => ({
 });
 const one = made(1), same = made(1);
 const rows = Array.from({ length: 100 }, (_, id) => made(id)), others = Array.from({ length: 100 }, (_, id) => made(id));
+const own = expect.extend({ toBeEven: (n: number) => ({ pass: n % 2 === 0, message: () => "odd" }) });
 const fails = () => { throw new TypeError("no such thing"); };
 "#;
 
@@ -46,8 +47,20 @@ const MATCHERS: &[(&str, &str)] = &[
   ("to_have_length", "expect(rows).toHaveLength(100);"),
   ("to_have_property", "expect(one).toHaveProperty('nested.count', 100);"),
   ("to_throw", "expect(fails).toThrow('no such');"),
+  ("custom", "own(4).toBeEven();"),
   ("failing", "try { expect(one).toBe(same); } catch {}"),
 ];
+
+const FILE: &str = r#"
+import { test, expect } from "ferrijs/test";
+import { double } from "./helper";
+test.beforeEach(() => {});
+test.describe("group", () => {
+  test.beforeEach(() => {});
+  for (let i = 0; i < 9; i++) test(`doubles ${i}`, () => { expect(double(i)).toBe(i * 2) });
+});
+test("alone", async () => { expect(await Promise.resolve(double(2))).toEqual(4) });
+"#;
 
 fn spec(workload: &str, count: usize) -> String {
   let body = match workload {
@@ -57,8 +70,14 @@ fn spec(workload: &str, count: usize) -> String {
     },
     "fixture_tests" => {
       return format!(
-        "{SETUP}\nconst own = test.extend<{{ thing: number }}>({{ thing: async ({{}}, use) => {{ await use(1); }} }});
-         for (let i = 0; i < {count}; i++) own(`t${{i}}`, ({{ thing }}) => {{ expect(thing).toBe(1); }});"
+        "{SETUP}\nconst fixed = test.extend<{{ thing: number }}>({{ thing: async ({{}}, use) => {{ await use(1); }} }});
+         for (let i = 0; i < {count}; i++) fixed(`t${{i}}`, ({{ thing }}) => {{ expect(thing).toBe(1); }});"
+      );
+    },
+    // A test that has something to do, for how the work spreads over the workers.
+    "busy_tests" => {
+      return format!(
+        "{SETUP}\nfor (let i = 0; i < {count}; i++) test(`t${{i}}`, () => {{ let sum = 0; for (let n = 0; n < 20000; n++) sum += n % 7; expect(sum).toBeGreaterThan(0); }});"
       );
     },
     name => MATCHERS
@@ -76,7 +95,19 @@ async fn main() {
   let count = args.get(1).and_then(|count| count.parse().ok()).unwrap_or(1000);
   let workers = args.get(2).and_then(|workers| workers.parse().ok()).unwrap_or(1);
   let dir = tempfile::tempdir().expect("tempdir");
-  std::fs::write(dir.path().join("bench.test.ts"), spec(workload, count)).expect("write spec");
+  if workload == "files" {
+    // A suite as projects have it: ten tests a file, with hooks and a helper they share.
+    std::fs::write(
+      dir.path().join("helper.ts"),
+      "export const double = (n: number) => n * 2;\n",
+    )
+    .expect("write helper");
+    for file in 0..count / 10 {
+      std::fs::write(dir.path().join(format!("f{file}.test.ts")), FILE).expect("write spec");
+    }
+  } else {
+    std::fs::write(dir.path().join("bench.test.ts"), spec(workload, count)).expect("write spec");
+  }
   let config = TestConfig {
     test_dir: Some(dir.path().display().to_string()),
     config_dir: Some(dir.path().to_path_buf()),

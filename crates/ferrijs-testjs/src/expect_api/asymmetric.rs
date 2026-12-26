@@ -410,7 +410,7 @@ impl<'js> ferrijs_expect::CustomAsymmetric<JsLive<'_, 'js>> for TableEvaluator<'
       };
       let call_args: Vec<_> = std::iter::once(actual).chain(args).map(JsLive::value).collect();
       let outcome: Value<'_> = body.call((
-        rquickjs::function::This(matcher_context(self.ctx, &cx)?),
+        rquickjs::function::This(matcher_context(self.ctx, name, &cx)?),
         rquickjs::function::Rest(call_args),
       ))?;
       if outcome.as_promise().is_some() {

@@ -335,14 +335,32 @@ declare module "ferrijs/test" {
     readonly isSoft: boolean;
     readonly promise: '' | 'resolves' | 'rejects';
     readonly timeout: number;
+    /// What the step of this assertion is called.
+    readonly title: string;
+    readonly customTesters: unknown[];
     readonly utils: {
       printReceived(value: unknown): string;
       printExpected(value: unknown): string;
       stringify(value: unknown): string;
-      matcherHint(name: string, ...rest: unknown[]): string;
+      printWithType<T>(name: string, value: T, print?: (value: T) => string): string;
+      matcherHint(
+        name: string,
+        received?: string,
+        expected?: string,
+        options?: { comment?: string; isNot?: boolean; promise?: string; secondArgument?: string },
+      ): string;
+      matcherErrorMessage(hint: string, generic: string, specific?: string): string;
+      /// Line by line, without color, as all of these are.
+      diff(expected: unknown, received: unknown): string;
+      pluralize(word: string, count: number): string;
+      EXPECTED_COLOR(text: string): string;
+      RECEIVED_COLOR(text: string): string;
+      INVERTED_COLOR(text: string): string;
+      DIM_COLOR(text: string): string;
+      BOLD_WEIGHT(text: string): string;
     };
-    /// Present for jest compatibility; calling it throws, as upstream.
-    equals(...args: unknown[]): boolean;
+    /// As `toEqual` compares, or `toStrictEqual`. Upstream's refuses to run.
+    equals(a: unknown, b: unknown, customTesters?: unknown[], strict?: boolean): boolean;
   }
 
   export interface MatcherReturn {

@@ -1,3 +1,6 @@
+use ferrijs_std::utils::native::native;
+
+use super::context::{equals, matcher_utils};
 use super::promise::SettledFuture;
 use super::steps::matcher_step_wrapper;
 use super::{
@@ -88,6 +91,8 @@ pub(super) fn store_cached_table_names(ctx: &Ctx<'_>, index: u32, names: Arc<[St
       c.table_names.resize_with(idx + 1, || Arc::from([]));
     }
     c.table_names[idx] = names;
+    // It has another matcher now.
+    c.own_prototypes.remove(&index);
   });
 }
 
@@ -124,49 +129,40 @@ pub(super) fn matcher_table<'js>(ctx: &Ctx<'js>, index: u32) -> rquickjs::Result
     .ok_or_else(|| type_error(ctx, "expect.extend: this expect's matcher table is missing"))
 }
 
-/// The `this` a matcher body reads — Playwright's `MatcherContext`.
+/// The `this` a matcher body reads — Playwright's `MatcherContext`. What is the same for
+/// every call is made once for the realm and inherited.
 pub(super) fn matcher_context<'js>(
   ctx: &Ctx<'js>,
+  name: &str,
   cx: &ferrijs_expect::MatcherContext,
 ) -> rquickjs::Result<Object<'js>> {
-  let obj = Object::new(ctx.clone())?;
+  let obj = Object::new_proto(ctx.clone(), Some(&shared_context(ctx)?))?;
   obj.set("isNot", cx.is_not)?;
   obj.set("isSoft", cx.is_soft)?;
   obj.set("promise", cx.promise.map_or("", PromiseMode::as_str))?;
   obj.set("timeout", crate::convert::duration_ms_to_f64(cx.timeout))?;
-  obj.set("utils", matcher_utils(ctx)?)?;
-  // Playwright hands custom matchers an `equals` that refuses to run:
-  // a jest matcher relying on it is not compatible with this runner.
-  let equals = Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
-    Err(crate::convert::throw_named(
-      &ctx,
-      "Error",
-      "It looks like you are using custom expect matchers that are not compatible with this runner".to_string(),
-    ))
-  })?;
-  obj.set("equals", equals)?;
+  let step = ferrijs_test::expect::ExpectStep {
+    matcher: name.to_owned(),
+    is_not: cx.is_not,
+    is_soft: cx.is_soft,
+    message: cx.custom_message.clone(),
+    ..Default::default()
+  };
+  obj.set("title", step.title())?;
   Ok(obj)
 }
 
-/// The subset of jest's matcher-utils this runner can honestly answer.
-fn matcher_utils<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
-  let utils = Object::new(ctx.clone())?;
-  for name in ["printReceived", "printExpected", "stringify"] {
-    let render = Function::new(
-      ctx.clone(),
-      |ctx: Ctx<'js>, value: Value<'js>| -> rquickjs::Result<String> { Ok(describe(&ctx, value)) },
-    )?;
-    utils.set(name, render)?;
+fn shared_context<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+  if let Some(Some(kept)) = with_expect_cache(ctx, |c| c.matcher_context.clone()) {
+    return kept.restore(ctx);
   }
-  let hint = Function::new(
-    ctx.clone(),
-    |_ctx: Ctx<'js>, name: String, args: rquickjs::function::Rest<Value<'js>>| -> rquickjs::Result<String> {
-      let _ = args;
-      Ok(format!("expect(received).{name}(expected)"))
-    },
-  )?;
-  utils.set("matcherHint", hint)?;
-  Ok(utils)
+  let shared = Object::new(ctx.clone())?;
+  shared.set("utils", matcher_utils(ctx)?)?;
+  shared.set("customTesters", Array::new(ctx.clone())?)?;
+  shared.set("equals", native(ctx, "equals", 4, &[], equals)?)?;
+  let kept = rquickjs::Persistent::save(ctx, shared.clone());
+  let _ = with_expect_cache(ctx, |c| c.matcher_context = Some(kept));
+  Ok(shared)
 }
 
 /// Playwright: `toHaveProperty(path, value?)` takes `"a.b.c"` or an
@@ -264,7 +260,8 @@ pub(super) fn parse_matcher_result<'js>(
   Ok(out)
 }
 
-/// Give an assertion instance one own method per custom matcher name.
+/// Give an assertion the matchers of the script's own. They stand between it and
+/// `Expect.prototype`, on an object that all assertions of the same `expect` share.
 pub(super) fn install_user_matchers<'js>(ctx: &Ctx<'js>, instance: &Value<'js>) -> rquickjs::Result<()> {
   let (table, names) = {
     let class = Class::<ExpectJs>::from_value(instance)?;
@@ -277,8 +274,18 @@ pub(super) fn install_user_matchers<'js>(ctx: &Ctx<'js>, instance: &Value<'js>) 
   let Some(obj) = instance.as_object() else {
     return Ok(());
   };
+  let known = with_expect_cache(ctx, |c| c.own_prototypes.get(&table).cloned()).flatten();
+  let prototype = match known {
+    Some(known) => known.restore(ctx)?,
+    None => own_prototype(ctx, table, &names)?,
+  };
+  obj.set_prototype(Some(&prototype))
+}
+
+fn own_prototype<'js>(ctx: &Ctx<'js>, table: u32, names: &[String]) -> rquickjs::Result<Object<'js>> {
+  let made = Object::new_proto(ctx.clone(), Class::<ExpectJs>::prototype(ctx)?.as_ref())?;
   let step_wrapper = matcher_step_wrapper(ctx)?;
-  for name in names.iter() {
+  for name in names {
     let bound = name.clone();
     let f = Function::new(
       ctx.clone(),
@@ -291,9 +298,11 @@ pub(super) fn install_user_matchers<'js>(ctx: &Ctx<'js>, instance: &Value<'js>) 
     // A custom matcher runs the test's own code, so what it calls nests
     // under its step.
     let stepped: Value<'js> = step_wrapper.call((name.as_str(), f, true))?;
-    obj.set(name.as_str(), stepped)?;
+    made.set(name.as_str(), stepped)?;
   }
-  Ok(())
+  let kept = rquickjs::Persistent::save(ctx, made.clone());
+  let _ = with_expect_cache(ctx, |c| c.own_prototypes.insert(table, kept));
+  Ok(made)
 }
 
 /// Settle what a matcher of the script's own answered. Its answer is the error's
@@ -347,7 +356,7 @@ fn call_user_matcher<'js>(
   let body: Function<'js> = matcher_table(ctx, table)?.get(name)?;
   let receiver = base.subject_value(ctx)?;
   let outcome: Value<'js> = body.call((
-    rquickjs::function::This(matcher_context(ctx, &cx)?),
+    rquickjs::function::This(matcher_context(ctx, name, &cx)?),
     receiver,
     rquickjs::function::Rest(args),
   ))?;
