@@ -898,7 +898,7 @@ dependencies = [
  "ferrijs",
  "ferrijs-bundle",
  "ferrijs-test",
- "ferrijs-testjs",
+ "ferrijs-test-runner",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1034,6 +1034,28 @@ dependencies = [
 name = "ferrijs-test"
 version = "0.14.0"
 dependencies = [
+ "anyhow",
+ "dashmap",
+ "ferrijs",
+ "ferrijs-bundle",
+ "ferrijs-expect",
+ "ferrijs-serde",
+ "ferrijs-std",
+ "ferrijs-test-runner",
+ "regex",
+ "rquickjs",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "ferrijs-test-runner"
+version = "0.14.0"
+dependencies = [
  "async-trait",
  "base64",
  "concurrent-queue",
@@ -1056,28 +1078,6 @@ dependencies = [
  "toml",
  "tracing",
  "zip",
-]
-
-[[package]]
-name = "ferrijs-testjs"
-version = "0.14.0"
-dependencies = [
- "anyhow",
- "dashmap",
- "ferrijs",
- "ferrijs-bundle",
- "ferrijs-expect",
- "ferrijs-serde",
- "ferrijs-std",
- "ferrijs-test",
- "regex",
- "rquickjs",
- "rustc-hash",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
 ]
 
 [[package]]

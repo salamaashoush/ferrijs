@@ -1,0 +1,928 @@
+//! Translate a [`CollectedTests`] snapshot into a core [`TestPlan`]: remap registration
+//! locations to source files, lower each file and `describe` to a suite with its hooks, and
+//! have every body and hook run in the realm of its worker.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrijs_bundle::CompiledModule as CompiledBundle;
+use rustc_hash::FxHashMap;
+
+use crate::test_api::{
+  Automatic, Budget, CollectedAnnotation, CollectedTest, CollectedTests, Opening, Phase, PhaseProgress, TestSpec,
+  Thrown, close_test, run_phase, run_suite_hook,
+};
+use ferrijs_test_runner::config::{Retries, TestConfig};
+use ferrijs_test_runner::model::{
+  ExpectedStatus, HookDef, HookFn, HookKind, Prepare, SuiteDef, SuiteHookFn, SuiteMode, TestAnnotation, TestCase,
+  TestFailure, TestFn, TestId, TestInfo, TestModifiers, TestPlan, TestPlanBuilder,
+};
+
+use crate::frontend::TsTestSource;
+use ferrijs_test_runner::host::{InfoBridge, TestWorldData, static_annotation_pairs};
+
+/// The files that positions in a bundle are of, by the paths reports name them with.
+struct Sources<'a> {
+  bundle: &'a CompiledBundle,
+  cwd: &'a Path,
+  /// What a path is shown relative to.
+  process_dir: Option<PathBuf>,
+  /// Each file is looked for on the disk once, whatever is declared in it.
+  known: RefCell<FxHashMap<String, String>>,
+}
+
+impl<'a> Sources<'a> {
+  fn new(bundle: &'a CompiledBundle, cwd: &'a Path) -> Self {
+    Self {
+      bundle,
+      cwd,
+      process_dir: std::env::current_dir().ok(),
+      known: RefCell::default(),
+    }
+  }
+
+  fn place(&self, file: &str, line: u32, col: u32) -> Option<(String, u32, u32)> {
+    let (source, line, col) = crate::bundle::remap_frame(self.bundle, file, line, col)?;
+    if let Some(shown) = self.known.borrow().get(&source) {
+      return Some((shown.clone(), line, col));
+    }
+    let path = resolve_source(self.cwd, &source);
+    let from = self.process_dir.as_deref().unwrap_or(self.cwd);
+    let shown = path.strip_prefix(from).unwrap_or(&path).display().to_string();
+    self.known.borrow_mut().insert(source, shown.clone());
+    Some((shown, line, col))
+  }
+
+  fn file(&self, file: &str, line: u32, col: u32) -> Option<String> {
+    self.place(file, line, col).map(|(file, ..)| file)
+  }
+}
+
+/// Where something that applies to tests was declared. At the top of a file it is for the
+/// tests of that file alone, though one bundle holds many.
+#[derive(PartialEq, Eq, Hash)]
+enum Declared {
+  In(String),
+  Suite(usize),
+}
+
+/// What applies to the tests of a bundle, by where it was declared, so that a test finds
+/// its own without a look at everybody else's.
+struct Scopes {
+  hooks: FxHashMap<Declared, Vec<usize>>,
+  modifiers: FxHashMap<Declared, Vec<usize>>,
+  files: FxHashMap<String, FileScope>,
+  /// Of a file that sets nothing.
+  plain: FileScope,
+}
+
+impl Scopes {
+  fn of(collected: &CollectedTests, sources: &Sources<'_>) -> Self {
+    let declared = |suite: Option<usize>, at: (&str, u32, u32)| match suite {
+      Some(suite) => Some(Declared::Suite(suite)),
+      None => sources.file(at.0, at.1, at.2).map(Declared::In),
+    };
+    let mut scopes = Self {
+      hooks: FxHashMap::default(),
+      modifiers: FxHashMap::default(),
+      files: file_scopes(collected, sources),
+      plain: FileScope::default(),
+    };
+    for (index, hook) in collected.hooks.iter().enumerate() {
+      if let Some(declared) = declared(hook.suite, (&hook.file, hook.line, hook.col)) {
+        scopes.hooks.entry(declared).or_default().push(index);
+      }
+    }
+    for (index, modifier) in collected.modifiers.iter().enumerate() {
+      if let Some(declared) = declared(modifier.suite, (&modifier.file, modifier.line, modifier.col)) {
+        scopes.modifiers.entry(declared).or_default().push(index);
+      }
+    }
+    scopes
+  }
+
+  fn file(&self, file: &str) -> &FileScope {
+    self.files.get(file).unwrap_or(&self.plain)
+  }
+}
+
+/// The scopes around a test, the file's first.
+fn scopes_around(collected: &CollectedTests, file: &str, suite: Option<usize>) -> Vec<Declared> {
+  let mut scopes: Vec<_> = std::iter::successors(suite, |suite| collected.suites[*suite].parent)
+    .map(Declared::Suite)
+    .collect();
+  scopes.push(Declared::In(file.to_owned()));
+  scopes.reverse();
+  scopes
+}
+
+pub(crate) use ferrijs::source_map::resolve_source;
+
+fn merge_bag(base: &mut Option<serde_json::Value>, incoming: &serde_json::Value) {
+  match base {
+    Some(serde_json::Value::Object(b)) => {
+      if let serde_json::Value::Object(inc) = incoming {
+        for (k, v) in inc {
+          b.insert(k.clone(), v.clone());
+        }
+      }
+    },
+    _ => *base = Some(incoming.clone()),
+  }
+}
+
+fn lower_annotation(a: &CollectedAnnotation) -> Option<TestAnnotation> {
+  match a.kind.as_str() {
+    "skip" => Some(TestAnnotation::Skip {
+      reason: a.value.clone(),
+      condition: None,
+    }),
+    "fixme" => Some(TestAnnotation::Fixme {
+      reason: a.value.clone(),
+      condition: None,
+    }),
+    "slow" => Some(TestAnnotation::Slow {
+      reason: a.value.clone(),
+      condition: None,
+    }),
+    "only" => Some(TestAnnotation::Only),
+    "tag" => a.value.clone().map(TestAnnotation::Tag),
+    "lock" => a.value.clone().map(TestAnnotation::Lock),
+    "info" => Some(TestAnnotation::Info {
+      type_name: a.value.clone().unwrap_or_default(),
+      description: a.description.clone().unwrap_or_default(),
+    }),
+    // Registration-time `fail` flips ExpectedStatus instead.
+    _ => None,
+  }
+}
+
+/// File-scope `test.use` bags + `describe.configure` for one file.
+#[derive(Default)]
+struct FileScope {
+  use_options: Option<serde_json::Value>,
+  mode: Option<SuiteMode>,
+  retries: Option<Retries>,
+  timeout_ms: Option<u64>,
+  /// `test.skip(true, 'reason')` written at file scope. Applies to
+  /// every test in the file, whatever the declaration order — the same
+  /// rule Playwright's file-suite `_staticAnnotations` has.
+  annotations: Vec<CollectedAnnotation>,
+}
+
+fn file_scopes(collected: &CollectedTests, sources: &Sources<'_>) -> FxHashMap<String, FileScope> {
+  let mut scopes: FxHashMap<String, FileScope> = FxHashMap::default();
+  for a in &collected.file_annotations {
+    if let Some(file) = sources.file(&a.file, a.line, a.col) {
+      scopes.entry(file).or_default().annotations.push(a.annotation.clone());
+    }
+  }
+  for u in &collected.file_use {
+    if let Some(file) = sources.file(&u.file, u.line, u.col) {
+      merge_bag(&mut scopes.entry(file).or_default().use_options, &u.options);
+    }
+  }
+  for c in &collected.file_configure {
+    let Some(file) = sources.file(&c.file, c.line, c.col) else {
+      continue;
+    };
+    let scope = scopes.entry(file).or_default();
+    if let Some(mode) = &c.mode {
+      scope.mode = Some(lower_mode(mode));
+    }
+    scope.retries = c.retries.clone().or_else(|| scope.retries.take());
+    scope.timeout_ms = c.timeout_ms.or(scope.timeout_ms);
+  }
+  scopes
+}
+
+/// Every custom fixture and built-in name that `requested` may name, checked here once
+/// rather than before each attempt, with Playwright's messages
+/// (`common/fixtures.ts:250-256`). A test that asks for a name nobody has fails with it
+/// when its turn comes, and the others run.
+struct Names<'a> {
+  collected: &'a CollectedTests,
+  chains: FxHashMap<usize, Vec<ferrijs_test_runner::fixture_graph::FixtureSlot>>,
+}
+
+impl Names<'_> {
+  fn check(&mut self, fixture_set: usize, function: &str, requested: Option<&Vec<String>>) -> Result<(), String> {
+    use ferrijs_test_runner::fixture_graph::{BUILTIN_FIXTURES, validate_requested};
+    let is_builtin = |name: &str| name == "testInfo" || BUILTIN_FIXTURES.contains(&name);
+    let Some(requested) = requested else { return Ok(()) };
+    if requested.iter().all(|name| is_builtin(name)) {
+      return Ok(());
+    }
+    let collected = self.collected;
+    let slots = self
+      .chains
+      .entry(fixture_set)
+      .or_insert_with(|| collected.fixture_slots(fixture_set));
+    validate_requested(slots, requested, &is_builtin, function)
+  }
+}
+
+/// What all tests of a plan run with.
+struct Realm {
+  sessions: Arc<crate::SessionPool>,
+  bundle: Arc<CompiledBundle>,
+  source_map: Arc<crate::bundle::BundleSourceMap>,
+  cwd: Arc<Path>,
+}
+
+impl Realm {
+  fn budget(session: &crate::JsTestSession, info: &TestInfo) -> Budget {
+    Budget {
+      deadline: session.deadline(),
+      limit: info.progress.remaining(),
+    }
+  }
+
+  fn bridge(
+    &self,
+    session: &crate::JsTestSession,
+    info: &Arc<TestInfo>,
+    modifiers: Arc<TestModifiers>,
+    annotations: Vec<(String, Option<String>)>,
+  ) -> Arc<InfoBridge> {
+    Arc::new(InfoBridge::new(
+      Arc::clone(info),
+      modifiers,
+      Arc::new(crate::frontend::RealmDeadline(session.deadline())),
+      Arc::clone(&self.source_map) as _,
+      Arc::clone(&self.cwd),
+      info.timeout,
+      annotations,
+    ))
+  }
+
+  /// What was thrown, as the runner's failure. The errors of an `AggregateError` follow it
+  /// in the test's list.
+  fn failure(&self, info: &TestInfo, thrown: &Thrown) -> TestFailure {
+    let failure = self.lower(&thrown.error, thrown.aria_snapshot.clone());
+    if !thrown.others.is_empty() {
+      info.add_error(failure.clone());
+      for other in &thrown.others {
+        info.add_error(self.lower(other, None));
+      }
+    }
+    failure
+  }
+
+  /// With a stack, the stack names the source position, so the message stays the error's
+  /// own text; without one, the message carries the location the bundle can map.
+  fn lower(&self, e: &ferrijs::ScriptError, error_context: Option<String>) -> TestFailure {
+    let stack = e.stack.as_deref().filter(|stack| !stack.trim().is_empty());
+    let stack = stack.map(|stack| self.source_map.resolve_stack(stack));
+    TestFailure {
+      name: e.name.clone(),
+      message: if stack.is_some() {
+        e.message.clone()
+      } else {
+        crate::bundle::format_error(&self.bundle, e)
+      },
+      stack,
+      diff: None,
+      snippet: None,
+      screenshot: None,
+      error_context,
+    }
+  }
+}
+
+/// One attempt at a test, until the realm is done with it.
+struct OpenTest {
+  realm: Arc<Realm>,
+  session: Arc<crate::JsTestSession>,
+  bridge: Arc<InfoBridge>,
+  info: Arc<TestInfo>,
+  spec: Arc<TestSpec>,
+  progress: Arc<PhaseProgress>,
+  /// What makes it the realm's current test, for the first of its phases to do.
+  opening: std::sync::Mutex<Option<Opening>>,
+}
+
+/// What an open test is kept under in its fixture pool.
+const OPEN_TEST: &str = "__js_test";
+
+impl OpenTest {
+  /// The test that `pool` is of.
+  async fn of(pool: &ferrijs_test_runner::FixturePool, p: &TestParams) -> Result<Arc<Self>, TestFailure> {
+    if let Some(refused) = &p.refused {
+      return Err(TestFailure::msg(refused.clone()));
+    }
+    if let Some(open) = pool.try_get_cached::<Self>(OPEN_TEST) {
+      return Ok(open);
+    }
+    let missing = |name: &str| TestFailure::msg(format!("the runner set up no `{name}`"));
+    let info = pool
+      .try_get_cached::<TestInfo>("test_info")
+      .ok_or_else(|| missing("test_info"))?;
+    let modifiers = pool
+      .try_get_cached::<TestModifiers>("__test_modifiers")
+      .ok_or_else(|| missing("__test_modifiers"))?;
+    let session = p.realm.session(&info, pool).await?;
+    let bridge = p.realm.bridge(&session, &info, modifiers, p.static_annotations.clone());
+    let world = world_of(pool, &info, &session, p.spec_use.as_ref(), &p.tags, p.expected_status);
+    let open = Arc::new(Self {
+      realm: Arc::clone(&p.realm),
+      session,
+      bridge: Arc::clone(&bridge),
+      spec: Arc::clone(&p.spec),
+      progress: Arc::new(PhaseProgress::of(Arc::clone(&info.progress))),
+      info,
+      opening: std::sync::Mutex::new(Some(Opening { world, bridge })),
+    });
+    pool.inject(OPEN_TEST, Arc::clone(&open));
+    let closing = Arc::clone(&open);
+    pool.register_teardown(
+      OPEN_TEST,
+      Arc::clone(&open) as _,
+      Arc::new(move |_| {
+        let closing = Arc::clone(&closing);
+        Box::pin(async move { closing.close().await })
+      }),
+    );
+    // What it prints is its output, from here until it is closed.
+    open.session.capture_console(Arc::clone(&open.info));
+    Ok(open)
+  }
+
+  fn take_opening(&self) -> Option<Opening> {
+    self
+      .opening
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .take()
+  }
+
+  async fn run(&self, phase: Phase) -> Result<(), TestFailure> {
+    let ended = run_phase(
+      &self.session.vm_handle(),
+      Realm::budget(&self.session, &self.info),
+      Arc::clone(&self.spec),
+      self.take_opening(),
+      phase,
+      Arc::clone(&self.progress),
+    )
+    .await;
+    if self.progress.is_closed() {
+      self.let_go().await;
+    }
+    if self.session.deadline().force_halted() {
+      self.info.progress.retire_worker();
+      // The runner's own clock runs out now, and it is the one to say so.
+      if self.info.progress.remaining().is_some_and(|left| left < CLOCKS_APART) {
+        std::future::pending::<()>().await;
+      }
+    }
+    ended.map_err(|thrown| self.realm.failure(&self.info, &thrown))
+  }
+
+  async fn let_go(&self) {
+    self.session.release_console();
+    self.bridge.flush().await;
+  }
+
+  async fn close(&self) -> Result<(), TestFailure> {
+    if self.progress.is_closed() {
+      return Ok(());
+    }
+    if self.take_opening().is_some() {
+      self.let_go().await;
+      return Ok(());
+    }
+    if self.session.deadline().force_halted() {
+      // Nothing runs any more in a realm that was halted.
+      self.info.progress.retire_worker();
+      self.let_go().await;
+      return Ok(());
+    }
+    let budget = Realm::budget(&self.session, &self.info);
+    let closed = close_test(&self.session.vm_handle(), budget).await;
+    self.let_go().await;
+    let failures = closed.map_err(|error| self.realm.lower(&error, None))?;
+    let mut failures = failures.iter().map(|thrown| self.realm.failure(&self.info, thrown));
+    let Some(first) = failures.next() else { return Ok(()) };
+    failures.for_each(|other| self.info.add_error(other));
+    Err(first)
+  }
+}
+
+/// How far the clock that halts the realm and the runner's may be apart.
+const CLOCKS_APART: Duration = Duration::from_millis(50);
+
+impl Realm {
+  async fn session(
+    &self,
+    info: &TestInfo,
+    pool: &ferrijs_test_runner::FixturePool,
+  ) -> Result<Arc<crate::JsTestSession>, TestFailure> {
+    let session = self.sessions.get(info.worker_index, pool).await;
+    session.map_err(|e| TestFailure::msg(format!("test session load failed: {e}")))
+  }
+}
+
+/// What a function of a test is given: its options and `testInfo`, with the runner's
+/// fixture pool for a host's bindings that expose Rust fixtures.
+fn world_of(
+  pool: &ferrijs_test_runner::FixturePool,
+  info: &TestInfo,
+  session: &crate::JsTestSession,
+  spec_use: Option<&serde_json::Value>,
+  tags: &[String],
+  expected_status: ExpectedStatus,
+) -> TestWorldData {
+  let id = &info.test_id;
+  let mut world = ferrijs_test_runner::host::world_data(ferrijs_test_runner::host::WorldMeta {
+    test_info: info,
+    title: &id.name,
+    title_path: &info.title_path,
+    file: &id.file,
+    line: u32::try_from(id.line.unwrap_or(0)).unwrap_or(0),
+    tags,
+    expected_status,
+    use_options: session.use_options(info, spec_use),
+  });
+  world.pool = Some(pool.clone());
+  world
+}
+
+/// Everything the functions of one test need, resolved at translation time.
+struct TestParams {
+  realm: Arc<Realm>,
+  spec: Arc<TestSpec>,
+  /// This test's own `use` bag: file `test.use` overlaid with its describe chain, nothing
+  /// from any config layer.
+  spec_use: Option<serde_json::Value>,
+  static_annotations: Vec<(String, Option<String>)>,
+  tags: Vec<String>,
+  expected_status: ExpectedStatus,
+  /// The body is the last of it that runs in the realm.
+  is_last: bool,
+  /// Why it cannot run, where it asks for a fixture that nobody has.
+  refused: Option<String>,
+}
+
+fn test_body(p: Arc<TestParams>) -> TestFn {
+  Arc::new(move |pool| {
+    let p = Arc::clone(&p);
+    Box::pin(async move {
+      let open = OpenTest::of(&pool, &p).await?;
+      open.run(if p.is_last { Phase::LastBody } else { Phase::Body }).await
+    })
+  })
+}
+
+/// What comes before the hooks: they find the test in its pool. Where it has modifiers or
+/// automatic fixtures they are gone through, since one that fails keeps the hooks from
+/// running; else the first hook opens the test in the realm.
+fn before_hooks(p: Arc<TestParams>, has_work: bool) -> TestFn {
+  Arc::new(move |pool| {
+    let p = Arc::clone(&p);
+    Box::pin(async move {
+      let open = OpenTest::of(&pool, &p).await?;
+      if has_work { open.run(Phase::Open).await } else { Ok(()) }
+    })
+  })
+}
+
+/// A `beforeEach` or `afterEach` hook, which runs in whichever test is open.
+fn each_hook(hook: usize) -> HookFn {
+  Arc::new(move |pool, _| {
+    Box::pin(async move {
+      match pool.try_get_cached::<OpenTest>(OPEN_TEST) {
+        // Nothing runs any more in a realm that was halted.
+        Some(open) if !open.session.deadline().force_halted() => open.run(Phase::Hook(hook)).await,
+        _ => Ok(()),
+      }
+    })
+  })
+}
+
+/// A `beforeAll` or `afterAll` hook, which runs with the options of its scope and the
+/// `testInfo` of the test it runs for.
+fn suite_hook(realm: Arc<Realm>, hook: usize, label: String, own_use: Option<serde_json::Value>) -> SuiteHookFn {
+  let own_use = Arc::new(own_use);
+  Arc::new(move |pool| {
+    let realm = Arc::clone(&realm);
+    let own_use = Arc::clone(&own_use);
+    let label = label.clone();
+    Box::pin(async move {
+      let info = pool
+        .try_get_cached::<TestInfo>("test_info")
+        .unwrap_or_else(|| Arc::new(TestInfo::new_anonymous()));
+      let session = realm.session(&info, &pool).await?;
+      if session.deadline().force_halted() {
+        return Ok(());
+      }
+      let bridge = realm.bridge(&session, &info, Arc::default(), Vec::new());
+      let world = world_of(
+        &pool,
+        &info,
+        &session,
+        own_use.as_ref().as_ref(),
+        &info.tags,
+        ExpectedStatus::Pass,
+      );
+      session.capture_console(Arc::clone(&info));
+      let opening = Opening {
+        world,
+        bridge: Arc::clone(&bridge) as _,
+      };
+      let budget = Realm::budget(&session, &info);
+      let ended = run_suite_hook(&session.vm_handle(), budget, hook, label, opening).await;
+      session.release_console();
+      bridge.flush().await;
+      if session.deadline().force_halted() {
+        info.progress.retire_worker();
+      }
+      ended.map_err(|thrown| realm.failure(&info, &thrown))
+    })
+  })
+}
+
+/// Annotation/use-bag/timing metadata resolved for one test.
+struct TestMeta {
+  annotations: Vec<TestAnnotation>,
+  expected_status: ExpectedStatus,
+  use_bag: Option<serde_json::Value>,
+  /// Only what the spec itself asked for. A test that names no timeout
+  /// leaves this unset so the runner applies the config's — the run's
+  /// config, which is not always the one discovery was done under (a UI
+  /// run sends its own `timeout`).
+  timeout_ms: Option<u64>,
+  retries: Option<Retries>,
+}
+
+/// `@word` tokens in a title are tags, the way `{ tag: [...] }` is
+/// (Playwright: `testType.ts` reads both), so `--tag @smoke` and the
+/// UI's tag filter see a test titled `logs in @smoke`.
+fn title_tags(title: &str) -> impl Iterator<Item = &str> {
+  title
+    .split_whitespace()
+    .filter(|word| word.len() > 1 && word.starts_with('@'))
+}
+
+fn resolve_meta(scope: &Scope, test: &CollectedTest) -> TestMeta {
+  let mut annotations: Vec<TestAnnotation> = Vec::new();
+  let mut expected_status = ExpectedStatus::Pass;
+  let mut seen_tags: Vec<&str> = Vec::new();
+  for tag in scope
+    .path
+    .iter()
+    .map(String::as_str)
+    .chain([test.title.as_str()])
+    .flat_map(title_tags)
+  {
+    if !seen_tags.contains(&tag) {
+      seen_tags.push(tag);
+      annotations.push(TestAnnotation::Tag(tag.to_owned()));
+    }
+  }
+  // Suite chain first (skip/fixme/only propagate), then the test's
+  // own. Registration-time `fail` flips the expectation.
+  for a in scope.annotations.iter().chain(test.annotations.iter()) {
+    if a.kind == "fail" {
+      expected_status = ExpectedStatus::Fail;
+      continue;
+    }
+    annotations.extend(lower_annotation(a));
+  }
+  let is_skip = |annotation: &TestAnnotation| {
+    matches!(
+      annotation,
+      TestAnnotation::Skip { condition: None, .. } | TestAnnotation::Fixme { condition: None, .. }
+    )
+  };
+  if annotations.iter().any(is_skip) {
+    expected_status = ExpectedStatus::Skip;
+  }
+  TestMeta {
+    annotations,
+    expected_status,
+    // The config and project layers are overlaid under it at run time, off the worker's
+    // config snapshot.
+    use_bag: scope.use_options.clone(),
+    timeout_ms: test.timeout_ms.or(scope.timeout_ms),
+    retries: test.retries.clone().or_else(|| scope.retries.clone()),
+  }
+}
+
+/// A file or a `describe`, with what it says and what those around it do.
+struct Scope {
+  /// The suite of the plan.
+  id: String,
+  file: String,
+  /// Titles of the `describe` blocks down to it, those that have one.
+  path: Vec<String>,
+  annotations: Vec<CollectedAnnotation>,
+  use_options: Option<serde_json::Value>,
+  retries: Option<Retries>,
+  timeout_ms: Option<u64>,
+  modifiers: Vec<usize>,
+  has_before_each: bool,
+  has_after_each: bool,
+}
+
+/// Lowers what a bundle registered, each scope once.
+struct Lowering<'a> {
+  collected: &'a CollectedTests,
+  sources: Sources<'a>,
+  declared: Scopes,
+  names: Names<'a>,
+  realm: Arc<Realm>,
+  builder: TestPlanBuilder,
+  suites: FxHashMap<usize, Rc<Scope>>,
+  files: FxHashMap<String, Rc<Scope>>,
+}
+
+fn lower_mode(mode: &str) -> SuiteMode {
+  match mode {
+    "serial" => SuiteMode::Serial,
+    "default" => SuiteMode::Ordered,
+    _ => SuiteMode::Parallel,
+  }
+}
+
+impl Lowering<'_> {
+  /// Whether hooks of `kind` are declared right in a scope.
+  fn declares(&self, at: &Declared, kind: &str) -> bool {
+    let hooks = self.declared.hooks.get(at);
+    hooks.is_some_and(|hooks| hooks.iter().any(|hook| self.collected.hooks[*hook].kind == kind))
+  }
+
+  fn file(&mut self, file: &str) -> Rc<Scope> {
+    if let Some(known) = self.files.get(file) {
+      return Rc::clone(known);
+    }
+    let at = Declared::In(file.to_owned());
+    let said = self.declared.file(file);
+    self.builder.add_suite(SuiteDef {
+      id: file.to_owned(),
+      parent: None,
+      name: file.to_owned(),
+      label: String::new(),
+      file: file.to_owned(),
+      mode: said.mode,
+    });
+    let scope = Rc::new(Scope {
+      id: file.to_owned(),
+      file: file.to_owned(),
+      path: Vec::new(),
+      annotations: said.annotations.clone(),
+      use_options: said.use_options.clone(),
+      retries: said.retries.clone(),
+      timeout_ms: said.timeout_ms,
+      modifiers: self.declared.modifiers.get(&at).cloned().unwrap_or_default(),
+      has_before_each: self.declares(&at, "beforeEach"),
+      has_after_each: self.declares(&at, "afterEach"),
+    });
+    self.files.insert(file.to_owned(), Rc::clone(&scope));
+    scope
+  }
+
+  fn suite(&mut self, index: usize) -> Rc<Scope> {
+    if let Some(known) = self.suites.get(&index) {
+      return Rc::clone(known);
+    }
+    let suite = &self.collected.suites[index];
+    let around = if let Some(parent) = suite.parent {
+      self.suite(parent)
+    } else {
+      let file = self.sources.file(&suite.file, suite.line, suite.col);
+      self.file(&file.unwrap_or_default())
+    };
+    let at = Declared::Suite(index);
+    let mut path = around.path.clone();
+    if !suite.name.is_empty() {
+      path.push(suite.name.clone());
+    }
+    let mut use_options = around.use_options.clone();
+    if let Some(bag) = &suite.use_options {
+      merge_bag(&mut use_options, bag);
+    }
+    let label = path.join(" > ");
+    let id = format!("{}#{index}", around.file);
+    self.builder.add_suite(SuiteDef {
+      id: id.clone(),
+      parent: Some(around.id.clone()),
+      name: label.clone(),
+      label,
+      file: around.file.clone(),
+      mode: suite.mode.as_deref().map(lower_mode),
+    });
+    let own = self.declared.modifiers.get(&at).into_iter().flatten();
+    let scope = Rc::new(Scope {
+      id,
+      file: around.file.clone(),
+      path,
+      annotations: around.annotations.iter().chain(&suite.annotations).cloned().collect(),
+      use_options,
+      retries: suite.retries.clone().or_else(|| around.retries.clone()),
+      timeout_ms: suite.timeout_ms.or(around.timeout_ms),
+      modifiers: around.modifiers.iter().chain(own).copied().collect(),
+      has_before_each: around.has_before_each || self.declares(&at, "beforeEach"),
+      has_after_each: around.has_after_each || self.declares(&at, "afterEach"),
+    });
+    self.suites.insert(index, Rc::clone(&scope));
+    scope
+  }
+
+  fn hooks(&mut self) {
+    for (index, hook) in self.collected.hooks.iter().enumerate() {
+      let scope = match hook.suite {
+        Some(suite) => self.suite(suite),
+        None => match self.sources.file(&hook.file, hook.line, hook.col) {
+          Some(file) => self.file(&file),
+          None => continue,
+        },
+      };
+      let of_scope = || {
+        suite_hook(
+          Arc::clone(&self.realm),
+          index,
+          scope.file.clone(),
+          scope.use_options.clone(),
+        )
+      };
+      self.builder.add_hook(HookDef {
+        suite_id: scope.id.clone(),
+        kind: match hook.kind.as_str() {
+          "beforeAll" => HookKind::BeforeAll(of_scope()),
+          "afterAll" => HookKind::AfterAll(of_scope()),
+          "beforeEach" => HookKind::BeforeEach(each_hook(index)),
+          _ => HookKind::AfterEach(each_hook(index)),
+        },
+      });
+    }
+  }
+
+  /// Why a test cannot run: it, or something that runs with it, asks for a fixture nobody
+  /// has.
+  fn refused(&mut self, test: &CollectedTest, scope: &Scope) -> Option<String> {
+    let set = test.fixture_set;
+    let collected = self.collected;
+    let mut check = |function: &str, requested: Option<&Vec<String>>| self.names.check(set, function, requested).err();
+    if let Some(refused) = check("Test", test.requested.as_ref()) {
+      return Some(refused);
+    }
+    if scope.has_before_each || scope.has_after_each {
+      let around = scopes_around(collected, &scope.file, test.suite);
+      let hooks = around.iter().filter_map(|at| self.declared.hooks.get(at)).flatten();
+      for hook in hooks.map(|hook| &collected.hooks[*hook]) {
+        if hook.kind.ends_with("Each")
+          && let Some(refused) = check(&format!("{} hook", hook.kind), hook.requested.as_ref())
+        {
+          return Some(refused);
+        }
+      }
+    }
+    scope.modifiers.iter().find_map(|modifier| {
+      let modifier = &collected.modifiers[*modifier];
+      check(&format!("{} modifier", modifier.kind), modifier.requested.as_ref())
+    })
+  }
+
+  fn test(&mut self, index: usize) -> anyhow::Result<()> {
+    let test = &self.collected.tests[index];
+    let (file, line, column) = self
+      .sources
+      .place(&test.file, test.line, test.col)
+      .ok_or_else(|| anyhow::anyhow!("test `{}` has no source-mapped location", test.title))?;
+    let scope = match test.suite {
+      Some(suite) => self.suite(suite),
+      None => self.file(&file),
+    };
+    let meta = resolve_meta(&scope, test);
+    // The titles joined with `::`, the separator `TestId::title_path` splits on, so that a
+    // nested `describe` stays its own segment for every consumer of the path.
+    let suite = if scope.path.is_empty() {
+      file.clone()
+    } else {
+      format!("{file}::{}", scope.path.join("::"))
+    };
+    let id = TestId {
+      file,
+      suite: Some(suite),
+      name: test.title.clone(),
+      line: Some(line as usize),
+      column: Some(column as usize),
+      ..TestId::default()
+    };
+    let tags = meta.annotations.iter().filter_map(|annotation| match annotation {
+      TestAnnotation::Tag(tag) => Some(tag.clone()),
+      _ => None,
+    });
+    let has_automatic = self
+      .collected
+      .fixture_sets
+      .get(test.fixture_set)
+      .is_some_and(|set| set.iter().any(|fixture| self.collected.fixtures[*fixture].auto));
+    let has_work = has_automatic || !scope.modifiers.is_empty();
+    let params = Arc::new(TestParams {
+      realm: Arc::clone(&self.realm),
+      spec: Arc::new(TestSpec {
+        test: index,
+        modifiers: scope.modifiers.clone(),
+        label: scope.file.clone(),
+        automatic: Automatic::All,
+      }),
+      spec_use: meta.use_bag.clone(),
+      static_annotations: static_annotation_pairs(&meta.annotations),
+      tags: tags.collect(),
+      expected_status: meta.expected_status,
+      is_last: !scope.has_after_each,
+      refused: self.refused(test, &scope),
+    });
+    let has_hooks = scope.has_before_each || scope.has_after_each;
+    let case = TestCase {
+      id,
+      declared: 0,
+      prepare: has_hooks.then(|| Prepare {
+        before_hooks: before_hooks(Arc::clone(&params), has_work),
+        before_body: None,
+      }),
+      test_fn: test_body(params),
+      fixture_requests: Vec::new(),
+      annotations: meta.annotations,
+      timeout: meta.timeout_ms.map(Duration::from_millis),
+      retries: meta.retries,
+      expected_status: meta.expected_status,
+      use_options: meta.use_bag,
+      metadata: None,
+    };
+    self.builder.add_test_in(scope.id.clone(), case);
+    Ok(())
+  }
+}
+
+/// Decide what the open `use` keys of every config layer mean, now
+/// that the fixture chains are known — Playwright's `FixturePool`
+/// constructor check, which also runs after collection because the
+/// pool is what answers it (`common/fixtures.ts:105-111`).
+///
+/// The keys of every project are checked together with the config's:
+/// one plan serves every project, so a key only one project sets still
+/// has to be understood here.
+fn validate_use_keys(config: &TestConfig, collected: &CollectedTests) -> anyhow::Result<()> {
+  let keys = config.open_use_keys();
+  if keys.is_empty() {
+    return Ok(());
+  }
+  let chains: Vec<Vec<ferrijs_test_runner::fixture_graph::FixtureSlot>> = (0..collected.fixture_sets.len())
+    .map(|set| collected.fixture_slots(set))
+    .collect();
+  ferrijs_test_runner::fixture_graph::validate_use_keys(keys.into_iter().map(String::as_str), &chains)
+    .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// Build the [`TestPlan`] for a loaded test source.
+///
+/// # Errors
+///
+/// Fails when a registration has no source-mapped location (a bundle
+/// without a source map), or when a `use` key names a fixture that was
+/// not registered as an option.
+pub fn translate_tests(
+  source: &TsTestSource,
+  config: &TestConfig,
+  cwd: &Path,
+  sessions: &Arc<crate::SessionPool>,
+) -> anyhow::Result<TestPlan> {
+  let collected = &*source.collected;
+  validate_use_keys(config, collected)?;
+  let sources = Sources::new(&source.bundle, cwd);
+  let cwd: Arc<Path> = Arc::from(cwd);
+  let mut lowering = Lowering {
+    collected,
+    declared: Scopes::of(collected, &sources),
+    sources,
+    names: Names {
+      collected,
+      chains: FxHashMap::default(),
+    },
+    realm: Arc::new(Realm {
+      sessions: Arc::clone(sessions),
+      bundle: Arc::clone(&source.bundle),
+      source_map: Arc::new(crate::bundle::BundleSourceMap::new(
+        Arc::clone(&source.bundle),
+        Arc::clone(&cwd),
+      )),
+      cwd,
+    }),
+    builder: TestPlanBuilder::new(),
+    suites: FxHashMap::default(),
+    files: FxHashMap::default(),
+  };
+  for index in 0..collected.tests.len() {
+    lowering.test(index)?;
+  }
+  lowering.hooks();
+  let mut plan = lowering.builder.build();
+  plan.anchor(&ferrijs_test_runner::identity::root(config));
+  Ok(plan)
+}

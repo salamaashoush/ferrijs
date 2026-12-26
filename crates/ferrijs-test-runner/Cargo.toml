@@ -1,0 +1,49 @@
+[package]
+name = "ferrijs-test-runner"
+description = "The engine of a Playwright-compatible test runner: plan, workers, fixtures, retries and reporters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Reports for other tools: Allure, CTRF, Markdown and Perfetto.
+reports = ["dep:flate2"]
+# Runs that are divided between machines, and put together again: the `blob` and `stream`
+# reporters, and the merge of what they wrote.
+shards = ["dep:zip"]
+
+[dependencies]
+ferrijs-expect = { workspace = true }
+async-trait = "0.1"
+base64 = { workspace = true }
+concurrent-queue = "2"
+console = "0.16"
+dashmap = "6"
+flate2 = { version = "1", optional = true }
+futures-util = { workspace = true }
+glob = "0.3"
+ignore = "0.4"
+regex = { workspace = true }
+rustc-hash = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha1 = { workspace = true }
+parking_lot = "0.12"
+similar = "3"
+tokio = { workspace = true, features = ["macros", "rt", "signal", "sync", "time"] }
+tracing = { workspace = true }
+zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+toml = "1"
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

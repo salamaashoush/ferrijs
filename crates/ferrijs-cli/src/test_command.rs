@@ -5,11 +5,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Args;
-use ferrijs_test::config::{CliOverrides, Retries, ShardArg, TestConfig, TestLocation, resolve_config_from};
-use ferrijs_test::exit;
-use ferrijs_test::model::TestPlan;
-use ferrijs_test::runner::TestRunner;
-use ferrijs_testjs::JsFrontend;
+use ferrijs_test::JsFrontend;
+use ferrijs_test_runner::config::{CliOverrides, Retries, ShardArg, TestConfig, TestLocation, resolve_config_from};
+use ferrijs_test_runner::exit;
+use ferrijs_test_runner::model::TestPlan;
+use ferrijs_test_runner::runner::TestRunner;
 
 use crate::Realm;
 
@@ -29,7 +29,7 @@ pub struct TestArgs {
   #[arg(long)]
   grep_invert: Option<String>,
   /// How many tests run at once: a number, or a percentage of the cores.
-  #[arg(long, short = 'j', value_parser = ferrijs_test::config::parse_workers)]
+  #[arg(long, short = 'j', value_parser = ferrijs_test_runner::config::parse_workers)]
   workers: Option<u32>,
   /// How often a failed test is tried again.
   #[arg(long)]
@@ -65,8 +65,8 @@ pub struct TestArgs {
   #[arg(long)]
   list: bool,
   /// Write snapshots: `all`, `changed`, `missing` or `none`.
-  #[arg(long, short = 'u', num_args = 0..=1, default_missing_value = "changed", value_parser = ferrijs_test::config::UpdateSnapshotsMode::parse)]
-  update_snapshots: Option<ferrijs_test::config::UpdateSnapshotsMode>,
+  #[arg(long, short = 'u', num_args = 0..=1, default_missing_value = "changed", value_parser = ferrijs_test_runner::config::UpdateSnapshotsMode::parse)]
+  update_snapshots: Option<ferrijs_test_runner::config::UpdateSnapshotsMode>,
   /// Succeed when there are no tests.
   #[arg(long)]
   pass_with_no_tests: bool,
@@ -127,7 +127,7 @@ impl TestArgs {
   }
 }
 
-/// Run the tests, and answer with one of the statuses of [`ferrijs_test::exit`].
+/// Run the tests, and answer with one of the statuses of [`ferrijs_test_runner::exit`].
 pub async fn test(args: TestArgs) -> ExitCode {
   let code = match Box::pin(run(&args)).await {
     Ok(code) => code,

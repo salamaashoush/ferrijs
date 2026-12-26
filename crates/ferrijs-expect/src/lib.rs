@@ -1,6 +1,6 @@
 //! Jest-compatible value matchers and asymmetric matchers, implemented in
 //! Rust so a Rust test and a JavaScript one assert through the same code.
-//! The `ferrijs-test` runner binds them to `expect` in its realms; a host
+//! The `ferrijs-test-runner` runner binds them to `expect` in its realms; a host
 //! with matchers of its own (a browser's, a chain's) registers them
 //! through [`extend`].
 

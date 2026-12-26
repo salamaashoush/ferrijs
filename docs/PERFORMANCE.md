@@ -328,7 +328,7 @@ instructions against 2,085,720, with the run path unchanged.
 Measured on an Apple Silicon Mac with 18 workers or one, release build, best of three
 to five runs. A time is the difference between two sizes of a suite divided by the
 difference in tests, so that starting up is no part of it. "Before" is `5b6b475`.
-`crates/ferrijs-testjs/examples/bench.rs` has the workloads.
+`crates/ferrijs-test/examples/bench.rs` has the workloads.
 
 | Time per test | Before | After |
 | --- | ---: | ---: |

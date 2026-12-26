@@ -1,53 +1,29 @@
-//! A Playwright-compatible test runner core.
+//! Playwright's `test` and `expect` for TypeScript and JavaScript. `ferrijs-test-runner`
+//! runs the tests.
 //!
-//! The runner owns what a test run is: the plan of suites and tests, the
-//! workers that execute it, fixtures with test, worker and global scope,
-//! hooks, retries, sharding, snapshots and reporters. It knows nothing of
-//! what a test drives. A host (a browser automation library, a blockchain
-//! toolkit) contributes fixtures and extensions, and a frontend turns test
-//! files into a plan; the JavaScript one runs `*.test.ts` on ferrijs.
+//! Test files are bundled once to bytecode, evaluated in a collection
+//! realm that snapshots every `test` / `describe` registration, turned
+//! into the runner's plan, and executed by index in one realm per
+//! worker. The realm comes from the host, so its own extensions and
+//! permissions are what the tests run with.
 
-/// Result type for fixture bodies and other test helpers.
-pub type Result<T> = std::result::Result<T, model::TestFailure>;
+pub mod bundle;
+pub(crate) mod call_site;
+pub(crate) mod convert;
+pub mod expect_api;
+pub mod frontend;
+pub mod test_api;
+pub mod translate;
 
-pub mod artifacts;
-pub mod budget;
-pub mod code_frame;
-mod commit_info;
-pub mod config;
-mod config_schema;
-pub mod discovery;
-pub mod dispatcher;
-pub mod exit;
-pub mod expect;
-pub mod fixture;
-pub mod fixture_graph;
-pub mod git_ignore;
-pub mod git_info;
-pub mod host;
-pub mod identity;
-pub mod listing;
-pub mod locks;
-pub mod model;
-pub mod pattern;
-pub mod redact;
-pub mod reporter;
-pub mod retry;
-mod retry_rules;
-pub mod runner;
-pub mod scope;
-pub mod shard;
-pub mod snapshot;
-pub mod snapshot_path;
-pub mod snapshot_record;
-pub mod step;
-pub(crate) mod timings;
-pub mod worker;
+/// Type declarations for `ferrijs/test` (and `@playwright/test`), for a host
+/// to write where a project's editor and type checker find them.
+pub const TYPES: &str = include_str!("../types/test.d.ts");
 
-pub use config::{CliOverrides, TestConfig};
-pub use fixture::{FixtureDef, FixturePool, FixtureScope};
-pub use model::{
-  HookDef, HookKind, HookOwner, HookPhase, HookRegistration, HookScope, SuiteDef, SuiteMode, TestAnnotation, TestCase,
-  TestFailure, TestFn, TestId, TestInfo, TestModifiers, TestOutcome, TestPlan, TestPlanBuilder, TestStatus, TestStep,
+pub use frontend::{
+  JsFrontend, JsTestSession, RealmFactory, SessionPool, TEST_MODULE_SPECIFIERS, TestExtension, TsTestSource,
 };
-pub use reporter::{EventBus, Reporter, ReporterEvent};
+
+/// A caught JS error as a [`ferrijs::ScriptError`], with no source map applied.
+pub(crate) fn caught_to_script_error(caught: rquickjs::CaughtError<'_>, source: &str) -> ferrijs::ScriptError {
+  ferrijs::ScriptError::from_caught_unmapped(caught, source, 0)
+}

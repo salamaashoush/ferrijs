@@ -48,6 +48,10 @@
 
 ### Test runners
 
+- **Two crates have new names.** `ferrijs-test` is now `ferrijs-test-runner`: workers,
+  fixtures, retries and reporters, without JavaScript. `ferrijs-testjs` is now
+  `ferrijs-test`: `test` and `expect` for TypeScript. Change `ferrijs_test::` to
+  `ferrijs_test_runner::` first, then `ferrijs_testjs::` to `ferrijs_test::`.
 - **`ferrijs-expect` compares a host's own values.** `LiveValue` has a `Key` type and
   asks for `get_prop` and `get_key`. `enter` may refuse what is nested too deep for the
   stack. `Asymmetric`, `CustomAsymmetric` and `Evaluator` are generic over the value and

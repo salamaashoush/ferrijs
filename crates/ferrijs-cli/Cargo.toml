@@ -24,8 +24,8 @@ intl = ["ferrijs/intl"]
 [dependencies]
 ferrijs = { workspace = true }
 ferrijs-bundle = { workspace = true }
-ferrijs-test = { workspace = true, features = ["reports", "shards"] }
-ferrijs-testjs = { workspace = true }
+ferrijs-test-runner = { workspace = true, features = ["reports", "shards"] }
+ferrijs-test = { workspace = true }
 clap = { version = "4", features = ["derive", "wrap_help"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 serde_json = { workspace = true }

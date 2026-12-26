@@ -90,8 +90,8 @@ Java's stack-inspection model was removed) are in
 | `ferrijs-macros`      | `#[ferrijs::class]`, `methods` and `mixin`, reached through `ferrijs` |
 | `ferrijs-napi`        | the Node-API engine that loads native `.node` addons               |
 | `ferrijs-serde`       | serde over a script's values                                       |
-| `ferrijs-test`        | the core of a Playwright-compatible test runner                    |
-| `ferrijs-testjs`      | its TypeScript and JavaScript frontend                             |
+| `ferrijs-test`        | Playwright's `test` and `expect` for TypeScript and JavaScript     |
+| `ferrijs-test-runner` | what runs them: workers, fixtures, retries, reporters; no JavaScript |
 | `ferrijs-expect`      | the matchers of its `expect`                                       |
 
 `ferrijs test` runs tests written against Playwright's `test` and `expect`,

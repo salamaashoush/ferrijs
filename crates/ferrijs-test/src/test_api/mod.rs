@@ -1,0 +1,65 @@
+//! Playwright-shaped test registration surface
+//! (`import { test, describe, expect } from 'ferrijs/test'`).
+//!
+//! `test`/`describe` and every modifier (`skip`/`fixme`/`fail`/`slow`/
+//! `only`/`each`/`use`/`extend`/hooks) are native Rust functions — no JS
+//! glue. Registrations land in a Rust `TestRegistry` held as context
+//! userdata (single-threaded VM, `RefCell`). Test bodies are kept as
+//! `Persistent` functions; the test-runner glue crate snapshots the
+//! registry after the bundled test module evaluates ([`collect_tests`])
+//! and invokes bodies by registration index.
+//!
+//! No business logic here: filtering, retries, worker scheduling and
+//! reporting all stay in the `ferrijs-test-runner` core.
+
+use std::cell::RefCell;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use rquickjs::function::Rest;
+use rquickjs::prelude::Async;
+use rquickjs::promise::MaybePromise;
+use rquickjs::{CatchResultExt, Ctx, Function, JsLifetime, Object, Persistent, Promise, Value};
+use rustc_hash::FxHashMap;
+
+use ferrijs_test_runner::fixture::FixtureScope;
+use ferrijs_test_runner::fixture_graph::{self, FixtureSlot};
+use ferrijs_test_runner::host::{TestHostBridge, TestInfoData, TestWorldData};
+use ferrijs_test_runner::model::StepLocation;
+use ferrijs_test_runner::step::{StepBodyError, StepExpectation, StepFrame, StepOptions, StepSpec};
+
+use crate::call_site;
+use crate::convert::throw_named;
+use crate::convert::{as_function, serde_from_js, throw_script_error};
+use ferrijs::ScriptError;
+
+/// Prefix of the sentinel error a runtime `test.skip()` throws to abort
+/// the body; the `ferrijs-test-runner` worker recognizes it and marks the
+/// test Skipped instead of Failed.
+pub const TEST_SKIP_SENTINEL: &str = ferrijs_test_runner::worker::RUNTIME_SKIP_MARKER;
+
+mod builders;
+mod collect;
+mod fixtures;
+mod interrupt;
+mod phases;
+mod registry;
+mod step;
+mod test_info;
+mod thrown;
+
+pub(crate) use builders::optional_bridge;
+pub use builders::{base_is_sealed, install_test, namespace, seal_base_fixtures};
+pub use collect::{
+  CollectedFileAnnotation, CollectedFileConfigure, CollectedFileUse, CollectedFixture, CollectedModifier,
+  CollectedSuite, CollectedTest, CollectedTestHook, CollectedTests, collect_tests,
+};
+pub(crate) use collect::{count_registered, follow_plan};
+pub use registry::{CollectedAnnotation, CollectedSuiteMode};
+
+pub(crate) use fixtures::{Automatic, teardown_worker_fixtures};
+pub(crate) use interrupt::Interrupt;
+pub use phases::run_script_test;
+pub(crate) use phases::{Budget, Opening, Phase, PhaseProgress, TestSpec, close_test, run_phase, run_suite_hook};
+pub(crate) use thrown::Thrown;

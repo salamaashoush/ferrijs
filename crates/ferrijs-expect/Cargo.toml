@@ -1,6 +1,6 @@
 [package]
 name = "ferrijs-expect"
-description = "Jest-compatible value and asymmetric matchers in Rust, shared by ferrijs-test's Rust and JavaScript expect"
+description = "Jest-compatible value and asymmetric matchers in Rust, shared by ferrijs-test-runner's Rust and JavaScript expect"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
