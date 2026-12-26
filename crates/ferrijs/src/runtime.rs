@@ -826,7 +826,9 @@ impl Runtime {
       Arc::clone(ModuleRegistry::std_arc())
     } else {
       let mut registry = ModuleRegistry::with_std();
-      registry.retain(|specifier| config.modules.serves_builtin(specifier));
+      // What the bundler writes a call of is no capability, and a script's own code is not
+      // there without it.
+      registry.retain(|name| name == ferrijs_std::lowered::SPECIFIER || config.modules.serves_builtin(name));
       for extension in &config.extensions {
         extension
           .modules(&mut registry)
@@ -1628,7 +1630,7 @@ impl Runtime {
   }
 
   #[cfg(not(feature = "napi"))]
-  #[allow(clippy::unused_async)] // The same call either way.
+  #[allow(unknown_lints, clippy::unused_async, clippy::unused_async_trait_impl)] // The same call either way.
   async fn addons_busy(&self) -> bool {
     false
   }

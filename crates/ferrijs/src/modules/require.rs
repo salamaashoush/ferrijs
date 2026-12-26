@@ -724,7 +724,11 @@ fn module_namespace<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
   if let Some(st) = ctx.userdata::<RequireState>() {
     // The prefixed name only where there is no other, as in Node.
     let has_other = |name: &str| name.strip_prefix("node:").is_some_and(|bare| st.registry.serves(bare));
-    let mut names: Vec<&str> = st.registry.names_iter().filter(|name| !has_other(name)).collect();
+    let mut names: Vec<&str> = st
+      .registry
+      .names_iter()
+      .filter(|name| !has_other(name) && *name != super::LOWERED)
+      .collect();
     names.sort_unstable();
     for (i, name) in names.into_iter().enumerate() {
       builtins.set(i, name)?;

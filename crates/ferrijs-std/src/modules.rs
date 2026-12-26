@@ -400,6 +400,11 @@ pub fn modules() -> Vec<NodeModule> {
   #[cfg_attr(not(feature = "crypto"), allow(unused_mut))] // The only push is behind the feature.
   let mut modules = vec![
     NodeModule {
+      specifiers: &[crate::lowered::SPECIFIER],
+      declare: declare_fn::<crate::lowered::LoweredModule>(),
+      namespace: crate::lowered::namespace,
+    },
+    NodeModule {
       specifiers: &["path", "node:path"],
       declare: declare_fn::<PathModule>(),
       namespace: |ctx| path_flavour(ctx, None),

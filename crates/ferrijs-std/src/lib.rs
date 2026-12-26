@@ -53,6 +53,8 @@ pub mod json;
 /// Globals installed on first touch, for the standard library's own
 /// groups and for a host's.
 pub mod lazy;
+#[doc(hidden)]
+pub mod lowered;
 pub mod modules;
 mod navigator;
 /// The Node modules, and what they share.

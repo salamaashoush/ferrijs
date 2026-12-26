@@ -749,6 +749,12 @@ impl<'a, 'c> Ref<'a, 'c> {
     done(unsafe { qjs::JS_DefinePropertyValue(self.engine.ctx, self.value, name.0, value.into_raw(), flags) })
   }
 
+  /// The same as a class does it for a field, which is an error where it cannot.
+  pub fn define_field(self, name: Id, value: Own<'_>) -> Result<()> {
+    let flags = (qjs::JS_PROP_C_W_E | qjs::JS_PROP_THROW).cast_signed();
+    done(unsafe { qjs::JS_DefinePropertyValue(self.engine.ctx, self.value, name.0, value.into_raw(), flags) })
+  }
+
   pub fn remove(self, name: Id) -> Result<()> {
     done(unsafe { qjs::JS_DeleteProperty(self.engine.ctx, self.value, name.0, 0) })
   }

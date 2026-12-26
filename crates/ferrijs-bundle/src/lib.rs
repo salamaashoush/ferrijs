@@ -11,6 +11,7 @@ pub mod cache;
 mod import_meta;
 pub mod oxc_graph;
 mod strip;
+mod transform;
 pub mod transpile;
 
 pub use bundle::{BundledSource, Bundler, BundlerOptions, CompileJob, is_typescript_path, source_is_es_module};

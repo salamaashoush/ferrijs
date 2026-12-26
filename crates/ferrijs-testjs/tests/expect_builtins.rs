@@ -268,3 +268,28 @@ test("goes on after", () => { expect(1).toBe(1) });
   assert_eq!(total, 3);
   assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+
+/// A method decorator that makes a step of each call, as Playwright's guide has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_method_decorator_makes_steps() {
+  let spec = r#"
+import { test, expect } from "ferrijs/test";
+const step = (target: Function, context: ClassMethodDecoratorContext) =>
+  function (this: any, ...args: any[]) {
+    const name = `${this.constructor.name}.${context.name as string}`;
+    return test.step(name, async () => { this.steps.push(name); return target.call(this, ...args) });
+  };
+class LoginPage {
+  steps: string[] = [];
+  @step async login(user: string) { return `hello ${user}` }
+}
+test("decorated", async () => {
+  const page = new LoginPage();
+  expect(await page.login("ada")).toBe("hello ada");
+  expect(page.steps).toEqual(["LoginPage.login"]);
+});
+"#;
+  let (failed, total) = run("ferrijs-testjs-decorated", &[("decorated.test.ts", spec)]).await;
+  assert_eq!(total, 1);
+  assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

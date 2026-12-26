@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use ferrijs::ScriptError;
 use ferrijs::modules::{CJS_PREFIX, CJS_RUNTIME, ModuleGraph, ModuleRegistry, StagedModule};
-use ferrijs::source_map::{CompiledModule, LazyMap};
+use ferrijs::source_map::{CompiledModule, LazyMap, SourceMapper};
 use oxc::allocator::Allocator;
 use oxc::ast::ast::{
   Argument, AssignmentExpression, AssignmentTarget, BindingPattern, CallExpression, Declaration, Expression,
@@ -27,9 +27,7 @@ use oxc::ast::ast::{
 use oxc::ast_visit::{VisitJs, walk_js};
 use oxc::codegen::{Codegen, CodegenOptions};
 use oxc::parser::{ParseOptions, Parser};
-use oxc::semantic::SemanticBuilder;
 use oxc::span::SourceType;
-use oxc::transformer::{TransformOptions, Transformer};
 use oxc_resolver::{
   EnforceExtension, ResolveOptions, Resolver as OxcResolver, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
 };
@@ -51,7 +49,7 @@ const GRAPH_BLOB_MAGIC: &[u8; 5] = b"FJSG\x05";
 /// Version tag folded into [`crate::Bundler::env_fingerprint`] and
 /// [`OxcGraphCompiler::env_fingerprint`]. Bump whenever emitted JS/wrapper
 /// semantics change so stale disk caches are invalidated automatically.
-pub(crate) const OXC_GRAPH_CACHE_VERSION: &str = "oxc-graph-v6";
+pub(crate) const OXC_GRAPH_CACHE_VERSION: &str = "oxc-graph-v7";
 
 /// Have the parser say what a file imports and whether it is a module.
 pub(crate) fn module_record_options() -> ParseOptions {
@@ -404,33 +402,8 @@ impl OxcGraphCompiler {
         Arc::new(set)
       };
 
-      let max_threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-      let workers = if to_compile.len() <= 12 {
-        1
-      } else {
-        to_compile.len().div_ceil(16).min(max_threads)
-      };
-      let chunk_size = to_compile.len().div_ceil(workers);
-      let written: Vec<(usize, Vec<u8>)> = if workers == 1 {
-        compile_batch_sync(&self.registry, &stub_specs, &to_compile)?
-      } else {
-        std::thread::scope(|scope| {
-          let mut handles = Vec::with_capacity(workers);
-          for chunk in to_compile.chunks(chunk_size) {
-            let reg = &self.registry;
-            let specs = &stub_specs;
-            handles.push(scope.spawn(move || compile_batch_sync(reg, specs, chunk)));
-          }
-          let mut merged = Vec::with_capacity(to_compile.len());
-          for handle in handles {
-            let part = handle
-              .join()
-              .map_err(|_| ScriptError::internal("oxc bytecode worker panicked"))??;
-            merged.extend(part);
-          }
-          Ok::<_, ScriptError>(merged)
-        })?
-      };
+      let written = compile_all(&self.registry, &stub_specs, &to_compile)
+        .map_err(|(idx, error)| located(error, &nodes[idx].id, nodes[idx].source_map_json.as_deref(), &cwd))?;
 
       for (idx, bytes) in written {
         compiled_bytecodes[idx] = Some(Arc::from(bytes.into_boxed_slice()));
@@ -643,33 +616,13 @@ impl OxcGraphCompiler {
       edges.push(((mapped_base, raw), target));
     }
     let stub_specs = Arc::new(stub_specs);
-    let max_threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let workers = if to_compile.len() <= 12 {
-      1
-    } else {
-      to_compile.len().div_ceil(16).min(max_threads)
-    };
-    let chunk_size = to_compile.len().div_ceil(workers);
-    let written = if workers == 1 {
-      compile_batch_sync(&self.registry, &stub_specs, &to_compile)?
-    } else {
-      std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for chunk in to_compile.chunks(chunk_size) {
-          let reg = &self.registry;
-          let specs = &stub_specs;
-          handles.push(scope.spawn(move || compile_batch_sync(reg, specs, chunk)));
-        }
-        let mut merged = Vec::with_capacity(to_compile.len());
-        for handle in handles {
-          let part = handle
-            .join()
-            .map_err(|_| ScriptError::internal("oxc bytecode worker panicked"))??;
-          merged.extend(part);
-        }
-        Ok::<_, ScriptError>(merged)
-      })?
-    };
+    let written = compile_all(&self.registry, &stub_specs, &to_compile).map_err(|(idx, error)| {
+      let map = match idx.checked_sub(1) {
+        Some(staged) => envelope.staged[staged].map.as_deref(),
+        None => source_map_override.or(envelope.entry_map.as_deref()),
+      };
+      located(error, &to_compile[idx].1, map, cwd.as_deref().unwrap_or(Path::new("")))
+    })?;
 
     let mut bytecodes: Vec<Option<Arc<[u8]>>> = vec![None; to_compile.len()];
     for (idx, bytes) in written {
@@ -1793,7 +1746,7 @@ fn compile_script(ctx: &Ctx<'_>, path: &str, code: &str) -> Result<Vec<u8>, Scri
   let raw = ctx.as_raw().as_ptr();
   let failed = |ctx: &Ctx<'_>| {
     let caught = rquickjs::CaughtError::from_error(ctx, rquickjs::Error::Exception);
-    ScriptError::from_caught_unmapped(caught, path, 0)
+    ScriptError::from_caught_unmapped(caught, code, 0)
   };
   let name = std::ffi::CString::new(path).map_err(|e| ScriptError::internal(format!("`{path}`: {e}")))?;
   let source =
@@ -1828,13 +1781,63 @@ fn compile_script(ctx: &Ctx<'_>, path: &str, code: &str) -> Result<Vec<u8>, Scri
   }
 }
 
+/// `error`, met while compiling the module `id`, at its place in the file that was written.
+fn located(mut error: ScriptError, id: &str, map: Option<&str>, cwd: &Path) -> ScriptError {
+  let id = id.strip_prefix(CJS_PREFIX).unwrap_or(id);
+  let mapped = error.line.and_then(|line| {
+    SourceMapper::new(id, LazyMap::from_json(map))
+      .with_cwd(cwd)
+      .remap(line, error.column.unwrap_or(1))
+  });
+  if let Some((_, line, column)) = mapped {
+    error.line = Some(line);
+    error.column = Some(column);
+  }
+  error.message = format!("`{}`: {}", id.strip_prefix(VIRTUAL_PREFIX).unwrap_or(id), error.message);
+  error
+}
+
+type Compiled = Vec<(usize, Vec<u8>)>;
+
+/// The bytecode of every one of `modules`, or the first that failed.
+fn compile_all(
+  registry: &Arc<ModuleRegistry>,
+  stub_specs: &Arc<FxHashSet<String>>,
+  modules: &[(usize, String, String)],
+) -> Result<Compiled, (usize, ScriptError)> {
+  let max_threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+  let workers = if modules.len() <= 12 {
+    1
+  } else {
+    modules.len().div_ceil(16).min(max_threads)
+  };
+  if workers == 1 {
+    return compile_batch_sync(registry, stub_specs, modules);
+  }
+  std::thread::scope(|scope| {
+    let handles: Vec<_> = modules
+      .chunks(modules.len().div_ceil(workers))
+      .map(|chunk| scope.spawn(move || compile_batch_sync(registry, stub_specs, chunk)))
+      .collect();
+    let mut merged = Vec::with_capacity(modules.len());
+    for handle in handles {
+      let part = handle
+        .join()
+        .map_err(|_| (0, ScriptError::internal("oxc bytecode worker panicked")))??;
+      merged.extend(part);
+    }
+    Ok(merged)
+  })
+}
+
 fn compile_batch_sync(
   registry: &Arc<ModuleRegistry>,
   stub_specs: &Arc<FxHashSet<String>>,
   batch: &[(usize, String, String)],
-) -> Result<Vec<(usize, Vec<u8>)>, ScriptError> {
-  let runtime = SyncRuntime::new_with_alloc(ferrijs::alloc::MiAllocator)
-    .map_err(|e| ScriptError::internal(format!("bytecode runtime: {e}")))?;
+) -> Result<Compiled, (usize, ScriptError)> {
+  let first = batch.first().map_or(0, |(idx, ..)| *idx);
+  let at_start = |what: &str, e: rquickjs::Error| (first, ScriptError::internal(format!("bytecode {what}: {e}")));
+  let runtime = SyncRuntime::new_with_alloc(ferrijs::alloc::MiAllocator).map_err(|e| at_start("runtime", e))?;
   let (native_resolver, native_loader) = registry.loader();
   let stubs = CompileTimeStubs {
     allowed: Arc::clone(stub_specs),
@@ -1844,23 +1847,23 @@ fn compile_batch_sync(
     rquickjs::context::intrinsic::Eval,
     rquickjs::context::intrinsic::RegExpCompiler,
   )>(&runtime)
-  .map_err(|e| ScriptError::internal(format!("bytecode context: {e}")))?;
+  .map_err(|e| at_start("context", e))?;
   ctx.with(|ctx| {
     let mut out = Vec::with_capacity(batch.len());
     for (idx, name, code) in batch {
       if let Some(path) = name.strip_prefix(CJS_PREFIX) {
-        out.push((*idx, compile_script(&ctx, path, code)?));
+        out.push((*idx, compile_script(&ctx, path, code).map_err(|e| (*idx, e))?));
         continue;
       }
       let module = Module::declare(ctx.clone(), name.as_bytes(), code.as_bytes())
         .catch(&ctx)
-        .map_err(|e| ScriptError::from_caught_unmapped(e, name, 0))?;
+        .map_err(|e| (*idx, ScriptError::from_caught_unmapped(e, code, 0)))?;
       let bytes = module
         .write(WriteOptions {
           endianness: WriteOptionsEndianness::Native,
           ..Default::default()
         })
-        .map_err(|e| ScriptError::internal(format!("module write `{name}`: {e}")))?;
+        .map_err(|e| (*idx, ScriptError::internal(format!("module write: {e}"))))?;
       out.push((*idx, bytes));
     }
     Ok(out)
@@ -2005,7 +2008,8 @@ fn transpile_module_source(
   //   keeps its source verbatim (1:1 line coordinates).
   // - Plain CJS `.js`/`.cjs` with no TS/JSX and no `import.meta` skips `Codegen`
   //   and `import_meta::rewrite` because the CJS IIFE binds `__filename`/`__dirname`.
-  if !needs_ts_or_jsx && !has_import_meta {
+  let must_transform = needs_ts_or_jsx || crate::transform::needs_lowering(&program, source);
+  if !must_transform && !has_import_meta {
     let mut cjs_scan = CjsScanner::default();
     if is_cjs_ext || !has_esm {
       cjs_scan.visit_program(&program);
@@ -2091,30 +2095,8 @@ fn transpile_module_source(
     crate::import_meta::rewrite(&mut program, &allocator, path);
   }
 
-  if needs_ts_or_jsx {
-    let semantic = SemanticBuilder::new()
-      .with_excess_capacity(2.0)
-      .with_enum_eval(true)
-      .build(&program);
-    if !semantic.diagnostics.is_empty() {
-      let msgs: Vec<String> = semantic.diagnostics.iter().map(ToString::to_string).collect();
-      return Err(ScriptError::internal(format!(
-        "oxc semantic `{}`: {}",
-        path.display(),
-        msgs.join("; ")
-      )));
-    }
-    let scoping = semantic.semantic.into_scoping();
-    let transform_options = TransformOptions::default();
-    let transformed = Transformer::new(&allocator, path, &transform_options).build_with_scoping(scoping, &mut program);
-    if !transformed.diagnostics.is_empty() {
-      let msgs: Vec<String> = transformed.diagnostics.iter().map(ToString::to_string).collect();
-      return Err(ScriptError::internal(format!(
-        "oxc transform `{}`: {}",
-        path.display(),
-        msgs.join("; ")
-      )));
-    }
+  if must_transform {
+    crate::transform::transform(&mut program, &allocator, path)?;
   }
 
   // Inspect post-transform AST for CommonJS usage (`require(...)`, `exports`,
@@ -2278,20 +2260,10 @@ pub fn module_export_names(path: &Path) -> Option<Vec<String>> {
   let needs_ts_or_jsx = matches!(ext, "ts" | "tsx" | "mts" | "cts" | "jsx");
   let is_cjs_ext = matches!(ext, "cjs" | "cts");
 
-  if needs_ts_or_jsx {
-    let semantic = SemanticBuilder::new()
-      .with_excess_capacity(2.0)
-      .with_enum_eval(true)
-      .build(&program);
-    if !semantic.diagnostics.is_empty() {
-      return None;
-    }
-    let scoping = semantic.semantic.into_scoping();
-    let transform_options = TransformOptions::default();
-    let transformed = Transformer::new(&allocator, path, &transform_options).build_with_scoping(scoping, &mut program);
-    if !transformed.diagnostics.is_empty() {
-      return None;
-    }
+  if (needs_ts_or_jsx || crate::transform::needs_lowering(&program, &source))
+    && crate::transform::transform(&mut program, &allocator, path).is_err()
+  {
+    return None;
   }
 
   let mut cjs_scan = CjsScanner::default();

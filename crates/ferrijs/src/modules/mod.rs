@@ -13,6 +13,8 @@ pub mod require;
 pub mod staged;
 
 pub use cjs::{CJS_PREFIX, RUNTIME as CJS_RUNTIME};
+#[doc(hidden)]
+pub use ferrijs_std::lowered::SPECIFIER as LOWERED;
 pub use file::{FileLoader, FileResolver, ModulePolicy};
 pub use registry::{DeclareFn, ModuleRegistry, NamespaceFn, NativeLoader, NativeModule, NativeResolver, ObjectModule};
 pub use require::RequireHook;

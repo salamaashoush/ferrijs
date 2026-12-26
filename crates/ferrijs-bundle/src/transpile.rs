@@ -11,9 +11,7 @@ use ferrijs::ScriptError;
 use oxc::allocator::Allocator;
 use oxc::codegen::{Codegen, CodegenOptions};
 use oxc::parser::Parser;
-use oxc::semantic::SemanticBuilder;
 use oxc::span::SourceType;
-use oxc::transformer::{TransformOptions, Transformer};
 
 /// Output of [`transpile_ts_with_sourcemap`].
 #[derive(Debug, Clone)]
@@ -64,28 +62,7 @@ fn transpile_inner(source: &str, filename: &str, with_sourcemap: bool) -> Result
   }
 
   let mut program = parsed.program;
-  let semantic = SemanticBuilder::new()
-    .with_excess_capacity(2.0)
-    .with_enum_eval(true)
-    .build(&program);
-  if !semantic.diagnostics.is_empty() {
-    let msgs: Vec<String> = semantic.diagnostics.iter().map(ToString::to_string).collect();
-    return Err(ScriptError::internal(format!(
-      "oxc semantic `{filename}`: {}",
-      msgs.join("; ")
-    )));
-  }
-
-  let scoping = semantic.semantic.into_scoping();
-  let options = TransformOptions::default();
-  let transformed = Transformer::new(&allocator, path, &options).build_with_scoping(scoping, &mut program);
-  if !transformed.diagnostics.is_empty() {
-    let msgs: Vec<String> = transformed.diagnostics.iter().map(ToString::to_string).collect();
-    return Err(ScriptError::internal(format!(
-      "oxc transform `{filename}`: {}",
-      msgs.join("; ")
-    )));
-  }
+  crate::transform::transform(&mut program, &allocator, path)?;
 
   let codegen_options = CodegenOptions {
     source_map_path: with_sourcemap.then(|| PathBuf::from(filename)),
@@ -148,6 +125,9 @@ pub(crate) fn try_transpile_standalone(
   }
 
   if !is_ts {
+    if crate::transform::needs_lowering(&parsed.program, source) {
+      return None;
+    }
     return Some(TranspiledSource {
       code: source.to_string(),
       source_map_json: None,
@@ -161,19 +141,7 @@ pub(crate) fn try_transpile_standalone(
       source_map_json: Some(crate::oxc_graph::identity_source_map_json(&source_map_path, source)),
     });
   }
-  let semantic = SemanticBuilder::new()
-    .with_excess_capacity(2.0)
-    .with_enum_eval(true)
-    .build(&program);
-  if !semantic.diagnostics.is_empty() {
-    return None;
-  }
-  let scoping = semantic.semantic.into_scoping();
-  let options = TransformOptions::default();
-  let transformed = Transformer::new(&allocator, entry_path, &options).build_with_scoping(scoping, &mut program);
-  if !transformed.diagnostics.is_empty() {
-    return None;
-  }
+  crate::transform::transform(&mut program, &allocator, entry_path).ok()?;
 
   let codegen_options = CodegenOptions {
     source_map_path: Some(source_map_path),
