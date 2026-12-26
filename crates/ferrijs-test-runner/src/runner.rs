@@ -183,6 +183,8 @@ pub struct TestRunner {
   /// The run's worker slots when projects share them; a runner on its
   /// own makes its own.
   run_slots: Option<Arc<crate::dispatcher::RunSlots>>,
+  /// The failures of the run, which its projects count together.
+  run_failures: Option<Arc<crate::dispatcher::FailureLimit>>,
   /// The project's roster, when the run that started it ranked it
   /// before it began.
   project_roster: Option<Arc<crate::dispatcher::WorkerRoster>>,
@@ -389,6 +391,7 @@ impl TestRunner {
       project_plans: ProjectPlans::default(),
       worker_ids: Arc::new(std::sync::atomic::AtomicU32::new(0)),
       run_slots: None,
+      run_failures: None,
       project_roster: None,
       timings: None,
     }
@@ -523,6 +526,7 @@ impl TestRunner {
       project_plans: self.project_plans.clone(),
       worker_ids: Arc::clone(&self.worker_ids),
       run_slots: self.run_slots.clone(),
+      run_failures: self.run_failures.clone(),
       project_roster: None,
       timings: self.timings.clone(),
     }
@@ -952,6 +956,7 @@ impl TestRunner {
     // the longest critical path first: its own expected work, and the
     // work of the projects that wait for it to finish.
     let worker_slots = crate::dispatcher::RunSlots::new(cx.num_workers);
+    let failures = crate::dispatcher::FailureLimit::new(self.config.max_failures as usize);
     let timings = Arc::new(crate::timings::Timings::load(&crate::identity::root(&self.config)));
     let mut planned: FxHashMap<usize, Vec<u64>> = plans
       .iter()
@@ -972,9 +977,9 @@ impl TestRunner {
       // Launch every ready project up to the parallelism cap. Skips (no tests
       // or dependency failed) resolve immediately and may unblock others, so
       // keep scanning until no further progress is possible this round.
-      // A stop (a signal, the UI's Stop) lets running projects finish their
+      // A stop (a signal, the UI's Stop, `maxFailures`) lets running projects finish their
       // current tests and starts nothing new.
-      while in_flight < cap && !self.run_stop.is_requested() {
+      while in_flight < cap && !self.run_stop.is_requested() && !failures.is_reached() {
         let Some(idx) = schedule.next_ready() else { break };
         let name = cx.projects[idx].name.as_str();
 
@@ -1011,6 +1016,7 @@ impl TestRunner {
         worker_slots.starting(&roster);
         rosters.insert(idx, Arc::clone(&roster));
         sub_runner.run_slots = Some(Arc::clone(&worker_slots));
+        sub_runner.run_failures = Some(Arc::clone(&failures));
         sub_runner.project_roster = Some(roster);
         sub_runner.timings = Some(Arc::clone(&timings));
         let (project_bus, drains) = match cx.hooks.stream {
@@ -1673,7 +1679,10 @@ impl TestRunner {
     num_workers: u32,
     project: &str,
   ) -> WorkersRun {
-    let dispatcher = Arc::new(Dispatcher::new(self.config.max_failures as usize));
+    let dispatcher = Arc::new(match &self.run_failures {
+      Some(failures) => Dispatcher::within(Arc::clone(failures)),
+      None => Dispatcher::new(self.config.max_failures as usize),
+    });
     let (timings, owns_timings) = match &self.timings {
       Some(timings) => (Arc::clone(timings), false),
       None => (

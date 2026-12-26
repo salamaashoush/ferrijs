@@ -96,36 +96,66 @@ impl WorkQueue {
   }
 }
 
-/// Queues a run's work.
+/// `maxFailures`: how many failures stop a run, over all of its projects.
+#[derive(Debug, Default)]
+pub struct FailureLimit {
+  /// 0 for none.
+  most: usize,
+  count: AtomicUsize,
+}
+
+impl FailureLimit {
+  #[must_use]
+  pub fn new(most: usize) -> Arc<Self> {
+    Arc::new(Self {
+      most,
+      count: AtomicUsize::new(0),
+    })
+  }
+
+  #[must_use]
+  pub fn is_reached(&self) -> bool {
+    self.most > 0 && self.count.load(Ordering::SeqCst) >= self.most
+  }
+
+  fn count(&self) {
+    let failures = 1 + self.count.fetch_add(1, Ordering::SeqCst);
+    if failures == self.most {
+      tracing::info!(target: "ferrijs_test_runner::runner", failures, "max failures reached, stopping");
+    }
+  }
+}
+
+/// Queues a project's work.
 pub struct Dispatcher {
   queue: WorkQueue,
   /// Workers drop what they take from here on: to close the queue alone would have them run
   /// everything that was in it when `maxFailures` was reached.
   is_stopped: AtomicBool,
-  /// `maxFailures`: how many failures stop the run. 0 for none.
-  max_failures: usize,
-  failures: AtomicUsize,
+  /// Shared by the projects of a run: whichever reaches it, all of them stop.
+  failures: Arc<FailureLimit>,
 }
 
 impl Dispatcher {
   #[must_use]
   pub fn new(max_failures: usize) -> Self {
+    Self::within(FailureLimit::new(max_failures))
+  }
+
+  /// One that stops with others that have the same limit.
+  #[must_use]
+  pub fn within(failures: Arc<FailureLimit>) -> Self {
     Self {
       queue: WorkQueue::default(),
       is_stopped: AtomicBool::new(false),
-      max_failures,
-      failures: AtomicUsize::new(0),
+      failures,
     }
   }
 
   /// A test has failed for good. The worker it failed on says so before it takes another:
   /// whoever reads the results may be behind.
   pub(crate) fn failed(&self) {
-    let failures = 1 + self.failures.fetch_add(1, Ordering::SeqCst);
-    if failures == self.max_failures {
-      tracing::info!(target: "ferrijs_test_runner::runner", failures, "max failures reached, stopping");
-      self.stop();
-    }
+    self.failures.count();
   }
 
   /// Queue `group` after what is queued already.
@@ -153,7 +183,7 @@ impl Dispatcher {
   /// Whether a worker is to run nothing more.
   #[must_use]
   pub fn is_stopped(&self) -> bool {
-    self.is_stopped.load(Ordering::SeqCst)
+    self.is_stopped.load(Ordering::SeqCst) || self.failures.is_reached()
   }
 }
 

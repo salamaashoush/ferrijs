@@ -272,6 +272,28 @@ async fn enough_failures_stop_them() {
   assert_eq!(ran.told.last().unwrap(), "end 5: 2 passed 2 failed 0 flaky failed");
 }
 
+/// Whichever project they are of, the one after them does not begin.
+#[tokio::test]
+async fn failures_count_for_the_run_and_not_the_project() {
+  let project = |name: &str| ProjectConfig {
+    name: name.to_owned(),
+    ..ProjectConfig::default()
+  };
+  for (most, failed, asked) in [(1, 1, 1), (4, 4, 2)] {
+    let config = TestConfig {
+      projects: vec![project("one"), project("two")],
+      max_parallel_projects: 1,
+      max_failures: most,
+      ..config(1)
+    };
+    let ran = run(Way::Fails, config, CliOverrides::default()).await;
+    assert_eq!(ran.code, exit::FAILED);
+    assert_eq!(ran.asked.len(), asked);
+    let end = ran.told.last().unwrap();
+    assert!(end.contains(&format!(" {failed} failed")), "{end}");
+  }
+}
+
 #[tokio::test]
 async fn whatever_keeps_them_from_running_fails_the_run() {
   for (way, why) in [

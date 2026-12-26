@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ferrijs_test_runner::config::{CliOverrides, Retries, RetryStrategy, TestConfig};
+use ferrijs_test_runner::config::{CliOverrides, ProjectConfig, Retries, RetryStrategy, TestConfig};
 use ferrijs_test_runner::dispatcher::TestAssignment;
 use ferrijs_test_runner::fixture::{FixtureDef, FixturePool, FixtureScope};
 use ferrijs_test_runner::host::{
@@ -494,6 +494,27 @@ async fn max_failures_counts_tests_and_not_attempts() {
     "{:?}",
     ran.attempts()
   );
+}
+
+/// The projects are under way together, and take turns at the one worker there is.
+#[tokio::test]
+async fn max_failures_is_for_all_projects_together() {
+  let project = |name: &str| ProjectConfig {
+    name: name.to_owned(),
+    ..ProjectConfig::default()
+  };
+  let mut spec = Spec::new();
+  for name in ["a", "b", "c"] {
+    spec.fails("f", name, 9);
+  }
+  let ran = spec
+    .run(TestConfig {
+      projects: vec![project("one"), project("two")],
+      max_failures: 1,
+      ..config()
+    })
+    .await;
+  assert_eq!(ran.attempts().len(), 1, "{:?}", ran.attempts());
 }
 
 /// A host that writes down everything it is asked.
