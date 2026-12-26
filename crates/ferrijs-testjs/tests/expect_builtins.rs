@@ -361,9 +361,9 @@ test("attachments and errors", async ({}, info) => {
   let (failed, total) = Box::pin(run("ferrijs-testjs-rules", &[("rules.test.ts", spec)])).await;
   // One of each attempt that failed: the third at the first test passes.
   let expected = [
-    r#""covered": "Flaky net""#,
-    r#""covered": "Flaky net""#,
-    r#""not covered": "real""#,
+    r#""covered": "Error: Flaky net""#,
+    r#""covered": "Error: Flaky net""#,
+    r#""not covered": "Error: real""#,
   ];
   assert_eq!((failed, total), (expected.map(str::to_owned).to_vec(), 4));
 }

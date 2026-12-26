@@ -1,6 +1,6 @@
 //! `line` reporter — one self-rewriting status line for the whole run,
 //! with failures printed above it as they happen. Mirrors Playwright's
-//! `/tmp/playwright/packages/playwright/src/reporters/line.ts`.
+//! `packages/playwright/src/reporters/line.ts`.
 //!
 //! On a TTY the status line is erased and redrawn in place, so a run of
 //! ten thousand tests scrolls nothing until something fails. Without a
@@ -9,28 +9,22 @@
 
 use std::fmt::Write as _;
 
-use crate::config::ReportSlowTestsConfig;
 use crate::model::{TestOutcomeKind, TestStatus};
-use crate::reporter::base::{self, Out, ResultCollector, Screen};
+use crate::reporter::term::{Term, fit, running_key, will_retry};
 use crate::reporter::{Reporter, ReporterEvent};
 
-/// Move up one line and clear it — how the status line is replaced.
+/// Move up one line and clear it: how the status line is replaced.
 const ERASE_LINE: &str = "\u{1b}[1A\u{1b}[2K";
 
 pub struct LineReporter {
-  /// Where this reporter writes. Redirectable so a test can read
-  /// back exactly what a run would have printed.
-  out: Out,
-  screen: Screen,
-  collector: ResultCollector,
-  slow_tests_config: Option<ReportSlowTestsConfig>,
-  total: usize,
+  term: Term,
   current: usize,
   failures: usize,
-  /// Whether a status line is on screen and must be erased before
-  /// anything else is written.
+  /// A status line is on screen and must be erased before anything else is
+  /// written.
   line_pending: bool,
-  tty: bool,
+  /// Those that run now, by [`running_key`]. A skipped test ends without a start.
+  running: rustc_hash::FxHashSet<String>,
   /// Test the last streamed output chunk belonged to, so consecutive
   /// chunks from one test share a header.
   last_output_test: Option<String>,
@@ -38,39 +32,21 @@ pub struct LineReporter {
 
 impl LineReporter {
   #[must_use]
-  pub fn new() -> Self {
+  pub const fn new(term: Term) -> Self {
     Self {
-      screen: Screen::detect(),
-      collector: ResultCollector::new(),
-      slow_tests_config: Some(ReportSlowTestsConfig::default()),
-      total: 0,
+      term,
       current: 0,
       failures: 0,
       line_pending: false,
-      tty: console::Term::stdout().is_term(),
-      out: Out::default(),
+      running: rustc_hash::FxHashSet::with_hasher(rustc_hash::FxBuildHasher),
       last_output_test: None,
     }
-  }
-
-  #[must_use]
-  pub fn with_slow_tests_config(mut self, config: Option<ReportSlowTestsConfig>) -> Self {
-    self.slow_tests_config = config;
-    self
-  }
-
-  /// Render as if writing to a pipe: no colors, no cursor movement.
-  #[must_use]
-  pub fn with_plain_screen(mut self) -> Self {
-    self.screen = Screen::plain();
-    self.tty = false;
-    self
   }
 
   /// The escape that takes back the status line, when there is one to
   /// take back and a terminal that understands it.
   fn erase(&mut self) -> &'static str {
-    if self.tty && self.line_pending {
+    if self.term.screen().tty && self.line_pending {
       self.line_pending = false;
       ERASE_LINE
     } else {
@@ -78,44 +54,39 @@ impl LineReporter {
     }
   }
 
+  fn next_test(&mut self, title: &str, retry: u32) {
+    self.current += 1;
+    let line = self.status_line(title, retry);
+    self.term.out.write_raw(&line);
+  }
+
   fn status_line(&mut self, title: &str, retry: u32) -> String {
     let erase = self.erase();
+    let screen = self.term.screen();
     let retries = if retry > 0 { " (retries)" } else { "" };
-    let prefix = format!("[{}/{}]{retries} ", self.current, self.total);
-    let suffix = if retry > 0 {
-      self.screen.yellow(&format!(" (retry #{retry})"))
-    } else {
-      String::new()
+    let prefix = format!("[{}/{}]{retries} ", self.current, self.term.collector.run.total_tests);
+    let suffix = match retry {
+      0 => String::new(),
+      retry => screen.yellow(&format!(" (retry #{retry})")),
     };
-    let width = self.screen.width.saturating_sub(prefix.chars().count());
-    let fitted = base::truncate_chars(title, width.max(10));
+    let text = format!("{title}{suffix}");
+    let text = if screen.tty {
+      fit(&text, screen.width.saturating_sub(prefix.len()))
+    } else {
+      std::borrow::Cow::Borrowed(text.as_str())
+    };
     self.line_pending = true;
-    format!("{erase}{prefix}{fitted}{suffix}\n")
-  }
-}
-
-impl LineReporter {
-  /// Send this reporter's output to `out` instead of stdout.
-  #[must_use]
-  pub fn with_output(mut self, out: Out) -> Self {
-    self.out = out;
-    self
-  }
-}
-
-impl Default for LineReporter {
-  fn default() -> Self {
-    Self::new()
+    format!("{erase}{prefix}{text}\n")
   }
 }
 
 #[async_trait::async_trait]
 impl Reporter for LineReporter {
-  fn reads_preamble(&self) -> bool {
+  fn follows_steps(&self) -> bool {
     false
   }
 
-  fn follows_steps(&self) -> bool {
+  fn reads_preamble(&self) -> bool {
     false
   }
 
@@ -124,82 +95,73 @@ impl Reporter for LineReporter {
   }
 
   async fn on_event(&mut self, event: &ReporterEvent) {
-    self.collector.observe(event);
-    let screen = self.screen;
+    self.term.observe(event);
+    let screen = self.term.screen();
 
     match event {
-      ReporterEvent::RunStarted {
-        total_tests,
-        num_workers,
-        metadata,
+      ReporterEvent::RunStarted { .. } => self.term.out.write(&format!("{}\n", self.term.starting_message())),
+
+      ReporterEvent::TestStarted {
+        test_id,
+        project,
+        attempt,
         ..
       } => {
-        self.total = *total_tests;
-        self.out.write(&format!(
-          "{}\n",
-          base::starting_message(screen, *total_tests, *num_workers, metadata)
-        ));
-      },
-
-      ReporterEvent::TestStarted { test_id, attempt, .. } => {
-        self.current += 1;
-        let title = test_id.full_name();
-        let line = self.status_line(&title, attempt.saturating_sub(1));
-        self.out.write_raw(&line);
+        self.running.insert(running_key(test_id, project));
+        let tags = self.term.tags_of(test_id, project);
+        let title = self.term.style.title_of(test_id, project, tags);
+        self.next_test(&title, attempt.saturating_sub(1));
       },
 
       ReporterEvent::TestOutput(output) => {
-        let erase = self.erase().to_string();
-        let mut block = erase;
-        let name = output.test_id.full_name();
+        let mut block = self.erase().to_string();
+        let tags = self.term.tags_of(&output.test_id, &output.project);
+        let name = self.term.style.title_of(&output.test_id, &output.project, tags);
         if self.last_output_test.as_deref() != Some(name.as_str()) {
           let _ = writeln!(block, "{}", screen.dim(&name));
           self.last_output_test = Some(name);
         }
-        block.push_str(&output.text);
-        if !block.ends_with('\n') {
-          block.push('\n');
-        }
-        self.out.write_raw(&block);
+        self.term.out.write_raw(&block);
+        self.term.test_output(output);
       },
 
-      ReporterEvent::RunError { error } => {
-        let erase = self.erase().to_string();
-        self
-          .out
-          .write(&format!("{erase}{}\n", screen.red(&base::format_error(screen, error))));
+      ReporterEvent::RunError { error, .. } => {
+        let erase = self.erase();
+        let error = screen.red(&self.term.style.error(error));
+        self.term.out.write(&format!("{erase}{error}\n"));
       },
 
       ReporterEvent::TestFinished { outcome } => {
+        if !self
+          .running
+          .remove(&running_key(&outcome.test_id, &outcome.project_name))
+        {
+          let title = self.term.style.title(outcome);
+          self.next_test(&title, outcome.attempt.saturating_sub(1));
+        }
         // A failure only prints once the test is done retrying —
         // otherwise every attempt of a flaky test claims a number.
-        let will_retry = outcome.status.is_failure() && outcome.attempt < outcome.max_attempts;
-        if will_retry {
-          return;
-        }
-        let Some(record) = self.collector.record_of(outcome) else {
+        let Some(record) = self.term.collector.record_of(outcome).filter(|_| !will_retry(outcome)) else {
           return;
         };
-        let kind = record.outcome_kind();
-        if !matches!(kind, TestOutcomeKind::Unexpected | TestOutcomeKind::Flaky)
-          && outcome.status != TestStatus::Interrupted
-        {
+        let told = matches!(
+          record.outcome_kind(),
+          TestOutcomeKind::Unexpected | TestOutcomeKind::Flaky
+        );
+        if !told && outcome.status != TestStatus::Interrupted {
           return;
         }
         self.failures += 1;
-        let body = base::format_failure(screen, record, Some(self.failures));
-        let erase = self.erase().to_string();
-        self.out.write(&format!("{erase}{body}"));
+        let body = self.term.style.failure(record, Some(self.failures), false);
+        let erase = self.erase();
+        self.term.out.write(&format!("{erase}{body}"));
       },
 
+      // The failures already went out above the status line as each test
+      // ended; the epilogue only re-states the counts.
       ReporterEvent::RunFinished { .. } => {
-        let erase = self.erase().to_string();
-        // The failure bodies already went out above the status line as
-        // each test ended; the epilogue only re-states the counts.
-        self.out.write(&format!(
-          "{erase}{}",
-          base::epilogue(screen, &self.collector, self.slow_tests_config.as_ref(), false)
-        ));
+        let erase = self.erase();
+        self.term.out.write(&format!("{erase}{}", self.term.epilogue(false)));
       },
 
       _ => {},
@@ -214,6 +176,7 @@ mod tests {
 
   use super::*;
   use crate::model::{TestFailure, TestId, TestOutcome};
+  use crate::reporter::base::Out;
   use crate::reporter::{RunStatus, TestOutputEvent};
 
   fn id(name: &str) -> TestId {
@@ -242,6 +205,8 @@ mod tests {
       message: "card declined".into(),
       stack: None,
       diff: None,
+      snippet: None,
+      screenshot: None,
       error_context: None,
     };
     Arc::new(TestOutcome {
@@ -255,7 +220,7 @@ mod tests {
 
   async fn run(events: Vec<ReporterEvent>) -> String {
     let (out, held) = Out::buffer();
-    let mut reporter = LineReporter::new().with_plain_screen().with_output(out);
+    let mut reporter = LineReporter::new(Term::plain(out));
     reporter
       .on_event(&ReporterEvent::RunStarted {
         total_tests: 2,
@@ -283,12 +248,35 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn a_skipped_test_counts_though_it_never_starts() {
+    let (out, held) = Out::buffer();
+    let mut reporter = LineReporter::new(Term::plain(out));
+    let outcome = TestOutcome {
+      test_id: TestId {
+        file: "a.spec.ts".into(),
+        name: "gone".into(),
+        ..TestId::default()
+      },
+      status: TestStatus::Skipped,
+      ..TestOutcome::default()
+    };
+    reporter
+      .on_event(&ReporterEvent::TestFinished {
+        outcome: std::sync::Arc::new(outcome),
+      })
+      .await;
+    let text = held.lock().expect("the text").clone();
+    assert!(text.contains("[1/0] a.spec.ts › gone"), "{text}");
+  }
+
+  #[tokio::test]
   async fn the_status_line_counts_through_the_run() {
     let text = run(vec![
       ReporterEvent::TestStarted {
         project: String::new(),
         test_id: id("charges"),
         attempt: 1,
+        tags: Vec::new(),
         worker_id: 0,
       },
       ReporterEvent::TestFinished {
@@ -298,6 +286,7 @@ mod tests {
         project: String::new(),
         test_id: id("refunds"),
         attempt: 1,
+        tags: Vec::new(),
         worker_id: 0,
       },
       ReporterEvent::TestFinished {
@@ -306,8 +295,8 @@ mod tests {
     ])
     .await;
 
-    assert!(text.contains("[1/2] tests/pay.spec.ts > charges"), "{text}");
-    assert!(text.contains("[2/2] tests/pay.spec.ts > refunds"), "{text}");
+    assert!(text.contains("[1/2] tests/pay.spec.ts:11:1 › charges"), "{text}");
+    assert!(text.contains("[2/2] tests/pay.spec.ts:11:1 › refunds"), "{text}");
     // Without a TTY there is no cursor movement to garble a CI log.
     assert!(!text.contains('\u{1b}'), "no escapes off a terminal: {text:?}");
   }
@@ -318,6 +307,7 @@ mod tests {
       project: String::new(),
       test_id: id("charges"),
       attempt: 2,
+      tags: Vec::new(),
       worker_id: 0,
     }])
     .await;
@@ -374,7 +364,7 @@ mod tests {
     assert!(text.contains("talking to the gateway"), "{text}");
     assert!(text.contains("still going"), "{text}");
     assert_eq!(
-      text.matches("tests/pay.spec.ts > charges").count(),
+      text.matches("tests/pay.spec.ts:11:1 › charges").count(),
       1,
       "consecutive chunks share one header: {text}"
     );

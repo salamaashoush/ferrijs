@@ -413,7 +413,7 @@ impl TestRunner {
         plan,
       })
       .collect();
-    let preamble = crate::reporter::api::RunPreamble::build(&self.config, &project_plans);
+    let preamble = crate::reporter::api::RunPreamble::build(&self.config, &project_plans, true);
     self.reporters.preprocess(&preamble, &mut edits).await?;
     if edits.skip_sharding {
       // The reporter has taken sharding over itself.
@@ -787,7 +787,10 @@ impl TestRunner {
         num_workers,
         metadata: with_shuffle_seed(self.config.metadata.clone(), self.overrides.shuffle.as_deref()),
         start_time: std::time::SystemTime::now(),
-        preamble: bus.preamble(|| crate::reporter::api::RunPreamble::build(&self.config, &project_plans)),
+        preamble: bus.preamble(|with_tests| {
+          crate::reporter::api::RunPreamble::build(&self.config, &project_plans, with_tests)
+            .with_shard(self.overrides.shard.as_ref())
+        }),
       });
     }
     let run_start = Instant::now();
@@ -1408,7 +1411,10 @@ impl TestRunner {
         num_workers,
         metadata: self.run_metadata(),
         start_time: std::time::SystemTime::now(),
-        preamble: event_bus.preamble(|| crate::reporter::api::RunPreamble::build(&self.config, &project_plans)),
+        preamble: event_bus.preamble(|with_tests| {
+          crate::reporter::api::RunPreamble::build(&self.config, &project_plans, with_tests)
+            .with_shard(self.overrides.shard.as_ref())
+        }),
       });
     }
 
@@ -1527,7 +1533,7 @@ impl TestRunner {
 
     WorkersRun {
       attempt_history,
-      infrastructure_failed: join_workers(worker_handles, event_bus).await,
+      infrastructure_failed: join_workers(worker_handles, event_bus, &self.config).await,
     }
   }
 
@@ -1594,6 +1600,7 @@ impl TestRunner {
       // no output at all, the reason only reachable through RUST_LOG.
       event_bus.emit(ReporterEvent::RunError {
         error: Box::new(crate::model::TestFailure::msg(format!("Invalid fixtures: {e}"))),
+        worker_info: None,
       });
       return Err(ExecuteSummary {
         exit_code: exit::FAILED,
@@ -1671,6 +1678,7 @@ impl TestRunner {
         stack: e.stack,
         ..crate::model::TestFailure::msg("")
       }),
+      worker_info: None,
     });
     event_bus.emit(ReporterEvent::RunFinished {
       total: total_tests,
@@ -1716,6 +1724,7 @@ impl TestRunner {
       tracing::error!(target: "ferrijs_test::runner", "global teardown error: {error}");
       event_bus.emit(ReporterEvent::RunError {
         error: Box::new(error.context("global teardown failed")),
+        worker_info: None,
       });
     }
     has_failed
@@ -2106,20 +2115,37 @@ fn record_attempt(
   }
 }
 
-type WorkerHandle = tokio::task::JoinHandle<Vec<String>>;
+type WorkerHandle = tokio::task::JoinHandle<Vec<WorkerError>>;
+
+/// What a worker could not clean up.
+struct WorkerError {
+  worker: u32,
+  slot: u32,
+  message: String,
+}
 
 /// Wait for every worker to finish. Returns whether any failed to clean
 /// up, each failure reported on `event_bus` as a run error.
-async fn join_workers(worker_handles: Vec<WorkerHandle>, event_bus: &EventBus) -> bool {
+async fn join_workers(worker_handles: Vec<WorkerHandle>, event_bus: &EventBus, config: &TestConfig) -> bool {
   let mut infrastructure_failed = false;
   for handle in worker_handles {
-    let errors = handle.await.unwrap_or_else(|error| vec![error.to_string()]);
-    for error in errors {
+    let failed = match handle.await {
+      Ok(errors) => errors
+        .into_iter()
+        .map(|error| {
+          let worker = crate::reporter::api::worker_info(error.worker, error.slot, config);
+          (error.message, Some(Box::new(worker)))
+        })
+        .collect(),
+      Err(error) => vec![(error.to_string(), None)],
+    };
+    for (error, worker_info) in failed {
       infrastructure_failed = true;
       event_bus.emit(ReporterEvent::RunError {
         error: Box::new(crate::model::TestFailure::msg(format!(
           "worker cleanup failed: {error}"
         ))),
+        worker_info,
       });
     }
   }
@@ -2267,7 +2293,11 @@ impl WorkerSpawner {
           continue;
         }
         let exit = Box::pin(worker.run(work, &globals, group)).await;
-        errors.extend(exit.errors);
+        errors.extend(exit.errors.into_iter().map(|message| WorkerError {
+          worker: id,
+          slot: lease.index(),
+          message,
+        }));
         pending = exit.pending;
       }
       errors

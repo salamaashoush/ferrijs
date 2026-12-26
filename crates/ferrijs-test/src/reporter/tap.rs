@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 
 use crate::model::{TestOutcomeKind, TestStatus};
 use crate::reporter::base::{self, Out, ResultCollector, TestRecord};
+use crate::reporter::term::Style;
 use crate::reporter::{Reporter, ReporterEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +94,7 @@ fn point(record: &TestRecord, number: usize, pad: &str) -> String {
   } else {
     "ok"
   };
-  let title = base::format_test_title(last);
+  let title = Style::new(base::Screen::plain()).title(last);
   let directive = match kind {
     TestOutcomeKind::Skipped => " # SKIP".to_string(),
     // A flaky test passed, but silently dropping that fact loses the
@@ -110,7 +111,9 @@ fn point(record: &TestRecord, number: usize, pad: &str) -> String {
     let _ = writeln!(
       out,
       "{pad}  message: {}",
-      yaml_scalar(&base::strip_ansi(error.map_or("test failed", |e| e.message.as_str())))
+      yaml_scalar(&base::strip_ansi(
+        &error.map_or("test failed".into(), crate::model::TestFailure::headline)
+      ))
     );
     let _ = writeln!(out, "{pad}  severity: fail");
     if let Some(location) = location {
@@ -155,11 +158,11 @@ fn yaml_scalar(text: &str) -> String {
 
 #[async_trait::async_trait]
 impl Reporter for TapReporter {
-  fn reads_preamble(&self) -> bool {
+  fn follows_steps(&self) -> bool {
     false
   }
 
-  fn follows_steps(&self) -> bool {
+  fn reads_preamble(&self) -> bool {
     false
   }
 
@@ -171,7 +174,7 @@ impl Reporter for TapReporter {
     self.collector.observe(event);
     // A bail-out has to reach the consumer immediately: a run that dies
     // never reaches `finalize`.
-    if let ReporterEvent::RunError { error } = event {
+    if let ReporterEvent::RunError { error, .. } = event {
       self.out.write(&format!("Bail out! {}", one_line(&error.message)));
     }
   }
@@ -207,6 +210,8 @@ mod tests {
           message: message.into(),
           stack: Some("at spec.ts:7:1".into()),
           diff: None,
+          snippet: None,
+          screenshot: None,
           error_context: None,
         }),
         ..Default::default()

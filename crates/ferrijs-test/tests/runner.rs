@@ -43,7 +43,7 @@ impl Reporter for Results {
   async fn on_event(&mut self, event: &ReporterEvent) {
     match event {
       ReporterEvent::TestFinished { outcome } => self.0.lock().unwrap().push(Arc::clone(outcome)),
-      ReporterEvent::RunError { error } => self.1.say(format!("run error: {}", error.message)),
+      ReporterEvent::RunError { error, .. } => self.1.say(format!("run error: {}", error.message)),
       _ => {},
     }
   }

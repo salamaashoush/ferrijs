@@ -487,6 +487,17 @@ pub struct ReporterConfig {
   pub options: BTreeMap<String, serde_json::Value>,
 }
 
+impl ReporterConfig {
+  /// The reporter of this name, as it comes.
+  #[must_use]
+  pub fn named(name: impl Into<String>) -> Self {
+    Self {
+      name: name.into(),
+      options: BTreeMap::new(),
+    }
+  }
+}
+
 /// Accepts both spellings of a reporter entry:
 ///
 /// ```toml

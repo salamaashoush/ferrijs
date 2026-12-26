@@ -60,7 +60,7 @@ pub use ferrijs_test::snapshot_path::SnapshotName;
 pub use ferrijs_test::step::{StepOutcome, StepSpec};
 
 pub trait ExpectHost: Send + Sync {
-  fn record_soft_error(&self, message: String, diff: Option<String>, error_context: Option<String>);
+  fn record_soft_error(&self, failure: ferrijs_test::TestFailure);
   fn errors(&self) -> Vec<String>;
   fn open_step_now(&self, spec: StepSpec, nests: bool) -> Option<String>;
   fn close_step_now(&self, step_id: &str, outcome: StepOutcome);
@@ -80,10 +80,10 @@ pub(super) enum ActiveExpectHost {
 }
 
 impl ActiveExpectHost {
-  pub(super) fn record_soft_error(&self, message: String, diff: Option<String>, error_context: Option<String>) {
+  pub(super) fn record_soft_error(&self, failure: ferrijs_test::TestFailure) {
     match self {
-      Self::Custom(h) => h.record_soft_error(message, diff, error_context),
-      Self::Bridge(b) => b.record_soft_error(message, diff, error_context),
+      Self::Custom(h) => h.record_soft_error(failure),
+      Self::Bridge(b) => b.record_soft_error(failure),
     }
   }
 
@@ -662,7 +662,12 @@ fn report_with<'js>(
   if err.soft
     && let Some(host) = optional_expect_host(ctx)
   {
-    host.record_soft_error(assertion_text(&err), err.diff, err.error_context);
+    host.record_soft_error(ferrijs_test::TestFailure {
+      name: Some("Error".to_owned()),
+      stack: stack.map(|stack| ferrijs::source_map::remap_stack(ctx, stack)),
+      error_context: err.error_context.clone(),
+      ..ferrijs_test::TestFailure::msg(assertion_text(&err))
+    });
     return Ok(());
   }
   Err(assertion_error(ctx, err, stack, result))

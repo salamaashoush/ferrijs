@@ -48,7 +48,7 @@ pub trait TestHostBridge: crate::step::StepDriver {
   /// Record a soft assertion failure. Synchronous: the value matchers
   /// have no `await` to spend, and the rule that a soft failure is
   /// recorded rather than thrown lives in `ferrijs_expect::soft`.
-  fn record_soft_error(&self, message: String, diff: Option<String>, error_context: Option<String>);
+  fn record_soft_error(&self, failure: crate::model::TestFailure);
   fn set_skip(&self, reason: Option<String>);
   fn set_expected_failure(&self);
   fn set_slow(&self);
@@ -124,6 +124,11 @@ pub trait SourceMap: Send + Sync {
   /// modules before falling back to the entry map.
   fn remap_file(&self, _file: &str, line: u32, column: u32) -> Option<(String, u32, u32)> {
     self.remap(line, column)
+  }
+
+  /// A stack with the original positions in place of those in the executed code.
+  fn resolve_stack(&self, stack: &str) -> String {
+    stack.to_owned()
   }
 }
 

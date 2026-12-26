@@ -138,10 +138,7 @@ impl<'js> TestInfoJs {
 /// Playwright's `TestInfoError`, whose message starts with the class of the error.
 fn shown_error<'js>(ctx: &Ctx<'js>, error: &TestFailure) -> rquickjs::Result<Object<'js>> {
   let shown = Object::new(ctx.clone())?;
-  match &error.name {
-    Some(name) => shown.set("message", format!("{name}: {}", error.message))?,
-    None => shown.set("message", error.message.as_str())?,
-  }
+  shown.set("message", error.headline().as_ref())?;
   if let Some(stack) = &error.stack {
     shown.set("stack", stack.as_str())?;
   }

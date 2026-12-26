@@ -1,6 +1,6 @@
 //! `github` reporter — GitHub Actions workflow annotations for every
 //! failure, plus a run-summary notice and slow-file warnings. Mirrors
-//! `/tmp/playwright/packages/playwright/src/reporters/github.ts`.
+//! `packages/playwright/src/reporters/github.ts`.
 //!
 //! Annotations point at the line the error actually came from (parsed
 //! out of the stack), not at the test's declaration — a failure ten
@@ -9,9 +9,9 @@
 
 use async_trait::async_trait;
 
-use super::base::{self, Out, ResultCollector, Screen};
+use super::base::{self, Screen};
+use super::term::{Term, will_retry};
 use super::{Reporter, ReporterEvent};
-use crate::config::ReportSlowTestsConfig;
 use crate::model::{TestOutcomeKind, TestStatus};
 
 /// GitHub Actions reporter. Wraps a delegate (typically the terminal
@@ -21,15 +21,12 @@ use crate::model::{TestOutcomeKind, TestStatus};
 /// The delegate is preserved so users get human-readable output AND
 /// CI annotations from the same `--reporter github` flag.
 pub struct GithubReporter {
-  /// Where the annotations go. Redirectable so a test can read them back.
-  out: Out,
   delegate: Box<dyn Reporter>,
-  collector: ResultCollector,
-  slow_tests_config: Option<ReportSlowTestsConfig>,
+  /// What the annotations are made from. They are read by a machine, never
+  /// by a terminal.
+  term: Term,
   enabled: bool,
   failed_count: usize,
-  /// Annotations are read by a machine, never by a terminal.
-  screen: Screen,
 }
 
 impl GithubReporter {
@@ -38,36 +35,20 @@ impl GithubReporter {
   /// the reporter is a transparent passthrough so local runs aren't
   /// polluted with annotation lines.
   #[must_use]
-  pub fn new(delegate: Box<dyn Reporter>) -> Self {
-    let enabled = std::env::var("GITHUB_ACTIONS").is_ok();
+  pub fn new(delegate: Box<dyn Reporter>, mut term: Term) -> Self {
+    term.style.screen = Screen::plain();
     Self {
-      out: Out::default(),
       delegate,
-      collector: ResultCollector::new(),
-      slow_tests_config: Some(ReportSlowTestsConfig::default()),
-      enabled,
+      term,
+      enabled: std::env::var("GITHUB_ACTIONS").is_ok(),
       failed_count: 0,
-      screen: Screen::plain(),
     }
-  }
-
-  /// Send the annotations to `out` instead of stdout.
-  #[must_use]
-  pub fn with_output(mut self, out: Out) -> Self {
-    self.out = out;
-    self
   }
 
   /// Force the annotations on/off — for tests.
   #[must_use]
   pub fn with_enabled(mut self, enabled: bool) -> Self {
     self.enabled = enabled;
-    self
-  }
-
-  #[must_use]
-  pub fn with_slow_tests_config(mut self, config: Option<ReportSlowTestsConfig>) -> Self {
-    self.slow_tests_config = config;
     self
   }
 
@@ -87,7 +68,7 @@ impl GithubReporter {
   }
 
   fn log(&self, kind: &str, message: &str, options: &[(&str, String)]) {
-    self.out.write(&Self::command(kind, message, options));
+    self.term.out.write(&Self::command(kind, message, options));
   }
 
   /// Path as the workflow sees it: relative to `GITHUB_WORKSPACE` when
@@ -104,14 +85,14 @@ impl GithubReporter {
 
   fn annotate_failures(&mut self, key: &base::TestKey) {
     for line in self.failure_commands(key) {
-      self.out.write(&line);
+      self.term.out.write(&line);
     }
   }
 
   /// The `::error` lines one finished test contributes — one per error
   /// of each attempt, pointing at the frame that threw.
   fn failure_commands(&mut self, key: &base::TestKey) -> Vec<String> {
-    let Some(record) = self.collector.record_by_key(key) else {
+    let Some(record) = self.term.collector.record_by_key(key) else {
       return Vec::new();
     };
     match record.outcome_kind() {
@@ -126,8 +107,8 @@ impl GithubReporter {
 
     self.failed_count += 1;
     let index = self.failed_count;
-    let title = base::format_test_title(record.last());
-    let header = base::format_test_header(self.screen, record, "  ", Some(index), true);
+    let title = self.term.style.title(record.last());
+    let header = self.term.style.header(record, "  ", Some(index), true);
     let mut annotations: Vec<(String, String, usize, usize)> = Vec::new();
     for attempt in &record.attempts {
       for error in base::attempt_errors(attempt) {
@@ -137,7 +118,7 @@ impl GithubReporter {
         } else {
           String::new()
         };
-        let body = format!("{header}{retry}\n{}", base::format_error(self.screen, error));
+        let body = format!("{header}{retry}\n{}", self.term.style.error(error));
         annotations.push((body, location.file, location.line, location.column));
       }
     }
@@ -159,35 +140,34 @@ impl GithubReporter {
   }
 
   fn annotate_summary(&self) {
-    for line in base::slow_test_lines(self.screen, &self.collector, self.slow_tests_config.as_ref()) {
-      let trimmed = line.trim();
-      if let Some(rest) = trimmed.strip_prefix("Slow test file: ") {
-        let file = rest.split(" (").next().unwrap_or(rest).to_string();
-        self.log(
-          "warning",
-          trimmed,
-          &[
-            ("title", "Slow Test".to_string()),
-            ("file", Self::workspace_path(&file)),
-          ],
-        );
-      }
+    for (file, took) in self.term.slow_files() {
+      let path = Self::workspace_path(file.rsplit(" › ").next().unwrap_or(&file));
+      let message = format!("{path} took {}", base::ms_to_string(took));
+      self.log(
+        "warning",
+        &message,
+        &[("title", "Slow Test".to_string()), ("file", path)],
+      );
     }
-    let summary = base::summary_message(self.screen, &self.collector);
+    let summary = self.term.summary();
     if !summary.trim().is_empty() {
-      self.log("notice", &summary, &[("title", "Test Run Summary".to_string())]);
+      self.log(
+        "notice",
+        &summary,
+        &[("title", format!("{} run summary", super::product().name))],
+      );
     }
   }
 }
 
 #[async_trait]
 impl Reporter for GithubReporter {
-  fn reads_preamble(&self) -> bool {
-    false
-  }
-
   fn follows_steps(&self) -> bool {
     self.delegate.follows_steps()
+  }
+
+  fn reads_preamble(&self) -> bool {
+    self.delegate.reads_preamble()
   }
 
   fn prints_to_stdio(&self) -> bool {
@@ -196,18 +176,18 @@ impl Reporter for GithubReporter {
 
   async fn on_event(&mut self, event: &ReporterEvent) {
     if self.enabled {
-      self.collector.observe(event);
+      self.term.observe(event);
       match event {
         ReporterEvent::TestFinished { outcome } => {
           // Wait until the test is done retrying, so a flaky test
           // produces one annotation group and not one per attempt.
-          if !(outcome.status.is_failure() && outcome.attempt < outcome.max_attempts) {
+          if !will_retry(outcome) {
             let key = base::TestKey::of(outcome);
             self.annotate_failures(&key);
           }
         },
-        ReporterEvent::RunError { error } => {
-          let message = base::format_error(self.screen, error);
+        ReporterEvent::RunError { error, .. } => {
+          let message = self.term.style.error(error);
           let location = base::failure_location(error, &crate::model::TestId::default());
           self.log(
             "error",
@@ -248,6 +228,7 @@ mod tests {
 
   use super::*;
   use crate::model::{TestFailure, TestId, TestOutcome};
+  use crate::reporter::base::Out;
   use crate::reporter::empty::EmptyReporter;
 
   fn failing() -> Arc<TestOutcome> {
@@ -256,6 +237,8 @@ mod tests {
       message: "Error: expect(received).toBe(expected)\n100% off".into(),
       stack: Some("    at check (tests/pay.spec.ts:88:13)".into()),
       diff: None,
+      snippet: None,
+      screenshot: None,
       error_context: None,
     };
     Arc::new(TestOutcome {
@@ -278,7 +261,7 @@ mod tests {
 
   #[tokio::test]
   async fn an_annotation_points_at_the_throwing_frame() {
-    let mut reporter = GithubReporter::new(Box::new(EmptyReporter)).with_enabled(true);
+    let mut reporter = GithubReporter::new(Box::new(EmptyReporter), Term::plain(Out::default())).with_enabled(true);
     let outcome = failing();
     reporter
       .on_event(&ReporterEvent::TestFinished {
@@ -312,7 +295,7 @@ mod tests {
 
   #[tokio::test]
   async fn a_passing_test_is_not_annotated() {
-    let mut reporter = GithubReporter::new(Box::new(EmptyReporter)).with_enabled(true);
+    let mut reporter = GithubReporter::new(Box::new(EmptyReporter), Term::plain(Out::default())).with_enabled(true);
     let outcome = Arc::new(TestOutcome {
       test_id: TestId {
         repeat_each_index: 0,

@@ -81,6 +81,24 @@
 - **`ConfigDocument::made_by`** is for a host with a config of its own.
 - **`testInfo.errors`** has objects with a `message` and a `stack`, where it had texts, and
   what was thrown as well as what soft assertions found.
+- **Reporters.** `list`, `line`, `dot`, `github`, `json` and `junit` say what Playwright's
+  say. `terminal` is now `list`. New are `failures`, `teamcity`, and, behind the `reports`
+  feature, `allure`, `ctrf`, `markdown` and `perfetto`. The `shards` feature has `blob` and
+  `stream` and merges the reports of shards. `set_product` gives them the name, the version
+  and the environment prefix of the runner that is built on this one.
+- **`TestFailure`** has a `snippet`, the source around the failure, and a `screenshot` for a
+  host that has one. `TestFailure::headline` is the message with the class of the error
+  before it, which reports now show.
+- **`ExpectedStatus::Skip`** is a test that was told not to run. One that another kept from
+  running is counted as "did not run".
+- **`record_soft_error`** of `TestHostBridge` and `ExpectHost` takes a `TestFailure`, which
+  says where the assertion is.
+- **`TestId::column`** is known for tests in JavaScript. It is where the call starts, where
+  Playwright names its parenthesis.
+- **`ReporterEvent`**: `TestStarted` has the test's `tags`, `RunError` the worker it came
+  from. `TestPlan::documents` goes to reporters as it is.
+- **A listing** has the tests in the order they are declared, by file. `print_terse` writes
+  one name a line, for a tool that runs them one by one.
 
 ### Scripts
 

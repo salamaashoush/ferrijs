@@ -109,6 +109,7 @@ impl Worker {
       test_id: test.id.clone(),
       project: self.project().to_owned(),
       attempt: assignment.attempt,
+      tags: crate::reporter::api::tags(&test.annotations),
       worker_id: self.id,
     });
 
@@ -462,7 +463,13 @@ impl Worker {
 
     let status = verdict.status;
     let has_failed = status.is_failure() || is_unexpected(status);
-    let (error, errors) = verdict.into_errors(info, expected_status);
+    let (mut error, mut errors) = verdict.into_errors(info, expected_status);
+    for failure in &mut errors {
+      self.sources.excerpt(failure);
+    }
+    if let Some((error, first)) = error.as_mut().zip(errors.first()) {
+      error.snippet.clone_from(&first.snippet);
+    }
     let granted = if has_failed {
       self.retries_of(test).granted(&errors)
     } else {
@@ -488,7 +495,11 @@ impl Worker {
       stdout: output.stdout,
       stderr: output.stderr,
       annotations,
-      expected_status,
+      expected_status: if status == TestStatus::Skipped {
+        ExpectedStatus::Skip
+      } else {
+        expected_status
+      },
       timeout: *run.modifiers.timeout_updates.borrow(),
       ..self.outcome_of(assignment, run.started_at)
     });

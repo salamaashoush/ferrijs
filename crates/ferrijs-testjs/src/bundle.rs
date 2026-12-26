@@ -101,6 +101,10 @@ impl BundleSourceMap {
 }
 
 impl ferrijs_test::host::SourceMap for BundleSourceMap {
+  fn resolve_stack(&self, stack: &str) -> String {
+    self.resolve_stack(stack)
+  }
+
   fn remap(&self, line: u32, column: u32) -> Option<(String, u32, u32)> {
     let (src, src_line, src_col) = self.bundle.remap(line, column)?;
     Some((resolve_source(&self.cwd, &src).display().to_string(), src_line, src_col))

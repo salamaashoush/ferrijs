@@ -44,7 +44,15 @@ impl TestId {
   /// `describe` per segment, joined for display with ` > `.
   #[must_use]
   pub fn full_name(&self) -> String {
-    self.title_path().join(" > ")
+    let mut name =
+      String::with_capacity(self.file.len() + self.suite.as_ref().map_or(0, String::len) + self.name.len() + 8);
+    for (index, title) in self.titles().enumerate() {
+      if index > 0 {
+        name.push_str(" > ");
+      }
+      name.push_str(title);
+    }
+    name
   }
 
   #[must_use]
@@ -76,15 +84,20 @@ impl TestId {
   /// which would otherwise print twice.
   #[must_use]
   pub fn title_path(&self) -> Vec<String> {
-    let mut titles = vec![self.file.clone()];
-    if let Some(suite) = &self.suite
-      && *suite != self.file
-    {
-      let path = suite.strip_prefix(&format!("{}::", self.file)).unwrap_or(suite);
-      titles.extend(path.split("::").map(ToString::to_string));
-    }
-    titles.push(self.name.clone());
-    titles
+    self.titles().map(ToOwned::to_owned).collect()
+  }
+
+  /// [`Self::title_path`] without a copy of it.
+  pub fn titles(&self) -> impl Iterator<Item = &str> {
+    let suites = self.suite.as_deref().filter(|suite| *suite != self.file).map(|suite| {
+      let inside = suite
+        .strip_prefix(self.file.as_str())
+        .and_then(|rest| rest.strip_prefix("::"));
+      inside.unwrap_or(suite).split("::")
+    });
+    std::iter::once(self.file.as_str())
+      .chain(suites.into_iter().flatten())
+      .chain(std::iter::once(self.name.as_str()))
   }
 
   /// The file as identity sees it: relative to the config root once the
@@ -106,8 +119,11 @@ impl TestId {
   pub fn stable_id(&self, project: &str) -> String {
     let file = self.anchored_file();
     let file_id = file_digest(file);
-    let titles = self.title_path();
-    let mut expression = format!("[project={project}]{file}\u{1e}{}", titles[1..].join("\u{1e}"));
+    let mut expression = format!("[project={project}]{file}");
+    for title in self.titles().skip(1) {
+      expression.push('\u{1e}');
+      expression.push_str(title);
+    }
     if self.repeat_each_index > 0 {
       use std::fmt::Write;
       let _ = write!(expression, " (repeat:{})", self.repeat_each_index);
@@ -332,6 +348,9 @@ pub struct TestPlan {
   pub suites: Vec<TestSuite>,
   /// Total test count (after filtering, before retry expansion).
   pub total_tests: usize,
+  /// What the tests were made of, where a front-end's reporters ask for it, as Cucumber's
+  /// ask for the messages of its features. Plans that share it share the `Arc`.
+  pub documents: Arc<[serde_json::Value]>,
   /// Shard info if sharding is active.
   pub shard: Option<ShardInfo>,
   /// Whether tests of one file may run at once where nothing says otherwise.
@@ -594,9 +613,7 @@ pub struct TestInfo {
   /// Optional suffix used to differentiate snapshot files between
   /// configurations. Mirrors Playwright's `testInfo.snapshotSuffix`.
   pub snapshot_suffix: Arc<Mutex<String>>,
-  /// Source column number where the test is declared. The TS / Rust
-  /// discovery layers don't parse columns yet, so this is `None` in
-  /// practice; surfaced for parity with Playwright's
+  /// The column the test is declared at, where its frontend knows it: Playwright's
   /// `testInfo.column`.
   pub column: Option<u32>,
   /// Snapshot of the project entry the test belongs to. Each test in
@@ -740,6 +757,8 @@ impl ferrijs_expect::SoftSink for TestInfo {
       message: failure.message.clone(),
       stack: failure.location.map(|l| l.to_string()),
       diff: failure.diff.clone(),
+      snippet: None,
+      screenshot: None,
       error_context: failure.error_context.clone(),
     });
   }
@@ -1804,6 +1823,8 @@ pub enum ExpectedStatus {
   #[default]
   Pass,
   Fail,
+  /// It is not to run.
+  Skip,
 }
 
 // ── Runtime Modifiers (shared between JS test body and Rust worker) ──
@@ -1956,6 +1977,7 @@ pub fn outcome_kind(attempts: &[TestStatus], expected: ExpectedStatus) -> TestOu
   let matches_expectation = |status: TestStatus| match expected {
     ExpectedStatus::Pass => matches!(status, TestStatus::Passed | TestStatus::Flaky | TestStatus::Skipped),
     ExpectedStatus::Fail => matches!(status, TestStatus::Failed | TestStatus::TimedOut),
+    ExpectedStatus::Skip => status == TestStatus::Skipped,
   };
   if !matches_expectation(last) {
     return TestOutcomeKind::Unexpected;
@@ -2079,6 +2101,10 @@ pub struct TestFailure {
   pub message: String,
   pub stack: Option<String>,
   pub diff: Option<String>,
+  /// The source around where it was thrown.
+  pub snippet: Option<String>,
+  /// A PNG of what there was to see when it failed, from a host that has something to show.
+  pub screenshot: Option<Vec<u8>>,
   /// What the subject looked like where an `expect` failed, when the host
   /// can describe it: Playwright's `TestInfoError.errorContext`.
   pub error_context: Option<String>,
@@ -2095,6 +2121,15 @@ impl fmt::Display for TestFailure {
 }
 
 impl TestFailure {
+  /// The message after the class of the error, as Playwright has it: `TypeError: no`.
+  #[must_use]
+  pub fn headline(&self) -> std::borrow::Cow<'_, str> {
+    match &self.name {
+      Some(name) if !self.message.starts_with(name.as_str()) => format!("{name}: {}", self.message).into(),
+      _ => self.message.as_str().into(),
+    }
+  }
+
   /// A failure carrying only a message: what `throw new Error(message)`
   /// is in a Playwright test.
   #[must_use]
@@ -2104,6 +2139,8 @@ impl TestFailure {
       message: message.to_string(),
       stack: None,
       diff: None,
+      snippet: None,
+      screenshot: None,
       error_context: None,
     }
   }
@@ -2153,6 +2190,8 @@ where
         message: assertion.message,
         stack: assertion.location.map(|loc| format!("at {loc}")),
         diff: assertion.diff,
+        snippet: None,
+        screenshot: None,
         error_context: assertion.error_context,
       };
     }

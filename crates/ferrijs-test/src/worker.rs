@@ -21,7 +21,7 @@ use crate::config::{RetryStrategy, TestConfig};
 use crate::dispatcher::{Dispatcher, RosterPlace, TestAssignment, TestGroup, WorkQueue};
 use crate::fixture::{FixturePool, FixtureScope};
 use crate::host::WorkerHost;
-use crate::model::{TestCase, TestFailure, TestOutcome, TestStatus};
+use crate::model::{ExpectedStatus, TestCase, TestFailure, TestOutcome, TestStatus};
 use crate::reporter::{EventBus, ReporterEvent};
 use crate::runner::RunStop;
 use crate::scope::{ScopeLifetime, SuiteScope};
@@ -106,6 +106,7 @@ pub struct Worker {
   snapshot_dir: std::path::PathBuf,
   watchdog: Arc<Watchdog>,
   interrupted: Interrupted,
+  sources: crate::code_frame::Sources,
 }
 
 /// The end of the run, waited for once and not anew in each phase of each test: every wait
@@ -228,6 +229,7 @@ impl Worker {
       snapshot_dir: snapshot_dir(config),
       watchdog: Arc::default(),
       interrupted: Interrupted::new(means.stop.clone()),
+      sources: crate::code_frame::Sources::default(),
       means,
     }
   }
@@ -434,6 +436,11 @@ impl Worker {
   fn skipped(&self, assignment: &TestAssignment) -> Arc<TestOutcome> {
     let outcome = Arc::new(TestOutcome {
       status: TestStatus::Skipped,
+      expected_status: if verdict::should_skip(&assignment.test, &self.config().use_options) {
+        ExpectedStatus::Skip
+      } else {
+        assignment.test.expected_status
+      },
       ..self.outcome_of(assignment, SystemTime::now())
     });
     self.emit(|| ReporterEvent::TestFinished {

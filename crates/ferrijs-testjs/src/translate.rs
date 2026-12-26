@@ -44,20 +44,20 @@ impl<'a> Sources<'a> {
     }
   }
 
-  fn place(&self, file: &str, line: u32, col: u32) -> Option<(String, u32)> {
-    let (source, line, _) = crate::bundle::remap_frame(self.bundle, file, line, col)?;
+  fn place(&self, file: &str, line: u32, col: u32) -> Option<(String, u32, u32)> {
+    let (source, line, col) = crate::bundle::remap_frame(self.bundle, file, line, col)?;
     if let Some(shown) = self.known.borrow().get(&source) {
-      return Some((shown.clone(), line));
+      return Some((shown.clone(), line, col));
     }
     let path = resolve_source(self.cwd, &source);
     let from = self.process_dir.as_deref().unwrap_or(self.cwd);
     let shown = path.strip_prefix(from).unwrap_or(&path).display().to_string();
     self.known.borrow_mut().insert(source, shown.clone());
-    Some((shown, line))
+    Some((shown, line, col))
   }
 
   fn file(&self, file: &str, line: u32, col: u32) -> Option<String> {
-    self.place(file, line, col).map(|(file, _)| file)
+    self.place(file, line, col).map(|(file, ..)| file)
   }
 }
 
@@ -286,6 +286,8 @@ impl Realm {
       },
       stack,
       diff: None,
+      snippet: None,
+      screenshot: None,
       error_context,
     }
   }
@@ -590,6 +592,15 @@ fn resolve_meta(scope: &Scope, test: &CollectedTest) -> TestMeta {
     }
     annotations.extend(lower_annotation(a));
   }
+  let is_skip = |annotation: &TestAnnotation| {
+    matches!(
+      annotation,
+      TestAnnotation::Skip { condition: None, .. } | TestAnnotation::Fixme { condition: None, .. }
+    )
+  };
+  if annotations.iter().any(is_skip) {
+    expected_status = ExpectedStatus::Skip;
+  }
   TestMeta {
     annotations,
     expected_status,
@@ -778,7 +789,7 @@ impl Lowering<'_> {
 
   fn test(&mut self, index: usize) -> anyhow::Result<()> {
     let test = &self.collected.tests[index];
-    let (file, line) = self
+    let (file, line, column) = self
       .sources
       .place(&test.file, test.line, test.col)
       .ok_or_else(|| anyhow::anyhow!("test `{}` has no source-mapped location", test.title))?;
@@ -799,6 +810,7 @@ impl Lowering<'_> {
       suite: Some(suite),
       name: test.title.clone(),
       line: Some(line as usize),
+      column: Some(column as usize),
       ..TestId::default()
     };
     let tags = meta.annotations.iter().filter_map(|annotation| match annotation {

@@ -12,6 +12,7 @@ pub type Result<T> = std::result::Result<T, model::TestFailure>;
 
 pub mod artifacts;
 pub mod budget;
+pub mod code_frame;
 pub mod config;
 mod config_schema;
 pub mod discovery;

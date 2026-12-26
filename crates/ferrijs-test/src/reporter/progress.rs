@@ -6,70 +6,30 @@
 
 use std::fmt::Write as _;
 
-use crate::config::ReportSlowTestsConfig;
 use crate::model::{TestOutcomeKind, TestStatus};
-use crate::reporter::base::{self, Out, ResultCollector, Screen};
+use crate::reporter::base::TestRecord;
+use crate::reporter::term::{Term, will_retry};
 use crate::reporter::{Reporter, ReporterEvent};
 
 pub struct ProgressReporter {
-  /// Where this reporter writes. Redirectable so a test can read
-  /// back exactly what a run would have printed.
-  out: Out,
-  screen: Screen,
-  collector: ResultCollector,
-  slow_tests_config: Option<ReportSlowTestsConfig>,
+  term: Term,
   count: usize,
-  total: usize,
 }
 
 impl ProgressReporter {
   #[must_use]
-  pub fn new() -> Self {
-    Self {
-      screen: Screen::detect(),
-      collector: ResultCollector::new(),
-      slow_tests_config: Some(ReportSlowTestsConfig::default()),
-      count: 0,
-      out: Out::default(),
-      total: 0,
-    }
-  }
-
-  #[must_use]
-  pub fn with_slow_tests_config(mut self, config: Option<ReportSlowTestsConfig>) -> Self {
-    self.slow_tests_config = config;
-    self
-  }
-
-  #[must_use]
-  pub fn with_plain_screen(mut self) -> Self {
-    self.screen = Screen::plain();
-    self
-  }
-}
-
-impl ProgressReporter {
-  /// Send this reporter's output to `out` instead of stdout.
-  #[must_use]
-  pub fn with_output(mut self, out: Out) -> Self {
-    self.out = out;
-    self
-  }
-}
-
-impl Default for ProgressReporter {
-  fn default() -> Self {
-    Self::new()
+  pub const fn new(term: Term) -> Self {
+    Self { term, count: 0 }
   }
 }
 
 #[async_trait::async_trait]
 impl Reporter for ProgressReporter {
-  fn reads_preamble(&self) -> bool {
+  fn follows_steps(&self) -> bool {
     false
   }
 
-  fn follows_steps(&self) -> bool {
+  fn reads_preamble(&self) -> bool {
     false
   }
 
@@ -78,52 +38,33 @@ impl Reporter for ProgressReporter {
   }
 
   async fn on_event(&mut self, event: &ReporterEvent) {
-    self.collector.observe(event);
-    let screen = self.screen;
-
+    self.term.observe(event);
+    let screen = self.term.screen();
     match event {
-      ReporterEvent::RunStarted { total_tests, .. } => {
-        self.total = *total_tests;
-      },
-      ReporterEvent::RunError { error } => {
-        self
-          .out
-          .write(&format!("\n{}", screen.red(&base::format_error(screen, error))));
+      ReporterEvent::RunError { error, .. } => {
+        let error = screen.red(&self.term.style.error(error));
+        self.term.out.write(&format!("\n{error}"));
         self.count = 0;
       },
-      ReporterEvent::TestFinished { outcome } => {
-        if outcome.status.is_failure() && outcome.attempt < outcome.max_attempts {
-          return;
-        }
-        let kind = self
-          .collector
-          .record_of(outcome)
-          .map_or(TestOutcomeKind::Expected, base::TestRecord::outcome_kind);
-        let glyph = match kind {
-          TestOutcomeKind::Expected => screen.green("."),
-          TestOutcomeKind::Skipped => screen.dim("S"),
-          TestOutcomeKind::Flaky => screen.yellow("~"),
-          TestOutcomeKind::Unexpected => {
-            if outcome.status == TestStatus::Interrupted {
-              screen.red("!")
-            } else {
-              screen.red("F")
-            }
-          },
+      ReporterEvent::TestFinished { outcome } if !will_retry(outcome) => {
+        let record = self.term.collector.record_of(outcome);
+        let mut block = match record.map(TestRecord::outcome_kind) {
+          Some(TestOutcomeKind::Skipped) => screen.dim("S"),
+          Some(TestOutcomeKind::Flaky) => screen.yellow("~"),
+          Some(TestOutcomeKind::Unexpected) if outcome.status == TestStatus::Interrupted => screen.red("!"),
+          Some(TestOutcomeKind::Unexpected) => screen.red("F"),
+          Some(TestOutcomeKind::Expected) | None => screen.green("."),
         };
         self.count += 1;
-        let mut block = glyph;
         if self.count.is_multiple_of(80) {
-          let _ = writeln!(block, " {}", screen.dim(&format!("{}/{}", self.count, self.total)));
+          let total = self.term.collector.run.total_tests;
+          let _ = writeln!(block, " {}", screen.dim(&format!("{}/{total}", self.count)));
         }
-        self.out.write_raw(&block);
+        self.term.out.write_raw(&block);
       },
       ReporterEvent::RunFinished { .. } => {
         let lead = if self.count.is_multiple_of(80) { "\n" } else { "\n\n" };
-        self.out.write(&format!(
-          "{lead}{}",
-          base::epilogue(screen, &self.collector, self.slow_tests_config.as_ref(), true)
-        ));
+        self.term.out.write(&format!("{lead}{}", self.term.epilogue(true)));
       },
       _ => {},
     }
@@ -138,6 +79,7 @@ mod tests {
   use super::*;
   use crate::model::{ExpectedStatus, TestFailure, TestId, TestOutcome};
   use crate::reporter::RunStatus;
+  use crate::reporter::base::Out;
 
   fn outcome(name: &str, status: TestStatus) -> Arc<TestOutcome> {
     let failure = (status == TestStatus::Failed || status == TestStatus::TimedOut).then(|| TestFailure {
@@ -145,6 +87,8 @@ mod tests {
       message: format!("{name} broke"),
       stack: None,
       diff: None,
+      snippet: None,
+      screenshot: None,
       error_context: None,
     });
     Arc::new(TestOutcome {
@@ -167,7 +111,7 @@ mod tests {
 
   async fn run(events: Vec<ReporterEvent>) -> String {
     let (out, held) = Out::buffer();
-    let mut reporter = ProgressReporter::new().with_plain_screen().with_output(out);
+    let mut reporter = ProgressReporter::new(Term::plain(out));
     reporter
       .on_event(&ReporterEvent::RunStarted {
         total_tests: events.len(),

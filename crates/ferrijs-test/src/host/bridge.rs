@@ -179,17 +179,12 @@ impl TestHostBridge for InfoBridge {
     out
   }
 
-  fn record_soft_error(&self, message: String, diff: Option<String>, error_context: Option<String>) {
+  fn record_soft_error(&self, mut failure: TestFailure) {
+    failure.stack = failure.stack.map(|stack| self.source_map.resolve_stack(&stack));
     // One store: the test's own collector, which decides the outcome and
     // backs `testInfo.errors`. Recording is synchronous because a value
     // matcher has no `await` to spend.
-    self.test_info.add_soft_error(TestFailure {
-      name: Some("Error".to_owned()),
-      message,
-      stack: None,
-      diff,
-      error_context,
-    });
+    self.test_info.add_soft_error(failure);
   }
 
   fn set_skip(&self, reason: Option<String>) {
@@ -361,6 +356,7 @@ pub fn world_data(meta: WorldMeta<'_>) -> TestWorldData {
       expected_status: match meta.expected_status {
         ExpectedStatus::Pass => "passed".to_string(),
         ExpectedStatus::Fail => "failed".to_string(),
+        ExpectedStatus::Skip => "skipped".to_string(),
       },
       tags: meta.tags.to_vec(),
       output_dir: info.output_dir.display().to_string(),
@@ -387,6 +383,8 @@ fn record_missing_baseline(info: &TestInfo, soft: Option<String>) {
       message,
       stack: None,
       diff: None,
+      snippet: None,
+      screenshot: None,
       error_context: None,
     });
     info.forbid_retry();

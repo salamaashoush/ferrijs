@@ -22,11 +22,11 @@ impl RerunReporter {
 
 #[async_trait::async_trait]
 impl Reporter for RerunReporter {
-  fn reads_preamble(&self) -> bool {
+  fn follows_steps(&self) -> bool {
     false
   }
 
-  fn follows_steps(&self) -> bool {
+  fn reads_preamble(&self) -> bool {
     false
   }
 
