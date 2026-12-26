@@ -155,6 +155,10 @@ fn yaml_scalar(text: &str) -> String {
 
 #[async_trait::async_trait]
 impl Reporter for TapReporter {
+  fn follows_steps(&self) -> bool {
+    false
+  }
+
   fn prints_to_stdio(&self) -> bool {
     true
   }

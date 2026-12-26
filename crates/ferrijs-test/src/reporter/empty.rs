@@ -12,6 +12,10 @@ pub struct EmptyReporter;
 
 #[async_trait]
 impl Reporter for EmptyReporter {
+  fn follows_steps(&self) -> bool {
+    false
+  }
+
   async fn on_event(&mut self, _event: &ReporterEvent) {}
 
   async fn finalize(&mut self) -> Result<(), crate::reporter::ReportError> {

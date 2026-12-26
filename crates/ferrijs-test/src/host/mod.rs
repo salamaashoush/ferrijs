@@ -121,7 +121,7 @@ pub trait DeadlineControl: Send + Sync {
 
 /// Static test metadata for one invocation — what a host mirrors onto
 /// its `testInfo`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TestInfoData {
   pub title: String,
   pub title_path: Vec<String>,
@@ -143,30 +143,33 @@ pub struct TestInfoData {
   /// Playwright's `testInfo.config` — the resolved `FullConfig`, the
   /// same document the reporter API hands a reporter, so the two cannot
   /// describe different runs.
-  pub config: serde_json::Value,
+  pub config: ConfigDocument,
 }
 
-impl Default for TestInfoData {
-  fn default() -> Self {
+/// `testInfo.config`, made when it is looked at: it is large, and few tests do.
+#[derive(Debug, Clone, Default)]
+pub struct ConfigDocument {
+  config: Option<Arc<crate::config::TestConfig>>,
+  made: Arc<std::sync::OnceLock<Arc<serde_json::Value>>>,
+}
+
+impl ConfigDocument {
+  #[must_use]
+  pub fn of(info: &crate::model::TestInfo) -> Self {
     Self {
-      title: String::new(),
-      title_path: Vec::new(),
-      file: String::new(),
-      line: 0,
-      column: 0,
-      retry: 0,
-      worker_index: 0,
-      parallel_index: 0,
-      repeat_each_index: 0,
-      timeout_ms: 0,
-      expected_status: String::new(),
-      tags: Vec::new(),
-      output_dir: String::new(),
-      snapshot_dir: String::new(),
-      snapshot_suffix: String::new(),
-      project_name: None,
-      config: serde_json::Value::Null,
+      config: info.config_snapshot.clone(),
+      made: Arc::clone(&info.config_document),
     }
+  }
+
+  /// The document, or `null` without a config.
+  #[must_use]
+  pub fn get(&self) -> Arc<serde_json::Value> {
+    let make = || {
+      let config = self.config.as_deref();
+      Arc::new(config.map_or(serde_json::Value::Null, crate::reporter::api::full_config))
+    };
+    Arc::clone(self.made.get_or_init(make))
   }
 }
 

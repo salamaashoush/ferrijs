@@ -182,6 +182,10 @@ impl GithubReporter {
 
 #[async_trait]
 impl Reporter for GithubReporter {
+  fn follows_steps(&self) -> bool {
+    self.delegate.follows_steps()
+  }
+
   fn prints_to_stdio(&self) -> bool {
     true
   }

@@ -283,6 +283,8 @@ pub(crate) struct TestRegistry {
   /// Suite nesting during registration (indices into `suites`).
   pub(crate) describe_stack: Vec<usize>,
   pub(crate) current: Option<CurrentTest>,
+  /// What every `testInfo` of the realm inherits.
+  pub(crate) info_methods: Option<Persistent<Object<'static>>>,
   pub(crate) worker_fixtures: FxHashMap<usize, WorkerFixture>,
 }
 

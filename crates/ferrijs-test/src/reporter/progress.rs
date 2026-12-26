@@ -65,6 +65,10 @@ impl Default for ProgressReporter {
 
 #[async_trait::async_trait]
 impl Reporter for ProgressReporter {
+  fn follows_steps(&self) -> bool {
+    false
+  }
+
   fn prints_to_stdio(&self) -> bool {
     true
   }

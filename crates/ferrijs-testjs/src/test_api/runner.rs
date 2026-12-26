@@ -1,3 +1,7 @@
+use ferrijs_test::host::ConfigDocument;
+use rquickjs::function::This;
+use rquickjs::object::{Accessor, Property};
+
 use super::builders::{BASE_FIXTURE_SET, current_bridge, namespace, optional_bridge, runtime_modifier, truthy};
 use super::registry::{
   AnnotationsMirror, CurrentTest, FixtureBox, PendingFixture, TestRegistry, WorkerFixture, fold_pushed_annotations,
@@ -255,13 +259,54 @@ fn se(e: impl std::fmt::Display) -> ScriptError {
   ScriptError::internal(e.to_string())
 }
 
+/// The methods of `testInfo` that ask for the running test when they are called, which
+/// every test of a realm has from here.
+fn shared_methods<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>, ScriptError> {
+  if let Some(kept) = with_test_registry(ctx, |r| r.info_methods.clone())? {
+    return kept.restore(ctx).map_err(se);
+  }
+  let methods = Object::new(ctx.clone()).map_err(se)?;
+  for kind in ["skip", "fixme", "fail", "slow"] {
+    let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+      runtime_modifier(&ctx, kind, &args.0)
+    })
+    .map_err(se)?;
+    methods.set(kind, f).map_err(se)?;
+  }
+  let set_timeout = Function::new(ctx.clone(), |ctx: Ctx<'js>, ms: f64| -> rquickjs::Result<()> {
+    current_bridge(&ctx, "testInfo.setTimeout()")?.set_timeout_override(crate::convert::f64_to_u64(ms));
+    Ok(())
+  })
+  .map_err(se)?;
+  methods.set("setTimeout", set_timeout).map_err(se)?;
+  let kept = Persistent::save(ctx, methods.clone());
+  with_test_registry(ctx, |r| r.info_methods = Some(kept))?;
+  Ok(methods)
+}
+
+/// `testInfo.config`, which becomes a plain member once it is read or assigned.
+fn lend_config<'js>(ctx: &Ctx<'js>, obj: &Object<'js>, config: &ConfigDocument) -> rquickjs::Result<()> {
+  fn settle<'js>(on: &Object<'js>, value: Value<'js>) -> rquickjs::Result<()> {
+    on.prop("config", Property::from(value).writable().enumerable().configurable())
+  }
+  let config = config.clone();
+  let read = move |ctx: Ctx<'js>, this: This<Object<'js>>| -> rquickjs::Result<Value<'js>> {
+    let made = crate::convert::json_to_js(&ctx, &config.get())?;
+    settle(&this.0, made.clone())?;
+    Ok(made)
+  };
+  let write = |this: This<Object<'js>>, value: Value<'js>| settle(&this.0, value);
+  let _ = ctx;
+  obj.prop("config", Accessor::new(read, write).enumerable().configurable())
+}
+
 fn build_test_info<'js>(
   ctx: &Ctx<'js>,
   info: &TestInfoData,
   bridge: &Arc<dyn TestHostBridge>,
   annotations: &AnnotationsMirror,
 ) -> Result<Object<'js>, ScriptError> {
-  let obj = Object::new(ctx.clone()).map_err(se)?;
+  let obj = Object::new_proto(ctx.clone(), Some(&shared_methods(ctx)?)).map_err(se)?;
   set_test_info_fields(ctx, &obj, info)?;
 
   // Live getters backed by the bridge: annotations grows via
@@ -299,20 +344,6 @@ fn build_test_info<'js>(
   .map_err(se)?;
   obj.set("annotate", annotate).map_err(se)?;
 
-  for kind in ["skip", "fixme", "fail", "slow"] {
-    let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-      runtime_modifier(&ctx, kind, &args.0)
-    })
-    .map_err(se)?;
-    obj.set(kind, f).map_err(se)?;
-  }
-  let set_timeout = Function::new(ctx.clone(), |ctx: Ctx<'js>, ms: f64| -> rquickjs::Result<()> {
-    current_bridge(&ctx, "testInfo.setTimeout()")?.set_timeout_override(crate::convert::f64_to_u64(ms));
-    Ok(())
-  })
-  .map_err(se)?;
-  obj.set("setTimeout", set_timeout).map_err(se)?;
-
   let output_bridge = Arc::clone(bridge);
   let output_path = Function::new(ctx.clone(), move |parts: Rest<String>| {
     output_bridge.output_path(&parts.0)
@@ -343,9 +374,7 @@ fn set_test_info_fields<'js>(ctx: &Ctx<'js>, obj: &Object<'js>, info: &TestInfoD
   obj.set("outputDir", info.output_dir.clone()).map_err(se)?;
   obj.set("snapshotDir", info.snapshot_dir.clone()).map_err(se)?;
   obj.set("snapshotSuffix", info.snapshot_suffix.clone()).map_err(se)?;
-  obj
-    .set("config", crate::convert::json_to_js(ctx, &info.config).map_err(se)?)
-    .map_err(se)?;
+  lend_config(ctx, obj, &info.config).map_err(se)?;
   // A config without projects runs Playwright's one unnamed project, so
   // `testInfo.project` is always there, its name empty.
   let project = Object::new(ctx.clone()).map_err(se)?;
@@ -424,14 +453,9 @@ fn install_bridge_getter<'js>(
   name: &str,
   getter: impl Fn(&Ctx<'js>) -> rquickjs::Result<Value<'js>> + 'js,
 ) -> rquickjs::Result<()> {
-  let object_global: Object<'js> = ctx.globals().get("Object")?;
-  let define_property: Function<'js> = object_global.get("defineProperty")?;
-  let getter_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>| getter(&ctx))?;
-  let descriptor = Object::new(ctx.clone())?;
-  descriptor.set("get", getter_fn)?;
-  descriptor.set("configurable", true)?;
-  let _: Value<'js> = define_property.call((target.clone(), name, descriptor))?;
-  Ok(())
+  let _ = ctx;
+  let read = move |ctx: Ctx<'js>| getter(&ctx);
+  target.prop(name, Accessor::from(read).configurable())
 }
 
 enum AttachSource {

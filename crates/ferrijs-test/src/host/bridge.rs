@@ -14,6 +14,9 @@ use std::time::Duration;
 use super::{BridgeFuture, DeadlineControl, SourceMap, TestHostBridge, TestInfoData, TestWorldData};
 use crate::model::{AttachmentBody, ExpectedStatus, StepLocation, TestAnnotation, TestInfo, TestModifiers};
 
+/// A file, and where a position in it came from.
+type Located = (String, Option<StepLocation>);
+
 pub struct InfoBridge {
   test_info: Arc<TestInfo>,
   modifiers: Arc<TestModifiers>,
@@ -38,7 +41,7 @@ pub struct InfoBridge {
   failure_context: Mutex<Option<String>>,
   /// Cached `(file, line, col) -> StepLocation` remappings for repeated
   /// assertions/steps at the same call site inside a test.
-  location_cache: Mutex<std::collections::HashMap<(String, u32, u32), Option<StepLocation>>>,
+  location_cache: Mutex<rustc_hash::FxHashMap<(u32, u32), Vec<Located>>>,
 }
 
 impl InfoBridge {
@@ -62,7 +65,7 @@ impl InfoBridge {
       static_annotations,
       attachment_count: AtomicUsize::new(0),
       failure_context: Mutex::new(None),
-      location_cache: Mutex::new(std::collections::HashMap::new()),
+      location_cache: Mutex::default(),
     }
   }
 
@@ -92,8 +95,9 @@ impl InfoBridge {
   fn remap_location(&self, file: &str, line: u32, col: u32) -> Option<StepLocation> {
     {
       let cache = Self::lock(&self.location_cache);
-      if let Some(hit) = cache.iter().find(|((f, l, c), _)| *l == line && *c == col && f == file) {
-        return hit.1.clone();
+      let there = cache.get(&(line, col)).into_iter().flatten();
+      if let Some((_, known)) = there.into_iter().find(|(name, _)| name == file) {
+        return known.clone();
       }
     }
     let resolved = self
@@ -106,7 +110,8 @@ impl InfoBridge {
       });
     let mut cache = Self::lock(&self.location_cache);
     if cache.len() < 256 {
-      cache.insert((file.to_string(), line, col), resolved.clone());
+      let there = cache.entry((line, col)).or_default();
+      there.push((file.to_string(), resolved.clone()));
     }
     resolved
   }
@@ -347,10 +352,7 @@ pub fn world_data(meta: WorldMeta<'_>) -> TestWorldData {
       // The worker's own config, lowered by the SAME function the
       // reporter API uses, so `testInfo.config` and what a reporter is
       // handed cannot describe different runs.
-      config: info
-        .config_snapshot
-        .as_ref()
-        .map_or(serde_json::Value::Null, |cfg| crate::reporter::api::full_config(cfg)),
+      config: super::ConfigDocument::of(info),
     },
   }
 }

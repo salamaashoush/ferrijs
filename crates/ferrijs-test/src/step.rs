@@ -113,7 +113,8 @@ pub struct StepStarted {
   /// Frames a boxed step's error is re-attributed to. Empty unless the
   /// step (or an enclosing one) asked to be boxed.
   pub boxed_stack: Vec<StepLocation>,
-  /// `[...test.titlePath, ...enclosing step titles, title]`.
+  /// `[...test.titlePath, ...enclosing step titles, title]`, of a step that runs a body:
+  /// nobody else can ask for it.
   pub title_path: Vec<String>,
 }
 

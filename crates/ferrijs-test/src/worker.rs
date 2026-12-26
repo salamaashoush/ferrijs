@@ -82,6 +82,8 @@ pub struct Worker {
   /// number a test sees as `parallelIndex`.
   pub slot: u32,
   config: Arc<TestConfig>,
+  /// See [`TestInfo::config_document`].
+  config_document: Arc<std::sync::OnceLock<Arc<serde_json::Value>>>,
   event_bus: Option<EventBus>,
   hook: Option<Arc<dyn AttemptHook>>,
 }
@@ -164,6 +166,7 @@ impl Worker {
       id,
       slot,
       config,
+      config_document: Arc::default(),
       event_bus,
       hook,
     }
@@ -232,6 +235,7 @@ impl Worker {
       column: None,
       project: None,
       config_snapshot: Some(Arc::clone(&self.config)),
+      config_document: Arc::clone(&self.config_document),
       expect: Arc::new(self.config.resolved_expect(None)),
       config_dir: self.config.config_dir.clone().unwrap_or_default(),
       test_dir: self
@@ -667,6 +671,7 @@ impl Worker {
       column: None,
       project: None,
       config_snapshot: Some(Arc::clone(&self.config)),
+      config_document: Arc::clone(&self.config_document),
       expect: Arc::new(self.config.resolved_expect(None)),
       config_dir: self.config.config_dir.clone().unwrap_or_default(),
       test_dir: self

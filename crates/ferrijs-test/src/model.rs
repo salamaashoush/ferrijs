@@ -104,7 +104,7 @@ impl TestId {
   #[must_use]
   pub fn stable_id(&self, project: &str) -> String {
     let file = self.anchored_file();
-    let file_id = crate::identity::sha1_hex(file.as_bytes());
+    let file_id = file_digest(file);
     let titles = self.title_path();
     let mut expression = format!("[project={project}]{file}\u{1e}{}", titles[1..].join("\u{1e}"));
     if self.repeat_each_index > 0 {
@@ -114,6 +114,21 @@ impl TestId {
     let test_id = crate::identity::sha1_hex(expression.as_bytes());
     format!("{}-{}", hex_prefix(&file_id, 20), hex_prefix(&test_id, 20))
   }
+}
+
+/// The digest of a file's name. The tests of a file come one after the other, so the
+/// last one is most often it again.
+fn file_digest(file: &str) -> String {
+  thread_local! {
+    static LAST: std::cell::RefCell<(String, String)> = const { std::cell::RefCell::new((String::new(), String::new())) };
+  }
+  LAST.with_borrow_mut(|(name, digest)| {
+    if name != file || digest.is_empty() {
+      file.clone_into(name);
+      *digest = crate::identity::sha1_hex(file.as_bytes());
+    }
+    digest.clone()
+  })
 }
 
 /// The first `len` characters of a hex digest, or all of it when shorter.
@@ -578,6 +593,9 @@ pub struct TestInfo {
   /// Snapshot of the active `TestConfig`. Cloned at test-info
   /// construction time so the `testInfo.config` accessor is cheap.
   pub config_snapshot: Option<Arc<crate::config::TestConfig>>,
+  /// The same as the document a script and a reporter see, which a worker makes once for
+  /// all of its tests, when the first of them is asked for it.
+  pub config_document: Arc<std::sync::OnceLock<Arc<serde_json::Value>>>,
   /// The `expect` block this test runs under, already resolved against
   /// its project (`TestConfig::resolved_expect`). Matchers start from
   /// these and layer their per-call options on top.
@@ -699,6 +717,7 @@ impl TestInfo {
       column: None,
       project: None,
       config_snapshot: None,
+      config_document: Arc::default(),
       expect: Arc::new(crate::config::ExpectConfig::default()),
       config_dir: PathBuf::default(),
       test_dir: PathBuf::default(),
@@ -958,6 +977,11 @@ impl TestInfo {
     handle
   }
 
+  /// Where the events of steps go, if anybody follows them.
+  fn step_bus(&self) -> Option<&EventBus> {
+    self.event_bus.as_ref().filter(|bus| bus.follows_steps())
+  }
+
   /// The one place a live step is opened: allocates the id, streams
   /// `StepStarted` (with the location, which reporters and the
   /// test-server protocol carry) and opens the mirrored trace span.
@@ -972,11 +996,16 @@ impl TestInfo {
     let title = title.into();
     let step_id = format!("{}@{}", category, STEP_ID_COUNTER.fetch_add(1, Ordering::Relaxed));
 
-    if let Some(bus) = &self.event_bus {
-      bus.emit(crate::reporter::ReporterEvent::StepStarted(Arc::new(
+    let news = self.step_bus().map(|bus| StepNews {
+      bus: bus.clone(),
+      test_id: self.test_id.clone(),
+      project: self.project_name().unwrap_or_default(),
+    });
+    if let Some(news) = &news {
+      news.bus.emit(crate::reporter::ReporterEvent::StepStarted(Arc::new(
         crate::reporter::StepStartedEvent {
-          test_id: self.test_id.clone(),
-          project: self.project_name().unwrap_or_default(),
+          test_id: news.test_id.clone(),
+          project: news.project.clone(),
           step_id: step_id.clone(),
           parent_step_id: parent_step_id.map(ToString::to_string),
           title: title.clone(),
@@ -1002,8 +1031,6 @@ impl TestInfo {
     };
     StepHandle {
       step_id,
-      test_id: self.test_id.clone(),
-      project: self.project_name().unwrap_or_default(),
       title,
       category,
       parent_step_id: parent_step_id.map(ToString::to_string),
@@ -1014,7 +1041,7 @@ impl TestInfo {
       metadata: None,
       location,
       annotations: Vec::new(),
-      event_bus: self.event_bus.clone(),
+      news,
       steps: Arc::clone(&self.steps),
       held_in: None,
       trace_span,
@@ -1034,7 +1061,7 @@ impl TestInfo {
     } = step;
     let step_id = format!("{}@{}", category, STEP_ID_COUNTER.fetch_add(1, Ordering::Relaxed));
 
-    if let Some(bus) = &self.event_bus {
+    if let Some(bus) = self.step_bus() {
       bus.emit(crate::reporter::ReporterEvent::StepStarted(Arc::new(
         crate::reporter::StepStartedEvent {
           test_id: self.test_id.clone(),
@@ -1250,23 +1277,22 @@ impl TestInfo {
     let parent_boxed = open.scoped.last().map_or_default(|s| s.boxed_stack.clone());
     let (location, boxed_stack) = crate::step::resolve_location(&spec.options, &frames, &parent_boxed);
 
-    let mut title_path = self.title_path.clone();
-    title_path.extend(open.scoped.iter().map(|s| s.title.clone()));
-    title_path.push(spec.title.clone());
-
     let parent = open.parent();
-    let mut handle = self.open_step(
-      spec.title.clone(),
-      spec.category,
-      parent.as_deref(),
-      location.clone(),
-      StepDetails {
-        subtitle: spec.options.subtitle.clone(),
-        params: spec.options.params.clone(),
-        untraced: !nests,
-      },
-    );
-    handle.metadata.clone_from(&spec.metadata);
+    let details = StepDetails {
+      subtitle: spec.options.subtitle,
+      params: spec.options.params,
+      untraced: !nests,
+    };
+    let mut title_path = Vec::new();
+    if nests {
+      title_path.clone_from(&self.title_path);
+      title_path.extend(open.scoped.iter().map(|s| s.title.clone()));
+      title_path.push(spec.title.clone());
+    }
+    let shown_at = location.clone();
+    let mut handle = self.open_step(spec.title.clone(), spec.category, parent.as_deref(), location, details);
+    handle.metadata = spec.metadata;
+    let location = shown_at;
     let started = crate::step::StepStarted {
       step_id: handle.step_id.clone(),
       location,
@@ -1469,9 +1495,6 @@ struct StepDetails {
 /// - Pushes a `TestStep` to the test's step list for batch reporting
 pub struct StepHandle {
   pub step_id: String,
-  pub test_id: TestId,
-  /// Project the attempt belongs to — see [`crate::reporter::StepStartedEvent::project`].
-  pub project: String,
   pub title: String,
   pub category: StepCategory,
   pub parent_step_id: Option<String>,
@@ -1488,13 +1511,21 @@ pub struct StepHandle {
   pub location: Option<StepLocation>,
   /// Annotations recorded into [`TestStep::annotations`].
   pub annotations: Vec<TestAnnotation>,
-  event_bus: Option<EventBus>,
+  news: Option<StepNews>,
   steps: Arc<std::sync::Mutex<Vec<TestStep>>>,
   /// The open-step registry that lists this step until it ends, for a
   /// step its opener holds.
   held_in: Option<Arc<std::sync::Mutex<OpenSteps>>>,
   /// The host's record of the step, open while the step runs.
   trace_span: Option<Box<dyn StepSpan>>,
+}
+
+/// What it takes to tell of a step, where anybody follows it.
+struct StepNews {
+  bus: EventBus,
+  test_id: TestId,
+  /// See [`crate::reporter::StepStartedEvent::project`].
+  project: String,
 }
 
 impl StepHandle {
@@ -1527,11 +1558,11 @@ impl StepHandle {
       span.close(error.clone());
     }
 
-    if let Some(bus) = &self.event_bus {
-      bus.emit(crate::reporter::ReporterEvent::StepFinished(Arc::new(
+    if let Some(news) = self.news {
+      news.bus.emit(crate::reporter::ReporterEvent::StepFinished(Arc::new(
         crate::reporter::StepFinishedEvent {
-          test_id: self.test_id.clone(),
-          project: self.project.clone(),
+          test_id: news.test_id,
+          project: news.project,
           step_id: self.step_id.clone(),
           title: self.title.clone(),
           category: self.category.clone(),

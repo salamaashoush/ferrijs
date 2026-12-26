@@ -125,3 +125,28 @@ test("async, waited for", async () => { await expect(async () => { throw new Err
   assert_eq!((failed.len(), total), (1, 2));
   assert!(failed[0].starts_with("\"not thrown\""), "{}", failed[0]);
 }
+
+/// The config is made when it is looked at, which a test cannot tell.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_info_has_all_of_it_when_it_is_looked_at() {
+  let spec = r#"
+import { test, expect } from "ferrijs/test";
+for (const turn of [1, 2]) test(`reads ${turn}`, ({}, info) => {
+  expect(Object.keys(info)).toContain("config");
+  const { config } = info;
+  expect(config.workers).toBe(2);
+  expect(info.config).toBe(config);
+  expect(config.mine).toBeUndefined();
+  config.mine = true;
+  info.config = 5;
+  expect(info.config).toBe(5);
+  expect(test.info()).toBe(info);
+});
+test("skips itself", ({}, info) => { info.skip(true, "not here"); throw new Error("went on") });
+test("has more time", ({}, info) => { info.setTimeout(5000); info.annotations.push({ type: "mine" }); expect(info.annotations).toHaveLength(1) });
+"#;
+  let (failed, total) = run("ferrijs-testjs-info", &[("info.test.ts", spec)]).await;
+  assert_eq!(total, 4);
+  let unexpected: Vec<_> = failed.iter().filter(|said| !said.contains("skips itself")).collect();
+  assert!(unexpected.is_empty(), "{unexpected:?}");
+}

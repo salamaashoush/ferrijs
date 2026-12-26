@@ -111,6 +111,10 @@ impl Default for LineReporter {
 
 #[async_trait::async_trait]
 impl Reporter for LineReporter {
+  fn follows_steps(&self) -> bool {
+    false
+  }
+
   fn prints_to_stdio(&self) -> bool {
     true
   }

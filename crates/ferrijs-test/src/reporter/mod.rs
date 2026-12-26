@@ -247,6 +247,13 @@ pub trait Reporter: Send + Sync {
   fn prints_to_stdio(&self) -> bool {
     false
   }
+
+  /// Whether it follows the steps of a test while it runs. Every assertion is one, so a
+  /// run where nobody does goes without [`ReporterEvent::StepStarted`] and
+  /// [`ReporterEvent::StepFinished`]. The steps are in the test's outcome either way.
+  fn follows_steps(&self) -> bool {
+    true
+  }
 }
 
 // ── Reporter Set (multiplexer) ──
@@ -276,6 +283,12 @@ impl ReporterSet {
   /// Replace all reporters with a new set.
   pub fn replace(&mut self, reporters: Vec<Box<dyn Reporter>>) {
     self.reporters = reporters;
+  }
+
+  /// Whether any of them follows steps as they happen.
+  #[must_use]
+  pub fn follows_steps(&self) -> bool {
+    self.reporters.iter().any(|reporter| reporter.follows_steps())
   }
 
   pub async fn emit(&mut self, event: &ReporterEvent) {
@@ -330,7 +343,12 @@ impl ReporterSet {
 /// is immutable — no new subscribers can be added. This ensures workers
 /// (which clone the bus) fan out to a fixed set of consumers.
 pub struct EventBusBuilder {
-  subscribers: Vec<mpsc::UnboundedSender<ReporterEvent>>,
+  subscribers: Vec<Subscriber>,
+}
+
+struct Subscriber {
+  sender: mpsc::UnboundedSender<ReporterEvent>,
+  follows_steps: bool,
 }
 
 impl Default for EventBusBuilder {
@@ -350,8 +368,18 @@ impl EventBusBuilder {
   /// Register a subscriber. Returns a `Subscription` (the receiving end).
   /// Must be called before `build()`.
   pub fn subscribe(&mut self) -> Subscription {
-    let (tx, rx) = mpsc::unbounded_channel();
-    self.subscribers.push(tx);
+    self.subscribe_to(true)
+  }
+
+  /// [`Self::subscribe`] for the reporters of a set, which get the events of steps only
+  /// if one of them follows those.
+  pub fn subscribe_reporters(&mut self, reporters: &ReporterSet) -> Subscription {
+    self.subscribe_to(reporters.follows_steps())
+  }
+
+  fn subscribe_to(&mut self, follows_steps: bool) -> Subscription {
+    let (sender, rx) = mpsc::unbounded_channel();
+    self.subscribers.push(Subscriber { sender, follows_steps });
     Subscription { rx }
   }
 
@@ -362,6 +390,7 @@ impl EventBusBuilder {
     EventBus {
       inner: Arc::new(EventBusInner {
         has_subscribers,
+        follows_steps: self.subscribers.iter().any(|subscriber| subscriber.follows_steps),
         subscribers: std::sync::RwLock::new(self.subscribers),
       }),
     }
@@ -384,15 +413,23 @@ pub struct EventBus {
 
 struct EventBusInner {
   has_subscribers: bool,
+  follows_steps: bool,
   /// Subscriber channels — frozen after build. Read-only during emit (no lock needed).
   /// `close()` swaps to empty Vec via `std::sync::RwLock` (write only on shutdown).
-  subscribers: std::sync::RwLock<Vec<mpsc::UnboundedSender<ReporterEvent>>>,
+  subscribers: std::sync::RwLock<Vec<Subscriber>>,
 }
 
 impl EventBus {
   #[must_use]
   pub fn has_subscribers(&self) -> bool {
     self.inner.has_subscribers
+  }
+
+  /// Whether the events of steps go to anybody. To make one costs more than most of the
+  /// assertions they are about, so ask first.
+  #[must_use]
+  pub fn follows_steps(&self) -> bool {
+    self.inner.follows_steps
   }
 
   /// Emit an event to all subscribers. Lock-free read path — `RwLock::read()` never
@@ -408,13 +445,16 @@ impl EventBus {
       .subscribers
       .read()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some((last, rest)) = subs.split_last() else {
+    let is_step = matches!(event, ReporterEvent::StepStarted(_) | ReporterEvent::StepFinished(_));
+    let mut takers = subs.iter().filter(|subscriber| subscriber.follows_steps || !is_step);
+    let Some(mut taker) = takers.next() else {
       return;
     };
-    for sub in rest {
-      let _ = sub.send(event.clone());
+    for next in takers {
+      let _ = taker.sender.send(event.clone());
+      taker = next;
     }
-    let _ = last.send(event);
+    let _ = taker.sender.send(event);
   }
 
   /// Explicitly close all sender channels.
@@ -700,4 +740,54 @@ fn build_reporters(
   }
 
   ReporterSet::new(reporters)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// A reporter that is content with what a test comes to.
+  struct Ends;
+
+  #[async_trait::async_trait]
+  impl Reporter for Ends {
+    fn follows_steps(&self) -> bool {
+      false
+    }
+
+    async fn on_event(&mut self, _: &ReporterEvent) {}
+  }
+
+  fn step() -> ReporterEvent {
+    ReporterEvent::StepFinished(Arc::new(StepFinishedEvent {
+      test_id: crate::model::TestInfo::new_anonymous().test_id,
+      project: String::new(),
+      step_id: "expect@1".into(),
+      title: "Expect".into(),
+      category: crate::model::StepCategory::Expect,
+      duration: Duration::ZERO,
+      error: None,
+      metadata: None,
+      annotations: Vec::new(),
+    }))
+  }
+
+  #[test]
+  fn steps_go_to_those_who_follow_them() {
+    let content = ReporterSet::new(vec![Box::new(Ends)]);
+    let mut builder = EventBusBuilder::new();
+    let mut ends = builder.subscribe_reporters(&content);
+    assert!(!builder.build().follows_steps());
+
+    let mut builder = EventBusBuilder::new();
+    let (mut first, mut all) = (builder.subscribe_reporters(&content), builder.subscribe());
+    let bus = builder.build();
+    assert!(bus.follows_steps());
+    bus.emit(step());
+    bus.emit(ReporterEvent::WorkerStarted { worker_id: 1 });
+    assert!(matches!(first.rx.try_recv(), Ok(ReporterEvent::WorkerStarted { .. })));
+    assert!(matches!(all.rx.try_recv(), Ok(ReporterEvent::StepFinished(_))));
+    assert!(matches!(all.rx.try_recv(), Ok(ReporterEvent::WorkerStarted { .. })));
+    assert!(first.rx.try_recv().is_err() && all.rx.try_recv().is_err() && ends.rx.try_recv().is_err());
+  }
 }

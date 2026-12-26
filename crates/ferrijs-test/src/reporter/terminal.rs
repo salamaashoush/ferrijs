@@ -157,6 +157,10 @@ fn write_steps(out: &mut String, screen: Screen, steps: &[&TestStep], indent: us
 
 #[async_trait::async_trait]
 impl Reporter for TerminalReporter {
+  fn follows_steps(&self) -> bool {
+    false
+  }
+
   fn prints_to_stdio(&self) -> bool {
     true
   }

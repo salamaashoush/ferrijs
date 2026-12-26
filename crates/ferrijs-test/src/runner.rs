@@ -481,12 +481,12 @@ impl TestRunner {
   pub fn start_run_bus(&mut self, extra: ReporterSet) -> RunBus {
     let mut builder = EventBusBuilder::new();
     let reporters = (!self.reporters.is_empty()).then(|| {
-      let subscription = builder.subscribe();
+      let subscription = builder.subscribe_reporters(&self.reporters);
       let reporters = std::mem::take(&mut self.reporters);
       tokio::spawn(ReporterDriver::new(reporters, subscription).run())
     });
     let extra_reporters = (!extra.is_empty()).then(|| {
-      let subscription = builder.subscribe();
+      let subscription = builder.subscribe_reporters(&extra);
       tokio::spawn(ReporterDriver::new(extra, subscription).run())
     });
     RunBus {
@@ -561,7 +561,7 @@ impl TestRunner {
       let driver_handle = if self.reporters.is_empty() {
         None
       } else {
-        let reporter_sub = builder.subscribe();
+        let reporter_sub = builder.subscribe_reporters(&self.reporters);
         let reporters = std::mem::take(&mut self.reporters);
         let driver = ReporterDriver::new(reporters, reporter_sub);
         Some(tokio::spawn(driver.run()))
@@ -637,7 +637,7 @@ impl TestRunner {
     let driver_handle = if self.reporters.is_empty() {
       None
     } else {
-      let sub = builder.subscribe();
+      let sub = builder.subscribe_reporters(&self.reporters);
       let reporters = std::mem::take(&mut self.reporters);
       Some(tokio::spawn(ReporterDriver::new(reporters, sub).run()))
     };

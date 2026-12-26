@@ -75,11 +75,13 @@ fn slashes(path: &Path) -> String {
 #[must_use]
 pub fn sha1_hex(bytes: &[u8]) -> String {
   use sha1::{Digest, Sha1};
-  use std::fmt::Write as _;
-  let digest = Sha1::digest(bytes);
+  const DIGITS: [char; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+  ];
   let mut out = String::with_capacity(40);
-  for byte in digest {
-    let _ = write!(out, "{byte:02x}");
+  for byte in Sha1::digest(bytes) {
+    out.push(DIGITS[usize::from(byte >> 4)]);
+    out.push(DIGITS[usize::from(byte & 15)]);
   }
   out
 }

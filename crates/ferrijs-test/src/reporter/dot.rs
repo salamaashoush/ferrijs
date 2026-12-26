@@ -66,6 +66,10 @@ impl Default for DotReporter {
 
 #[async_trait]
 impl Reporter for DotReporter {
+  fn follows_steps(&self) -> bool {
+    false
+  }
+
   fn prints_to_stdio(&self) -> bool {
     true
   }

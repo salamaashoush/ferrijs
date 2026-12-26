@@ -22,6 +22,10 @@ impl RerunReporter {
 
 #[async_trait::async_trait]
 impl Reporter for RerunReporter {
+  fn follows_steps(&self) -> bool {
+    false
+  }
+
   async fn on_event(&mut self, event: &ReporterEvent) {
     // Against the declared expectation, not the raw status: a
     // `test.fail()` test that failed did what it was told to and must not

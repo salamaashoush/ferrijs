@@ -493,6 +493,10 @@ fn pathdiff(path: &std::path::Path, base: &std::path::Path) -> Option<PathBuf> {
 
 #[async_trait::async_trait]
 impl Reporter for JUnitReporter {
+  fn follows_steps(&self) -> bool {
+    false
+  }
+
   async fn on_event(&mut self, event: &ReporterEvent) {
     if let ReporterEvent::RunStarted { .. } = event {
       self.timestamp = crate::identity::now_iso8601();
