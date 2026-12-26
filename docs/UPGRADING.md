@@ -133,6 +133,17 @@
   `HostFixture`s made in Rust and options, `test_exports` and `test_specifiers` name more
   exports and more modules. `TestExtension::new` takes the factory.
   `JsFrontend::plan_files` takes the files as they are.
+- **`HostFixture::takes`** names the fixtures of `test` that one made in Rust is made from,
+  as a suite has overridden them.
+- **`RealmFactory::realm`** may say with `Realm::on_close` what to end when a realm is done
+  with. An error of it fails the run.
+- **Plain scripts are tests** where a host asks for it: `TestFiles::scripts`, with the
+  fixtures of `RealmFactory::script_globals` as globals. `run_script_test` is gone.
+  `SessionPool::is_current` tells whether the files of a plan have changed.
+- **`RealmTest`** is a test without a body, whose steps a host calls one by one.
+  `current_test` finds the test that a realm is in, and `fixture_set_of` the fixtures of a
+  `test` object. A host that builds the realm itself adds the test API with
+  `TestExtension::add_to`, or `without_tests` where only scripts run.
 - **`TestRunner::with_global_values`** gives a run fixtures that are there already.
 - **`IgnoredTests`**, `--ignored` and `--include-ignored`, picks tests that are skipped
   otherwise.

@@ -47,6 +47,8 @@ pub struct CacheEntry {
   /// caller promoting the entry into an in-process tier can carry the
   /// same set instead of re-deriving it.
   pub inputs: Vec<PathBuf>,
+  /// The stamp of each of them.
+  pub(crate) stamps: Vec<u64>,
 }
 
 /// Where compiled bytecode is kept between processes. A value, so two
@@ -271,6 +273,14 @@ pub fn inputs_fingerprint(inputs: &[PathBuf]) -> Option<u64> {
   Some(h.finish())
 }
 
+/// Whether every file that `module` was made of is still what it was. One that was not
+/// bundled from files always is.
+#[must_use]
+pub fn is_current(module: &ferrijs::CompiledModule) -> bool {
+  let mut inputs = module.inputs.iter();
+  inputs.all(|(path, stamp)| source_stamp(path) == Some(*stamp))
+}
+
 impl BytecodeCache {
   /// Load a cached compile for `key`, validating that every recorded input
   /// still stamps identically. Returns `None` on any miss, mismatch, or IO
@@ -299,6 +309,7 @@ impl BytecodeCache {
     }
     let n_inputs = r.u32()? as usize;
     let mut inputs = Vec::with_capacity(n_inputs);
+    let mut stamps = Vec::with_capacity(n_inputs);
     for _ in 0..n_inputs {
       let stamp = r.u64()?;
       let path = PathBuf::from(std::str::from_utf8(r.slice()?).ok()?);
@@ -308,6 +319,7 @@ impl BytecodeCache {
         return None;
       }
       inputs.push(path);
+      stamps.push(stamp);
     }
     let module_name = std::str::from_utf8(r.slice()?).ok()?.to_string();
     let source_map_json = r.opt_str().ok()?;
@@ -319,6 +331,7 @@ impl BytecodeCache {
       source_map_json,
       aux,
       inputs,
+      stamps,
     })
   }
 

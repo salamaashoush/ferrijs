@@ -3,14 +3,16 @@
 //! and one realm per worker that runs bodies by index.
 
 use std::cell::Cell;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use dashmap::DashMap;
 use ferrijs::js::{Ctx, Object, Value};
 use ferrijs::modules::{ModuleRegistry, NativeModule};
 use ferrijs::{ConsoleEntry, ConsoleLevel, ConsoleOptions, ConsoleSink, Extension, ScriptError};
-use ferrijs_bundle::{Bundler, BundlerOptions, BytecodeCache, CompiledModule};
+use ferrijs_bundle::{Bundler, BundlerOptions, BytecodeCache, CompileJob, CompiledModule};
 use ferrijs_test_runner::config::TestConfig;
 use ferrijs_test_runner::discovery::FileMatcher;
 use ferrijs_test_runner::git_ignore::GitIgnore;
@@ -38,6 +40,18 @@ const DEFAULT_TEST_MATCH: &[&str] = &["**/*.spec.ts", "**/*.test.ts", "**/*.spec
 pub trait RealmFactory: Send + Sync + 'static {
   fn builder(&self) -> ferrijs::Builder;
 
+  /// [`Self::builder`], with what is to be closed when the realm is done with. This is what
+  /// is asked for a realm.
+  fn realm(&self) -> Realm {
+    Realm::new(self.builder())
+  }
+
+  /// The fixtures of `test` that a plain script has as globals, and that it is therefore
+  /// set up with.
+  fn script_globals(&self) -> &'static [&'static str] {
+    &[]
+  }
+
   /// Names that the test module is imported by besides [`TEST_MODULE_SPECIFIERS`].
   fn test_specifiers(&self) -> Vec<String> {
     Vec::new()
@@ -57,6 +71,68 @@ pub trait RealmFactory: Send + Sync + 'static {
   /// Whatever it throws, with which the realm is not made.
   fn install_test(&self, _api: &TestApi<'_, '_>) -> ferrijs::js::Result<()> {
     Ok(())
+  }
+}
+
+type Closing = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+
+/// A realm to build.
+pub struct Realm {
+  builder: ferrijs::Builder,
+  close: Option<Box<dyn FnOnce() -> Closing + Send>>,
+}
+
+impl Realm {
+  #[must_use]
+  pub fn new(builder: ferrijs::Builder) -> Self {
+    Self { builder, close: None }
+  }
+
+  /// Have `close` end what the scripts of the realm started and that has to be waited for,
+  /// such as a process. It is called once the realm's fixtures are torn down, also for a
+  /// realm that was halted or that did not come to be. An error fails the run.
+  #[must_use]
+  pub fn on_close<F, Fut>(mut self, close: F) -> Self
+  where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(), String>> + Send + 'static,
+  {
+    self.close = Some(Box::new(move || Box::pin(close())));
+    self
+  }
+}
+
+/// What is left to close of a realm.
+struct RealmEnd(std::sync::Mutex<Option<Box<dyn FnOnce() -> Closing + Send>>>);
+
+impl RealmEnd {
+  fn take(&self) -> Option<Box<dyn FnOnce() -> Closing + Send>> {
+    self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+  }
+
+  async fn close(&self) -> Result<(), String> {
+    match self.take() {
+      Some(close) => close().await,
+      None => Ok(()),
+    }
+  }
+
+  async fn close_or_warn(&self) {
+    if let Err(error) = self.close().await {
+      tracing::warn!(target: "ferrijs_test", "closing a realm failed: {error}");
+    }
+  }
+}
+
+impl Drop for RealmEnd {
+  /// Of a realm whose making was given up, as at a timeout: nobody is there to wait.
+  fn drop(&mut self) {
+    if let Some(close) = self.take()
+      && let Ok(runtime) = tokio::runtime::Handle::try_current()
+    {
+      let end = Self(std::sync::Mutex::new(Some(close)));
+      runtime.spawn(async move { end.close_or_warn().await });
+    }
   }
 }
 
@@ -126,13 +202,45 @@ impl rquickjs::module::ModuleDef for TestModule {
 /// `expect` installed before any test file runs.
 pub struct TestExtension {
   host: Arc<dyn RealmFactory>,
+  runs_no_tests: bool,
+  interrupt: Interrupt,
 }
 
 impl TestExtension {
   /// With what `host` adds to the test API.
   #[must_use]
   pub fn new(host: Arc<dyn RealmFactory>) -> Self {
-    Self { host }
+    Self {
+      host,
+      runs_no_tests: false,
+      interrupt: Interrupt::default(),
+    }
+  }
+
+  /// Have the realm of `builder` run tests, for a host that builds one itself: the test it
+  /// is in fails with what nothing caught. Between tests, that goes to the hook that
+  /// `builder` has already.
+  #[must_use]
+  pub fn add_to(self, builder: ferrijs::Builder) -> ferrijs::Builder {
+    let interrupt = self.interrupt.clone();
+    let of_host = builder.uncaught_hook();
+    let builder = builder.extension(self).fail_on_unhandled_rejection(true);
+    builder.on_uncaught(move |error| {
+      let Err(error) = interrupt.raise(error) else { return };
+      if let Some(hears) = &of_host {
+        hears(error);
+      } else {
+        tracing::warn!(target: "ferrijs_test", "uncaught between tests: {}", error.message);
+      }
+    })
+  }
+
+  /// For a realm that runs scripts and no tests. `expect` and `test.extend` work there, and
+  /// `test()` throws, since nothing would run what it declares.
+  #[must_use]
+  pub fn without_tests(mut self) -> Self {
+    self.runs_no_tests = true;
+    self
   }
 }
 
@@ -158,6 +266,12 @@ impl Extension for TestExtension {
 
   fn install(&self, ctx: &Ctx<'_>) -> ferrijs::js::Result<()> {
     crate::test_api::install_test(ctx)?;
+    crate::test_api::configure(
+      ctx,
+      self.host.script_globals(),
+      self.runs_no_tests,
+      self.interrupt.clone(),
+    );
     crate::expect_api::install_expect(ctx)?;
     let _ = ctx.store_userdata(HostExports(self.host.test_exports()));
     let api = TestApi {
@@ -233,25 +347,23 @@ impl Registrations {
 async fn build_realm(
   realm: &Arc<dyn RealmFactory>,
   console: Option<Arc<TestConsole>>,
-  interrupt: Interrupt,
-) -> Result<ferrijs::Runtime, ScriptError> {
-  let builder = realm.builder().extension(TestExtension::new(Arc::clone(realm)));
-  let of_host = builder.uncaught_hook();
-  let mut builder = builder.fail_on_unhandled_rejection(true).on_uncaught(move |error| {
-    let Err(error) = interrupt.raise(error) else { return };
-    if let Some(hears) = &of_host {
-      hears(error);
-    } else {
-      tracing::warn!(target: "ferrijs_test", "uncaught between tests: {}", error.message);
-    }
-  });
+) -> Result<(ferrijs::Runtime, RealmEnd), ScriptError> {
+  let Realm { builder, close } = realm.realm();
+  let end = RealmEnd(std::sync::Mutex::new(close));
+  let mut builder = TestExtension::new(Arc::clone(realm)).add_to(builder);
   if let Some(console) = console {
     builder = builder.console(ConsoleOptions {
       sink: Some(console as Arc<dyn ConsoleSink>),
       ..ConsoleOptions::default()
     });
   }
-  builder.build().await
+  match builder.build().await {
+    Ok(runtime) => Ok((runtime, end)),
+    Err(error) => {
+      end.close_or_warn().await;
+      Err(error)
+    },
+  }
 }
 
 /// Evaluate `bundle` in the realm `vm` drives, staging any multi-file
@@ -275,6 +387,7 @@ async fn eval_bundle(vm: &ferrijs::VmHandle, bundle: &CompiledModule) -> Result<
 /// One worker's realm with the test bundle evaluated in it.
 pub struct JsTestSession {
   runtime: ferrijs::Runtime,
+  end: RealmEnd,
   console: Arc<TestConsole>,
   /// The `use` block of the worker's config, which most tests add nothing to.
   config_use: std::sync::OnceLock<Arc<serde_json::Value>>,
@@ -291,22 +404,37 @@ impl JsTestSession {
     planned: &Arc<CollectedTests>,
   ) -> anyhow::Result<Self> {
     let console = Arc::new(TestConsole::default());
-    let interrupt = Interrupt::default();
-    let runtime = build_realm(realm, Some(Arc::clone(&console)), interrupt.clone())
+    let (runtime, end) = build_realm(realm, Some(Arc::clone(&console)))
       .await
       .map_err(|e| anyhow::anyhow!("build the worker realm: {}", e.message))?;
-    let vm = runtime.handle();
-    follow_plan(&vm, Arc::clone(planned), interrupt)
+    if let Err(error) = Self::evaluate(&runtime.handle(), bundle, planned).await {
+      end.close_or_warn().await;
+      return Err(error);
+    }
+    Ok(Self {
+      runtime,
+      end,
+      console,
+      config_use: std::sync::OnceLock::new(),
+    })
+  }
+
+  async fn evaluate(
+    vm: &ferrijs::VmHandle,
+    bundle: &CompiledModule,
+    planned: &Arc<CollectedTests>,
+  ) -> anyhow::Result<()> {
+    follow_plan(vm, Arc::clone(planned))
       .await
       .map_err(|e| anyhow::anyhow!("prepare the worker realm: {}", e.message))?;
-    eval_bundle(&vm, bundle).await.map_err(|e| {
+    eval_bundle(vm, bundle).await.map_err(|e| {
       anyhow::anyhow!(
         "test bundle failed to load: {}",
         crate::bundle::format_error(bundle, &e)
       )
     })?;
     let expected = Registrations::of(planned);
-    let (tests, fixture_sets) = count_registered(&vm)
+    let (tests, fixture_sets) = count_registered(vm)
       .await
       .map_err(|e| anyhow::anyhow!("count the tests: {}", e.message))?;
     let registered = Registrations { tests, fixture_sets };
@@ -321,11 +449,7 @@ impl JsTestSession {
         registered.fixture_sets
       );
     }
-    Ok(Self {
-      runtime,
-      console,
-      config_use: std::sync::OnceLock::new(),
-    })
+    Ok(())
   }
 
   /// Send this realm's `console.*` to `test_info`, until it is released.
@@ -386,10 +510,25 @@ pub struct SessionPool {
   realm: Arc<dyn RealmFactory>,
   bundle: Arc<CompiledModule>,
   planned: Arc<CollectedTests>,
+  scripts: Vec<ScriptSource>,
   slots: DashMap<u32, Arc<OnceCell<Arc<JsTestSession>>>>,
 }
 
 impl SessionPool {
+  /// Whether every file that the plan was made of is still what it was, for a host that
+  /// keeps a plan to run it again.
+  #[must_use]
+  pub fn is_current(&self) -> bool {
+    let scripts = self.scripts.iter().map(|script| &script.bundle);
+    scripts
+      .chain([&self.bundle])
+      .all(|bundle| ferrijs_bundle::is_current(bundle))
+  }
+
+  pub(crate) fn script_globals(&self) -> &'static [&'static str] {
+    self.realm.script_globals()
+  }
+
   pub(crate) async fn get(
     self: &Arc<Self>,
     worker_index: u32,
@@ -451,14 +590,18 @@ impl SessionPool {
     let Some((_, cell)) = self.slots.remove(&worker) else {
       return Vec::new();
     };
+    let Some(session) = cell.get() else { return Vec::new() };
     // Nothing runs any more in a realm that was halted.
-    let Some(session) = cell.get().filter(|session| !session.deadline().force_halted()) else {
-      return Vec::new();
+    let mut failures = if session.deadline().force_halted() {
+      Vec::new()
+    } else {
+      match crate::test_api::teardown_worker_fixtures(&session.vm_handle()).await {
+        Ok(failures) => failures.into_iter().map(|failure| failure.error.message).collect(),
+        Err(error) => vec![error.message],
+      }
     };
-    match crate::test_api::teardown_worker_fixtures(&session.vm_handle()).await {
-      Ok(failures) => failures.into_iter().map(|failure| failure.error.message).collect(),
-      Err(error) => vec![error.message],
-    }
+    failures.extend(session.end.close().await.err());
+    failures
   }
 }
 
@@ -467,6 +610,33 @@ pub struct TsTestSource {
   pub bundle: Arc<CompiledModule>,
   pub collected: Arc<CollectedTests>,
   pub files: Vec<PathBuf>,
+  pub scripts: Vec<ScriptSource>,
+}
+
+/// A plain script, which is compiled on its own: its top level is the body of one test, and
+/// is not run when tests are collected.
+#[derive(Clone)]
+pub struct ScriptSource {
+  pub file: PathBuf,
+  pub bundle: Arc<CompiledModule>,
+}
+
+/// The files a plan is made of.
+#[derive(Debug, Clone, Default)]
+pub struct TestFiles {
+  /// Those that declare tests.
+  pub tests: Vec<PathBuf>,
+  /// Those that are one test each. One that is among the test files as well is a script.
+  pub scripts: Vec<PathBuf>,
+}
+
+impl From<Vec<PathBuf>> for TestFiles {
+  fn from(tests: Vec<PathBuf>) -> Self {
+    Self {
+      tests,
+      scripts: Vec::new(),
+    }
+  }
 }
 
 /// The JavaScript and TypeScript frontend: finds a project's test files,
@@ -535,29 +705,51 @@ impl JsFrontend {
   /// As [`Self::load`].
   pub async fn load_files(
     &self,
-    files: Vec<PathBuf>,
+    files: impl Into<TestFiles>,
     config: &TestConfig,
     cwd: &Path,
   ) -> anyhow::Result<Option<TsTestSource>> {
-    if files.is_empty() {
+    let TestFiles { mut tests, scripts } = files.into();
+    tests.retain(|file| !scripts.contains(file));
+    if tests.is_empty() && scripts.is_empty() {
       return Ok(None);
     }
     // The collection realm is built exactly as a worker's is: a realm that
     // differs is how the two come to disagree about what was registered.
-    let collection = build_realm(&self.realm, None, Interrupt::default())
+    let (collection, end) = build_realm(&self.realm, None)
       .await
       .map_err(|e| anyhow::anyhow!("build the collection realm: {}", e.message))?;
+    let source = self
+      .load_in(&collection, TestFiles { tests, scripts }, config, cwd)
+      .await;
+    end.close_or_warn().await;
+    source.map(Some)
+  }
+
+  async fn load_in(
+    &self,
+    collection: &ferrijs::Runtime,
+    files: TestFiles,
+    config: &TestConfig,
+    cwd: &Path,
+  ) -> anyhow::Result<TsTestSource> {
     let mut options = self.bundler.clone();
     if let Some(tsconfig) = &config.tsconfig {
       options = options.with_tsconfig(Some(tsconfig), cwd);
     }
+    // A realm has one copy of a module, whichever bundle brought it, so it has to have the
+    // exports that the others use.
+    if files.scripts.len() + usize::from(!files.tests.is_empty()) > 1 {
+      options.prune_unused_exports = false;
+    }
     let bundler = Bundler::new(options, Arc::clone(collection.registry()), self.cache.clone());
-    let bundle = Arc::new(
-      bundler
-        .compile(&files, cwd, BUNDLE_NAME)
-        .await
-        .map_err(|e| anyhow::anyhow!("bundle test files: {}", e.message))?,
-    );
+    let bundle = if files.tests.is_empty() {
+      bundler.compile_source("export {};\n", BUNDLE_NAME, None).await
+    } else {
+      bundler.compile(&files.tests, cwd, BUNDLE_NAME).await
+    };
+    let bundle = Arc::new(bundle.map_err(|e| anyhow::anyhow!("bundle test files: {}", e.message))?);
+    let scripts = compile_scripts(&bundler, files.scripts, cwd).await?;
     let vm = collection.handle();
     eval_bundle(&vm, &bundle).await.map_err(|e| {
       anyhow::anyhow!(
@@ -568,11 +760,12 @@ impl JsFrontend {
     let collected = collect_tests(&vm)
       .await
       .map_err(|e| anyhow::anyhow!("collect tests: {}", e.message))?;
-    Ok(Some(TsTestSource {
+    Ok(TsTestSource {
       bundle,
       collected: Arc::new(collected),
-      files,
-    }))
+      files: files.tests,
+      scripts,
+    })
   }
 
   /// Discover, bundle, collect and translate: the plan to hand the runner,
@@ -593,7 +786,7 @@ impl JsFrontend {
   /// As [`Self::plan`].
   pub async fn plan_files(
     &self,
-    files: Vec<PathBuf>,
+    files: impl Into<TestFiles>,
     config: &TestConfig,
     cwd: &Path,
   ) -> anyhow::Result<Option<(TestPlan, Arc<SessionPool>)>> {
@@ -604,11 +797,37 @@ impl JsFrontend {
       realm: Arc::clone(&self.realm),
       bundle: Arc::clone(&source.bundle),
       planned: Arc::clone(&source.collected),
+      scripts: source.scripts.clone(),
       slots: DashMap::new(),
     });
     let plan = translate_tests(&source, config, cwd, &pool)?;
     Ok(Some((plan, pool)))
   }
+}
+
+/// Each under a name of its own, which is how a position in it finds its file.
+async fn compile_scripts(bundler: &Bundler, files: Vec<PathBuf>, cwd: &Path) -> anyhow::Result<Vec<ScriptSource>> {
+  let name = |index: usize| format!("ferrijs-script-{index}.js");
+  let jobs = files.iter().enumerate();
+  let jobs = jobs.map(|(index, file)| CompileJob::new(vec![file.clone()], cwd, name(index)));
+  let Ok(compiled) = bundler.compile_many(jobs.collect(), 0).await else {
+    // Which of them it was, that error does not always say.
+    let mut compiled = Vec::with_capacity(files.len());
+    for (index, file) in files.into_iter().enumerate() {
+      let bundle = bundler.compile(std::slice::from_ref(&file), cwd, &name(index)).await;
+      let bundle = bundle.map_err(|e| anyhow::anyhow!("bundle the script {}: {}", file.display(), e.message))?;
+      compiled.push(ScriptSource {
+        file,
+        bundle: Arc::new(bundle),
+      });
+    }
+    return Ok(compiled);
+  };
+  let scripts = files.into_iter().zip(compiled).map(|(file, bundle)| ScriptSource {
+    file,
+    bundle: Arc::new(bundle),
+  });
+  Ok(scripts.collect())
 }
 
 /// The extensions Playwright collects a test file by.

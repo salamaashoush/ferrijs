@@ -13,8 +13,8 @@ use ferrijs_bundle::CompiledModule as CompiledBundle;
 use rustc_hash::FxHashMap;
 
 use crate::test_api::{
-  Automatic, Budget, CollectedAnnotation, CollectedTest, CollectedTests, Opening, Phase, PhaseProgress, TestSpec,
-  Thrown, close_test, run_phase, run_suite_hook,
+  Automatic, BASE_FIXTURE_SET, Budget, CollectedAnnotation, CollectedTest, CollectedTests, Opening, Phase,
+  PhaseProgress, TestCode, TestSpec, Thrown, close_test, run_phase, run_suite_hook,
 };
 use ferrijs_test_runner::config::{Retries, TestConfig};
 use ferrijs_test_runner::model::{
@@ -22,7 +22,7 @@ use ferrijs_test_runner::model::{
   TestFailure, TestFn, TestId, TestInfo, TestModifiers, TestPlan, TestPlanBuilder,
 };
 
-use crate::frontend::TsTestSource;
+use crate::frontend::{ScriptSource, TsTestSource};
 use ferrijs_test_runner::host::{InfoBridge, TestWorldData, static_annotation_pairs};
 
 /// The files that positions in a bundle are of, by the paths reports name them with.
@@ -50,11 +50,15 @@ impl<'a> Sources<'a> {
     if let Some(shown) = self.known.borrow().get(&source) {
       return Some((shown.clone(), line, col));
     }
-    let path = resolve_source(self.cwd, &source);
-    let from = self.process_dir.as_deref().unwrap_or(self.cwd);
-    let shown = path.strip_prefix(from).unwrap_or(&path).display().to_string();
+    let shown = self.shown(&resolve_source(self.cwd, &source));
     self.known.borrow_mut().insert(source, shown.clone());
     Some((shown, line, col))
+  }
+
+  fn shown(&self, path: &Path) -> String {
+    let path = self.cwd.join(path);
+    let from = self.process_dir.as_deref().unwrap_or(self.cwd);
+    path.strip_prefix(from).unwrap_or(&path).display().to_string()
   }
 
   fn file(&self, file: &str, line: u32, col: u32) -> Option<String> {
@@ -235,6 +239,15 @@ struct Realm {
 }
 
 impl Realm {
+  fn of(bundle: &Arc<CompiledBundle>, sessions: &Arc<crate::SessionPool>, cwd: &Arc<Path>) -> Self {
+    Self {
+      sessions: Arc::clone(sessions),
+      bundle: Arc::clone(bundle),
+      source_map: Arc::new(crate::bundle::BundleSourceMap::new(Arc::clone(bundle), Arc::clone(cwd))),
+      cwd: Arc::clone(cwd),
+    }
+  }
+
   fn budget(session: &crate::JsTestSession, info: &TestInfo) -> Budget {
     Budget {
       deadline: session.deadline(),
@@ -638,6 +651,7 @@ struct Lowering<'a> {
   /// By fixture chain and what is asked of it: many tests ask for the same.
   needs: FxHashMap<(usize, Vec<String>), Vec<String>>,
   realm: Arc<Realm>,
+  script_globals: &'static [&'static str],
   builder: TestPlanBuilder,
   suites: FxHashMap<usize, Rc<Scope>>,
   files: FxHashMap<String, Rc<Scope>>,
@@ -798,8 +812,7 @@ impl<'a> Lowering<'a> {
 
   /// The runner's fixtures that the host's fixtures among those of a test take.
   fn needs_of(&mut self, test: &'a CollectedTest, scope: &Scope) -> Vec<String> {
-    let table = &self.collected.fixtures;
-    if table.iter().all(|fixture| fixture.needs.is_empty()) {
+    if self.collected.fixtures.iter().all(|fixture| fixture.needs.is_empty()) {
       return Vec::new();
     }
     let functions = self.functions_of(test, scope);
@@ -813,18 +826,7 @@ impl<'a> Lowering<'a> {
     if let Some(known) = self.needs.get(&of) {
       return known.clone();
     }
-    let slots = self.collected.fixture_slots(of.0);
-    let automatic = slots.iter().filter(|slot| slot.auto).map(|slot| &slot.name);
-    let names: Vec<String> = automatic.chain(&of.1).cloned().collect();
-    // One that does not resolve refuses the test, which says so better.
-    let is_there = |name: &str| name == "testInfo";
-    let order = ferrijs_test_runner::fixture_graph::dependency_order(&slots, &names, &is_there).unwrap_or_default();
-    let mut needs: Vec<String> = Vec::new();
-    for need in order.into_iter().flat_map(|at| table[slots[at].reg].needs) {
-      if !needs.iter().any(|known| known == need) {
-        needs.push((*need).to_owned());
-      }
-    }
+    let needs = self.collected.runner_needs(of.0, &of.1);
     self.needs.insert(of, needs.clone());
     needs
   }
@@ -868,7 +870,7 @@ impl<'a> Lowering<'a> {
     let params = Arc::new(TestParams {
       realm: Arc::clone(&self.realm),
       spec: Arc::new(TestSpec {
-        test: index,
+        code: TestCode::Registered(index),
         modifiers: scope.modifiers.clone(),
         label: scope.file.clone(),
         automatic: Automatic::All,
@@ -900,6 +902,56 @@ impl<'a> Lowering<'a> {
     };
     self.builder.add_test_in(scope.id.clone(), case);
     Ok(())
+  }
+}
+
+impl Lowering<'_> {
+  /// A plain script is one test, named for its file, in a suite of its own.
+  fn script(&mut self, script: &ScriptSource) {
+    let file = self.sources.shown(&script.file);
+    let stem = script.file.file_name().and_then(|name| name.to_str());
+    let stem = stem
+      .and_then(|name| name.split('.').next())
+      .filter(|stem| !stem.is_empty());
+    let title = stem.unwrap_or(&file).to_owned();
+    self.builder.add_suite(SuiteDef {
+      id: file.clone(),
+      name: file.clone(),
+      file: file.clone(),
+      ..SuiteDef::default()
+    });
+    let tags: Vec<String> = title_tags(&title).map(str::to_owned).collect();
+    let annotations: Vec<TestAnnotation> = tags.iter().cloned().map(TestAnnotation::Tag).collect();
+    let requested: Vec<String> = self.script_globals.iter().map(|name| (*name).to_owned()).collect();
+    let params = Arc::new(TestParams {
+      realm: Arc::new(Realm::of(&script.bundle, &self.realm.sessions, &self.realm.cwd)),
+      spec: Arc::new(TestSpec {
+        code: TestCode::Script(Arc::clone(&script.bundle)),
+        modifiers: Vec::new(),
+        label: file.clone(),
+        automatic: Automatic::All,
+      }),
+      spec_use: None,
+      static_annotations: static_annotation_pairs(&annotations),
+      tags,
+      expected_status: ExpectedStatus::Pass,
+      is_last: true,
+      refused: self.names.check(BASE_FIXTURE_SET, "Script", Some(&requested)).err(),
+    });
+    let id = TestId {
+      file: file.clone(),
+      suite: Some(file.clone()),
+      name: title,
+      line: Some(1),
+      ..TestId::default()
+    };
+    let body = test_body(params);
+    let case = TestCase {
+      fixture_requests: self.collected.runner_needs(BASE_FIXTURE_SET, &requested),
+      annotations,
+      ..TestCase::new(id, move |pool| body(pool))
+    };
+    self.builder.add_test_in(file, case);
   }
 }
 
@@ -949,15 +1001,8 @@ pub fn translate_tests(
       collected,
       chains: FxHashMap::default(),
     },
-    realm: Arc::new(Realm {
-      sessions: Arc::clone(sessions),
-      bundle: Arc::clone(&source.bundle),
-      source_map: Arc::new(crate::bundle::BundleSourceMap::new(
-        Arc::clone(&source.bundle),
-        Arc::clone(&cwd),
-      )),
-      cwd,
-    }),
+    realm: Arc::new(Realm::of(&source.bundle, sessions, &cwd)),
+    script_globals: sessions.script_globals(),
     builder: TestPlanBuilder::new(),
     suites: FxHashMap::default(),
     files: FxHashMap::default(),
@@ -966,6 +1011,9 @@ pub fn translate_tests(
     lowering.test(index)?;
   }
   lowering.hooks();
+  for script in &source.scripts {
+    lowering.script(script);
+  }
   let mut plan = lowering.builder.build();
   plan.anchor(&ferrijs_test_runner::identity::root(config));
   Ok(plan)

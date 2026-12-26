@@ -76,6 +76,7 @@ impl RealmFactory for Acme {
       name: "engine",
       scope: FixtureScope::Test,
       is_step: false,
+      takes: &[],
       needs: &["engine"],
       make: |request| {
         Box::pin(async move {
@@ -92,6 +93,7 @@ impl RealmFactory for Acme {
       name: "broken",
       scope: FixtureScope::Test,
       is_step: true,
+      takes: &[],
       needs: &[],
       make: |request| {
         Box::pin(async move {

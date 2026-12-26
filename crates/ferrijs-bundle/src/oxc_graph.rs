@@ -330,6 +330,7 @@ impl OxcGraphCompiler {
           decoded.edges.into_iter().map(|(b, r, t)| ((b, r), t)),
         )));
       }
+      compiled.inputs = hit.inputs.into_iter().zip(hit.stamps).collect();
       return Ok((compiled, stats));
     }
 
@@ -447,18 +448,19 @@ impl OxcGraphCompiler {
       });
     }
 
+    let tsconfig_stamped = tsconfig_path
+      .as_ref()
+      .and_then(|p| Some((p.clone(), crate::cache::source_stamp(p)?)));
+    if let Some((p, stamp)) = &tsconfig_stamped {
+      let s = p.to_string_lossy().into_owned();
+      if seen_input_paths.insert(s.clone()) {
+        stamped_inputs.push((s, *stamp));
+      }
+    }
+
     // Persist ONE single compact binary graph blob to disk using pre-computed
     // stamps (zero redundant `canonicalize()` or `stat()` syscalls!).
     if self.cache.is_enabled() {
-      let tsconfig_stamped = tsconfig_path
-        .as_ref()
-        .and_then(|p| Some((p.clone(), crate::cache::source_stamp(p)?)));
-      if let Some((p, stamp)) = &tsconfig_stamped {
-        let s = p.to_string_lossy().into_owned();
-        if seen_input_paths.insert(s.clone()) {
-          stamped_inputs.push((s, *stamp));
-        }
-      }
       let blob = encode_graph_blob(
         tsconfig_stamped.as_ref(),
         &nodes[0],
@@ -481,6 +483,8 @@ impl OxcGraphCompiler {
     if !staged_modules.is_empty() || !edges.is_empty() {
       compiled = compiled.with_graph(Arc::new(ModuleGraph::new(staged_modules, edges)));
     }
+    let inputs = stamped_inputs.into_iter();
+    compiled.inputs = inputs.map(|(path, stamp)| (PathBuf::from(path), stamp)).collect();
 
     Ok((compiled, stats))
   }
@@ -1117,7 +1121,6 @@ impl OxcGraphCompiler {
       demand,
       cwd,
       prev_modules,
-      self.cache.is_enabled(),
       &self.external_exports,
       &mut |spec, always_in_try| {
         if is_node_addon_specifier(spec) {
@@ -1346,7 +1349,6 @@ fn parse_and_transpile_node(
   demand: &RequestedExports,
   cwd: &Path,
   prev_modules: &FxHashMap<String, PrevCachedNode>,
-  compute_stamp: bool,
   external_exports: &ExternalExports,
   resolve_cjs: &mut impl FnMut(&str, bool) -> Result<CjsDepResolution, ScriptError>,
 ) -> Result<(ParsedNode, bool), ScriptError> {
@@ -1374,7 +1376,7 @@ fn parse_and_transpile_node(
           true,
         ));
       }
-      let cache_stamp = compute_stamp.then(|| crate::cache::source_stamp(&path)).flatten();
+      let cache_stamp = crate::cache::source_stamp(&path);
       let raw_source = std::fs::read_to_string(&path)
         .map_err(|e| ScriptError::internal(format!("failed to read `{}`: {e}", path.display())))?;
       let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");

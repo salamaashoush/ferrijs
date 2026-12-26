@@ -306,6 +306,10 @@ pub(crate) struct TestRegistry {
   /// for is known from it, at the same index, so a worker does not look again.
   pub(crate) planned: Option<Arc<CollectedTests>>,
   pub(crate) worker_fixtures: FxHashMap<usize, WorkerFixture>,
+  /// The fixtures that a plain script has as globals.
+  pub(crate) script_globals: &'static [&'static str],
+  /// Nothing collects what is declared here, so nothing may be.
+  pub(crate) runs_no_tests: bool,
 }
 
 impl TestRegistry {

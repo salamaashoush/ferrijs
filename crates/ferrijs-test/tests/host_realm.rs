@@ -1,0 +1,379 @@
+//! What a host has of the realms of its tests: their end, plain scripts, and tests it goes
+//! through itself.
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "a test says so by failing")]
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ferrijs::js::{CatchResultExt, Function, MaybePromise, Object, This, Value};
+use ferrijs_test::test_api::{RealmTest, Thrown, current_test, fixture_set_of};
+use ferrijs_test::{HostFixture, JsFrontend, Realm, RealmFactory, SessionPool, TestApi, TestExtension, TestFiles};
+use ferrijs_test_runner::config::{CliOverrides, ReporterConfig, TestConfig};
+use ferrijs_test_runner::exit;
+use ferrijs_test_runner::fixture::FixtureScope;
+use ferrijs_test_runner::host::{DeadlineControl, InfoBridge, SourceMap, TestWorldData};
+use ferrijs_test_runner::model::{TestInfo, TestOutcome, TestStatus};
+use ferrijs_test_runner::reporter::{Reporter, ReporterEvent};
+use ferrijs_test_runner::runner::TestRunner;
+
+#[derive(Clone, Default)]
+struct Acme {
+  opened: Arc<AtomicU32>,
+  closed: Arc<AtomicU32>,
+  refuses_to_close: bool,
+}
+
+impl Acme {
+  fn counts(&self) -> (u32, u32) {
+    (self.opened.load(Ordering::SeqCst), self.closed.load(Ordering::SeqCst))
+  }
+}
+
+impl RealmFactory for Acme {
+  fn builder(&self) -> ferrijs::Builder {
+    ferrijs::Runtime::builder()
+  }
+
+  fn realm(&self) -> Realm {
+    self.opened.fetch_add(1, Ordering::SeqCst);
+    let (closed, refuses) = (Arc::clone(&self.closed), self.refuses_to_close);
+    Realm::new(self.builder()).on_close(move || async move {
+      tokio::time::sleep(Duration::from_millis(5)).await;
+      closed.fetch_add(1, Ordering::SeqCst);
+      if refuses {
+        Err("a process is left".to_owned())
+      } else {
+        Ok(())
+      }
+    })
+  }
+
+  fn script_globals(&self) -> &'static [&'static str] {
+    &["page"]
+  }
+
+  fn install_test(&self, api: &TestApi<'_, '_>) -> ferrijs::js::Result<()> {
+    let options: Object<'_> = api.ctx().eval("({ locale: ['en-US', { option: true }] })")?;
+    api.add_fixtures(&options)?;
+    api.add_fixture(HostFixture {
+      name: "page",
+      scope: FixtureScope::Test,
+      is_step: false,
+      takes: &["locale"],
+      needs: &[],
+      make: |request| {
+        Box::pin(async move {
+          let page = Object::new(request.ctx.clone())?;
+          page.set("locale", request.fixtures.get::<_, Value<'_>>("locale")?)?;
+          Ok(page.into_value())
+        })
+      },
+    })
+  }
+}
+
+#[derive(Clone, Default)]
+struct Outcomes(Arc<Mutex<Vec<Arc<TestOutcome>>>>);
+
+#[async_trait::async_trait]
+impl Reporter for Outcomes {
+  async fn on_event(&mut self, event: &ReporterEvent) {
+    if let ReporterEvent::TestFinished { outcome } = event {
+      self.0.lock().unwrap().push(Arc::clone(outcome));
+    }
+  }
+}
+
+fn config(dir: &Path) -> TestConfig {
+  TestConfig {
+    test_dir: Some(dir.display().to_string()),
+    config_dir: Some(dir.to_path_buf()),
+    output_dir: dir.join("test-results"),
+    workers: Some(1),
+    retries: 1.into(),
+    reporter: vec![ReporterConfig::named("empty")],
+    ..TestConfig::default()
+  }
+}
+
+fn write(dir: &Path, files: &[(&str, &str)]) -> Vec<PathBuf> {
+  let write = |(name, text): &(&str, &str)| {
+    std::fs::write(dir.join(name), text).unwrap();
+    dir.join(name)
+  };
+  files.iter().map(write).collect()
+}
+
+async fn run(host: &Acme, dir: &Path, files: TestFiles) -> (i32, Vec<Arc<TestOutcome>>, Arc<SessionPool>) {
+  let frontend = JsFrontend::new(Arc::new(host.clone()), "ferrijs-test-host");
+  let config = config(dir);
+  let (plan, sessions) = frontend.plan_files(files, &config, dir).await.unwrap().unwrap();
+  let outcomes = Outcomes::default();
+  let mut runner = TestRunner::new(config, CliOverrides::default());
+  runner.add_reporter(Box::new(outcomes.clone()));
+  let code = Box::pin(runner.run(plan)).await;
+  sessions.teardown().await;
+  let outcomes = outcomes.0.lock().unwrap().clone();
+  (code, outcomes, sessions)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_fixture_takes_what_a_suite_makes_of_an_option() {
+  let dir = tempfile::tempdir().unwrap();
+  let spec = r#"
+import { test, expect } from "ferrijs/test";
+test("as it is", ({ page }) => { expect(page.locale).toBe("en-US") });
+const german = test.extend({ locale: async ({}, use) => { await use("de-DE") } });
+german("overridden", ({ page }) => { expect(page.locale).toBe("de-DE") });
+"#;
+  let files = write(dir.path(), &[("a.test.ts", spec)]);
+  let (code, outcomes, _) = Box::pin(run(&Acme::default(), dir.path(), files.into())).await;
+  assert_eq!((code, outcomes.len()), (exit::PASSED, 2), "{outcomes:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_scripts_run_beside_test_files() {
+  let dir = tempfile::tempdir().unwrap();
+  let shared = "export const one = 1;\nexport const two = 2;\n";
+  write(dir.path(), &[("shared.ts", shared)]);
+  let tests = write(
+    dir.path(),
+    &[(
+      "a.test.ts",
+      "import { test, expect } from 'ferrijs/test';\nimport { one } from './shared';\n\
+       test('declared', () => { expect(one).toBe(1); expect(typeof page).toBe('undefined') });\n",
+    )],
+  );
+  let scripts = write(
+    dir.path(),
+    &[
+      (
+        "visit.script.ts",
+        "import { two } from './shared';\nimport { expect } from 'ferrijs/test';\n\
+         await test.step('look', async () => { expect([page.locale, two]).toEqual(['en-US', 2]) });\n\
+         if (test.info().retry === 0) throw new Error('once');\n",
+      ),
+      ("wrong.ts", "const a: number = 1;\n\nthrow new TypeError('no luck');\n"),
+    ],
+  );
+  let host = Acme::default();
+  let files = TestFiles {
+    tests: tests.iter().chain(&scripts).cloned().collect(),
+    scripts,
+  };
+  let (code, outcomes, sessions) = Box::pin(run(&host, dir.path(), files)).await;
+  let last = |name: &str| {
+    let mut of = outcomes.iter().filter(|outcome| outcome.test_id.name == name);
+    Arc::clone(of.next_back().unwrap_or_else(|| panic!("no {name}: {outcomes:?}")))
+  };
+  assert_eq!(
+    last("declared").status,
+    TestStatus::Passed,
+    "{:?}",
+    last("declared").error
+  );
+  let visit = last("visit");
+  assert!(
+    matches!(visit.status, TestStatus::Passed | TestStatus::Flaky) && visit.attempt == 2,
+    "a retry runs the top level again: {visit:?}"
+  );
+  let wrong = last("wrong");
+  let error = wrong.error.as_ref().unwrap();
+  assert_eq!(error.headline(), "TypeError: no luck");
+  assert!(error.stack.as_deref().unwrap().contains("wrong.ts:3:"), "{error:?}");
+  assert!(wrong.test_id.file.ends_with("wrong.ts"));
+  assert_eq!(code, exit::FAILED);
+
+  let (opened, closed) = host.counts();
+  assert!(
+    opened >= 2 && opened == closed,
+    "every realm is closed: {opened}, {closed}"
+  );
+
+  assert!(sessions.is_current());
+  std::fs::write(dir.path().join("shared.ts"), "export const one = 1, two = 3;\n").unwrap();
+  assert!(!sessions.is_current(), "what a file imports counts as well");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_of_scripts_alone_says_which_one_is_no_script() {
+  let dir = tempfile::tempdir().unwrap();
+  let scripts = write(
+    dir.path(),
+    &[("good.js", "page.locale;"), ("bad.js", "import './nowhere';")],
+  );
+  let host = Acme::default();
+  let files = |scripts: &[PathBuf]| TestFiles {
+    scripts: scripts.to_vec(),
+    ..TestFiles::default()
+  };
+  let (code, outcomes, _) = Box::pin(run(&host, dir.path(), files(&scripts[..1]))).await;
+  assert_eq!((code, outcomes.len()), (exit::PASSED, 1), "{outcomes:?}");
+
+  let frontend = JsFrontend::new(Arc::new(host.clone()), "ferrijs-test-host");
+  let config = config(dir.path());
+  let planned = frontend.plan_files(files(&scripts), &config, dir.path());
+  let error = planned.await.err().unwrap().to_string();
+  assert!(error.contains("bad.js") && error.contains("nowhere"), "{error}");
+  let (opened, closed) = host.counts();
+  assert_eq!(opened, closed, "also where there is no plan");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_realm_that_does_not_close_fails_the_run() {
+  let dir = tempfile::tempdir().unwrap();
+  let files = write(
+    dir.path(),
+    &[(
+      "a.test.js",
+      "import { test } from 'ferrijs/test';\ntest('t', () => {});\n",
+    )],
+  );
+  let host = Acme {
+    refuses_to_close: true,
+    ..Acme::default()
+  };
+  let (code, outcomes, _) = Box::pin(run(&host, dir.path(), files.into())).await;
+  assert_eq!(outcomes[0].status, TestStatus::Passed);
+  assert_eq!(code, exit::INFRASTRUCTURE);
+}
+
+struct Nothing;
+
+impl DeadlineControl for Nothing {
+  fn arm(&self, _: Duration) {}
+  fn disarm(&self) {}
+}
+
+impl SourceMap for Nothing {
+  fn remap(&self, _: u32, _: u32) -> Option<(String, u32, u32)> {
+    None
+  }
+}
+
+const STEPS: &str = r#"
+import { test, expect } from "ferrijs/test";
+globalThis.log = [];
+globalThis.chain = test.extend({
+  cart: async ({ page, prefix }, use) => { log.push(prefix + page.locale); await use([1]); log.push("down") },
+});
+globalThis.step = function () { this.cart.push(2); expect.soft(this.cart).toEqual([]) };
+globalThis.stuck = function () { setTimeout(() => { throw new Error("in a timer") }, 1); return new Promise(() => {}) };
+globalThis.late = async function () { Promise.reject(new Error("at the end")) };
+"#;
+
+async fn realm(extension: TestExtension) -> ferrijs::Runtime {
+  extension.add_to(ferrijs::Runtime::builder()).build().await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_goes_through_a_test_step_by_step() {
+  let dir = tempfile::tempdir().unwrap();
+  let files = write(dir.path(), &[("steps.js", STEPS)]);
+  let runtime = realm(TestExtension::new(Arc::new(Acme::default()))).await;
+  let vm = runtime.handle();
+  let bundler = ferrijs_bundle::Bundler::new(
+    ferrijs_bundle::BundlerOptions::default(),
+    Arc::clone(runtime.registry()),
+    ferrijs_bundle::BytecodeCache::disabled(),
+  );
+  let module = bundler.compile(&files, dir.path(), "steps.js").await.unwrap();
+  assert!(
+    ferrijs_bundle::is_current(&module) && !module.inputs.is_empty(),
+    "known without a cache"
+  );
+  ferrijs::vm_with!(vm => |ctx| {
+    ferrijs::eval_bytecode(&ctx, &module.bytecode, "steps.js").await.map(drop)
+  })
+  .await
+  .unwrap()
+  .unwrap();
+
+  let info = Arc::new(TestInfo::new_anonymous());
+  let bridge = Arc::new(InfoBridge::new(
+    Arc::clone(&info),
+    Arc::default(),
+    Arc::new(Nothing),
+    Arc::new(Nothing),
+    Arc::from(dir.path()),
+    Duration::ZERO,
+    Vec::new(),
+  ));
+  ferrijs::vm_with!(vm => |ctx| {
+    assert!(RealmTest::current(&ctx).unwrap().is_none());
+    assert!(current_test(&ctx).is_none());
+    let chain: Value<'_> = ctx.globals().get("chain").unwrap();
+    let set = fixture_set_of(&ctx, &chain).unwrap();
+    assert!(set > 0);
+    let world = TestWorldData::default();
+    assert!(RealmTest::open(&ctx, world.clone(), Arc::clone(&bridge) as _, 99).is_err());
+    let test = RealmTest::open(&ctx, world.clone(), Arc::clone(&bridge) as _, set).unwrap();
+    assert!(RealmTest::open(&ctx, world, bridge as _, set).is_err(), "one at a time");
+    test.fixtures().set("prefix", "in ").unwrap();
+    test.set_up(&["cart".to_owned()], "steps.js").await.unwrap();
+    let missing = test.set_up(&["nobody".to_owned()], "steps.js").await.unwrap_err();
+    assert!(missing.error.message.contains("nobody"), "{missing:?}");
+  })
+  .await
+  .unwrap();
+
+  let call = async |name: &'static str| {
+    let called = ferrijs::vm_with!(vm => |ctx| {
+      let test = RealmTest::current(&ctx).unwrap().unwrap();
+      let step: Function<'_> = ctx.globals().get(name).unwrap();
+      let step = async {
+        let called = step.call::<_, MaybePromise<'_>>((This(test.fixtures().clone()),)).catch(&ctx);
+        let ended = match called {
+          Ok(promise) => promise.into_future::<()>().await.catch(&ctx),
+          Err(error) => Err(error),
+        };
+        ended.map_err(|error| Thrown::caught(&ctx, error, "steps.js"))
+      };
+      test.race(step).await.map_err(|thrown| thrown.error.message)
+    });
+    let ended = tokio::time::timeout(Duration::from_secs(20), called).await;
+    ended.expect("it is interrupted").unwrap()
+  };
+  assert_eq!(call("step").await, Ok(()));
+  assert_eq!(call("stuck").await, Err("in a timer".to_owned()));
+  assert_eq!(call("late").await, Ok(()));
+
+  let same = Arc::clone(&info);
+  ferrijs::vm_with!(vm => |ctx| {
+    let kept = current_test(&ctx).unwrap();
+    assert!(Arc::ptr_eq(&kept, &same));
+    let left = RealmTest::current(&ctx).unwrap().unwrap().close().await;
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].error.message, "at the end");
+    assert!(RealmTest::current(&ctx).unwrap().is_none());
+    let log: Vec<String> = ctx.globals().get("log").unwrap();
+    assert_eq!(log, ["in en-US", "down"]);
+  })
+  .await
+  .unwrap();
+  assert_eq!(info.all_errors().len(), 1, "the soft failure");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_realm_without_tests_says_so_and_has_the_rest() {
+  let runtime = realm(TestExtension::new(Arc::new(Acme::default())).without_tests()).await;
+  let run = async |code: &str| {
+    let ran = runtime.eval_script(code, &[], ferrijs::RunOptions::default()).await;
+    ran.result.map_err(|error| error.message)
+  };
+  let head = "const { test, expect } = await import('ferrijs/test');";
+  let works = "expect(1).toBe(1); return typeof test.extend({ a: 1 }).step";
+  assert_eq!(run(&format!("{head}{works}")).await.unwrap(), "function");
+  for call in [
+    "test('t', () => {})",
+    "test.describe('d', () => {})",
+    "test.beforeEach(() => {})",
+    "test.use({ locale: 'de' })",
+    "test.skip()",
+  ] {
+    let refused = run(&format!("{head}{call}")).await.unwrap_err();
+    assert!(refused.contains("where no tests are run"), "{call}: {refused}");
+  }
+}

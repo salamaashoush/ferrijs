@@ -7,12 +7,12 @@ use crate::caught_to_script_error;
 
 /// A failure of a test, a hook or a fixture.
 #[derive(Debug)]
-pub(crate) struct Thrown {
-  pub(crate) error: ScriptError,
+pub struct Thrown {
+  pub error: ScriptError,
   /// The errors in an `AggregateError`, which Playwright reports after the one they are in.
-  pub(crate) others: Vec<ScriptError>,
+  pub others: Vec<ScriptError>,
   /// `matcherResult.ariaSnapshot`, which an `expect` failure carries.
-  pub(crate) aria_snapshot: Option<String>,
+  pub aria_snapshot: Option<String>,
 }
 
 impl From<ScriptError> for Thrown {
@@ -26,7 +26,9 @@ impl From<ScriptError> for Thrown {
 }
 
 impl Thrown {
-  pub(super) fn caught(ctx: &Ctx<'_>, caught: CaughtError<'_>, source: &str) -> Self {
+  /// What `caught` is, with `source` as the name of the code for an error that has none.
+  #[must_use]
+  pub fn caught(ctx: &Ctx<'_>, caught: CaughtError<'_>, source: &str) -> Self {
     let thrown = match &caught {
       CaughtError::Exception(exception) => Some(exception.as_object().clone()),
       CaughtError::Value(value) => value.as_object().cloned(),

@@ -11,17 +11,26 @@ use ferrijs_test_runner::model::AttemptProgress;
 use rquickjs::promise::MaybePromise;
 use rquickjs::{CatchResultExt, Object, Value};
 
-use super::builders::{BASE_FIXTURE_SET, truthy};
+use super::builders::truthy;
 use super::fixtures::{Automatic, set_up_fixtures, teardown_test_fixtures};
 use super::registry::{fold_pushed_annotations, with_test_registry};
 use super::test_info::{base_test, expect_status, open_current, se, show_timeout};
 use super::thrown::Thrown;
 use super::{Arc, Ctx, Function, Persistent, ScriptError, TEST_SKIP_SENTINEL, TestHostBridge, TestWorldData};
 
+/// What a test runs.
+#[derive(Clone)]
+pub(crate) enum TestCode {
+  /// The body that was registered at this place.
+  Registered(usize),
+  /// The top level of a plain script.
+  Script(Arc<ferrijs_bundle::CompiledModule>),
+}
+
 /// The test a phase is of, by where the realm has it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct TestSpec {
-  pub(crate) test: usize,
+  pub(crate) code: TestCode,
   /// Suite modifiers (`test.skip(callback)` and friends) that apply to it, outer scope
   /// first. They come before the hooks, as in Playwright (`worker/workerMain.ts`): one of
   /// them decides whether the hooks should run at all.
@@ -128,6 +137,9 @@ pub(crate) async fn run_phase(
     }
     let interrupt = with_test_registry(&ctx, |r| r.interrupt.clone())?;
     let ended = interrupt.race(go_through(&ctx, &spec, is_new, phase, &progress)).await;
+    if matches!(spec.code, TestCode::Script(_)) {
+      clear_script_globals(&ctx);
+    }
     if phase == Phase::LastBody && with_test_registry(&ctx, |r| r.current.as_ref().is_some_and(|c| c.pending.is_empty()))? {
       let closed = close_current(&ctx).await;
       budget.deadline.disarm();
@@ -163,14 +175,15 @@ async fn go_through(
       Ok(())
     },
     Phase::Body | Phase::LastBody => {
+      let test = match &spec.code {
+        TestCode::Registered(test) => *test,
+        TestCode::Script(script) => return drive_script(ctx, spec, &on, script, progress).await,
+      };
       let (body, requested) = with_test_registry(ctx, |r| {
-        let body = r
-          .tests
-          .get(spec.test)
-          .map(|test| (test.func.clone(), test.each_arg.clone()));
-        (body, r.test_requests(spec.test).cloned().unwrap_or_default())
+        let body = r.tests.get(test).map(|test| (test.func.clone(), test.each_arg.clone()));
+        (body, r.test_requests(test).cloned().unwrap_or_default())
       })?;
-      let (func, row) = body.ok_or_else(|| se(format!("test index {} out of range", spec.test)))?;
+      let (func, row) = body.ok_or_else(|| se(format!("test index {test} out of range")))?;
       set_up(ctx, spec, &on, &requested, progress).await?;
       let second = match &row {
         Some(row) => crate::convert::json_to_js(ctx, row).map_err(se)?,
@@ -189,16 +202,18 @@ async fn begin<'js>(
   on: &Current<'js>,
   progress: &PhaseProgress,
 ) -> Result<(), Thrown> {
-  let test = with_test_registry(ctx, |r| {
-    let test = r.tests.get(spec.test).map(|test| (test.fixture_set, test.func.clone()));
-    if let (Some(current), Some((set, _))) = (r.current.as_mut(), &test) {
-      current.fixture_set = *set;
-    }
-    test
-  })?;
-  let (_, func) = test.ok_or_else(|| se(format!("test index {} out of range", spec.test)))?;
-  let func = func.restore(ctx).map_err(se)?;
-  on.info.set("fn", func).map_err(se)?;
+  if let TestCode::Registered(test) = spec.code {
+    let registered = with_test_registry(ctx, |r| {
+      let registered = r.tests.get(test).map(|test| (test.fixture_set, test.func.clone()));
+      if let (Some(current), Some((set, _))) = (r.current.as_mut(), &registered) {
+        current.fixture_set = *set;
+      }
+      registered
+    })?;
+    let (_, func) = registered.ok_or_else(|| se(format!("test index {test} out of range")))?;
+    let func = func.restore(ctx).map_err(se)?;
+    on.info.set("fn", func).map_err(se)?;
+  }
   set_up(ctx, spec, on, &[], progress).await?;
   for &modifier in &spec.modifiers {
     let requested = with_test_registry(ctx, |r| r.modifier_requests(modifier).cloned().unwrap_or_default())?;
@@ -286,7 +301,7 @@ async fn apply_suite_modifier<'js>(
 
 /// Tear down the current test's fixtures and let go of it. Answers what failed, and what
 /// nothing caught in the meantime.
-async fn close_current(ctx: &Ctx<'_>) -> Vec<Thrown> {
+pub(super) async fn close_current(ctx: &Ctx<'_>) -> Vec<Thrown> {
   fold_pushed_annotations(ctx);
   let mut failures = teardown_test_fixtures(ctx).await;
   let late = with_test_registry(ctx, |r| {
@@ -329,7 +344,7 @@ pub(crate) async fn run_suite_hook(
       }
       r.interrupt.clone()
     })?;
-    let spec = TestSpec { test: 0, modifiers: Vec::new(), label, automatic: Automatic::Worker };
+    let spec = TestSpec { code: TestCode::Registered(0), modifiers: Vec::new(), label, automatic: Automatic::Worker };
     let progress = PhaseProgress::of(Arc::default());
     let ended = interrupt.race(go_through(&ctx, &spec, false, Phase::Hook(hook), &progress)).await;
     let closed = close_current(&ctx).await;
@@ -339,57 +354,31 @@ pub(crate) async fn run_suite_hook(
   .await?
 }
 
-/// The globals a plain script sees for the length of its run: the test's
-/// own fixtures, under the names a test body destructures them by.
-const SCRIPT_FIXTURES: [&str; 4] = ["page", "context", "browser", "request"];
-
-/// Execute a plain script as the body of one test: the base chain's
-/// fixtures (an extension's auto fixtures and overrides included) are set
-/// up as for any test, put on the global object together with the base
-/// `test`, and the script's module evaluates from its own bytecode, so
-/// every run starts from a fresh top level and its frames map through its
-/// own source map onto the file the user wrote.
-///
-/// # Errors
-///
-/// When the VM has shut down, setting up the test fails, the script
-/// throws, or a fixture's teardown fails.
-pub async fn run_script_test(
-  vm: &ferrijs::VmHandle,
-  script: Arc<ferrijs_bundle::CompiledModule>,
-  world: TestWorldData,
-  bridge: Arc<dyn TestHostBridge>,
-) -> Result<(), ScriptError> {
-  ferrijs::vm_with!(vm => |ctx| {
-    open_current(&ctx, world, bridge)?;
-    let interrupt = with_test_registry(&ctx, |r| r.interrupt.clone())?;
-    let ended = interrupt.race(drive_script(&ctx, &script)).await;
-    clear_script_globals(&ctx);
-    let closed = close_current(&ctx).await;
-    let ended = ended.and_then(|()| closed.into_iter().next().map_or(Ok(()), Err));
-    ended.map_err(|thrown| thrown.error)
-  })
-  .await?
-}
-
-async fn drive_script(ctx: &Ctx<'_>, script: &ferrijs_bundle::CompiledModule) -> Result<(), Thrown> {
-  let on = current(ctx)?;
-  with_test_registry(ctx, |r| {
-    if let Some(current) = r.current.as_mut() {
-      current.fixture_set = BASE_FIXTURE_SET;
-    }
-  })?;
-  let requested: Vec<String> = SCRIPT_FIXTURES.iter().map(|name| (*name).to_string()).collect();
-  set_up_fixtures(ctx, &on.world, &requested, Automatic::All, &script.module_name, || {}).await?;
+/// Run a plain script as the body of the open test. The fixtures that the host has a script
+/// see are globals for as long, and so is the base `test`. Its module is made from the
+/// bytecode each time, so that a retry starts from a fresh top level.
+async fn drive_script<'js>(
+  ctx: &Ctx<'js>,
+  spec: &TestSpec,
+  on: &Current<'js>,
+  script: &ferrijs_bundle::CompiledModule,
+  progress: &PhaseProgress,
+) -> Result<(), Thrown> {
+  let names = with_test_registry(ctx, |r| r.script_globals)?;
+  let requested: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+  set_up(ctx, spec, on, &requested, progress).await?;
   let globals = ctx.globals();
-  for name in SCRIPT_FIXTURES {
-    let value: Value<'_> = on.world.get(name).map_err(se)?;
-    globals.set(name, value).map_err(se)?;
+  for name in names {
+    let value: Value<'_> = on.world.get(*name).map_err(se)?;
+    globals.set(*name, value).map_err(se)?;
   }
   globals.set("test", base_test(ctx).map_err(se)?).map_err(se)?;
 
+  if let Some(graph) = &script.graph {
+    ferrijs::modules::stage_graph(ctx, graph);
+  }
   crate::call_site::register_bundle(ctx, script.mapper());
-  let caught = |error| Thrown::caught(ctx, error, &script.module_name);
+  let caught = |error| Thrown::caught(ctx, error, &spec.label);
   // SAFETY: `script.bytecode` was produced by `Module::write` by this
   // exact rquickjs/QuickJS build, in this process or restored from the
   // bytecode disk cache whose ABI tag guarantees an ABI-identical
@@ -406,7 +395,8 @@ async fn drive_script(ctx: &Ctx<'_>, script: &ferrijs_bundle::CompiledModule) ->
 /// A later test in the same VM must not find this run's page.
 fn clear_script_globals(ctx: &Ctx<'_>) {
   let globals = ctx.globals();
-  for name in SCRIPT_FIXTURES.iter().chain(&["test"]) {
+  let names = with_test_registry(ctx, |r| r.script_globals).unwrap_or_default();
+  for name in names.iter().chain(&["test"]) {
     let _ = globals.remove(*name);
   }
 }

@@ -11,7 +11,7 @@ use rquickjs::{Ctx, Object, Value};
 /// What a [`HostFixture`] is made from.
 pub struct FixtureRequest<'js> {
   pub ctx: Ctx<'js>,
-  /// The fixtures of the test that are there already.
+  /// The fixtures of the test that are there already, those among them that this one takes.
   pub fixtures: Object<'js>,
   /// The runner's fixtures of the test, those of its [`WorkerHost`] and [`AttemptHost`]
   /// among them. What is resolved here is torn down by the runner.
@@ -33,6 +33,9 @@ pub struct HostFixture {
   pub scope: FixtureScope,
   /// Whether setting it up is a step of the test that reports show.
   pub is_step: bool,
+  /// The fixtures of `test` that it takes, options too. They are set up first, as a suite
+  /// has them if it overrides one.
+  pub takes: &'static [&'static str],
   /// The fixtures of the runner that it takes. Those that a worker keeps are set up before
   /// the time of the first test that asks for this one begins.
   pub needs: &'static [&'static str],

@@ -44,14 +44,15 @@ mod collect;
 mod fixtures;
 mod interrupt;
 mod phases;
+mod realm_test;
 mod registry;
 mod step;
 mod test_info;
 mod thrown;
 
 pub(crate) use builders::optional_bridge;
-pub(crate) use builders::{add_base_fixtures, add_host_fixture};
-pub use builders::{base_is_sealed, install_test, namespace, seal_base_fixtures};
+pub(crate) use builders::{BASE_FIXTURE_SET, add_base_fixtures, add_host_fixture};
+pub use builders::{base_is_sealed, current_test, fixture_set_of, install_test, namespace, seal_base_fixtures};
 pub use collect::{
   CollectedFileAnnotation, CollectedFileConfigure, CollectedFileUse, CollectedFixture, CollectedModifier,
   CollectedSuite, CollectedTest, CollectedTestHook, CollectedTests, collect_tests,
@@ -61,6 +62,22 @@ pub use registry::{CollectedAnnotation, CollectedSuiteMode};
 
 pub(crate) use fixtures::{Automatic, teardown_worker_fixtures};
 pub(crate) use interrupt::Interrupt;
-pub use phases::run_script_test;
-pub(crate) use phases::{Budget, Opening, Phase, PhaseProgress, TestSpec, close_test, run_phase, run_suite_hook};
-pub(crate) use thrown::Thrown;
+pub(crate) use phases::{
+  Budget, Opening, Phase, PhaseProgress, TestCode, TestSpec, close_test, run_phase, run_suite_hook,
+};
+pub use realm_test::RealmTest;
+pub use thrown::Thrown;
+
+/// What the host of a realm says of its tests.
+pub(crate) fn configure(
+  ctx: &Ctx<'_>,
+  script_globals: &'static [&'static str],
+  runs_no_tests: bool,
+  interrupt: Interrupt,
+) {
+  let _ = registry::with_test_registry(ctx, |r| {
+    r.script_globals = script_globals;
+    r.runs_no_tests = runs_no_tests;
+    r.interrupt = interrupt;
+  });
+}

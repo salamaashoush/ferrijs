@@ -168,6 +168,19 @@ fn parse_registration<'js>(ctx: &Ctx<'js>, args: &[Value<'js>]) -> Result<Regist
   Ok(Registration { title, details, body })
 }
 
+/// Refuse `what` in a realm that runs no tests, as Playwright does outside of a test file:
+/// it would be declared, and never heard of again.
+fn may_declare(ctx: &Ctx<'_>, what: impl FnOnce() -> String) -> rquickjs::Result<()> {
+  if !with_test_registry(ctx, |r| r.runs_no_tests).map_err(|e| throw_script_error(ctx, &e))? {
+    return Ok(());
+  }
+  let message = format!(
+    "{} was called where no tests are run; it belongs in a test file",
+    what()
+  );
+  Err(throw_script_error(ctx, &ScriptError::internal(message)))
+}
+
 fn push_test<'js>(
   ctx: &Ctx<'js>,
   fixture_set: usize,
@@ -186,6 +199,7 @@ fn push_test<'js>(
       )),
     ));
   }
+  may_declare(ctx, || format!("test(\"{}\")", reg.title))?;
   let (file, line, col) = capture_location(ctx);
   let requested = requests(ctx, &reg.body);
   let saved = Persistent::save(ctx, reg.body);
@@ -266,6 +280,7 @@ fn modifier_call<'js>(
     return runtime_modifier(ctx, bridge.as_ref(), kind, args);
   }
 
+  may_declare(ctx, || format!("test.{kind}()"))?;
   let reason = modifier_description(args);
 
   if let Some(func) = callback {
@@ -343,6 +358,13 @@ pub(crate) fn optional_bridge(ctx: &Ctx<'_>) -> Option<Arc<dyn TestHostBridge>> 
   with_test_registry(ctx, |r| r.current.as_ref().map(|c| Arc::clone(&c.bridge)))
     .ok()
     .flatten()
+}
+
+/// The test that a realm is in, for a matcher or a binding of a host that keeps something
+/// with it.
+#[must_use]
+pub fn current_test(ctx: &Ctx<'_>) -> Option<Arc<ferrijs_test_runner::model::TestInfo>> {
+  optional_bridge(ctx)?.test_info()
 }
 
 pub(crate) fn current_bridge(ctx: &Ctx<'_>, what: &str) -> rquickjs::Result<Arc<dyn TestHostBridge>> {
@@ -594,7 +616,8 @@ fn test_type_key<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<rquickjs::Atom<'js>> {
 
 /// The fixture set `value`'s `test` object is bound to, or `None` when
 /// the value is not one of ours.
-pub(crate) fn fixture_set_of<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Option<usize> {
+#[must_use]
+pub fn fixture_set_of<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Option<usize> {
   let obj = value.as_object()?;
   let marked: Value<'js> = obj.get(test_type_key(ctx).ok()?).ok()?;
   let index = marked.as_number()?;
@@ -647,7 +670,7 @@ fn merge_tests<'js>(
 }
 
 /// The base fixture chain: the set `test` and `_baseTest` resolve from.
-pub(super) const BASE_FIXTURE_SET: usize = 0;
+pub(crate) const BASE_FIXTURE_SET: usize = 0;
 
 /// `defineFixtures(fixtures)` — an extension package contributing onto
 /// the BASE chain, so a suite that never imports the package still
@@ -726,7 +749,7 @@ pub(crate) fn add_host_fixture(ctx: &Ctx<'_>, fixture: crate::host::HostFixture)
       factory: None,
       static_value: None,
       host: Some(fixture),
-      deps: Vec::new(),
+      deps: fixture.takes.iter().map(|name| (*name).to_owned()).collect(),
     },
     explicit_options: true,
     option_specified: false,
@@ -873,6 +896,7 @@ fn make_hook_fn<'js>(ctx: &Ctx<'js>, kind: &'static str, fixture_set: usize) -> 
   Function::new(
     ctx.clone(),
     move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+      may_declare(&ctx, || format!("test.{kind}()"))?;
       // `(fn)` or `(title, fn)` — the optional title is display-only.
       let func = args.0.iter().find_map(as_function).ok_or_else(|| {
         throw_script_error(
@@ -903,6 +927,7 @@ fn make_hook_fn<'js>(ctx: &Ctx<'js>, kind: &'static str, fixture_set: usize) -> 
 /// `test.use(options)`.
 fn make_use_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
   Function::new(ctx.clone(), |ctx: Ctx<'js>, bag: Value<'js>| -> rquickjs::Result<()> {
+    may_declare(&ctx, || "test.use()".to_owned())?;
     let options: serde_json::Value = serde_from_js(&ctx, bag).map_err(|e| {
       throw_script_error(
         &ctx,
@@ -1039,6 +1064,7 @@ fn register_suite(
   mode: Option<CollectedSuiteMode>,
   annotations: Vec<CollectedAnnotation>,
 ) -> rquickjs::Result<usize> {
+  may_declare(ctx, || "test.describe()".to_owned())?;
   let (file, line, col) = capture_location(ctx);
   if annotations.iter().any(|a| a.kind == "only") {
     with_test_registry(ctx, |r| r.has_only = true).map_err(|e| throw_script_error(ctx, &e))?;

@@ -73,7 +73,7 @@ pub(super) async fn set_up_fixtures<'js>(
     if r.fixture_sets.get(set).is_none_or(Vec::is_empty) {
       return None;
     }
-    let order = match setup_order(r, set, automatic, requested) {
+    let order = match setup_order(r, set, automatic, requested, world_obj) {
       Ok(order) => order,
       Err(error) => return Some(Err(error)),
     };
@@ -106,6 +106,7 @@ fn setup_order(
   set: usize,
   automatic: Automatic,
   requested: &[String],
+  world_obj: &Object<'_>,
 ) -> Result<Arc<[usize]>, String> {
   if let Some((_, order)) = reg
     .setup_orders
@@ -115,9 +116,10 @@ fn setup_order(
     return Ok(Arc::clone(order));
   }
   let slots = fixture_slots(reg, set);
-  // The one name a test's world has before any fixture is set up: an override of it has a
-  // base to depend on, where any other is a fixture that names itself.
-  let is_builtin = |name: &str| name == "testInfo";
+  // What a test's world has before any fixture is set up, `testInfo` and what a host put
+  // there: an override of it has a base to depend on, where any other is a fixture that
+  // names itself.
+  let is_builtin = |name: &str| world_obj.contains_key(name).unwrap_or(false);
   let of_scope = |scope: FixtureScope| {
     let automatic = fixture_graph::auto_slots(&slots, FixtureScope::Test).into_iter();
     automatic.map(|pos| &slots[pos]).filter(move |slot| slot.scope == scope)

@@ -3,7 +3,6 @@ use super::builders::{ParsedFixture, append_fixture, interpolate_title};
 #[cfg(test)]
 use super::fixtures::fixture_step_title;
 use super::fixtures::fixture_table;
-use super::interrupt::Interrupt;
 use super::registry::{CollectedAnnotation, CollectedSuiteMode, with_test_registry};
 #[cfg(test)]
 use super::registry::{FixtureBox, FixtureReg, TestRegistry, parse_destructured_keys};
@@ -150,6 +149,28 @@ impl CollectedTests {
       })
       .collect()
   }
+
+  /// The runner's fixtures that those of `requested` and the automatic ones take, for
+  /// `TestCase::fixture_requests`.
+  #[must_use]
+  pub fn runner_needs(&self, fixture_set: usize, requested: &[String]) -> Vec<String> {
+    if self.fixtures.iter().all(|fixture| fixture.needs.is_empty()) {
+      return Vec::new();
+    }
+    let slots = self.fixture_slots(fixture_set);
+    let automatic = slots.iter().filter(|slot| slot.auto).map(|slot| &slot.name);
+    let names: Vec<String> = automatic.chain(requested).cloned().collect();
+    // One that does not resolve refuses the test, which says so better.
+    let is_there = |name: &str| name == "testInfo";
+    let order = ferrijs_test_runner::fixture_graph::dependency_order(&slots, &names, &is_there).unwrap_or_default();
+    let mut needs: Vec<String> = Vec::new();
+    for need in order.into_iter().flat_map(|at| self.fixtures[slots[at].reg].needs) {
+      if !needs.iter().any(|known| known == need) {
+        needs.push((*need).to_owned());
+      }
+    }
+    needs
+  }
 }
 
 fn mode_str(mode: Option<CollectedSuiteMode>) -> Option<String> {
@@ -168,15 +189,10 @@ fn mode_str(mode: Option<CollectedSuiteMode>) -> Option<String> {
 /// # Errors
 ///
 /// When the VM has shut down or the test registry is not installed in it.
-pub(crate) async fn follow_plan(
-  vm: &ferrijs::VmHandle,
-  planned: Arc<CollectedTests>,
-  interrupt: Interrupt,
-) -> Result<(), ScriptError> {
+pub(crate) async fn follow_plan(vm: &ferrijs::VmHandle, planned: Arc<CollectedTests>) -> Result<(), ScriptError> {
   ferrijs::vm_with!(vm => |ctx| {
     with_test_registry(&ctx, |r| {
       r.planned = Some(planned);
-      r.interrupt = interrupt;
     })
   })
   .await?

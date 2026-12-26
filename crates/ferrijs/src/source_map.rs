@@ -145,6 +145,8 @@ pub struct CompiledModule {
   /// evaluating `bytecode` (populated by `ferrijs-bundle`'s `oxc` graph
   /// compiler; `None` for single-module compiles).
   pub graph: Option<Arc<crate::modules::ModuleGraph>>,
+  /// The files it was made of, each with its stamp then, if a bundler said so.
+  pub inputs: Arc<[(PathBuf, u64)]>,
 }
 
 impl CompiledModule {
@@ -157,6 +159,7 @@ impl CompiledModule {
       source_map,
       cwd,
       graph: None,
+      inputs: Arc::default(),
     }
   }
 
@@ -280,6 +283,7 @@ impl std::fmt::Debug for CompiledModule {
       .field("mapped", &self.source_map.is_some())
       .field("cwd", &self.cwd)
       .field("graph", &self.graph)
+      .field("inputs", &self.inputs.len())
       .finish()
   }
 }
