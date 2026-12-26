@@ -52,6 +52,11 @@ pub trait RealmFactory: Send + Sync + 'static {
     &[]
   }
 
+  /// Change the options that a file and its suites give their tests with `test.use`, put
+  /// together already and without those of the config: one that stands for others, say. It
+  /// is asked once for each file and suite that gives any, when the plan is made.
+  fn settle_use(&self, _options: &mut serde_json::Map<String, serde_json::Value>) {}
+
   /// Names that the test module is imported by besides [`TEST_MODULE_SPECIFIERS`].
   fn test_specifiers(&self) -> Vec<String> {
     Vec::new()
@@ -526,6 +531,14 @@ impl SessionPool {
     scripts
       .chain([&self.bundle])
       .all(|bundle| ferrijs_bundle::is_current(bundle))
+  }
+
+  pub(crate) fn settle_use(&self, options: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    let mut options = options?.clone();
+    if let Some(options) = options.as_object_mut() {
+      self.realm.settle_use(options);
+    }
+    Some(options)
   }
 
   pub(crate) fn script_globals(&self) -> &'static [&'static str] {

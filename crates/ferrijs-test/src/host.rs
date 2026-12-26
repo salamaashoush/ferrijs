@@ -31,6 +31,11 @@ pub type FixtureFuture<'js> = Pin<Box<dyn Future<Output = rquickjs::Result<Value
 pub struct HostFixture {
   pub name: &'static str,
   pub scope: FixtureScope,
+  /// For one of a worker that is not the same in every test, such as an engine that goes by
+  /// the options of the test: it is made again for each test that has it, and fixtures of
+  /// the worker may still take it. What they keep of it has to stay good, so it should be
+  /// the same object each time. It says nothing for a fixture of a test.
+  pub each_test: bool,
   /// Whether setting it up is a step of the test that reports show.
   pub is_step: bool,
   /// The fixtures of `test` that it takes, options too. They are set up first, as a suite

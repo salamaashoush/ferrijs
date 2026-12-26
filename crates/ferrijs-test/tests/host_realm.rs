@@ -62,6 +62,7 @@ impl RealmFactory for Acme {
     api.add_fixture(HostFixture {
       name: "page",
       scope: FixtureScope::Test,
+      each_test: false,
       is_step: false,
       takes: &["locale"],
       needs: &[],
@@ -72,7 +73,37 @@ impl RealmFactory for Acme {
           Ok(page.into_value())
         })
       },
+    })?;
+    api.add_fixture(HostFixture {
+      name: "engine",
+      scope: FixtureScope::Worker,
+      each_test: true,
+      is_step: false,
+      takes: &[],
+      needs: &[],
+      make: |request| {
+        Box::pin(async move {
+          let globals = request.ctx.globals();
+          let engine = match globals.get::<_, Option<Object<'_>>>("theEngine")? {
+            Some(engine) => engine,
+            None => Object::new(request.ctx.clone())?,
+          };
+          engine.set("locale", request.use_options["locale"].as_str())?;
+          engine.set("made", engine.get::<_, Option<u32>>("made")?.unwrap_or(0) + 1)?;
+          globals.set("theEngine", engine.clone())?;
+          Ok(engine.into_value())
+        })
+      },
     })
+  }
+
+  fn settle_use(&self, options: &mut serde_json::Map<String, serde_json::Value>) {
+    let Some(all) = options.get("contextOptions").and_then(|all| all.as_object()).cloned() else {
+      return;
+    };
+    for (name, value) in all {
+      options.entry(name).or_insert(value);
+    }
   }
 }
 
@@ -133,6 +164,41 @@ german("overridden", ({ page }) => { expect(page.locale).toBe("de-DE") });
   let files = write(dir.path(), &[("a.test.ts", spec)]);
   let (code, outcomes, _) = Box::pin(run(&Acme::default(), dir.path(), files.into())).await;
   assert_eq!((code, outcomes.len()), (exit::PASSED, 2), "{outcomes:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fixture_of_the_worker_may_take_one_that_each_test_has_anew() {
+  let dir = tempfile::tempdir().unwrap();
+  let spec = r#"
+import { test as base, expect } from "ferrijs/test";
+let logins = 0;
+const test = base.extend<{}, { login: any }>({
+  login: [async ({ engine }, use) => { await use({ engine, count: ++logins }) }, { scope: "worker" }],
+});
+test.describe.configure({ mode: "default" });
+test("plain", ({ engine, login }) => {
+  expect([engine.locale ?? null, engine.made, login.count]).toEqual([null, 1, 1]);
+});
+test.describe(() => {
+  test.use({ contextOptions: { locale: "it-IT" } });
+  test.beforeAll(({ engine }) => { expect(engine.locale).toBe("it-IT") });
+  test("settled", ({ engine, login, locale }) => {
+    expect([engine.locale, locale, login.count]).toEqual(["it-IT", "it-IT", 1]);
+    expect(engine.made).toBeGreaterThan(1);
+    expect(login.engine).toBe(engine);
+  });
+  test.describe(() => {
+    test.use({ locale: "de-DE" });
+    test("its own", ({ engine, page }) => {
+      expect([engine.locale, page.locale]).toEqual(["de-DE", "de-DE"]);
+    });
+  });
+});
+"#;
+  let files = write(dir.path(), &[("a.test.ts", spec)]);
+  let (code, outcomes, _) = Box::pin(run(&Acme::default(), dir.path(), files.into())).await;
+  let errors: Vec<_> = outcomes.iter().flat_map(|outcome| &outcome.errors).collect();
+  assert_eq!((code, outcomes.len()), (exit::PASSED, 3), "{errors:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

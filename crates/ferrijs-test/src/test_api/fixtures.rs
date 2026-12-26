@@ -239,7 +239,7 @@ async fn make_host_fixture<'js>(
     .await
     .catch(ctx)
     .map_err(|e| Thrown::caught(ctx, e, source_label))?;
-  if host.scope == FixtureScope::Worker {
+  if host.scope == FixtureScope::Worker && !host.each_test {
     let kept = WorkerFixture {
       value: Persistent::save(ctx, value.clone()),
       gate_resolve: None,

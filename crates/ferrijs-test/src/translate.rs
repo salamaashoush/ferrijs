@@ -620,7 +620,7 @@ fn resolve_meta(scope: &Scope, test: &CollectedTest) -> TestMeta {
     expected_status,
     // The config and project layers are overlaid under it at run time, off the worker's
     // config snapshot.
-    use_bag: scope.use_options.clone(),
+    use_bag: scope.settled_use.clone(),
     timeout_ms: test.timeout_ms.or(scope.timeout_ms),
     retries: test.retries.clone().or_else(|| scope.retries.clone()),
   }
@@ -634,7 +634,10 @@ struct Scope {
   /// Titles of the `describe` blocks down to it, those that have one.
   path: Vec<String>,
   annotations: Vec<CollectedAnnotation>,
+  /// As they were given, for the suites in it.
   use_options: Option<serde_json::Value>,
+  /// As its tests have them.
+  settled_use: Option<serde_json::Value>,
   retries: Option<Retries>,
   timeout_ms: Option<u64>,
   modifiers: Vec<usize>,
@@ -692,6 +695,7 @@ impl<'a> Lowering<'a> {
       path: Vec::new(),
       annotations: said.annotations.clone(),
       use_options: said.use_options.clone(),
+      settled_use: self.realm.sessions.settle_use(said.use_options.as_ref()),
       retries: said.retries.clone(),
       timeout_ms: said.timeout_ms,
       modifiers: self.declared.modifiers.get(&at).cloned().unwrap_or_default(),
@@ -738,6 +742,7 @@ impl<'a> Lowering<'a> {
       file: around.file.clone(),
       path,
       annotations: around.annotations.iter().chain(&suite.annotations).cloned().collect(),
+      settled_use: self.realm.sessions.settle_use(use_options.as_ref()),
       use_options,
       retries: suite.retries.clone().or_else(|| around.retries.clone()),
       timeout_ms: suite.timeout_ms.or(around.timeout_ms),
@@ -763,7 +768,7 @@ impl<'a> Lowering<'a> {
           Arc::clone(&self.realm),
           index,
           scope.file.clone(),
-          scope.use_options.clone(),
+          scope.settled_use.clone(),
         )
       };
       self.builder.add_hook(HookDef {

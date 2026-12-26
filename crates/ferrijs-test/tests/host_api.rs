@@ -75,6 +75,7 @@ impl RealmFactory for Acme {
     api.add_fixture(HostFixture {
       name: "engine",
       scope: FixtureScope::Test,
+      each_test: false,
       is_step: false,
       takes: &[],
       needs: &["engine"],
@@ -92,6 +93,7 @@ impl RealmFactory for Acme {
     api.add_fixture(HostFixture {
       name: "broken",
       scope: FixtureScope::Test,
+      each_test: false,
       is_step: true,
       takes: &[],
       needs: &[],
