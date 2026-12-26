@@ -940,6 +940,13 @@ impl TestInfo {
     });
   }
 
+  /// The id of the step that runs, under which a step opened now would go: what
+  /// [`Self::attach_to_step`] takes for what the code of a step attaches.
+  #[must_use]
+  pub fn running_step(&self) -> Option<String> {
+    lock(&self.open_steps).parent()
+  }
+
   /// Keep what a snapshot matcher compared and attached, and hand back
   /// its verdict.
   ///
@@ -2680,5 +2687,27 @@ mod tests {
       .map(|suite| suite.tests[0].id.file.clone())
       .collect();
     assert_eq!(files, added);
+  }
+
+  #[test]
+  fn the_running_step_is_the_innermost_that_runs_code() {
+    let info = TestInfo::new_anonymous();
+    assert_eq!(info.running_step(), None);
+    let open = |title: &str, nests| {
+      info
+        .open_step_now(crate::step::StepSpec::new(title.to_owned()), nests)
+        .step_id
+    };
+    let outer = open("outer", true);
+    let inner = open("inner", true);
+    let _click = open("click", false);
+    assert_eq!(info.running_step().as_ref(), Some(&inner), "nothing goes under a leaf");
+    let passed = crate::step::StepOutcome {
+      status: StepStatus::Passed,
+      error: None,
+      annotations: Vec::new(),
+    };
+    info.close_step_now(&inner, passed);
+    assert_eq!(info.running_step(), Some(outer));
   }
 }
