@@ -36,6 +36,8 @@ use crate::utils::raw::Ref;
 /// As much as is read at once, and as much as is kept of what a client sends
 /// ahead of an answer.
 const CHUNK: usize = 64 * 1024;
+/// How much is read where most requests are no longer than this.
+const SMALL: usize = 4 * 1024;
 
 /// The connection as its messages hold it, in the place of a socket: as much of
 /// one as they use. The socket itself is made for whoever asks for it.
@@ -781,6 +783,8 @@ impl<'js> Talk<'js> {
     // What has been read, from `at` on not yet taken apart.
     let mut bytes: Vec<u8> = Vec::new();
     let mut at = 0;
+    // Whether the last read had more to give than there was room.
+    let mut is_full = false;
     let mut since = Instant::now();
     let clock = tokio::time::sleep_until(since + self.heads.max(Duration::from_secs(1)));
     tokio::pin!(clock);
@@ -817,6 +821,10 @@ impl<'js> Talk<'js> {
         since = Instant::now();
         // Unless the next has begun already.
         self.link.borrow().idle.set(at == bytes.len());
+        is_full = false;
+        if bytes.is_empty() && bytes.capacity() > SMALL {
+          bytes = Vec::new();
+        }
         // Whatever held the reading back is over with.
         shared.reading.set(true);
       }
@@ -900,7 +908,7 @@ impl<'js> Talk<'js> {
           }
           if shared.reading.get() && bytes.len() < CHUNK {
             let old = bytes.len();
-            bytes.reserve(if old == 0 { 4096 } else { CHUNK - old });
+            bytes.reserve(if old == 0 && !is_full { SMALL } else { CHUNK - old });
             let mut into = ReadBuf::uninit(bytes.spare_capacity_mut());
             let read = match &mut *shared.stream.borrow_mut() {
               Some(stream) => stream.poll_read(cx, &mut into),
@@ -913,6 +921,8 @@ impl<'js> Talk<'js> {
               unsafe {
                 bytes.set_len(old + count);
               }
+              // There is more of a large body than a small request has room for.
+              is_full = bytes.len() == bytes.capacity();
               return Poll::Ready(Next::Read(read.map(|()| count)));
             }
           }

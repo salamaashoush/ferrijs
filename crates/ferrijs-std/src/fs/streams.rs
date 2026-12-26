@@ -647,10 +647,8 @@ fn write_chunks<'js>(this: &Object<'js>, chunks: Vec<Value<'js>>, callback: Valu
     })?;
     return through_handle(&handle, &method, &args, ("bytesWritten", of), answered.into_value());
   }
-  let bytes: Vec<u8> = chunks
-    .iter()
-    .flat_map(|chunk| super::args::view_bytes(chunk).unwrap_or_default().iter().copied())
-    .collect();
+  let parts: Vec<&[u8]> = chunks.iter().filter_map(super::args::view_bytes).collect();
+  let bytes = parts.concat();
   let fd = crate::node::check::int(&this.get::<_, Value<'js>>("fd")?).unwrap_or(-1);
   if data::to_standard(ctx, fd, &bytes)? {
     crate::uncaught::queue(ctx, &done, &[])?;

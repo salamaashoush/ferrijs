@@ -558,20 +558,29 @@ fn main() -> ExitCode {
     }
   };
   stamp("main entered");
+  let cli = Cli::parse();
+  stamp("args parsed");
   // Nothing to fall back to: without an executor there is no realm to
   // run anything in, and reporting it as a script failure would be a
   // lie about whose fault it was.
   #[allow(clippy::expect_used)]
-  let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+  let rt = if matches!(cli.command, Command::Batch { .. }) {
+    tokio::runtime::Runtime::new()
+  } else {
+    // One realm runs on one thread. Were another to watch its sockets and timers, each
+    // that is due would have to wake this one first.
+    tokio::runtime::Builder::new_current_thread().enable_all().build()
+  }
+  .expect("tokio runtime");
   stamp("tokio runtime built");
-  let code = rt.block_on(async_main(&stamp));
+  let code = rt.block_on(async_main(cli, &stamp));
   stamp("work done");
   // Whatever still reads the input would be waited for until it has some.
   rt.shutdown_background();
   code
 }
 
-async fn async_main(stamp: &dyn Fn(&str)) -> ExitCode {
+async fn async_main(cli: Cli, stamp: &dyn Fn(&str)) -> ExitCode {
   tracing_subscriber::fmt()
     // A certificate that is refused is an error of the script's, which hears of
     // it, and not one of ours.
@@ -582,8 +591,6 @@ async fn async_main(stamp: &dyn Fn(&str)) -> ExitCode {
     .with_writer(std::io::stderr)
     .init();
   stamp("tracing installed");
-  let cli = Cli::parse();
-  stamp("args parsed");
   let outcome = match cli.command {
     Command::Batch { files, jobs, grants } => return batch(files, jobs, grants).await,
     Command::Run { file, args, grants } => run_file(file, args, grants).await,

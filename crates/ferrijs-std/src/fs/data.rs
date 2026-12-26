@@ -318,10 +318,8 @@ pub(super) fn write<'js>(given: &Given<'js>) -> Result<Work<'js>> {
 pub(super) fn writev<'js>(given: &Given<'js>) -> Result<Work<'js>> {
   let ctx = &given.ctx;
   let fd = given.fd(0)?;
-  let bytes = views(given)?
-    .iter()
-    .flat_map(|view| view_bytes(view).unwrap_or_default().iter().copied())
-    .collect::<Vec<u8>>();
+  let views = views(given)?;
+  let bytes = views.iter().filter_map(view_bytes).collect::<Vec<_>>().concat();
   let list = given.at(1);
   let at = write_position(&given.at(2));
   if to_standard(ctx, fd, &bytes)? {

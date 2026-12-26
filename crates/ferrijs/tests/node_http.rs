@@ -342,3 +342,20 @@ async fn a_connection_that_goes_wrong_ends_as_in_node() {
     ])
   );
 }
+
+/// A handler that takes each part of a large body before it asks for the next is not kept
+/// at the few bytes that a small request needs.
+#[tokio::test]
+async fn a_large_body_that_is_paused_comes_in_large_parts() {
+  let out = eval(
+    loopback(),
+    "const size = 8 * 1024 * 1024; const parts = [];
+     const server = await serve((request, response) => {
+       request.on('data', (part) => { parts.push(part.length); request.pause(); setImmediate(() => request.resume()) });
+       request.on('end', () => response.end('done')) });
+     const [, body] = await ask(server, { method: 'POST' }, Buffer.alloc(size, 65)); server.close();
+     return [body, parts.reduce((all, one) => all + one, 0) === size, parts.length < 8 * 1024 / 16]",
+  )
+  .await;
+  assert_eq!(out, json!(["done", true, true]));
+}
