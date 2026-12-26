@@ -738,3 +738,49 @@ async fn a_warm_worker_keeps_what_its_tests_share_until_it_is_shut_down() {
     .collect();
   assert_eq!(hooks, ["f beforeAll", "f afterAll", "close none"]);
 }
+
+/// Keeps the counts it is told.
+#[derive(Clone, Default)]
+struct Counting(Arc<Mutex<Vec<usize>>>);
+
+impl TestHost for Counting {
+  fn start_worker(&self, _: &WorkerStart) -> Result<Arc<dyn WorkerHost>, TestFailure> {
+    Ok(Arc::new(self.clone()))
+  }
+}
+
+impl WorkerHost for Counting {
+  fn expect_tests(&self, count: usize) {
+    self.0.lock().unwrap().push(count);
+  }
+}
+
+#[tokio::test]
+async fn a_warm_worker_tells_its_host_how_many_tests_to_be_ready_for() {
+  let mut spec = Spec::new();
+  spec.passes("f", "one");
+  let plan = spec.builder.build();
+  let test = TestAssignment {
+    test: plan.suites[0].tests[0].clone(),
+    attempt: 1,
+    scope: Arc::clone(&plan.suites[0].scope),
+  };
+  let host = Counting::default();
+  for expected in [None, Some(2)] {
+    let worker = WarmWorker::new(
+      0,
+      &Arc::new(config()),
+      FixtureDefs::default(),
+      Some(Arc::new(host.clone())),
+      None,
+      None,
+    );
+    let mut worker = worker.unwrap();
+    if let Some(count) = expected {
+      worker = worker.with_expected_tests(count);
+    }
+    Box::pin(worker.run_test(&test)).await;
+    Box::pin(worker.shut_down()).await;
+  }
+  assert_eq!(*host.0.lock().unwrap(), [0, 2]);
+}

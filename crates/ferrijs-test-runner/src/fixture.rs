@@ -100,7 +100,7 @@ pub struct Fixture<T> {
   teardown: Option<FixtureTeardown<T>>,
 }
 
-type FixtureTeardown<T> = Box<dyn FnOnce(Arc<T>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+type FixtureTeardown<T> = Box<dyn FnOnce(Arc<T>) -> TeardownFuture + Send>;
 
 impl<T: Any + Send + Sync> Fixture<T> {
   pub fn new(value: T) -> Self {
@@ -114,7 +114,29 @@ impl<T: Any + Send + Sync> Fixture<T> {
     F: FnOnce(Arc<T>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
   {
-    self.teardown = Some(Box::new(move |value| Box::pin(teardown(value))));
+    self.teardown = Some(Box::new(move |value| {
+      let ending = teardown(value);
+      Box::pin(async move {
+        ending.await;
+        Ok(())
+      })
+    }));
+    self
+  }
+
+  /// [`Self::on_teardown`] that may fail, which fails the test, or the run where the fixture
+  /// is not the test's own. The fixtures under it are torn down all the same.
+  #[must_use]
+  pub fn on_teardown_result<F, Fut, E>(mut self, teardown: F) -> Self
+  where
+    F: FnOnce(Arc<T>) -> Fut + Send + 'static,
+    Fut: Future<Output = std::result::Result<(), E>> + Send + 'static,
+    E: std::fmt::Display + 'static,
+  {
+    self.teardown = Some(Box::new(move |value| {
+      let ending = teardown(value);
+      Box::pin(async move { crate::model::IntoTestResult::into_test_result(ending.await) })
+    }));
     self
   }
 
@@ -126,10 +148,7 @@ impl<T: Any + Send + Sync> Fixture<T> {
       Arc::new(move |value: ArcValue| -> TeardownFuture {
         let f = cell.lock().ok().and_then(|mut guard| guard.take());
         match (f, value.downcast::<T>()) {
-          (Some(f), Ok(typed)) => Box::pin(async move {
-            f(typed).await;
-            Ok(())
-          }),
+          (Some(f), Ok(typed)) => f(typed),
           _ => Box::pin(async {
             Err(TestFailure::msg(
               "fixture teardown was consumed or received the wrong value type",
@@ -343,6 +362,24 @@ impl FixturePool {
     self.inner.parent.as_ref().and_then(|p| p.cached_value(name))
   }
 
+  /// Whether one of `requests` is one of `wanted`, or takes one, directly or not.
+  #[must_use]
+  pub fn requests_any(&self, requests: &[String], wanted: &[&str]) -> bool {
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut names: Vec<&str> = requests.iter().map(String::as_str).collect();
+    while let Some(name) = names.pop() {
+      if wanted.contains(&name) {
+        return true;
+      }
+      if seen.insert(name)
+        && let Some(fixture) = self.inner.defs.get(name)
+      {
+        names.extend(fixture.dependencies.iter().map(String::as_str));
+      }
+    }
+    false
+  }
+
   /// Whether this pool or one around it defines a fixture `name`, or has its value.
   #[must_use]
   pub fn has_fixture(&self, name: &str) -> bool {
@@ -532,19 +569,14 @@ impl FixturePool {
 }
 
 fn teardown_future(callback: TeardownFn, value: ArcValue) -> TeardownFuture {
-  use futures_util::FutureExt;
   Box::pin(async move {
-    std::panic::AssertUnwindSafe(async move { callback(value).await })
-      .catch_unwind()
-      .await
-      .unwrap_or_else(|payload| {
-        let message = payload
-          .downcast_ref::<String>()
-          .map(String::as_str)
-          .or_else(|| payload.downcast_ref::<&str>().copied())
-          .unwrap_or("non-string panic");
-        Err(TestFailure::msg(format!("fixture teardown panicked: {message}")))
+    let ended = crate::panics::catch_panic(async move { callback(value).await }).await;
+    ended.unwrap_or_else(|panicked| {
+      Err(TestFailure {
+        stack: panicked.stack,
+        ..TestFailure::msg(format!("fixture teardown panicked: {}", panicked.message))
       })
+    })
   })
 }
 
@@ -786,5 +818,19 @@ mod setup_tests {
       validate_dag(&defs, std::iter::empty()).unwrap_err(),
       "Fixture \"lonely\" has unknown parameter \"nobody\"."
     );
+  }
+
+  #[test]
+  fn a_request_reaches_what_its_fixtures_take() {
+    let defs = FxHashMap::from_iter([
+      ("page".into(), def("page", FixtureScope::Test, &["context"])),
+      ("context".into(), def("context", FixtureScope::Test, &["page"])),
+      ("cart".into(), def("cart", FixtureScope::Test, &["page"])),
+      ("clock".into(), def("clock", FixtureScope::Test, &[])),
+    ]);
+    let pool = FixturePool::new(defs, FixtureScope::Global).child(FixtureScope::Test);
+    let reaches = |request: &str| pool.requests_any(&[request.to_owned()], &["context", "browser"]);
+    assert!(reaches("context") && reaches("page") && reaches("cart") && reaches("browser"));
+    assert!(!reaches("clock") && !reaches("nobody"));
   }
 }

@@ -19,6 +19,7 @@ pub struct WarmWorker {
   pool: FixturePool,
   active: ActiveScopes,
   most_scopes: usize,
+  expected: usize,
 }
 
 /// What came of a test that a [`WarmWorker`] ran.
@@ -71,6 +72,7 @@ impl WarmWorker {
       pool,
       active: ActiveScopes::default(),
       most_scopes: 16,
+      expected: 0,
     })
   }
 
@@ -79,6 +81,14 @@ impl WarmWorker {
   #[must_use]
   pub fn with_most_scopes(mut self, count: usize) -> Self {
     self.most_scopes = count;
+    self
+  }
+
+  /// Tell the host with each test that so many are likely to follow, for one that gets things
+  /// ready ahead of time. None, unless this is said.
+  #[must_use]
+  pub fn with_expected_tests(mut self, count: usize) -> Self {
+    self.expected = count;
     self
   }
 
@@ -98,7 +108,7 @@ impl WarmWorker {
         .await;
       errors.extend(left.into_iter().map(|failure| failure.message));
     }
-    self.worker.means.host.expect_tests(0);
+    self.worker.means.host.expect_tests(self.expected);
     let _held = crate::locks::acquire(crate::locks::names(&test.test.annotations), &self.worker.root).await;
     let ran = Box::pin(self.worker.run_test(&self.pool, &mut self.active, test, |_| true)).await;
     errors.extend(ran.errors);

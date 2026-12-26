@@ -188,56 +188,21 @@ fn holds(condition: &str, config: &TestConfig) -> Option<bool> {
   })
 }
 
-std::thread_local! {
-  /// Location + backtrace captured by the panic hook, read by
-  /// `run_caught` right after `catch_unwind` returns on the same thread
-  /// (unwinding resolves within the poll that panicked).
-  static LAST_PANIC_STACK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Chain a capture step onto the process panic hook (once) so test
-/// failures carry the panic's location and backtrace, not just its
-/// message. The previous hook still runs, keeping default stderr output.
-fn install_panic_capture() {
-  static HOOK: std::sync::Once = std::sync::Once::new();
-  HOOK.call_once(|| {
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-      let location = info.location().map_or_else(
-        || "<unknown>".to_string(),
-        |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
-      );
-      let backtrace = std::backtrace::Backtrace::force_capture();
-      LAST_PANIC_STACK.with(|cell| *cell.borrow_mut() = Some(format!("panicked at {location}\n{backtrace}")));
-      previous(info);
-    }));
-  });
-}
-
 /// Await a test or hook future, converting a panic (`assert!`, `unwrap`,
 /// ...) into a `TestFailure` so std assertion macros fail the single test
 /// instead of unwinding through the worker.
-pub(crate) async fn run_caught<F>(fut: F) -> Result<(), TestFailure>
+pub(crate) fn run_caught<F>(fut: F) -> impl Future<Output = Result<(), TestFailure>>
 where
   F: Future<Output = Result<(), TestFailure>>,
 {
   use futures_util::FutureExt;
-  install_panic_capture();
-  match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+  crate::panics::catch_panic(fut).map(|ended| match ended {
     Ok(result) => result,
-    Err(payload) => {
-      let message = payload
-        .downcast_ref::<&'static str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("panic with non-string payload");
-      let stack = LAST_PANIC_STACK.with(|cell| cell.borrow_mut().take());
-      Err(TestFailure {
-        stack,
-        ..TestFailure::msg(format!("panicked: {message}"))
-      })
-    },
-  }
+    Err(panicked) => Err(TestFailure {
+      stack: panicked.stack,
+      ..TestFailure::msg(format!("panicked: {}", panicked.message))
+    }),
+  })
 }
 
 #[cfg(test)]

@@ -38,6 +38,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha1 = { workspace = true }
 parking_lot = "0.12"
+pin-project-lite = "0.2"
 similar = "3"
 tokio = { workspace = true, features = ["macros", "rt", "signal", "sync", "time"] }
 tracing = { workspace = true }

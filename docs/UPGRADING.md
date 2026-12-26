@@ -149,6 +149,14 @@
   locks hold between processes. `locks::acquire` takes the root of the config.
 - **`--repeat-each`** leaves out the projects that others depend on.
 - **`WarmWorker::new`** takes its host in an `Arc`.
+- **Runs that share an output directory**, as under `cargo nextest`, no longer delete each
+  other's files: the last to leave cleans up, and `preserveOutput: 'never'` is for a run
+  that is alone.
+- **A panic in a test** is in its report and no longer on stderr, with the frames of the suite
+  alone. `panics::catch_panic` does the same for a host.
+- **`ReporterFactory::create`** is told the `ReporterMode`.
+- **`Fixture::on_teardown_result`** may fail. `FixturePool::requests_any` tells whether a
+  test takes a fixture, and `WarmWorker::with_expected_tests` lets its host work ahead.
 - **A listing** has the tests in the order they are declared, by file. `print_terse` writes
   one name a line, for a tool that runs them one by one.
 

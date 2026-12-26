@@ -732,6 +732,7 @@ pub trait ReporterFactory: Send + Sync {
     &self,
     entry: &crate::config::ReporterConfig,
     config: &crate::config::TestConfig,
+    mode: ReporterMode,
   ) -> Option<Box<dyn Reporter>>;
 }
 
@@ -973,7 +974,7 @@ fn build_reporters(
   for entry in names {
     if let Some(reporter) = console_reporter(entry, config)
       .or_else(|| document_reporter(entry, config))
-      .or_else(|| factory.as_ref().and_then(|f| f.create(entry, config)))
+      .or_else(|| factory.as_ref().and_then(|f| f.create(entry, config, mode)))
     {
       reporters.push(reporter);
     } else {

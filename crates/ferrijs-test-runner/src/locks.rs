@@ -111,7 +111,7 @@ async fn pass(barrier: &Arc<RwLock<()>>, names: &[&str]) -> Held {
 
 /// The lock file `name` stands for under `root`, created when missing and
 /// never removed: a lock on a deleted file excludes nobody.
-fn lock_file(root: &Path, name: &str) -> std::io::Result<File> {
+pub(crate) fn lock_file(root: &Path, name: &str) -> std::io::Result<File> {
   let dir = root.join(crate::reporter::product().data_dir).join("locks");
   std::fs::create_dir_all(&dir)?;
   File::options()

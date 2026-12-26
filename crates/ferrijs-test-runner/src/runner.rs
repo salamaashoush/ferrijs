@@ -811,11 +811,6 @@ impl TestRunner {
     }
     let projects = self.config.projects.clone();
 
-    // Projects share one output directory and run concurrently, so the
-    // scratch directories are swept here, around all of them, rather than
-    // by each project's own run.
-    crate::artifacts::sweep(&self.config.output_dir);
-
     let (scheduled, cli_teardown_idx) = match self.scheduled_projects() {
       Ok(scheduled) => scheduled,
       Err(e) => {
@@ -839,6 +834,7 @@ impl TestRunner {
         };
       },
     };
+    let scratch = crate::scratch::enter_all(&self.config, planning.merged.values());
     let total_tests = planning.total_tests;
     if total_tests == 0 && planning.matched_before_shard == 0 {
       return self.no_tests_found(&bus);
@@ -905,7 +901,7 @@ impl TestRunner {
     }
 
     // Every project is finished with its scratch directory now.
-    crate::artifacts::sweep(&self.config.output_dir);
+    drop(scratch);
 
     if self.run_stop.is_timed_out() {
       agg.exit_code = exit::worst(agg.exit_code, exit::FAILED);
@@ -1155,14 +1151,6 @@ impl TestRunner {
       plans.insert(idx, p);
     }
 
-    let output_dirs: std::collections::BTreeSet<_> = merged
-      .values()
-      .filter(|config| config.preserve_output == "never")
-      .map(|config| &config.output_dir)
-      .collect();
-    for output_dir in output_dirs {
-      let _ = std::fs::remove_dir_all(output_dir);
-    }
     Ok((
       ProjectPlanning {
         merged,
@@ -1516,6 +1504,9 @@ impl TestRunner {
       Ok(matched) => matched,
       Err(summary) => return summary,
     };
+    // Only the outermost runner: projects run concurrently and share one
+    // output directory, which their orchestrator holds for all of them.
+    let scratch = (!self.suppress_run_boundary).then(|| crate::scratch::enter_all(&self.config, [&self.config]));
 
     let total_tests = plan.total_tests;
     tracing::debug!(
@@ -1594,9 +1585,7 @@ impl TestRunner {
     // running; the ones worth keeping are zipped into each test's own
     // output directory by now. Outermost runner only, for the reason
     // above.
-    if !self.suppress_run_boundary {
-      crate::artifacts::sweep(&self.config.output_dir);
-    }
+    drop(scratch);
 
     let ran = ExecuteSummary {
       exit_code: self.run_exit_code(&counts, infrastructure_failed),
@@ -1717,7 +1706,7 @@ impl TestRunner {
   }
 
   /// Narrow `plan` to what this run executes, after the `--forbid-only`
-  /// check, and clear what a fresh run starts without.
+  /// check.
   ///
   /// # Errors
   ///
@@ -1746,19 +1735,6 @@ impl TestRunner {
       refused(exit::USAGE)
     })?;
 
-    // ── preserve_output: "never" — wipe output_dir at run start ──
-    if self.config.preserve_output == "never" && !self.suppress_run_boundary {
-      let _ = std::fs::remove_dir_all(&self.config.output_dir);
-    }
-
-    // Worker scratch directories are per-run: whatever is left is from a
-    // run that was killed before it could zip its traces. Only the
-    // outermost runner may do this — projects run concurrently and share
-    // one output directory, so a project sweeping here would delete the
-    // trace another project is still writing.
-    if !self.suppress_run_boundary {
-      crate::artifacts::sweep(&self.config.output_dir);
-    }
     Ok(matched)
   }
 

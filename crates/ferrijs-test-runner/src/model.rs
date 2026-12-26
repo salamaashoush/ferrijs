@@ -2143,17 +2143,30 @@ impl fmt::Display for TestFailure {
   }
 }
 
-/// The stack frame of `location`, if it is in the suite: a failure that a library raised of
-/// its own, such as a fixture that timed out, has no line of the suite to show. The standard
-/// library is the caller in `map_err(TestFailure::msg)`.
-fn suite_frame(location: &std::panic::Location<'_>) -> Option<String> {
-  let parts: Vec<&str> = location.file().split(['/', '\\']).collect();
+/// Whether `file` is a source of the runner, of the host built on it or of the standard
+/// library, and not of the suite.
+pub(crate) fn is_library_source(file: &str) -> bool {
+  let parts: Vec<&str> = file.split(['/', '\\']).collect();
   let is_library = parts.windows(2).any(|pair| {
     (pair[0].starts_with("ferrijs-") && pair[1] == "src")
       || (pair[0] == "library" && matches!(pair[1], "core" | "alloc" | "std"))
   });
-  let is_shown = !is_library && !(crate::reporter::product().is_own_source)(location.file());
-  is_shown.then(|| format!("at {location}"))
+  is_library || (crate::reporter::product().is_own_source)(file)
+}
+
+/// The stack frame of `location`, if it is in the suite: a failure that a library raised of
+/// its own, such as a fixture that timed out, has no line of the suite to show. The standard
+/// library is the caller in `map_err(TestFailure::msg)`.
+fn suite_frame(location: &std::panic::Location<'_>) -> Option<String> {
+  (!is_library_source(location.file())).then(|| format!("at {location}"))
+}
+
+/// The line that called the caller, as [`TestFailure::stack`] has it, if it is in the suite.
+/// For a host that makes failures by hand.
+#[must_use]
+#[track_caller]
+pub fn caller_frame() -> Option<String> {
+  suite_frame(std::panic::Location::caller())
 }
 
 impl TestFailure {
