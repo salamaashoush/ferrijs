@@ -11,8 +11,11 @@
 //! `napi`, no JS values. A binding lowers its own values into these
 //! types and calls core; it never re-decides what any of them mean.
 
+mod attempt;
 pub mod bridge;
 
+pub(crate) use attempt::NoHost;
+pub use attempt::{AttemptEnd, AttemptHost, AttemptStart, FixtureDefs, HostFuture, TestHost, WorkerHost, WorkerStart};
 pub use bridge::{InfoBridge, WorldMeta, merge_use_options, static_annotation_pairs, world_data};
 
 use std::future::Future;
@@ -38,17 +41,14 @@ pub trait TestHostBridge: crate::step::StepDriver {
   /// the attachment belongs to, when a step made it.
   fn attach(&self, name: String, content_type: String, body: Vec<u8>, step_id: Option<String>) -> BridgeFuture<()>;
   fn attachment_count(&self) -> usize;
+  /// `testInfo.attachments`, with their bodies.
+  fn attachments(&self) -> Vec<crate::model::Attachment>;
   fn annotate(&self, kind: String, description: Option<String>);
   fn annotations(&self) -> Vec<(String, Option<String>)>;
   /// Record a soft assertion failure. Synchronous: the value matchers
   /// have no `await` to spend, and the rule that a soft failure is
   /// recorded rather than thrown lives in `ferrijs_expect::soft`.
   fn record_soft_error(&self, message: String, diff: Option<String>, error_context: Option<String>);
-  /// The `matcherResult.ariaSnapshot` the error that failed the test
-  /// carried, or `None` when it carried none. A thrown value reaches the
-  /// host as a message and a stack; this is the rest of what
-  /// `error-context.md` needs from it.
-  fn set_failure_context(&self, error_context: Option<String>);
   fn set_skip(&self, reason: Option<String>);
   fn set_expected_failure(&self);
   fn set_slow(&self);
@@ -62,7 +62,23 @@ pub trait TestHostBridge: crate::step::StepDriver {
   ///
   /// Returns the message the host throws when `kind` is not one of those.
   fn snapshot_path(&self, name: &[String], kind: &str) -> Result<String, String>;
-  fn errors(&self) -> Vec<String>;
+  /// `testInfo.errors`: what hooks and the body have thrown so far and the failures of soft
+  /// assertions, in the order they came.
+  fn errors(&self) -> Vec<crate::model::TestFailure>;
+  /// How many [`Self::errors`] there are, without a copy of them.
+  fn count_errors(&self) -> usize;
+  /// The last of [`Self::errors`].
+  fn last_error(&self) -> Option<crate::model::TestFailure>;
+  /// Keep an error that the test's own code threw, for the hooks that run after it.
+  fn record_error(&self, error: crate::model::TestFailure);
+  /// `testInfo.status`: how the test stands, or `None` while its body runs.
+  fn status(&self) -> Option<crate::model::TestStatus>;
+  /// `testInfo.timeout`, as the test has it now.
+  fn timeout(&self) -> Duration;
+  /// `testInfo.testId`, the same on every machine and for every attempt.
+  fn test_id(&self) -> String;
+  /// `testInfo.duration`.
+  fn elapsed(&self) -> Duration;
   /// The identity the test's calls are filed under, so a timeout can name
   /// the call it interrupted ([`crate::model::TestInfo::call_owner`]).
   fn call_owner(&self) -> Option<String> {
@@ -147,18 +163,42 @@ pub struct TestInfoData {
 }
 
 /// `testInfo.config`, made when it is looked at: it is large, and few tests do.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ConfigDocument {
-  config: Option<Arc<crate::config::TestConfig>>,
+  source: Option<ConfigSource>,
   made: Arc<std::sync::OnceLock<Arc<serde_json::Value>>>,
+}
+
+#[derive(Clone)]
+enum ConfigSource {
+  Config(Arc<crate::config::TestConfig>),
+  Host(Arc<dyn Fn() -> serde_json::Value + Send + Sync>),
+}
+
+impl std::fmt::Debug for ConfigDocument {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("ConfigDocument")
+      .field("made", &self.made)
+      .finish_non_exhaustive()
+  }
 }
 
 impl ConfigDocument {
   #[must_use]
   pub fn of(info: &crate::model::TestInfo) -> Self {
     Self {
-      config: info.config_snapshot.clone(),
+      source: info.config_snapshot.clone().map(ConfigSource::Config),
       made: Arc::clone(&info.config_document),
+    }
+  }
+
+  /// The document of a host that has a config of its own. `make` runs once for this and all
+  /// of its clones, when the first of them is looked at.
+  #[must_use]
+  pub fn made_by(make: impl Fn() -> serde_json::Value + Send + Sync + 'static) -> Self {
+    Self {
+      source: Some(ConfigSource::Host(Arc::new(make))),
+      made: Arc::default(),
     }
   }
 
@@ -166,8 +206,11 @@ impl ConfigDocument {
   #[must_use]
   pub fn get(&self) -> Arc<serde_json::Value> {
     let make = || {
-      let config = self.config.as_deref();
-      Arc::new(config.map_or(serde_json::Value::Null, crate::reporter::api::full_config))
+      Arc::new(match &self.source {
+        Some(ConfigSource::Config(config)) => crate::reporter::api::full_config(config),
+        Some(ConfigSource::Host(make)) => make(),
+        None => serde_json::Value::Null,
+      })
     };
     Arc::clone(self.made.get_or_init(make))
   }
@@ -181,7 +224,7 @@ pub struct TestWorldData {
   pub pool: Option<crate::fixture::FixturePool>,
   /// Effective merged `use` options (config ⊕ suite/file bags ⊕
   /// project) — option fixtures read their overrides from here.
-  pub use_options: serde_json::Value,
+  pub use_options: Arc<serde_json::Value>,
   /// The `expect` block this test's project resolved to
   /// (`TestConfig::resolved_expect`). A host mirrors it into its VM so a
   /// bare `expect(...)` there starts from the same defaults the Rust
@@ -190,21 +233,21 @@ pub struct TestWorldData {
   pub info: TestInfoData,
 }
 
-/// One test invocation: the host's registry index plus the each-hook
-/// indices the body runs between (outer-first for before, inner-first
-/// for after). Hooks run inside the test so custom fixtures are shared
-/// between hooks and body, and a hook failure fails the test —
-/// Playwright semantics.
-#[derive(Debug, Clone, Default)]
-pub struct RunTestSpec {
-  pub test_idx: usize,
-  /// Suite modifiers (`test.skip(callback)` and friends) that apply to
-  /// this test, outer scope first. Evaluated BEFORE `hooks_before` —
-  /// Playwright orders them the same way ("Modifiers first, then
-  /// hooks", `worker/workerMain.ts:556`), because a modifier decides
-  /// whether the hooks should run at all.
-  pub modifiers: Vec<usize>,
-  pub hooks_before: Vec<usize>,
-  pub hooks_after: Vec<usize>,
-  pub source_label: String,
+#[cfg(test)]
+mod tests {
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicU32, Ordering};
+
+  use super::ConfigDocument;
+
+  #[test]
+  fn a_host_makes_its_config_document_once_and_only_when_asked() {
+    let made = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&made);
+    let document = ConfigDocument::made_by(move || serde_json::json!({ "made": count.fetch_add(1, Ordering::SeqCst) }));
+    let clone = document.clone();
+    assert_eq!(made.load(Ordering::SeqCst), 0);
+    assert_eq!(clone.get(), document.get());
+    assert_eq!(made.load(Ordering::SeqCst), 1);
+  }
 }

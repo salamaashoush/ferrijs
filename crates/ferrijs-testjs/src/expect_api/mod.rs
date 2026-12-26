@@ -87,10 +87,17 @@ impl ActiveExpectHost {
     }
   }
 
-  pub(super) fn errors(&self) -> Vec<String> {
+  pub(super) fn count_errors(&self) -> usize {
     match self {
-      Self::Custom(h) => h.errors(),
-      Self::Bridge(b) => b.errors(),
+      Self::Custom(h) => h.errors().len(),
+      Self::Bridge(b) => b.count_errors(),
+    }
+  }
+
+  pub(super) fn last_error(&self) -> Option<String> {
+    match self {
+      Self::Custom(h) => h.errors().pop(),
+      Self::Bridge(b) => b.last_error().map(|error| error.message),
     }
   }
 

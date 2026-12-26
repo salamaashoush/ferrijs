@@ -7,12 +7,15 @@
 //! depending on which one is running.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{BridgeFuture, DeadlineControl, SourceMap, TestHostBridge, TestInfoData, TestWorldData};
-use crate::model::{AttachmentBody, ExpectedStatus, StepLocation, TestAnnotation, TestInfo, TestModifiers};
+use crate::model::{
+  Attachment, AttachmentBody, ExpectedStatus, StepLocation, TestAnnotation, TestFailure, TestInfo, TestModifiers,
+  TestStatus,
+};
 
 /// A file, and where a position in it came from.
 type Located = (String, Option<StepLocation>);
@@ -37,8 +40,6 @@ pub struct InfoBridge {
   /// Registration-time annotations shown by the getter alongside the
   /// runtime ones.
   static_annotations: Vec<(String, Option<String>)>,
-  attachment_count: AtomicUsize,
-  failure_context: Mutex<Option<String>>,
   /// Cached `(file, line, col) -> StepLocation` remappings for repeated
   /// assertions/steps at the same call site inside a test.
   location_cache: Mutex<rustc_hash::FxHashMap<(u32, u32), Vec<Located>>>,
@@ -63,20 +64,12 @@ impl InfoBridge {
       base_timeout,
       annotations: Mutex::new(Vec::new()),
       static_annotations,
-      attachment_count: AtomicUsize::new(0),
-      failure_context: Mutex::new(None),
       location_cache: Mutex::default(),
     }
   }
 
   fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-  }
-
-  /// What [`TestHostBridge::set_failure_context`] recorded, for the
-  /// [`crate::model::TestFailure`] the host builds from the thrown error.
-  pub fn take_failure_context(&self) -> Option<String> {
-    Self::lock(&self.failure_context).take()
   }
 
   /// Flush runtime annotations into the core `TestInfo` so reporters
@@ -163,17 +156,17 @@ impl crate::step::StepDriver for InfoBridge {
 
 impl TestHostBridge for InfoBridge {
   fn attach(&self, name: String, content_type: String, body: Vec<u8>, step_id: Option<String>) -> BridgeFuture<()> {
-    let info = Arc::clone(&self.test_info);
-    self.attachment_count.fetch_add(1, Ordering::Relaxed);
-    Box::pin(async move {
-      info
-        .attach_to_step(name, content_type, AttachmentBody::Bytes(body), step_id)
-        .await;
-    })
+    let body = AttachmentBody::Bytes(body);
+    self.test_info.attach_to_step(name, content_type, body, step_id);
+    Box::pin(std::future::ready(()))
   }
 
   fn attachment_count(&self) -> usize {
-    self.attachment_count.load(Ordering::Relaxed)
+    Self::lock(&self.test_info.attachments).len()
+  }
+
+  fn attachments(&self) -> Vec<Attachment> {
+    Self::lock(&self.test_info.attachments).clone()
   }
 
   fn annotate(&self, kind: String, description: Option<String>) {
@@ -190,16 +183,13 @@ impl TestHostBridge for InfoBridge {
     // One store: the test's own collector, which decides the outcome and
     // backs `testInfo.errors`. Recording is synchronous because a value
     // matcher has no `await` to spend.
-    self.test_info.add_soft_error(crate::model::TestFailure {
+    self.test_info.add_soft_error(TestFailure {
+      name: Some("Error".to_owned()),
       message,
       stack: None,
       diff,
       error_context,
     });
-  }
-
-  fn set_failure_context(&self, error_context: Option<String>) {
-    *Self::lock(&self.failure_context) = error_context;
   }
 
   fn set_skip(&self, reason: Option<String>) {
@@ -216,6 +206,7 @@ impl TestHostBridge for InfoBridge {
     // Playwright triples the budget; keep the VM interrupt deadline in
     // step with the worker's extended timeout.
     self.deadline.arm(self.base_timeout * 3);
+    self.test_info.progress.extend_phase(self.base_timeout * 3);
     self.modifiers.timeout_updates.send_replace(self.base_timeout * 3);
   }
 
@@ -227,6 +218,7 @@ impl TestHostBridge for InfoBridge {
     } else {
       self.deadline.arm(timeout);
     }
+    self.test_info.progress.extend_phase(timeout);
     self.modifiers.timeout_updates.send_replace(timeout);
   }
 
@@ -253,8 +245,37 @@ impl TestHostBridge for InfoBridge {
     Ok(resolved.absolute_snapshot_path.display().to_string())
   }
 
-  fn errors(&self) -> Vec<String> {
-    self.test_info.soft_error_messages()
+  fn errors(&self) -> Vec<TestFailure> {
+    self.test_info.all_errors()
+  }
+
+  fn count_errors(&self) -> usize {
+    self.test_info.count_errors()
+  }
+
+  fn last_error(&self) -> Option<TestFailure> {
+    self.test_info.last_error()
+  }
+
+  fn record_error(&self, error: TestFailure) {
+    self.test_info.add_error(error);
+  }
+
+  fn status(&self) -> Option<TestStatus> {
+    self.test_info.progress.status()
+  }
+
+  fn timeout(&self) -> Duration {
+    *self.modifiers.timeout_updates.borrow()
+  }
+
+  fn test_id(&self) -> String {
+    let info = &self.test_info;
+    info.test_id.stable_id(&info.project_name().unwrap_or_default())
+  }
+
+  fn elapsed(&self) -> Duration {
+    self.test_info.elapsed()
   }
 
   fn call_owner(&self) -> Option<String> {
@@ -313,7 +334,7 @@ pub struct WorldMeta<'a> {
   pub expected_status: ExpectedStatus,
   /// Effective `use` bag (config, then file, suite and test). Option
   /// fixtures read their overrides from it.
-  pub use_options: serde_json::Value,
+  pub use_options: Arc<serde_json::Value>,
 }
 
 /// Lower one test's metadata for a host. The single place `TestInfo`
@@ -361,7 +382,8 @@ pub fn world_data(meta: WorldMeta<'_>) -> TestWorldData {
 /// once it ends, and no retry can fix that.
 fn record_missing_baseline(info: &TestInfo, soft: Option<String>) {
   if let Some(message) = soft {
-    info.add_soft_error(crate::model::TestFailure {
+    info.add_soft_error(TestFailure {
+      name: None,
       message,
       stack: None,
       diff: None,

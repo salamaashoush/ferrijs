@@ -1,3 +1,5 @@
+use ferrijs_test::config::Retries;
+
 use super::collect::CollectedTests;
 use super::{
   Arc, Ctx, FixtureScope, Function, FxHashMap, JsLifetime, Object, Persistent, RefCell, ScriptError, TestHostBridge,
@@ -10,6 +12,8 @@ use super::{
 pub enum CollectedSuiteMode {
   Serial,
   Parallel,
+  /// In order, but a failure does not end the others.
+  Default,
 }
 
 /// One registration-time annotation (`test.skip('t', fn)` forms,
@@ -31,7 +35,7 @@ pub(crate) struct TestReg {
   pub(crate) func: Persistent<Function<'static>>,
   pub(crate) annotations: Vec<CollectedAnnotation>,
   pub(crate) timeout_ms: Option<u64>,
-  pub(crate) retries: Option<u32>,
+  pub(crate) retries: Option<Retries>,
   /// Destructured fixture names from the body's parameter list. `None`
   /// when the body takes no destructuring pattern (conservative default
   /// applies in the glue).
@@ -53,7 +57,7 @@ pub(crate) struct SuiteReg {
   pub(crate) mode: Option<CollectedSuiteMode>,
   pub(crate) annotations: Vec<CollectedAnnotation>,
   pub(crate) use_options: Option<serde_json::Value>,
-  pub(crate) retries: Option<u32>,
+  pub(crate) retries: Option<Retries>,
   pub(crate) timeout_ms: Option<u64>,
   pub(crate) file: String,
   pub(crate) line: u32,
@@ -122,7 +126,7 @@ pub(crate) struct FileUseReg {
 /// A file-scope `describe.configure({...})`.
 pub(crate) struct FileConfigureReg {
   pub(crate) mode: Option<CollectedSuiteMode>,
-  pub(crate) retries: Option<u32>,
+  pub(crate) retries: Option<Retries>,
   pub(crate) timeout_ms: Option<u64>,
   pub(crate) file: String,
   pub(crate) line: u32,
@@ -137,7 +141,7 @@ pub(crate) struct PendingFixture {
   /// the factory for teardown.
   pub(crate) gate_resolve: Option<Persistent<Function<'static>>>,
   /// Signals the factory future settled (teardown done / setup threw).
-  pub(crate) done_rx: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
+  pub(crate) done_rx: Option<tokio::sync::oneshot::Receiver<Result<(), super::thrown::Thrown>>>,
 }
 
 /// A worker-scoped custom fixture: value cached for every test in this
@@ -145,10 +149,9 @@ pub(crate) struct PendingFixture {
 /// registration index, not name — an override and the super it shadows
 /// share a name but are two distinct fixtures with two distinct values.
 pub(crate) struct WorkerFixture {
-  pub(crate) name: String,
   pub(crate) value: Persistent<Value<'static>>,
   pub(crate) gate_resolve: Option<Persistent<Function<'static>>>,
-  pub(crate) done_rx: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
+  pub(crate) done_rx: Option<tokio::sync::oneshot::Receiver<Result<(), super::thrown::Thrown>>>,
 }
 
 /// The test currently executing in this VM (one at a time per worker).
@@ -158,6 +161,11 @@ pub(crate) struct CurrentTest {
   pub(crate) bridge: Arc<dyn TestHostBridge>,
   pub(crate) pending: Vec<PendingFixture>,
   pub(crate) annotations: AnnotationsMirror,
+  /// The `test.extend` chain its fixtures are of.
+  pub(crate) fixture_set: usize,
+  pub(crate) use_options: Arc<serde_json::Value>,
+  /// The registrations it has set up already.
+  pub(crate) resolved: Vec<usize>,
 }
 
 /// `testInfo.annotations` as Playwright has it: one array the test may
@@ -253,6 +261,9 @@ pub(crate) struct FileAnnotationReg {
   pub(crate) col: u32,
 }
 
+/// Names, and the registrations to set up for them.
+pub(crate) type SetupOrder = (Vec<String>, Arc<[usize]>);
+
 #[derive(Default)]
 pub(crate) struct TestRegistry {
   pub(crate) tests: Vec<TestReg>,
@@ -284,8 +295,10 @@ pub(crate) struct TestRegistry {
   /// Suite nesting during registration (indices into `suites`).
   pub(crate) describe_stack: Vec<usize>,
   pub(crate) current: Option<CurrentTest>,
-  /// What every `testInfo` of the realm inherits.
-  pub(crate) info_methods: Option<Persistent<Object<'static>>>,
+  /// What ends that test early.
+  pub(crate) interrupt: super::interrupt::Interrupt,
+  /// The orders of [`super::fixtures::set_up_fixtures`].
+  pub(crate) setup_orders: FxHashMap<(usize, super::fixtures::Automatic), Vec<SetupOrder>>,
   /// What the plan this realm runs was made of. Where a test was declared and what it asks
   /// for is known from it, at the same index, so a worker does not look again.
   pub(crate) planned: Option<Arc<CollectedTests>>,

@@ -8,13 +8,14 @@ use rustc_hash::FxHashMap;
 use tokio::sync::mpsc;
 
 use crate::config::{CliOverrides, ProjectConfig, TestConfig};
-use crate::dispatcher::Dispatcher;
+use crate::dispatcher::{Dispatcher, TestAssignment, TestGroup, WorkerRoster};
 use crate::exit;
 use crate::fixture::{FixtureDef, FixturePool, FixtureScope, validate_dag};
-use crate::model::{Hooks, TestHooks, TestPlan, TestStatus};
+use crate::host::{NoHost, TestHost, WorkerStart};
+use crate::model::{Grouping, TestHooks, TestPlan, TestStatus};
 use crate::reporter::{EventBus, EventBusBuilder, ReporterDriver, ReporterEvent, ReporterSet};
 use crate::shard;
-use crate::worker::{AttemptHook, Worker, WorkerTestResult};
+use crate::worker::{Again, Assignments, Worker, WorkerMeans, WorkerTestResult};
 
 /// One run's event plumbing: the bus tests emit into, plus the reporters
 /// draining it — the session's, and any this run added.
@@ -140,8 +141,11 @@ pub struct TestRunner {
   /// The fixtures the host provides to every test, beside the ones its
   /// frontend defines.
   fixtures: FxHashMap<String, FixtureDef>,
-  /// What the host does after each attempt.
-  attempt_hook: Option<Arc<dyn AttemptHook>>,
+  /// What the tests run on besides the runner's own.
+  host: Arc<dyn TestHost>,
+  /// The `Global` fixtures of the run that this is a project of, which has them set up
+  /// before its projects and torn down after.
+  run_globals: Option<FixturePool>,
   /// When set, `execute()` does not emit `RunStarted` / `RunFinished`. The
   /// multi-project orchestrator turns this on for every per-project run so a
   /// single aggregate run boundary is emitted once around all projects,
@@ -224,44 +228,76 @@ fn apply_status_override(reporters: &ReporterSet, exit_code: i32) -> i32 {
 /// unregister. Dropping the `execute` future instead would detach the
 /// spawned worker tasks: the in-flight tests would keep driving the
 /// shared browser behind an "idle" UI and overlap the next run.
-#[derive(Clone, Default)]
-pub struct RunStop {
-  requested: Arc<std::sync::atomic::AtomicBool>,
-  notify: Arc<tokio::sync::Notify>,
+#[derive(Clone)]
+pub struct RunStop(Arc<tokio::sync::watch::Sender<StopLevel>>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum StopLevel {
+  Running,
+  /// The tests that are running end by themselves, and nothing new starts.
+  Finishing,
+  /// They are cut short, and what is around them is torn down.
+  Interrupted,
+  /// The same, because `globalTimeout` ran out.
+  TimedOut,
+}
+
+impl Default for RunStop {
+  fn default() -> Self {
+    Self(Arc::new(tokio::sync::watch::channel(StopLevel::Running).0))
+  }
 }
 
 impl RunStop {
   /// Ask the in-flight run to stop after the tests currently executing.
   pub fn request(&self) {
-    self.requested.store(true, std::sync::atomic::Ordering::SeqCst);
-    // Every project running at once waits on this stop, and each has to
-    // see it: `notify_one` woke one project and left the rest running
-    // their queues out behind a UI that had stopped.
-    self.notify.notify_waiters();
+    self.raise(StopLevel::Finishing);
+  }
+
+  /// End the in-flight run now: the tests executing are cut short and reported as
+  /// interrupted. Their hooks and fixtures still clean up.
+  pub fn interrupt(&self) {
+    self.raise(StopLevel::Interrupted);
+  }
+
+  fn time_out(&self) {
+    self.raise(StopLevel::TimedOut);
+  }
+
+  fn raise(&self, level: StopLevel) {
+    self.0.send_if_modified(|current| {
+      let is_raised = *current < level;
+      *current = level.max(*current);
+      is_raised
+    });
   }
 
   fn reset(&self) {
-    self.requested.store(false, std::sync::atomic::Ordering::SeqCst);
+    self.0.send_replace(StopLevel::Running);
   }
 
-  /// Whether a stop was asked for — the difference between a run that
-  /// finished and one that was cut short.
-  fn is_requested(&self) -> bool {
-    self.requested.load(std::sync::atomic::Ordering::SeqCst)
+  /// Whether a stop was asked for: the difference between a run that finished and one that
+  /// was cut short.
+  pub(crate) fn is_requested(&self) -> bool {
+    *self.0.borrow() != StopLevel::Running
+  }
+
+  fn is_timed_out(&self) -> bool {
+    *self.0.borrow() == StopLevel::TimedOut
   }
 
   async fn wait(&self) {
-    loop {
-      let notified = self.notify.notified();
-      tokio::pin!(notified);
-      // Registered before the flag is read, so a request landing between
-      // the read and the await still wakes this waiter.
-      notified.as_mut().enable();
-      if self.requested.load(std::sync::atomic::Ordering::SeqCst) {
-        return;
-      }
-      notified.await;
-    }
+    self.reached(StopLevel::Finishing).await;
+  }
+
+  /// Resolves once the tests that are running are to be cut short.
+  pub(crate) async fn interrupted(&self) {
+    self.reached(StopLevel::Interrupted).await;
+  }
+
+  async fn reached(&self, wanted: StopLevel) {
+    // The sender lives in `self`, so that this can only end by the level.
+    let _ = self.0.subscribe().wait_for(|level| *level >= wanted).await;
   }
 }
 
@@ -281,10 +317,10 @@ impl TestRunner {
     self
   }
 
-  /// Run `hook` after each attempt, to keep evidence of it.
+  /// Run the tests on `host`.
   #[must_use]
-  pub fn with_attempt_hook(mut self, hook: Arc<dyn AttemptHook>) -> Self {
-    self.attempt_hook = Some(hook);
+  pub fn with_host(mut self, host: Arc<dyn TestHost>) -> Self {
+    self.host = host;
     self
   }
 
@@ -298,7 +334,8 @@ impl TestRunner {
       reporters,
       overrides,
       fixtures: FxHashMap::default(),
-      attempt_hook: None,
+      host: Arc::new(NoHost),
+      run_globals: None,
       suppress_run_boundary: false,
       run_stop: RunStop::default(),
       project_plans: ProjectPlans::default(),
@@ -339,7 +376,7 @@ impl TestRunner {
   /// test excluded in one project still runs in another.
   async fn preprocess_corpus(&mut self, plan: &TestPlan) -> Result<crate::reporter::TestRunEdits, String> {
     let mut edits = crate::reporter::TestRunEdits::default();
-    if self.reporters.is_empty() {
+    if !self.reporters.reads_preamble() {
       return Ok(edits);
     }
     let runs: Vec<ProjectRun> = if self.config.projects.is_empty() {
@@ -420,7 +457,8 @@ impl TestRunner {
       reporters: ReporterSet::default(),
       overrides,
       fixtures: self.fixtures.clone(),
-      attempt_hook: self.attempt_hook.clone(),
+      host: Arc::clone(&self.host),
+      run_globals: self.run_globals.clone(),
       suppress_run_boundary: self.suppress_run_boundary,
       run_stop: self.run_stop.clone(),
       project_plans: self.project_plans.clone(),
@@ -537,6 +575,7 @@ impl TestRunner {
     // sessions run many).
     self.worker_ids.store(0, std::sync::atomic::Ordering::SeqCst);
     let global_timeout = self.config.global_timeout;
+    let stop = self.run_stop.clone();
     let inner = async move {
       // ── Multi-project path ──
       if !self.config.projects.is_empty() {
@@ -584,26 +623,26 @@ impl TestRunner {
       apply_status_override(&self.reporters, exit_code)
     };
 
-    if global_timeout > 0 {
-      if let Ok(code) = tokio::time::timeout(std::time::Duration::from_millis(global_timeout), inner).await {
-        code
-      } else {
-        tracing::error!(
-          target: "ferrijs_test::runner",
-          global_timeout_ms = global_timeout,
-          "global timeout exceeded — aborting run",
-        );
-        eprintln!("Error: global timeout of {global_timeout}ms exceeded");
-        exit::FAILED
-      }
-    } else {
-      inner.await
+    if global_timeout == 0 {
+      return inner.await;
     }
+    // The tests are cut short and the run goes on to its end: to drop it would leave its
+    // workers at what they do, and nothing would be reported.
+    let mut inner = std::pin::pin!(inner);
+    let limit = std::time::Duration::from_millis(global_timeout);
+    if let Ok(code) = tokio::time::timeout(limit, inner.as_mut()).await {
+      return code;
+    }
+    tracing::error!(target: "ferrijs_test::runner", global_timeout_ms = global_timeout, "global timeout exceeded");
+    eprintln!("Error: global timeout of {global_timeout}ms exceeded");
+    stop.time_out();
+    exit::worst(inner.await, exit::FAILED)
   }
 
   /// [`Self::run`] for a one-shot command. The first SIGINT or SIGTERM
   /// stops the run after the tests in flight, which then reports as
-  /// interrupted and exits [`exit::INTERRUPTED`]; a second exits at once.
+  /// interrupted and exits [`exit::INTERRUPTED`]; a second cuts those tests short, and a
+  /// third exits at once.
   ///
   /// Not part of `run` itself: once a signal handler is installed the
   /// default disposition never comes back, and a watch loop between runs
@@ -614,6 +653,9 @@ impl TestRunner {
       wait_for_termination().await;
       eprintln!("\nInterrupted: finishing the tests in flight (interrupt again to stop now)");
       stop.request();
+      wait_for_termination().await;
+      eprintln!("\nInterrupted again: cleaning up (interrupt once more to leave at once)");
+      stop.interrupt();
       wait_for_termination().await;
       std::process::exit(exit::INTERRUPTED);
     });
@@ -745,7 +787,7 @@ impl TestRunner {
         num_workers,
         metadata: with_shuffle_seed(self.config.metadata.clone(), self.overrides.shuffle.as_deref()),
         start_time: std::time::SystemTime::now(),
-        preamble: Arc::new(crate::reporter::api::RunPreamble::build(&self.config, &project_plans)),
+        preamble: bus.preamble(|| crate::reporter::api::RunPreamble::build(&self.config, &project_plans)),
       });
     }
     let run_start = Instant::now();
@@ -1302,6 +1344,7 @@ impl TestRunner {
   /// `--last-failed`. `--list` goes through exactly this, so what it
   /// prints is what a run with the same flags executes.
   fn select_tests(&self, plan: &mut TestPlan, project: &str) -> Result<(), String> {
+    plan.fully_parallel = self.config.fully_parallel;
     self.apply_run_filters(plan, project)?;
     plan.expand_repetitions(self.config.repeat_each);
     crate::discovery::filter_by_only(plan);
@@ -1343,8 +1386,7 @@ impl TestRunner {
 
     // Custom `#[fixture]` definitions, collected once and seeded into every
     // worker's fixture pool so tests can resolve them via `ctx.get`.
-    let custom_fixtures = self.fixtures.clone();
-    if let Err(summary) = Self::check_fixtures(&custom_fixtures, &event_bus, total_tests) {
+    if let Err(summary) = Self::check_fixtures(&self.fixtures, &event_bus, total_tests) {
       return summary;
     }
 
@@ -1366,14 +1408,18 @@ impl TestRunner {
         num_workers,
         metadata: self.run_metadata(),
         start_time: std::time::SystemTime::now(),
-        preamble: Arc::new(crate::reporter::api::RunPreamble::build(&self.config, &project_plans)),
+        preamble: event_bus.preamble(|| crate::reporter::api::RunPreamble::build(&self.config, &project_plans)),
       });
     }
 
     let start = Instant::now();
 
-    // ── Global setup ──
-    if let Err(e) = self.run_global_setup().await {
+    let globals = match &self.run_globals {
+      Some(shared) => shared.clone(),
+      None => FixturePool::new(self.fixtures.clone(), FixtureScope::Global),
+    };
+    if let Err(e) = self.set_up_globals(&globals).await {
+      self.tear_down_globals(&globals, &event_bus).await;
       Self::report_global_setup_failure(e, &event_bus, emit_boundary, total_tests, start);
       return ExecuteSummary {
         exit_code: 1,
@@ -1383,13 +1429,9 @@ impl TestRunner {
       };
     }
 
-    let workers = match Box::pin(self.run_workers(&plan, &event_bus, custom_fixtures, num_workers, &project)).await {
-      Ok(workers) => workers,
-      Err(summary) => return summary,
-    };
-
-    // ── Global teardown (always runs, even if tests failed) ──
-    self.run_global_teardown().await;
+    let workers = Box::pin(self.run_workers(&plan, &event_bus, &globals, num_workers, &project)).await;
+    let has_failed_teardown = self.tear_down_globals(&globals, &event_bus).await;
+    let infrastructure_failed = workers.infrastructure_failed || has_failed_teardown;
 
     let duration = start.elapsed();
     let counts = RunCounts::of(&workers.attempt_history);
@@ -1411,12 +1453,12 @@ impl TestRunner {
         skipped: counts.skipped,
         flaky: counts.flaky,
         duration,
-        status: self.run_status(counts.failed > 0 || workers.infrastructure_failed),
+        status: self.run_status(counts.failed > 0 || infrastructure_failed),
       });
     }
 
     ExecuteSummary {
-      exit_code: self.run_exit_code(&counts, workers.infrastructure_failed),
+      exit_code: self.run_exit_code(&counts, infrastructure_failed),
       total: total_tests,
       passed: counts.passed,
       failed: counts.failed,
@@ -1427,20 +1469,15 @@ impl TestRunner {
 
   /// Queue the plan's work and run it on workers that come and go with
   /// it, collecting every result.
-  ///
-  /// # Errors
-  ///
-  /// Returns the summary of a run whose browser selection or connection
-  /// is invalid; nothing ran.
   async fn run_workers(
     &self,
     plan: &TestPlan,
     event_bus: &EventBus,
-    custom_fixtures: FxHashMap<String, crate::fixture::FixtureDef>,
+    globals: &FixturePool,
     num_workers: u32,
     project: &str,
-  ) -> Result<WorkersRun, ExecuteSummary> {
-    let dispatcher = Arc::new(Dispatcher::new());
+  ) -> WorkersRun {
+    let dispatcher = Arc::new(Dispatcher::new(self.config.max_failures as usize));
     let (timings, owns_timings) = match &self.timings {
       Some(timings) => (Arc::clone(timings), false),
       None => (
@@ -1448,22 +1485,24 @@ impl TestRunner {
         true,
       ),
     };
-    let (slots, roster) = self.queue_work(Self::work_units(plan), &dispatcher, &timings, num_workers);
+    let groups = test_groups(plan, num_workers as usize, self.host.worker_options());
+    let (slots, roster) = self.queue_work(groups, &dispatcher, &timings, num_workers);
 
-    let (result_tx, result_rx) = mpsc::channel::<WorkerTestResult>(256);
+    let (result_tx, result_rx) = mpsc::unbounded_channel::<WorkerTestResult>();
     let spawner = WorkerSpawner {
       config: Arc::clone(&self.config),
       event_bus: event_bus.has_subscribers().then(|| event_bus.clone()),
-      attempt_hook: self.attempt_hook.clone(),
+      host: Arc::clone(&self.host),
+      stop: self.run_stop.clone(),
       worker_ids: Arc::clone(&self.worker_ids),
       dispatcher: Arc::clone(&dispatcher),
       result_tx,
-      custom_fixtures,
+      globals: globals.clone(),
       slots,
       roster: Arc::clone(&roster),
     };
     let mut worker_handles: Vec<_> = roster
-      .enlist(&dispatcher.receiver())
+      .enlist(&dispatcher.queue())
       .into_iter()
       .map(|place| spawner.spawn(place))
       .collect();
@@ -1486,11 +1525,10 @@ impl TestRunner {
       tracing::warn!(target: "ferrijs_test::runner", "could not keep test durations: {error}");
     }
 
-    let infrastructure_failed = join_workers(worker_handles, event_bus).await;
-    Ok(WorkersRun {
+    WorkersRun {
       attempt_history,
-      infrastructure_failed,
-    })
+      infrastructure_failed: join_workers(worker_handles, event_bus).await,
+    }
   }
 
   /// Narrow `plan` to what this run executes, after the `--forbid-only`
@@ -1586,20 +1624,29 @@ impl TestRunner {
     run_metadata
   }
 
-  /// Run every global setup function in order.
+  /// Set up the `Global` fixtures that are `auto`, and run every global setup function in
+  /// order, unless the run around this one did.
   ///
   /// # Errors
   ///
-  /// Returns the first setup failure; the ones after it do not run.
-  async fn run_global_setup(&self) -> Result<(), crate::model::TestFailure> {
-    if self.hooks.global_setup_fns.is_empty() {
+  /// Returns the first failure; what comes after it does not run.
+  async fn set_up_globals(&self, globals: &FixturePool) -> Result<(), crate::model::TestFailure> {
+    if self.run_globals.is_some() {
       return Ok(());
     }
-    let global_pool = FixturePool::new(FxHashMap::default(), FixtureScope::Global);
-    for setup_fn in &self.hooks.global_setup_fns {
-      setup_fn(global_pool.clone()).await?;
+    let setting_up = async {
+      for name in globals.auto_fixture_names_for(FixtureScope::Global) {
+        crate::worker::run_caught(globals.resolve(&name)).await?;
+      }
+      for setup_fn in &self.hooks.global_setup_fns {
+        crate::worker::run_caught(setup_fn(globals.clone())).await?;
+      }
+      Ok(())
+    };
+    tokio::select! {
+      ended = setting_up => ended,
+      () = self.run_stop.interrupted() => Err(crate::model::TestFailure::msg("the run was interrupted")),
     }
-    Ok(())
   }
 
   /// Report a global setup failure: logged, and on the run's own
@@ -1619,10 +1666,10 @@ impl TestRunner {
     // every report would show a run of zero failures.
     event_bus.emit(ReporterEvent::RunError {
       error: Box::new(crate::model::TestFailure {
+        name: None,
         message: format!("global setup failed: {e}"),
         stack: e.stack,
-        diff: None,
-        error_context: None,
+        ..crate::model::TestFailure::msg("")
       }),
     });
     event_bus.emit(ReporterEvent::RunFinished {
@@ -1638,7 +1685,9 @@ impl TestRunner {
 
   /// How a run that has finished reads: failed, stopped, or passed.
   fn run_status(&self, failed: bool) -> crate::reporter::RunStatus {
-    if failed {
+    if self.run_stop.is_timed_out() {
+      crate::reporter::RunStatus::TimedOut
+    } else if failed {
       crate::reporter::RunStatus::Failed
     } else if self.run_stop.is_requested() {
       crate::reporter::RunStatus::Interrupted
@@ -1647,86 +1696,29 @@ impl TestRunner {
     }
   }
 
-  /// Run every global teardown function, logging the ones that fail.
-  async fn run_global_teardown(&self) {
-    if self.hooks.global_teardown_fns.is_empty() {
-      return;
+  /// Run every global teardown function and tear down the `Global` fixtures, unless the run
+  /// around this one does. Whatever fails keeps nothing else from running, and is an error
+  /// of the run. Answers whether anything did.
+  async fn tear_down_globals(&self, globals: &FixturePool, event_bus: &EventBus) -> bool {
+    if self.run_globals.is_some() {
+      return false;
     }
-    let global_pool = FixturePool::new(FxHashMap::default(), FixtureScope::Global);
+    let mut errors = Vec::new();
     for teardown_fn in &self.hooks.global_teardown_fns {
-      if let Err(e) = teardown_fn(global_pool.clone()).await {
-        tracing::error!(target: "ferrijs_test::runner", "global teardown error: {e}");
-      }
+      let ended = crate::worker::run_caught(teardown_fn(globals.clone())).await;
+      errors.extend(ended.err());
     }
-  }
-
-  /// The plan as work items: one per parallel test, one batch per serial
-  /// group.
-  fn work_units(plan: &TestPlan) -> Vec<crate::dispatcher::WorkItem> {
-    // ── Dispatcher — enqueue suites with hooks + mode context ──
-    let mut units: Vec<crate::dispatcher::WorkItem> = Vec::new();
-    // Serial suites sharing a scope (a `describe` nested in a serial one)
-    // are one group: one batch, one worker, in declaration order.
-    let mut serial_batches: FxHashMap<(String, String, u32), usize> = FxHashMap::default();
-    let mut merged_batches: Vec<usize> = Vec::new();
-    for suite in &plan.suites {
-      let repeat_each_index = suite.tests.first().map_or(0, |test| test.id.repeat_each_index);
-      let suite_key = format!("{}::{}::repeat:{repeat_each_index}", suite.file, suite.name);
-      let hooks = Arc::new(Hooks {
-        before_all: suite.hooks.before_all.clone(),
-        after_all: suite.hooks.after_all.clone(),
-        before_each: suite.hooks.before_each.clone(),
-        after_each: suite.hooks.after_each.clone(),
+    let limit = std::time::Duration::from_millis(self.config.timeout);
+    let stuck = globals.teardown_within(limit).await;
+    errors.extend(stuck.into_iter().map(crate::model::TestFailure::msg));
+    let has_failed = !errors.is_empty();
+    for error in errors {
+      tracing::error!(target: "ferrijs_test::runner", "global teardown error: {error}");
+      event_bus.emit(ReporterEvent::RunError {
+        error: Box::new(error.context("global teardown failed")),
       });
-      let assign = |mode: crate::model::SuiteMode| {
-        suite
-          .tests
-          .iter()
-          .map(|test| crate::dispatcher::TestAssignment {
-            test: test.clone(),
-            attempt: 1,
-            suite_key: suite_key.clone(),
-            hooks: Arc::clone(&hooks),
-            suite_mode: mode,
-          })
-          .collect::<Vec<_>>()
-      };
-
-      match suite.serial_label() {
-        None => {
-          units.extend(
-            assign(crate::model::SuiteMode::Parallel)
-              .into_iter()
-              .map(|assignment| crate::dispatcher::WorkItem::Single(Box::new(assignment))),
-          );
-        },
-        Some(label) => {
-          let assignments = assign(suite.mode);
-          let group = (suite.file.clone(), label.to_string(), repeat_each_index);
-          if let Some(&index) = serial_batches.get(&group)
-            && let Some(crate::dispatcher::WorkItem::Serial(batch)) = units.get_mut(index)
-          {
-            batch.assignments.extend(assignments);
-            merged_batches.push(index);
-          } else {
-            serial_batches.insert(group, units.len());
-            units.push(crate::dispatcher::WorkItem::Serial(crate::dispatcher::SerialBatch {
-              suite_key: suite_key.clone(),
-              assignments,
-              hooks: Arc::clone(&hooks),
-            }));
-          }
-        },
-      }
     }
-    for index in merged_batches {
-      if let Some(crate::dispatcher::WorkItem::Serial(batch)) = units.get_mut(index) {
-        batch
-          .assignments
-          .sort_by_key(|assignment| assignment.test.id.line.unwrap_or(usize::MAX));
-      }
-    }
-    units
+    has_failed
   }
 
   /// Order the work (shuffled, or longest first) and queue it on
@@ -1734,22 +1726,31 @@ impl TestRunner {
   /// slots its workers draw from.
   fn queue_work(
     &self,
-    mut units: Vec<crate::dispatcher::WorkItem>,
+    groups: Vec<TestGroup>,
     dispatcher: &Dispatcher,
     timings: &crate::timings::Timings,
     num_workers: u32,
   ) -> (Arc<crate::dispatcher::RunSlots>, Arc<crate::dispatcher::WorkerRoster>) {
     let project = self.config.name.clone().unwrap_or_default();
+    let mut groups: Vec<(TestGroup, Option<u64>)> = groups
+      .into_iter()
+      .map(|group| {
+        let estimate = timings.estimate(&group, &project);
+        (group, estimate)
+      })
+      .collect();
     if let Some(seed) = &self.overrides.shuffle {
-      shuffle_work(&mut units, seed);
+      shuffle_work(&mut groups, seed);
     } else {
       // Longest first, so the run does not end on one long test while the
       // other workers wait. A test that never ran has no length to go by
-      // and goes first, in plan order.
-      units.sort_by_cached_key(|unit| {
-        timings
-          .estimate(unit, &project)
-          .map_or((false, std::cmp::Reverse(0)), |ms| (true, std::cmp::Reverse(ms)))
+      // and goes first, in plan order. Those that need another worker for their options,
+      // or for being repeated, stay together, since each change starts one.
+      let keys = self.host.worker_options();
+      groups.sort_by_cached_key(|(group, estimate)| {
+        let options = group.worker_options(keys).map(|options| options.to_string());
+        let longest = std::cmp::Reverse(estimate.unwrap_or(0));
+        (options, group.repeat_each_index(), estimate.is_some(), longest)
       });
     }
     let slots = self
@@ -1761,11 +1762,9 @@ impl TestRunner {
       .clone()
       .unwrap_or_else(|| crate::dispatcher::WorkerRoster::new(num_workers as usize, num_workers as usize));
     roster.begin(num_workers as usize);
-    for unit in units {
-      roster.enqueue(timings.expected(unit.tests(), &project), || match unit {
-        crate::dispatcher::WorkItem::Single(assignment) => dispatcher.enqueue_single(*assignment),
-        crate::dispatcher::WorkItem::Serial(batch) => dispatcher.enqueue_serial(batch),
-      });
+    for (group, estimate) in groups {
+      let expected = estimate.unwrap_or_else(|| timings.expected(group.tests(), &project));
+      roster.enqueue(expected, || dispatcher.enqueue(group));
     }
     slots.started(&roster);
     (slots, roster)
@@ -1779,8 +1778,8 @@ impl TestRunner {
   async fn collect_results(
     &self,
     cx: ResultCollection<'_>,
-    mut result_rx: mpsc::Receiver<WorkerTestResult>,
-    worker_handles: &mut Vec<tokio::task::JoinHandle<crate::Result<()>>>,
+    mut result_rx: mpsc::UnboundedReceiver<WorkerTestResult>,
+    worker_handles: &mut Vec<WorkerHandle>,
   ) -> AttemptHistory {
     let ResultCollection {
       dispatcher,
@@ -1790,18 +1789,26 @@ impl TestRunner {
       total_tests,
       spawner,
     } = cx;
-    let mut attempt_history = AttemptHistory::default();
-    let mut final_count = 0usize;
-    let mut failure_count = 0usize;
-    let max_failures = self.config.max_failures as usize; // 0 = unlimited
+    let mut attempt_history = AttemptHistory::with_capacity_and_hasher(total_tests, rustc_hash::FxBuildHasher);
+    // Results to come: one for each test, and one more for each that is tried again.
+    let mut outstanding = total_tests;
 
-    // `retryStrategy: 'isolated'`: a retry waits here until every test has
-    // either finished or joined it, then they run one at a time.
-    let isolated = self.config.retry_strategy == crate::config::RetryStrategy::Isolated;
-    let mut waiting_retries: std::collections::VecDeque<WorkerTestResult> = std::collections::VecDeque::new();
-    let retry = |result: WorkerTestResult| requeue(dispatcher, roster, timings, project, result);
+    // `retryStrategy: 'isolated'`: a retry waits here until nothing else is left, then they
+    // run one at a time.
+    let is_isolated = self.config.retry_strategy == crate::config::RetryStrategy::Isolated;
+    let mut waiting: std::collections::VecDeque<TestGroup> = std::collections::VecDeque::new();
+    let mut waiting_tests = 0;
+    let retry = |group: TestGroup| {
+      let expected = timings.expected(group.tests(), project);
+      roster.enqueue(expected, || dispatcher.enqueue(group));
+    };
+    let enlist = |handles: &mut Vec<WorkerHandle>| {
+      let joining = roster.enlist(&dispatcher.queue()).into_iter();
+      handles.extend(joining.map(|place| spawner.spawn(place)));
+    };
 
-    let mut stop_requested = false;
+    let mut is_stopping = false;
+    let mut left_behind = usize::MAX;
     loop {
       let result = tokio::select! {
         biased;
@@ -1809,78 +1816,61 @@ impl TestRunner {
         // A worker sends its last result before it leaves, so with every
         // worker gone and nothing left to read, the run is over.
         () = roster.emptied() => {
-          if result_rx.is_empty() {
+          if !result_rx.is_empty() {
+            continue;
+          }
+          // A worker that died took nothing but its own tests with it. Others run what it
+          // left, as long as that gets less.
+          let left = dispatcher.queue().len();
+          if left == 0 || left >= left_behind || dispatcher.is_stopped() || is_stopping {
             break;
           }
+          left_behind = left;
+          enlist(worker_handles);
           continue;
         },
-        () = self.run_stop.wait(), if !stop_requested => {
-          // UI Stop: trip the dispatcher's hard-stop so workers drop
-          // queued items and exit after their current test, then keep
-          // draining results until the workers finish — the run unwinds
-          // normally (contexts closed, traces stopped).
-          stop_requested = true;
+        () = self.run_stop.wait(), if !is_stopping => {
+          // Workers drop what is queued and end after their current test. The run then
+          // unwinds as any other: what they send until then is still read.
+          is_stopping = true;
           dispatcher.stop();
           continue;
         },
       };
-      let Some(result) = result else { break };
-      record_attempt(&mut attempt_history, timings, project, &result.outcome);
-
-      if result.should_retry {
-        tracing::debug!(
-          target: "ferrijs_test::runner",
-          test = result.test.id.full_name(),
-          attempt = result.outcome.attempt,
-          "retrying failed test",
-        );
-        if isolated {
-          waiting_retries.push_back(result);
+      let Some(WorkerTestResult {
+        outcome,
+        again,
+        stable_id,
+      }) = result
+      else {
+        break;
+      };
+      record_attempt(&mut attempt_history, timings, stable_id, &outcome);
+      outstanding = outstanding.saturating_sub(1);
+      if let Again::Here(count) = again {
+        outstanding += count;
+      }
+      if let Again::Later(group) = again {
+        outstanding += group.assignments.len();
+        if is_isolated {
+          waiting_tests += group.assignments.len();
+          waiting.push_back(group);
         } else {
-          retry(result);
+          retry(group);
         }
-      } else {
-        final_count += 1;
-        // Track failures for max_failures / fail_fast.
-        if crate::model::outcome_kind(&[result.outcome.status], result.outcome.expected_status)
-          == crate::model::TestOutcomeKind::Unexpected
-        {
-          failure_count += 1;
-        }
+        roster.retry_settled();
       }
 
-      // Stop early if max_failures reached. Use `stop()` (hard cancel)
-      // rather than `close()` so workers drop the buffered queue instead
-      // of draining it.
-      if max_failures > 0 && failure_count >= max_failures {
-        tracing::info!(
-          target: "ferrijs_test::runner",
-          failure_count,
-          max_failures,
-          "max failures reached, stopping",
-        );
-        dispatcher.stop();
-      }
-
-      if final_count >= total_tests {
+      if outstanding == 0 {
         dispatcher.close();
-      } else if final_count
-        + waiting_retries
-          .iter()
-          .map(|waiting| 1 + waiting.serial_tail.len())
-          .sum::<usize>()
-        >= total_tests
-        && let Some(next) = waiting_retries.pop_front()
+      } else if outstanding == waiting_tests
+        && let Some(group) = waiting.pop_front()
       {
-        retry(next);
+        waiting_tests -= group.assignments.len();
+        retry(group);
       }
-      if !dispatcher.is_stopped() {
-        worker_handles.extend(
-          roster
-            .enlist(&dispatcher.receiver())
-            .into_iter()
-            .map(|place| spawner.spawn(place)),
-        );
+      if !dispatcher.is_stopped() && !is_stopping {
+        enlist(worker_handles);
       }
     }
     attempt_history
@@ -1915,7 +1905,9 @@ impl TestRunner {
     if infrastructure_failed {
       exit_code = exit::worst(exit_code, exit::INFRASTRUCTURE);
     }
-    if self.run_stop.is_requested() {
+    if self.run_stop.is_timed_out() {
+      exit_code = exit::worst(exit_code, exit::FAILED);
+    } else if self.run_stop.is_requested() {
       exit_code = exit::worst(exit_code, exit::INTERRUPTED);
     }
     if exit_code == exit::FAILED && counts.failed == 0 && counts.flaky > 0 && self.config.fail_on_flaky_tests {
@@ -2020,29 +2012,80 @@ fn wildcard_matches(pattern: &str, text: &str) -> bool {
   remaining.len() >= last.len() && remaining.ends_with(last)
 }
 
-/// Queue a failed test again for its next attempt, with the serial tests
-/// that never started behind it.
-fn requeue(
-  dispatcher: &Dispatcher,
-  roster: &crate::dispatcher::WorkerRoster,
-  timings: &crate::timings::Timings,
-  project: &str,
-  result: WorkerTestResult,
-) {
-  let expected = timings.expected(
-    std::iter::once(&result.test).chain(result.serial_tail.iter().map(|tail| &tail.test)),
-    project,
-  );
-  roster.enqueue(expected, || {
-    dispatcher.retry_shared(crate::dispatcher::Retry {
-      test: result.test,
-      attempt: result.outcome.attempt + 1,
-      suite_key: result.suite_key,
-      hooks: result.hooks,
-      suite_mode: result.suite_mode,
-      serial_tail: result.serial_tail,
-    });
-  });
+/// The plan as what a worker runs in one go, as Playwright's
+/// `createTestGroups` divides it (`runner/testGroups.ts`): the tests of a
+/// file or of an ordered scope together and in the order they are written,
+/// tests that share a `beforeAll` in as many parts as there are workers,
+/// and every other test alone.
+fn test_groups(plan: &TestPlan, workers: usize, option_keys: &[&str]) -> Vec<TestGroup> {
+  #[derive(PartialEq, Eq, Hash)]
+  enum Within<'a> {
+    File,
+    Scope(&'a str),
+    SharedHooks,
+  }
+  struct Building {
+    tests: Vec<TestAssignment>,
+    is_shared: bool,
+    /// It takes tests from several scopes, which may be written in between each other.
+    is_mixed: bool,
+  }
+  let mut groups: Vec<Building> = Vec::new();
+  let mut joined: FxHashMap<(Within<'_>, &str, u32, String), usize> = FxHashMap::default();
+  for suite in &plan.suites {
+    let grouping = suite.scope.grouping(plan.fully_parallel);
+    for test in &suite.tests {
+      let within = match grouping {
+        Grouping::File => Some(Within::File),
+        Grouping::Scope(scope) => Some(Within::Scope(&scope.key)),
+        Grouping::SharedHooks => Some(Within::SharedHooks),
+        Grouping::Alone => None,
+      };
+      let is_shared = matches!(grouping, Grouping::SharedHooks);
+      let assignment = TestAssignment {
+        test: test.clone(),
+        attempt: 1,
+        scope: Arc::clone(&suite.scope),
+      };
+      let index = within.map(|within| {
+        let options = test.worker_options(option_keys);
+        let options = options.map_or_default(|options| options.to_string());
+        let key = (within, suite.file.as_str(), test.id.repeat_each_index, options);
+        *joined.entry(key).or_insert(groups.len())
+      });
+      if let Some(group) = index.and_then(|index| groups.get_mut(index)) {
+        let last = group.tests.last().map(|last| &last.scope);
+        group.is_mixed |= last.is_some_and(|last| !Arc::ptr_eq(last, &assignment.scope));
+        group.tests.push(assignment);
+      } else {
+        groups.push(Building {
+          tests: vec![assignment],
+          is_shared,
+          is_mixed: false,
+        });
+      }
+    }
+  }
+  let mut divided = Vec::with_capacity(groups.len());
+  for Building {
+    mut tests,
+    is_shared,
+    is_mixed,
+  } in groups
+  {
+    if is_mixed {
+      tests.sort_by_key(|assignment| assignment.test.declared);
+    }
+    if is_shared {
+      let size = tests.len().div_ceil(workers.max(1)).max(1);
+      divided.extend(tests.chunks(size).map(|part| TestGroup {
+        assignments: part.to_vec(),
+      }));
+    } else {
+      divided.push(TestGroup { assignments: tests });
+    }
+  }
+  divided
 }
 
 /// Add an attempt to its test's history, and its duration to the
@@ -2050,7 +2093,7 @@ fn requeue(
 fn record_attempt(
   attempt_history: &mut AttemptHistory,
   timings: &crate::timings::Timings,
-  project: &str,
+  stable_id: String,
   outcome: &crate::model::TestOutcome,
 ) {
   let entry = attempt_history
@@ -2059,20 +2102,19 @@ fn record_attempt(
   entry.0.push(outcome.status);
   entry.1 = outcome.expected_status;
   if outcome.status != TestStatus::Skipped {
-    timings.record(outcome.test_id.stable_id(project), outcome.duration);
+    timings.record(stable_id, outcome.duration);
   }
 }
 
+type WorkerHandle = tokio::task::JoinHandle<Vec<String>>;
+
 /// Wait for every worker to finish. Returns whether any failed to clean
 /// up, each failure reported on `event_bus` as a run error.
-async fn join_workers(worker_handles: Vec<tokio::task::JoinHandle<crate::Result<()>>>, event_bus: &EventBus) -> bool {
+async fn join_workers(worker_handles: Vec<WorkerHandle>, event_bus: &EventBus) -> bool {
   let mut infrastructure_failed = false;
   for handle in worker_handles {
-    let outcome = handle
-      .await
-      .map_err(|error| error.to_string())
-      .and_then(|result| result.map_err(|error| error.to_string()));
-    if let Err(error) = outcome {
+    let errors = handle.await.unwrap_or_else(|error| vec![error.to_string()]);
+    for error in errors {
       infrastructure_failed = true;
       event_bus.emit(ReporterEvent::RunError {
         error: Box::new(crate::model::TestFailure::msg(format!(
@@ -2147,58 +2189,88 @@ struct ResultCollection<'a> {
 struct WorkerSpawner {
   config: Arc<TestConfig>,
   event_bus: Option<EventBus>,
-  attempt_hook: Option<Arc<dyn AttemptHook>>,
+  host: Arc<dyn TestHost>,
+  stop: RunStop,
   worker_ids: Arc<std::sync::atomic::AtomicU32>,
   dispatcher: Arc<Dispatcher>,
-  result_tx: mpsc::Sender<WorkerTestResult>,
-  custom_fixtures: FxHashMap<String, FixtureDef>,
+  result_tx: mpsc::UnboundedSender<WorkerTestResult>,
+  globals: FixturePool,
   slots: Arc<crate::dispatcher::RunSlots>,
-  roster: Arc<crate::dispatcher::WorkerRoster>,
+  roster: Arc<WorkerRoster>,
 }
 
 impl WorkerSpawner {
-  fn spawn(&self, place: crate::dispatcher::RosterPlace) -> tokio::task::JoinHandle<crate::Result<()>> {
+  /// Run workers in one of the run's slots, each after the other, until no work is left
+  /// for it. Answers what they could not clean up.
+  fn spawn(&self, place: crate::dispatcher::RosterPlace) -> WorkerHandle {
     let config = Arc::clone(&self.config);
     let event_bus = self.event_bus.clone();
-    let attempt_hook = self.attempt_hook.clone();
+    let host = Arc::clone(&self.host);
+    let stop = self.stop.clone();
     let worker_ids = Arc::clone(&self.worker_ids);
-    let rx = self.dispatcher.receiver();
-    let tx = self.result_tx.clone();
-    let custom_fixtures = self.custom_fixtures.clone();
-    let stop_flag = self.dispatcher.stop_flag();
+    let dispatcher = Arc::clone(&self.dispatcher);
+    let results = self.result_tx.clone();
+    let globals = self.globals.clone();
     let slots = Arc::clone(&self.slots);
     let roster = Arc::clone(&self.roster);
 
     tokio::spawn(async move {
-      // Held until the worker has torn its fixtures down.
+      // Held until the last worker has torn its fixtures down.
       let lease = slots.take(&roster).await;
       place.attach_pending_grant(lease.pending_grant());
+      let queue = dispatcher.queue();
+      let option_keys: Arc<[String]> = host.worker_options().iter().map(|key| (*key).to_owned()).collect();
+      let work = Assignments {
+        dispatcher: &dispatcher,
+        queue: &queue,
+        place: &place,
+        results: &results,
+        project: config.name.as_deref().unwrap_or_default(),
+      };
+      let mut errors = Vec::new();
       let mut pending = None;
       loop {
-        let id = worker_ids.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let worker = Worker::new(
-          id,
-          lease.index(),
-          Arc::clone(&config),
-          event_bus.clone(),
-          attempt_hook.clone(),
-        );
-        let custom_pool = FixturePool::new(custom_fixtures.clone(), FixtureScope::Worker);
-        let exit = Box::pin(worker.run(
-          custom_pool,
-          rx.clone(),
-          &place,
-          tx.clone(),
-          Arc::clone(&stop_flag),
-          pending,
-        ))
-        .await?;
-        pending = exit.pending;
-        if pending.is_none() || stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+        let group = match pending.take() {
+          Some(group) => group,
+          None => match place.next_or_leave(&queue).await {
+            Some(group) => group,
+            None => break,
+          },
+        };
+        if dispatcher.is_stopped() {
           break;
         }
+        let id = worker_ids.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let options = group.worker_options(host.worker_options());
+        let config = config.with_use(options.as_ref());
+        let start = WorkerStart {
+          id,
+          slot: lease.index(),
+          config: Arc::clone(&config),
+        };
+        let started = host.start_worker(&start);
+        let (worker_host, refused) = match started {
+          Ok(host) => (host, None),
+          Err(failure) => (Arc::new(NoHost) as Arc<dyn crate::host::WorkerHost>, Some(failure)),
+        };
+        let means = WorkerMeans {
+          config,
+          event_bus: event_bus.clone(),
+          host: worker_host,
+          stop: stop.clone(),
+          options,
+          option_keys: Arc::clone(&option_keys),
+        };
+        let worker = Worker::new(id, lease.index(), means);
+        if let Some(failure) = refused {
+          worker.refuse(work, &group, &failure);
+          continue;
+        }
+        let exit = Box::pin(worker.run(work, &globals, group)).await;
+        errors.extend(exit.errors);
+        pending = exit.pending;
       }
-      Ok::<(), crate::model::TestFailure>(())
+      errors
     })
   }
 }
@@ -2419,12 +2491,9 @@ fn topo_sort_projects(projects: &[ProjectConfig]) -> Result<Vec<usize>, String> 
 /// Playwright's `shuffleTestGroups`: the order is the units sorted by a
 /// hash of the seed and each unit's first test, so one seed always gives
 /// one order.
-fn shuffle_work(units: &mut [crate::dispatcher::WorkItem], seed: &str) {
-  units.sort_by_cached_key(|unit| {
-    let first = match unit {
-      crate::dispatcher::WorkItem::Single(assignment) => Some(&assignment.test.id),
-      crate::dispatcher::WorkItem::Serial(batch) => batch.assignments.first().map(|a| &a.test.id),
-    };
+fn shuffle_work(groups: &mut [(TestGroup, Option<u64>)], seed: &str) {
+  groups.sort_by_cached_key(|(group, _)| {
+    let first = group.tests().next().map(|test| &test.id);
     let key = first.map_or_default(crate::model::TestId::execution_key);
     crate::identity::sha1_hex(format!("{seed}\x1e{}\x1e{key}", first.map_or("", |id| id.file.as_str())).as_bytes())
   });
@@ -2657,40 +2726,25 @@ mod project_plan_tests {
 
   use super::TestRunner;
   use crate::config::{ProjectConfig, TestConfig};
-  use crate::model::{ExpectedStatus, Hooks, SuiteMode, TestCase, TestId, TestPlan, TestSuite};
+  use crate::model::{TestCase, TestId, TestPlan, TestSuite};
 
   fn plan_named(suite: &str) -> TestPlan {
+    let id = TestId {
+      file: format!("{suite}.feature"),
+      suite: Some(suite.to_string()),
+      name: "a scenario".to_string(),
+      ..TestId::default()
+    };
     TestPlan {
-      repetitions_expanded: false,
       suites: vec![TestSuite {
-        serial_scope: None,
         name: suite.to_string(),
         file: format!("{suite}.feature"),
-        tests: vec![TestCase {
-          metadata: None,
-          id: TestId {
-            root_path: None,
-            repeat_each_index: 0,
-            file: format!("{suite}.feature"),
-            suite: Some(suite.to_string()),
-            name: "a scenario".to_string(),
-            line: None,
-            column: None,
-          },
-          test_fn: Arc::new(|_| Box::pin(async { Ok(()) })),
-          fixture_requests: Vec::new(),
-          annotations: Vec::new(),
-          timeout: None,
-          retries: None,
-          expected_status: ExpectedStatus::Pass,
-          use_options: None,
-        }],
-        hooks: Hooks::default(),
+        tests: vec![TestCase::new(id, |_| async { Ok(()) })],
         annotations: Vec::new(),
-        mode: SuiteMode::Parallel,
+        scope: Arc::default(),
       }],
       total_tests: 1,
-      shard: None,
+      ..TestPlan::default()
     }
   }
 
@@ -2725,10 +2779,9 @@ mod project_plan_tests {
       })
       .collect();
     TestPlan {
-      repetitions_expanded: false,
       total_tests: suites.len(),
       suites,
-      shard: None,
+      ..TestPlan::default()
     }
   }
 

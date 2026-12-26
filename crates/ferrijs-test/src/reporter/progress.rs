@@ -65,6 +65,10 @@ impl Default for ProgressReporter {
 
 #[async_trait::async_trait]
 impl Reporter for ProgressReporter {
+  fn reads_preamble(&self) -> bool {
+    false
+  }
+
   fn follows_steps(&self) -> bool {
     false
   }
@@ -137,6 +141,7 @@ mod tests {
 
   fn outcome(name: &str, status: TestStatus) -> Arc<TestOutcome> {
     let failure = (status == TestStatus::Failed || status == TestStatus::TimedOut).then(|| TestFailure {
+      name: None,
       message: format!("{name} broke"),
       stack: None,
       diff: None,

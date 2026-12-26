@@ -495,6 +495,12 @@ impl Builder {
     self
   }
 
+  /// The hook that [`Self::on_uncaught`] set, for one that is to stand before it.
+  #[must_use]
+  pub fn uncaught_hook(&self) -> Option<crate::uncaught::UncaughtHook> {
+    self.config.on_uncaught.clone()
+  }
+
   /// Take a promise that is rejected with nobody listening for an uncaught
   /// exception, as Node does. `process.on('unhandledRejection')` hears of it
   /// first in any case. Off unless asked for, since a script that was fine with a

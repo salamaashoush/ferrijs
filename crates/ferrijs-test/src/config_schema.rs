@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+pub use crate::retry_rules::{RegExpPattern, Retries, RetryRule};
 pub use ferrijs_expect::config::{DEFAULT_EXPECT_TIMEOUT_MS, ExpectConfig, ToPassConfig};
 
 /// The `use` options: open, host-defined keys.
@@ -39,7 +40,7 @@ pub struct TestConfig {
   /// ([`Self::worker_count`]).
   #[serde(deserialize_with = "deserialize_optional_workers")]
   pub workers: Option<u32>,
-  pub retries: u32,
+  pub retries: Retries,
   pub retry_strategy: RetryStrategy,
   #[serde(deserialize_with = "one_or_many_reporters")]
   pub reporter: Vec<ReporterConfig>,
@@ -97,7 +98,7 @@ impl Default for TestConfig {
       expect: ExpectConfig::default(),
       config_dir: None,
       workers: None,
-      retries: 0,
+      retries: Retries::default(),
       retry_strategy: RetryStrategy::default(),
       reporter: Vec::new(),
       output_dir: PathBuf::from("test-results"),
@@ -178,6 +179,19 @@ impl TestConfig {
     self.workers.unwrap_or_else(default_workers)
   }
 
+  /// This config with `options` in its `use`, or itself where there are none.
+  #[must_use]
+  pub fn with_use(self: &std::sync::Arc<Self>, options: Option<&serde_json::Value>) -> std::sync::Arc<Self> {
+    let Some(options) = options.and_then(serde_json::Value::as_object) else {
+      return std::sync::Arc::clone(self);
+    };
+    let mut config = Self::clone(self);
+    config
+      .use_options
+      .extend(options.iter().map(|(key, value)| (key.clone(), value.clone())));
+    std::sync::Arc::new(config)
+  }
+
   /// The config with `project`'s overrides on top. A project field wins
   /// when present, its `use` keys win key by key, and its name is
   /// recorded in the metadata for reporters.
@@ -208,8 +222,8 @@ impl TestConfig {
     if let Some(workers) = project.workers {
       merged.workers = Some(merged.worker_count().min(workers));
     }
-    if let Some(retries) = project.retries {
-      merged.retries = retries;
+    if let Some(retries) = &project.retries {
+      merged.retries.clone_from(retries);
     }
     if let Some(timeout) = project.timeout {
       merged.timeout = timeout;
@@ -256,7 +270,7 @@ pub struct ProjectConfig {
   pub use_options: Option<UseOptions>,
   pub output_dir: Option<String>,
   pub snapshot_dir: Option<String>,
-  pub retries: Option<u32>,
+  pub retries: Option<Retries>,
   pub timeout: Option<u64>,
   pub repeat_each: Option<u32>,
   pub fully_parallel: Option<bool>,
@@ -285,7 +299,7 @@ pub struct ProjectConfig {
 #[derive(Debug, Clone, Default)]
 pub struct CliOverrides {
   pub workers: Option<u32>,
-  pub retries: Option<u32>,
+  pub retries: Option<Retries>,
   pub timeout: Option<u64>,
   pub reporter: Vec<String>,
   /// `--add-reporter`: reporters on top of the configured ones.
@@ -571,9 +585,11 @@ impl<'de> Deserialize<'de> for ReporterConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RetryStrategy {
-  /// As soon as a worker is free.
+  /// At once, before the tests that are declared after it.
   #[default]
   Immediate,
+  /// After the tests that have not run yet.
+  Deferred,
   /// After everything else has run, one at a time, so a retry shares the
   /// machine with nothing.
   Isolated,

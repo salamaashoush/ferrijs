@@ -1,0 +1,10 @@
+chain beforeAll
+s1 retry 0
+s2 retry 0
+chain afterAll
+chain beforeAll
+s1 retry 1
+s2 retry 1
+s3 retry 1
+chain afterAll
+after chain

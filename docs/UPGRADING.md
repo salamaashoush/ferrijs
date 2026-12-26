@@ -42,6 +42,31 @@
   from a `serde_json::Value`, and `to_value` makes one.
 - **`BudgetStart`** is passed by reference and is no longer `Copy`.
 - **A `timeout` of 0 in the config** is no limit, where it ended a test at once.
+- **The order of things is Playwright's.** `beforeAll` and `afterAll` run around the tests
+  of their `describe`, nested ones inside those around them. The tests of a file run in
+  the order they are written and on one worker, unless `fullyParallel` or a parallel
+  `describe` says otherwise. A worker ends with the first test that fails, and another
+  goes on. A serial `describe` is tried again as a whole.
+- **What used to pass may fail.** A failing `beforeAll` hook fails a test, where all of
+  them were skipped and the run passed. So does an exception that nothing catches, and a
+  promise that is rejected with nobody listening. After a timeout, `afterEach` hooks and
+  the teardown of fixtures still run.
+- **`TestHost`, `WorkerHost` and `AttemptHost`** are where a host adds to a run: options
+  that need a worker of their own, fixtures, and work before, after and at the end of each
+  attempt. `TestRunner::with_host` takes one, in place of `with_attempt_hook`.
+- **`WarmWorker`** keeps a worker ready and runs one test at a time on it.
+- **`TestSuite` has a `scope`** with its hooks, its mode and the scope around it.
+  `SuiteDef` names a `parent` and a `label`. `TestCase::new(id, body)` makes a test.
+- **`retries` is `Retries`**, a number or rules by what the failure was. `5.into()` makes
+  one of a number.
+- **`TestInfo::attach`** is no longer `async`, and `attachments` is behind a plain mutex.
+- **`RunStop::interrupt`** cuts short the tests that are running, as `globalTimeout` does
+  now. Both still clean up, and report what there is.
+- **`Reporter::reads_preamble`** says whether a reporter looks at the tree of tests that
+  `RunStarted` carries. It answers yes unless it is overridden.
+- **`ConfigDocument::made_by`** is for a host with a config of its own.
+- **`testInfo.errors`** has objects with a `message` and a `stack`, where it had texts, and
+  what was thrown as well as what soft assertions found.
 
 ### Scripts
 

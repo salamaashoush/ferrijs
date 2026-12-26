@@ -1,8 +1,8 @@
 //! Deterministic sharding for distributing tests across CI machines.
 //!
-//! The unit of sharding is what must run together: a serial group (every
-//! suite naming one serial scope) moves as a whole, and every other test
-//! moves alone. A unit is keyed by its group key or the test's stable id,
+//! The unit of sharding is what one worker runs together: a file, or in a
+//! parallel one each ordered or serial scope, moves as a whole, and every
+//! other test moves alone. A unit is keyed by its group key or the test's stable id,
 //! both computed from the config-root-relative file, so two machines with
 //! different working directories agree on every assignment.
 
@@ -14,7 +14,7 @@ use crate::model::{ShardInfo, TestPlan};
 /// for any of its tests, else the hash of its key.
 ///
 /// # Errors
-/// When the assignment puts two tests of one serial group on different
+/// When the assignment puts two tests of one group on different
 /// shards; running either half alone would break the group.
 pub(crate) fn filter_by_shard(
   plan: &mut TestPlan,
@@ -22,10 +22,13 @@ pub(crate) fn filter_by_shard(
   project: &str,
   assignment: Option<&FxHashMap<String, u32>>,
 ) -> Result<(), String> {
+  let fully_parallel = plan.fully_parallel;
   let mut groups: FxHashMap<String, Option<u32>> = FxHashMap::default();
   if let Some(assignment) = assignment {
     for suite in &plan.suites {
-      let Some(key) = suite.group_key(project) else { continue };
+      let Some(key) = suite.group_key(project, fully_parallel) else {
+        continue;
+      };
       let entry = groups.entry(key.clone()).or_default();
       for test in &suite.tests {
         let Some(&assigned) = assignment.get(&test.id.stable_id(project)) else {
@@ -34,8 +37,8 @@ pub(crate) fn filter_by_shard(
         match *entry {
           Some(existing) if existing != assigned => {
             return Err(format!(
-              "--shard-assignment splits the serial group `{key}` across shards {existing} and {assigned}; \
-               a serial group runs on one shard"
+              "--shard-assignment splits the group `{key}` across shards {existing} and {assigned}; \
+               a group runs on one shard"
             ));
           },
           _ => *entry = Some(assigned),
@@ -45,7 +48,7 @@ pub(crate) fn filter_by_shard(
   }
 
   for suite in &mut plan.suites {
-    match suite.group_key(project) {
+    match suite.group_key(project, fully_parallel) {
       Some(key) => {
         let target = groups
           .get(&key)
@@ -83,63 +86,44 @@ fn hashed_shard(key: &str, total: u32) -> u32 {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::model::{ExpectedStatus, Hooks, SuiteMode, TestCase, TestId, TestSuite};
-
-  fn case(file: &str, suite: &str, name: &str) -> TestCase {
-    TestCase {
-      id: TestId {
-        file: file.into(),
-        suite: Some(format!("{file}::{suite}")),
-        name: name.into(),
-        root_path: Some(file.into()),
-        ..TestId::default()
-      },
-      test_fn: std::sync::Arc::new(|_| Box::pin(async { Ok(()) })),
-      fixture_requests: Vec::new(),
-      annotations: Vec::new(),
-      timeout: None,
-      retries: None,
-      expected_status: ExpectedStatus::Pass,
-      use_options: None,
-      metadata: None,
-    }
-  }
-
-  fn suite(file: &str, name: &str, mode: SuiteMode, scope: Option<&str>, tests: &[&str]) -> TestSuite {
-    TestSuite {
-      name: name.into(),
-      file: file.into(),
-      tests: tests.iter().map(|t| case(file, name, t)).collect(),
-      hooks: Hooks::default(),
-      annotations: Vec::new(),
-      mode,
-      serial_scope: scope.map(str::to_string),
-    }
-  }
-
-  fn plan(suites: Vec<TestSuite>) -> TestPlan {
-    let total_tests = suites.iter().map(|s| s.tests.len()).sum();
-    TestPlan {
-      suites,
-      total_tests,
-      ..TestPlan::default()
-    }
-  }
+  use crate::model::{SuiteDef, SuiteMode, TestCase, TestId, TestPlanBuilder};
 
   fn corpus() -> TestPlan {
-    let parallel: Vec<String> = (0..40).map(|i| format!("p{i}")).collect();
-    let parallel: Vec<&str> = parallel.iter().map(String::as_str).collect();
-    plan(vec![
-      suite("a.spec.ts", "loose", SuiteMode::Parallel, None, &parallel),
-      suite("b.spec.ts", "checkout", SuiteMode::Serial, None, &["s1", "s2", "s3"]),
-      suite(
-        "b.spec.ts",
-        "checkout > pay",
-        SuiteMode::Serial,
-        Some("checkout"),
-        &["s4", "s5"],
-      ),
-    ])
+    let mut builder = TestPlanBuilder::new();
+    let mut add = |file: &str, label: &str, parent: Option<&str>, mode: SuiteMode, tests: &[String]| {
+      let id = format!("{file}::{label}");
+      builder.add_suite(SuiteDef {
+        id: id.clone(),
+        parent: parent.map(|parent| format!("{file}::{parent}")),
+        name: label.into(),
+        label: label.into(),
+        file: file.into(),
+        mode: Some(mode),
+      });
+      for name in tests {
+        let test_id = TestId {
+          file: file.into(),
+          suite: Some(id.clone()),
+          name: name.clone(),
+          root_path: Some(file.into()),
+          ..TestId::default()
+        };
+        builder.add_test(TestCase::new(test_id, |_| async { Ok(()) }));
+      }
+    };
+    let named = |prefix: char, range: std::ops::Range<u32>| range.map(|i| format!("{prefix}{i}")).collect::<Vec<_>>();
+    add("a.spec.ts", "loose", None, SuiteMode::Parallel, &named('p', 0..40));
+    add("b.spec.ts", "checkout", None, SuiteMode::Serial, &named('s', 1..4));
+    add(
+      "b.spec.ts",
+      "checkout > pay",
+      Some("checkout"),
+      SuiteMode::Serial,
+      &named('s', 4..6),
+    );
+    let mut plan = builder.build();
+    plan.fully_parallel = true;
+    plan
   }
 
   fn names(plan: &TestPlan) -> Vec<String> {
@@ -183,6 +167,23 @@ mod tests {
       let group: Vec<&String> = holding[0].iter().filter(|n| n.starts_with('s')).collect();
       assert_eq!(group.len(), 5);
     }
+  }
+
+  #[test]
+  fn a_file_stays_whole_unless_its_tests_may_run_at_once() {
+    let mut builder = TestPlanBuilder::new();
+    for index in 0..60 {
+      let id = TestId {
+        file: format!("{}.spec.ts", index / 10),
+        suite: Some(format!("{}.spec.ts", index / 10)),
+        name: format!("t{index}"),
+        ..TestId::default()
+      };
+      builder.add_test(TestCase::new(id, |_| async { Ok(()) }));
+    }
+    let mut plan = builder.build();
+    filter_by_shard(&mut plan, &ShardInfo { current: 1, total: 2 }, "", None).expect("shard");
+    assert!(!plan.suites.is_empty() && plan.suites.iter().all(|suite| suite.tests.len() == 10));
   }
 
   #[test]

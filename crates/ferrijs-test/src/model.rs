@@ -13,6 +13,7 @@ use tokio::sync::Mutex;
 
 use crate::fixture::FixturePool;
 use crate::reporter::EventBus;
+pub use crate::scope::{EachHook, Grouping, Hooks, ScopeLifetime, SuiteScope};
 
 // ── Test Identity ──
 
@@ -152,11 +153,62 @@ pub type TestFn =
 
 // ── Test Case ──
 
+/// Work of a frontend's own around a test's hooks, on the test's time. Its test-scoped
+/// fixtures' teardowns undo it.
+#[derive(Clone)]
+pub struct Prepare {
+  /// Before the first `beforeEach` hook. A failure here, or a skip, keeps the hooks from
+  /// running.
+  pub before_hooks: TestFn,
+  /// After the last of them.
+  pub before_body: Option<TestFn>,
+}
+
+impl TestCase {
+  /// A test that says nothing but what it is and does.
+  #[must_use]
+  pub fn new<F>(id: TestId, body: impl Fn(FixturePool) -> F + Send + Sync + 'static) -> Self
+  where
+    F: Future<Output = Result<(), TestFailure>> + Send + 'static,
+  {
+    Self {
+      id,
+      declared: 0,
+      test_fn: Arc::new(move |pool| Box::pin(body(pool))),
+      prepare: None,
+      fixture_requests: Vec::new(),
+      annotations: Vec::new(),
+      timeout: None,
+      retries: None,
+      expected_status: ExpectedStatus::Pass,
+      use_options: None,
+      metadata: None,
+    }
+  }
+
+  /// Those of its own `use` options that are among `keys`, which only a worker made with
+  /// them can give it.
+  #[must_use]
+  pub fn worker_options(&self, keys: &[&str]) -> Option<serde_json::Value> {
+    let used = self.use_options.as_ref()?.as_object()?;
+    let options: serde_json::Map<_, _> = keys
+      .iter()
+      .filter_map(|key| Some(((*key).to_owned(), used.get(*key)?.clone())))
+      .collect();
+    (!options.is_empty()).then_some(serde_json::Value::Object(options))
+  }
+}
+
 /// A single test case with metadata and body.
 #[derive(Clone)]
 pub struct TestCase {
   pub id: TestId,
+  /// Its place among the tests of the plan as they are written, which is the order that
+  /// those of one group run in. Set by [`TestPlanBuilder`].
+  pub declared: usize,
   pub test_fn: TestFn,
+  /// What its host does for the body before it runs.
+  pub prepare: Option<Prepare>,
   /// Fixture names this test requests (drives DAG resolution).
   pub fixture_requests: Vec<String>,
   /// Annotations: skip, slow, fixme, tags.
@@ -164,7 +216,7 @@ pub struct TestCase {
   /// Per-test timeout override.
   pub timeout: Option<Duration>,
   /// Per-test retry override.
-  pub retries: Option<u32>,
+  pub retries: Option<crate::config::Retries>,
   /// Expected status (for `test.fail()` annotation).
   pub expected_status: ExpectedStatus,
   /// Per-test fixture overrides from `test.use()`. Merged with global config by the worker.
@@ -199,34 +251,23 @@ pub struct TestSuite {
   pub name: String,
   pub file: String,
   pub tests: Vec<TestCase>,
-  pub hooks: Hooks,
   /// Suite-level annotations (applied to all children).
   pub annotations: Vec<TestAnnotation>,
-  /// Execution mode for this suite.
-  pub mode: SuiteMode,
-  /// The serial scope a serial suite belongs to, named by its describe
-  /// path within the file (empty for a file-level `describe.configure
-  /// ({ mode: 'serial' })`). A `describe` nested in a serial one is a
-  /// suite of its own but not a group of its own: every suite of one
-  /// file naming the same scope runs as one group, on one worker. `None`
-  /// makes a serial suite its own scope.
-  pub serial_scope: Option<String>,
+  /// What its tests are declared in, with the hooks around them.
+  pub scope: Arc<SuiteScope>,
 }
 
 impl TestSuite {
-  /// The scope label this suite's serial group is named by, or `None`
-  /// when its tests schedule independently.
+  /// The name of the group its tests run in under `project`, the same on every machine:
+  /// the file relative to the config root, then the scope. `None` where any worker may
+  /// run any of them.
   #[must_use]
-  pub fn serial_label(&self) -> Option<&str> {
-    (self.mode != SuiteMode::Parallel).then(|| self.serial_scope.as_deref().unwrap_or(&self.name))
-  }
-
-  /// The machine-independent name of this suite's serial group under
-  /// `project`: the config-root-relative file, then the scope. `None`
-  /// for a parallel suite.
-  #[must_use]
-  pub fn group_key(&self, project: &str) -> Option<String> {
-    let label = self.serial_label()?;
+  pub fn group_key(&self, project: &str, fully_parallel: bool) -> Option<String> {
+    let label = match self.scope.grouping(fully_parallel) {
+      Grouping::File => "",
+      Grouping::Scope(scope) => &scope.label,
+      Grouping::SharedHooks | Grouping::Alone => return None,
+    };
     let file = self
       .tests
       .first()
@@ -243,19 +284,6 @@ impl TestSuite {
     }
     Some(key)
   }
-}
-
-/// Lifecycle hooks attached to a suite.
-#[derive(Clone, Default)]
-pub struct Hooks {
-  /// Runs once per suite per worker (no test context).
-  pub before_all: Vec<SuiteHookFn>,
-  /// Runs once per suite per worker on teardown (no test context).
-  pub after_all: Vec<SuiteHookFn>,
-  /// Runs before each test (receives test info with tags, name, step API).
-  pub before_each: Vec<HookFn>,
-  /// Runs after each test, even on failure (receives test info).
-  pub after_each: Vec<HookFn>,
 }
 
 /// Suite-scoped hook (`before_all` / `after_all`). Receives only the fixture pool.
@@ -306,6 +334,8 @@ pub struct TestPlan {
   pub total_tests: usize,
   /// Shard info if sharding is active.
   pub shard: Option<ShardInfo>,
+  /// Whether tests of one file may run at once where nothing says otherwise.
+  pub fully_parallel: bool,
 }
 
 impl TestPlan {
@@ -354,14 +384,18 @@ pub struct ShardInfo {
 // ── Plan Builder ──
 
 /// Suite metadata for plan building.
+#[derive(Default)]
 pub struct SuiteDef {
-  /// Suite ID (e.g. `"file::SuiteName"`). Must match `TestCase.id.suite`.
+  /// Suite ID (e.g. `"file::SuiteName"`), which its tests and hooks name.
   pub id: String,
+  /// The ID of the suite around it, which is defined before it.
+  pub parent: Option<String>,
   pub name: String,
+  /// The titles of its `describe` blocks, empty for a file.
+  pub label: String,
   pub file: String,
-  pub mode: SuiteMode,
-  /// See [`TestSuite::serial_scope`].
-  pub serial_scope: Option<String>,
+  /// Where it declares one.
+  pub mode: Option<SuiteMode>,
 }
 
 /// Hook registration for plan building.
@@ -412,35 +446,27 @@ pub enum HookKind {
 }
 
 /// Builds a `TestPlan` from flat test cases, suite definitions, and hooks.
-///
-/// Groups tests by `TestCase.id.suite`, attaches hooks to matching suites,
-/// and respects suite mode (parallel/serial). This is the single place
-/// where suite→test→hook association happens — callers (NAPI, CLI, macros)
-/// just register flat data.
+#[derive(Default)]
 pub struct TestPlanBuilder {
-  tests: Vec<TestCase>,
+  tests: Vec<(String, TestCase)>,
   suites: Vec<SuiteDef>,
   hooks: Vec<HookDef>,
-}
-
-impl Default for TestPlanBuilder {
-  fn default() -> Self {
-    Self::new()
-  }
 }
 
 impl TestPlanBuilder {
   #[must_use]
   pub fn new() -> Self {
-    Self {
-      tests: Vec::new(),
-      suites: Vec::new(),
-      hooks: Vec::new(),
-    }
+    Self::default()
   }
 
+  /// Add a test to the suite its `id.suite` names.
   pub fn add_test(&mut self, test: TestCase) {
-    self.tests.push(test);
+    self.add_test_in(test.id.suite.clone().unwrap_or_default(), test);
+  }
+
+  /// Add a test to a suite whose ID is not what the test shows of it.
+  pub fn add_test_in(&mut self, suite: impl Into<String>, test: TestCase) {
+    self.tests.push((suite.into(), test));
   }
 
   pub fn add_suite(&mut self, suite: SuiteDef) {
@@ -451,79 +477,71 @@ impl TestPlanBuilder {
     self.hooks.push(hook);
   }
 
-  /// Consume the builder and produce a `TestPlan`.
-  ///
-  /// Tests are grouped by `id.suite` (matching `SuiteDef.id`).
-  /// Tests without a suite go into a default parallel suite.
-  /// Hooks are attached to their matching suite by `suite_id`.
+  /// Consume the builder and produce a `TestPlan`. Suites come in the order their first
+  /// test was added. A suite that is only named is one of its own, which says nothing.
   #[must_use]
   pub fn build(self) -> TestPlan {
     use rustc_hash::FxHashMap;
 
-    // Index suite metadata by ID.
-    let suite_meta: FxHashMap<String, (String, String, SuiteMode, Option<String>)> = self
-      .suites
-      .into_iter()
-      .map(|s| (s.id, (s.name, s.file, s.mode, s.serial_scope)))
-      .collect();
-
-    // Group tests by suite key, suites in the order their first test was
-    // added: the dispatcher queues them in plan order, and Playwright runs
-    // files in discovery order and tests in declaration order.
-    let mut grouped: Vec<(String, Vec<TestCase>)> = Vec::new();
-    let mut position: FxHashMap<String, usize> = FxHashMap::default();
-    for tc in self.tests {
-      let key = tc.id.suite.clone().unwrap_or_default();
-      let index = *position.entry(key.clone()).or_insert_with(|| {
-        grouped.push((key, Vec::new()));
-        grouped.len() - 1
-      });
-      grouped[index].1.push(tc);
-    }
-
-    // Build hooks per suite.
-    let mut hook_map: FxHashMap<String, Hooks> = FxHashMap::default();
-    for h in self.hooks {
-      let hooks = hook_map.entry(h.suite_id).or_default();
-      match h.kind {
-        HookKind::BeforeAll(f) => hooks.before_all.push(f),
-        HookKind::AfterAll(f) => hooks.after_all.push(f),
-        HookKind::BeforeEach(f) => hooks.before_each.push(f),
-        HookKind::AfterEach(f) => hooks.after_each.push(f),
+    let mut hooks: FxHashMap<String, Hooks> = FxHashMap::default();
+    for hook in self.hooks {
+      let of_suite = hooks.entry(hook.suite_id).or_default();
+      match hook.kind {
+        HookKind::BeforeAll(call) => of_suite.before_all.push(call),
+        HookKind::AfterAll(call) => of_suite.after_all.push(call),
+        HookKind::BeforeEach(call) => of_suite.before_each.push(call.into()),
+        HookKind::AfterEach(call) => of_suite.after_each.push(call.into()),
       }
     }
 
-    // Assemble suites.
-    let mut plan_suites: Vec<TestSuite> = Vec::new();
-    let mut total = 0usize;
-
-    for (suite_key, tests) in grouped {
-      total += tests.len();
-      let (name, file, mode, serial_scope) = if suite_key.is_empty() {
-        ("tests".to_string(), String::new(), SuiteMode::Parallel, None)
-      } else if let Some((n, f, m, scope)) = suite_meta.get(&suite_key) {
-        (n.clone(), f.clone(), *m, scope.clone())
-      } else {
-        // Suite ID exists on tests but no SuiteDef was registered — use defaults.
-        (suite_key.clone(), String::new(), SuiteMode::Parallel, None)
-      };
-      let hooks = hook_map.remove(&suite_key).unwrap_or_default();
-      plan_suites.push(TestSuite {
-        name,
-        file,
-        tests,
-        hooks,
-        annotations: Vec::new(),
-        mode,
-        serial_scope,
+    let mut defined: FxHashMap<String, (String, String, Arc<SuiteScope>)> = FxHashMap::default();
+    for suite in self.suites {
+      let parent = suite.parent.as_ref().and_then(|id| defined.get(id));
+      let scope = Arc::new(SuiteScope {
+        parent: parent.map(|(.., scope)| Arc::clone(scope)),
+        hooks: hooks.remove(&suite.id).unwrap_or_default(),
+        key: suite.id.clone(),
+        label: suite.label,
+        mode: suite.mode,
+        ..SuiteScope::default()
       });
+      defined.insert(suite.id, (suite.name, suite.file, scope));
     }
 
+    let mut suites: Vec<TestSuite> = Vec::new();
+    let mut position: FxHashMap<String, usize> = FxHashMap::default();
+    let total_tests = self.tests.len();
+    for (declared, (key, mut test)) in self.tests.into_iter().enumerate() {
+      test.declared = declared;
+      let index = if let Some(index) = position.get(&key) {
+        *index
+      } else {
+        let (name, file, scope) = defined.get(&key).cloned().unwrap_or_else(|| {
+          let name = if key.is_empty() { "tests" } else { key.as_str() };
+          let scope = SuiteScope {
+            hooks: hooks.remove(&key).unwrap_or_default(),
+            key: key.clone(),
+            label: key.clone(),
+            ..SuiteScope::default()
+          };
+          (name.to_owned(), test.id.file.clone(), Arc::new(scope))
+        });
+        suites.push(TestSuite {
+          name,
+          file,
+          tests: Vec::new(),
+          annotations: Vec::new(),
+          scope,
+        });
+        position.insert(key, suites.len() - 1);
+        suites.len() - 1
+      };
+      suites[index].tests.push(test);
+    }
     TestPlan {
-      repetitions_expanded: false,
-      suites: plan_suites,
-      total_tests: total,
-      shard: None,
+      suites,
+      total_tests,
+      ..TestPlan::default()
     }
   }
 }
@@ -557,27 +575,22 @@ pub struct TestInfo {
   /// When true, every snapshot comparison short-circuits to a pass.
   /// Mirrors Playwright's `--ignore-snapshots` CLI flag.
   pub ignore_snapshots: bool,
-  /// Collected attachments.
-  pub attachments: Arc<Mutex<Vec<Attachment>>>,
+  /// Collected attachments, those of snapshot comparisons included. A plain mutex: a
+  /// matcher records from where it cannot await.
+  pub attachments: Arc<std::sync::Mutex<Vec<Attachment>>>,
   /// Every snapshot comparison the test made, in order.
   pub snapshots: Arc<std::sync::Mutex<Vec<crate::snapshot_record::SnapshotComparison>>>,
-  /// The images those comparisons attached. Kept apart from `attachments`
-  /// behind a plain mutex because `toMatchSnapshot` records from a
-  /// synchronous matcher, which cannot await the attachments lock.
-  pub snapshot_attachments: Arc<std::sync::Mutex<Vec<Attachment>>>,
   /// Collected test steps. A plain mutex: a browser call opens and
   /// closes its step from an action observer, which cannot await.
   pub steps: Arc<std::sync::Mutex<Vec<TestStep>>>,
-  /// Soft assertion errors (collected, not thrown).
-  pub soft_errors: Arc<std::sync::Mutex<Vec<TestFailure>>>,
   /// Set when the attempt failed in a way a retry cannot fix
   /// (Playwright's `_hasNonRetriableError`).
   pub non_retriable: Arc<std::sync::atomic::AtomicBool>,
-  /// Hard errors collected during test execution. The worker pushes
-  /// the primary failure here after the test body returns; afterEach
-  /// hooks observe the full list. Mirrors Playwright's
-  /// `testInfo.errors`.
-  pub errors: Arc<Mutex<Vec<TestFailure>>>,
+  /// Playwright's `testInfo.errors`: what hooks and the body threw and the failures of soft
+  /// assertions, in the order they came.
+  pub errors: Arc<std::sync::Mutex<Vec<TestFailure>>>,
+  /// Whether one of them is of a soft assertion, which fails a test that throws nothing.
+  pub(crate) has_soft_errors: Arc<AtomicBool>,
   /// Optional suffix used to differentiate snapshot files between
   /// configurations. Mirrors Playwright's `testInfo.snapshotSuffix`.
   pub snapshot_suffix: Arc<Mutex<String>>,
@@ -635,6 +648,67 @@ pub struct TestInfo {
   /// mutex: the writer is a console sink running on the script VM's
   /// thread, with no async context to await in.
   pub output: Arc<std::sync::Mutex<TestOutput>>,
+  /// How far the attempt has come.
+  pub progress: Arc<AttemptProgress>,
+}
+
+/// What the runner tells an attempt's hooks and host of it, and what the host tells back.
+#[derive(Debug, Default)]
+pub struct AttemptProgress {
+  status: std::sync::Mutex<Option<TestStatus>>,
+  /// When the phase that is running began, and the time it has. Zero is no limit.
+  phase: std::sync::Mutex<Option<(Instant, Duration)>>,
+  sets_up_fixtures: AtomicBool,
+  retires_worker: AtomicBool,
+}
+
+impl AttemptProgress {
+  /// How the test ended, once its body has.
+  #[must_use]
+  pub fn status(&self) -> Option<TestStatus> {
+    *lock(&self.status)
+  }
+
+  pub(crate) fn set_status(&self, status: TestStatus) {
+    *lock(&self.status) = Some(status);
+  }
+
+  pub(crate) fn start_phase(&self, limit: Duration) {
+    *lock(&self.phase) = Some((Instant::now(), limit));
+  }
+
+  /// The test has asked for another limit while the phase runs.
+  pub(crate) fn extend_phase(&self, limit: Duration) {
+    if let Some((_, current)) = lock(&self.phase).as_mut() {
+      *current = limit;
+    }
+  }
+
+  /// What is left of the time of the phase that is running, `None` where it has no limit.
+  #[must_use]
+  pub fn remaining(&self) -> Option<Duration> {
+    let (began, limit) = lock(&self.phase).filter(|(_, limit)| !limit.is_zero())?;
+    Some(limit.saturating_sub(began.elapsed()))
+  }
+
+  /// Say that fixtures are being set up, or no longer, for a host that does so within
+  /// the body: a timeout then names that.
+  pub fn set_up_fixtures(&self, does: bool) {
+    self.sets_up_fixtures.store(does, Ordering::Relaxed);
+  }
+
+  pub(crate) fn sets_up_fixtures(&self) -> bool {
+    self.sets_up_fixtures.load(Ordering::Relaxed)
+  }
+
+  /// What the test ran in cannot be trusted with another.
+  pub fn retire_worker(&self) {
+    self.retires_worker.store(true, Ordering::Relaxed);
+  }
+
+  pub(crate) fn retires_worker(&self) -> bool {
+    self.retires_worker.load(Ordering::Relaxed)
+  }
 }
 
 /// Output a test produced while it ran, kept apart by stream.
@@ -662,6 +736,7 @@ impl TestOutput {
 impl ferrijs_expect::SoftSink for TestInfo {
   fn record(&self, failure: &ferrijs_expect::AssertionFailure) {
     self.add_soft_error(TestFailure {
+      name: None,
       message: failure.message.clone(),
       stack: failure.location.map(|l| l.to_string()),
       diff: failure.diff.clone(),
@@ -706,13 +781,12 @@ impl TestInfo {
       snapshot_path_template: None,
       update_snapshots: crate::config::UpdateSnapshotsMode::default(),
       ignore_snapshots: false,
-      attachments: Arc::new(Mutex::new(Vec::new())),
+      attachments: Arc::default(),
       snapshots: Arc::default(),
-      snapshot_attachments: Arc::default(),
       steps: Arc::default(),
-      soft_errors: Arc::new(std::sync::Mutex::new(Vec::new())),
+      has_soft_errors: Arc::default(),
       non_retriable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-      errors: Arc::new(Mutex::new(Vec::new())),
+      errors: Arc::default(),
       snapshot_suffix: Arc::new(Mutex::new(String::new())),
       column: None,
       project: None,
@@ -731,6 +805,7 @@ impl TestInfo {
       step_tracer: Arc::new(std::sync::Mutex::new(None)),
       open_steps: Arc::default(),
       output: Arc::new(std::sync::Mutex::new(TestOutput::default())),
+      progress: Arc::default(),
     }
   }
 
@@ -802,31 +877,17 @@ impl TestInfo {
   /// file to copy (`PathBuf`, `&Path`).
   ///
   /// ```ignore
-  /// test_info.attach("after-delete", "image/png", page.screenshot().await?).await;
-  /// test_info.attach("log", "text/plain", "ok").await;
+  /// test_info.attach("after-delete", "image/png", page.screenshot().await?);
+  /// test_info.attach("log", "text/plain", "ok");
   /// ```
-  pub async fn attach(
-    &self,
-    name: impl Into<String>,
-    content_type: impl Into<String>,
-    body: impl Into<AttachmentBody>,
-  ) {
-    self
-      .attach_to_step(name.into(), content_type.into(), body.into(), None)
-      .await;
+  pub fn attach(&self, name: impl Into<String>, content_type: impl Into<String>, body: impl Into<AttachmentBody>) {
+    self.attach_to_step(name.into(), content_type.into(), body.into(), None);
   }
 
   /// [`Self::attach`] from inside a step (`stepInfo.attach`), so a
   /// report can show the attachment under the step that produced it.
-  pub async fn attach_to_step(
-    &self,
-    name: String,
-    content_type: String,
-    body: AttachmentBody,
-    step_id: Option<String>,
-  ) {
-    let mut attachments = self.attachments.lock().await;
-    attachments.push(Attachment {
+  pub fn attach_to_step(&self, name: String, content_type: String, body: AttachmentBody, step_id: Option<String>) {
+    lock(&self.attachments).push(Attachment {
       name,
       content_type,
       body,
@@ -848,11 +909,7 @@ impl TestInfo {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(comparison);
     }
-    self
-      .snapshot_attachments
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .extend(judged.attachments);
+    lock(&self.attachments).extend(judged.attachments);
     judged.result
   }
 
@@ -861,11 +918,8 @@ impl TestInfo {
   /// Synchronous on purpose: a soft failure is recorded from inside a
   /// matcher, and the value matchers have no `await` to spend.
   pub fn add_soft_error(&self, error: TestFailure) {
-    self
-      .soft_errors
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .push(error);
+    self.has_soft_errors.store(true, Ordering::Relaxed);
+    self.add_error(error);
   }
 
   /// Keep this test from being retried after this attempt.
@@ -873,38 +927,38 @@ impl TestInfo {
     self.non_retriable.store(true, std::sync::atomic::Ordering::Relaxed);
   }
 
-  /// Check if any soft errors have been collected.
+  /// Whether a soft assertion has failed.
   #[must_use]
   pub fn has_soft_errors(&self) -> bool {
-    !self
-      .soft_errors
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .is_empty()
+    self.has_soft_errors.load(Ordering::Relaxed)
   }
 
-  /// Drain all soft errors for final reporting.
-  #[must_use]
-  pub fn drain_soft_errors(&self) -> Vec<TestFailure> {
-    self
-      .soft_errors
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .drain(..)
-      .collect()
+  /// Keep an error that a hook or the body threw, for whoever looks at `testInfo.errors`.
+  pub fn add_error(&self, error: TestFailure) {
+    lock(&self.errors).push(error);
   }
 
-  /// The failures a soft assertion has recorded so far, without
-  /// draining them — what `testInfo.errors` reads.
   #[must_use]
-  pub fn soft_error_messages(&self) -> Vec<String> {
-    self
-      .soft_errors
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .iter()
-      .map(|e| e.message.clone())
-      .collect()
+  pub(crate) fn drain_errors(&self) -> Vec<TestFailure> {
+    std::mem::take(&mut *lock(&self.errors))
+  }
+
+  /// Every error so far.
+  #[must_use]
+  pub fn all_errors(&self) -> Vec<TestFailure> {
+    lock(&self.errors).clone()
+  }
+
+  /// How many errors there are so far, without a copy of them.
+  #[must_use]
+  pub fn count_errors(&self) -> usize {
+    lock(&self.errors).len()
+  }
+
+  /// The last of [`Self::all_errors`].
+  #[must_use]
+  pub fn last_error(&self) -> Option<TestFailure> {
+    lock(&self.errors).last().cloned()
   }
 
   /// Record a test step.
@@ -2020,6 +2074,8 @@ impl TestOutcome {
 /// A test failure with diagnostic information.
 #[derive(Debug, Clone)]
 pub struct TestFailure {
+  /// The class of the error, where whatever threw it has classes: `TypeError`.
+  pub name: Option<String>,
   pub message: String,
   pub stack: Option<String>,
   pub diff: Option<String>,
@@ -2044,6 +2100,7 @@ impl TestFailure {
   #[must_use]
   pub fn msg(message: impl fmt::Display) -> Self {
     Self {
+      name: None,
       message: message.to_string(),
       stack: None,
       diff: None,
@@ -2092,6 +2149,7 @@ where
       .and_then(Option::take)
     {
       return Self {
+        name: None,
         message: assertion.message,
         stack: assertion.location.map(|loc| format!("at {loc}")),
         diff: assertion.diff,
@@ -2417,22 +2475,13 @@ mod tests {
     let mut builder = TestPlanBuilder::new();
     let added: Vec<String> = (0..16).map(|n| format!("{n:02}.spec.ts")).collect();
     for file in &added {
-      builder.add_test(TestCase {
-        id: TestId {
-          file: file.clone(),
-          suite: Some(format!("{file}::root")),
-          name: "works".into(),
-          ..TestId::default()
-        },
-        test_fn: std::sync::Arc::new(|_| Box::pin(async { Ok(()) })),
-        fixture_requests: Vec::new(),
-        annotations: Vec::new(),
-        timeout: None,
-        retries: None,
-        expected_status: ExpectedStatus::Pass,
-        use_options: None,
-        metadata: None,
-      });
+      let id = TestId {
+        file: file.clone(),
+        suite: Some(format!("{file}::root")),
+        name: "works".into(),
+        ..TestId::default()
+      };
+      builder.add_test(TestCase::new(id, |_| async { Ok(()) }));
     }
     let files: Vec<String> = builder
       .build()

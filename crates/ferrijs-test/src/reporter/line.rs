@@ -111,6 +111,10 @@ impl Default for LineReporter {
 
 #[async_trait::async_trait]
 impl Reporter for LineReporter {
+  fn reads_preamble(&self) -> bool {
+    false
+  }
+
   fn follows_steps(&self) -> bool {
     false
   }
@@ -234,6 +238,7 @@ mod tests {
 
   fn failing(name: &str) -> Arc<TestOutcome> {
     let failure = TestFailure {
+      name: None,
       message: "card declined".into(),
       stack: None,
       diff: None,

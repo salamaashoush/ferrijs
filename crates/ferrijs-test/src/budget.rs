@@ -132,6 +132,26 @@ pub async fn run_within_updates_from<F: Future>(
   }
 }
 
+/// Run `fut` against `limit`, counted from `start`, which nothing moves. Zero is no limit.
+///
+/// # Errors
+///
+/// [`Timedout`] when the budget expires.
+pub async fn run_within_from<F: Future>(start: &BudgetStart, limit: Duration, fut: F) -> Result<F::Output, Timedout> {
+  if limit.is_zero() {
+    return Ok(fut.await);
+  }
+  let remaining = limit.saturating_sub(start.started.elapsed());
+  if remaining.is_zero() {
+    return Err(Timedout);
+  }
+  tokio::select! {
+    biased;
+    output = fut => Ok(output),
+    () = start.watchdog.wait(remaining) => Err(Timedout),
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

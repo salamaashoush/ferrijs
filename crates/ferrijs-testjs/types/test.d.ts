@@ -11,11 +11,18 @@ declare module "ferrijs/test" {
     description?: string;
   }
 
+  /**
+   * A number, or rules by what an attempt failed with: the most generous one that covers
+   * an error counts, and one without a `condition` covers all of them. Playwright has only
+   * the number.
+   */
+  export type Retries = number | { count: number; condition?: RegExp }[];
+
   export interface TestDetails {
     tag?: string | string[];
     annotation?: TestDetailsAnnotation | TestDetailsAnnotation[];
     timeout?: number;
-    retries?: number;
+    retries?: Retries;
     /** Named locks: tests sharing one never run at the same time. */
     lock?: string | string[];
   }
@@ -24,7 +31,15 @@ declare module "ferrijs/test" {
     name: string;
   }
 
+  export interface TestInfoError {
+    /** Starts with the class of the error: `Error: no such thing`. */
+    message?: string;
+    stack?: string;
+  }
+
   export interface TestInfo {
+    /** The same on every machine and for every attempt. */
+    readonly testId: string;
     readonly title: string;
     readonly titlePath: string[];
     readonly file: string;
@@ -46,7 +61,17 @@ declare module "ferrijs/test" {
     /** What the test declared and recorded; pushing onto it records the annotation, as in Playwright. */
     annotations: TestDetailsAnnotation[];
     readonly attachmentCount: number;
-    readonly errors: string[];
+    readonly attachments: { name: string; contentType: string; path?: string; body?: Uint8Array }[];
+    /** Milliseconds since the attempt began. */
+    readonly duration: number;
+    /** The first of `errors`. */
+    readonly error?: TestInfoError;
+    /** What hooks and the body threw and soft assertions found, in the order they came. */
+    readonly errors: TestInfoError[];
+    /** The body of the test. */
+    readonly fn: Function;
+    /** How the test stands, once its body has ended. */
+    readonly status?: 'passed' | 'failed' | 'timedOut' | 'skipped' | 'interrupted';
     attach(
       name: string,
       contentType: string,
@@ -131,6 +156,7 @@ declare module "ferrijs/test" {
   export type TestBody<TFixtures> = (fixtures: TFixtures, testInfo: TestInfo) => void | Promise<void>;
 
   export interface DescribeFunction {
+    (body: () => void): void;
     (title: string, body: () => void): void;
     (title: string, details: TestDetails, body: () => void): void;
     serial(title: string, body: () => void): void;
@@ -144,7 +170,7 @@ declare module "ferrijs/test" {
     only(title: string, body: () => void): void;
     only(title: string, details: TestDetails, body: () => void): void;
     each<Row>(rows: Row[]): (titleTemplate: string, body: (row: Row) => void) => void;
-    configure(options: { mode?: 'serial' | 'parallel' | 'default'; retries?: number; timeout?: number; lock?: string | string[] }): void;
+    configure(options: { mode?: 'serial' | 'parallel' | 'default'; retries?: Retries; timeout?: number; lock?: string | string[] }): void;
   }
 
   export type FixtureScope = 'test' | 'worker';
@@ -243,6 +269,11 @@ declare module "ferrijs/test" {
 
     use(options: Record<string, unknown>): void;
     setTimeout(timeout: number): void;
+    /**
+     * End the running test with an error. Called in a listener or a timer, or where
+     * something catches it, it ends the test all the same.
+     */
+    abort(message?: string): never;
     info(): TestInfo;
     step: StepFunction;
     extend<T extends object>(fixtures: {

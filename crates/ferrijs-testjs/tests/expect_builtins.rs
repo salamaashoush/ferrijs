@@ -293,3 +293,77 @@ test("decorated", async () => {
   assert_eq!(total, 1);
   assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abort_ends_a_test_wherever_it_is_called_and_whoever_catches_it() {
+  let spec = r#"
+import { test, expect } from "ferrijs/test";
+test("in the body", () => { test.abort("stop") });
+test("caught", () => { try { test.abort("stop") } catch {} });
+test("in a timer", async () => { setTimeout(() => { try { test.abort() } catch {} }, 5); await new Promise(() => {}) });
+const breaks = test.extend<{ gone: number }>({ gone: async ({}, use) => { test.abort("no"); await use(1) } });
+breaks("in a fixture", ({ gone }) => {});
+test("goes on after them", () => { expect(() => test.abort).not.toThrow() });
+"#;
+  let (failed, total) = Box::pin(run("ferrijs-testjs-abort", &[("abort.test.ts", spec)])).await;
+  assert_eq!((failed.len(), total), (4, 5), "{failed:#?}");
+  assert!(failed.iter().all(|error| error.contains("Test aborted")), "{failed:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loop_that_never_ends_costs_its_test_and_none_after_it() {
+  let spec = r#"
+import { test, expect } from "ferrijs/test";
+const slow = test.extend<{ stuck: number }>({ stuck: async ({}, use) => { await new Promise(() => {}); await use(1) } });
+test.describe.configure({ mode: "default" });
+test("spins", () => { test.setTimeout(100); for (;;) {} });
+test("still runs", () => { expect(1).toBe(1) });
+slow("waits for a fixture", ({ stuck }) => {});
+"#;
+  let config = TestConfig {
+    timeout: 400,
+    ..TestConfig::default()
+  };
+  let (mut failed, total) = Box::pin(run_under("ferrijs-testjs-loop", &[("loop.test.ts", spec)], config)).await;
+  failed.sort();
+  assert_eq!((failed.len(), total), (2, 3), "{failed:#?}");
+  assert!(failed.iter().all(|error| error.contains("timed out")), "{failed:#?}");
+  assert!(
+    failed.iter().any(|error| error.contains("while setting up fixtures")),
+    "{failed:#?}"
+  );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retries_by_what_the_failure_was() {
+  let spec = r#"
+import { test, expect } from "ferrijs/test";
+test.describe(() => {
+  test.describe.configure({ retries: [{ count: 2, condition: /flaky/i }] });
+  test("covered", ({}, info) => { if (info.retry < 2) throw new Error("Flaky net") });
+  test("not covered", ({}, info) => { if (!info.retry) throw new Error("real") });
+});
+test("the time it has", ({}, info) => {
+  const first = info.timeout;
+  test.slow();
+  expect(info.timeout).toBe(first * 3);
+  info.setTimeout(1234);
+  expect(info.timeout).toBe(1234);
+});
+test("attachments and errors", async ({}, info) => {
+  await info.attach("note", { body: "text" });
+  expect(info.attachments).toHaveLength(1);
+  expect(info.attachments[0].body!.toString()).toBe("text");
+  expect(info.attachments[0].contentType).toBe("text/plain");
+  expect([info.status, info.error, info.errors]).toEqual([undefined, undefined, []]);
+});
+"#;
+  let (failed, total) = Box::pin(run("ferrijs-testjs-rules", &[("rules.test.ts", spec)])).await;
+  // One of each attempt that failed: the third at the first test passes.
+  let expected = [
+    r#""covered": "Flaky net""#,
+    r#""covered": "Flaky net""#,
+    r#""not covered": "real""#,
+  ];
+  assert_eq!((failed, total), (expected.map(str::to_owned).to_vec(), 4));
+}

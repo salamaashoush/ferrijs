@@ -1,0 +1,24 @@
+fixture breaks / failed / passed / 1 / Error: setup broke
+body
+teardown breaks / passed / passed / 0 / 
+leaves sees passed
+aborts / failed / passed / 1 / Error: Test aborted: stop
+throws in a timer / failed / passed / 1 / Error: nobody caught
+rejects unheard / failed / passed / 1 / Error: nobody heard
+nested aggregate / failed / passed / 4 / AggregateError: outer|AggregateError: inner|Error: deep|TypeError: flat
+soft then hard / failed / passed / 2 / Error: expect(received).toBe(expected) // Object.is equality|RangeError: hard
+fails as told / failed / failed / 1 / Error: told
+fine
+last
+middle
+first
+fine / failed / passed / 1 / Error: middle broke
+before 1
+after skip
+skipped by hook / skipped / skipped / 0 / 
+house up
+beforeAll of first 1
+first
+second
+afterAll of second
+house down

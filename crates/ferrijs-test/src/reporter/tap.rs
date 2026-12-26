@@ -155,6 +155,10 @@ fn yaml_scalar(text: &str) -> String {
 
 #[async_trait::async_trait]
 impl Reporter for TapReporter {
+  fn reads_preamble(&self) -> bool {
+    false
+  }
+
   fn follows_steps(&self) -> bool {
     false
   }
@@ -199,6 +203,7 @@ mod tests {
         },
         status,
         error: error.map(|message| TestFailure {
+          name: None,
           message: message.into(),
           stack: Some("at spec.ts:7:1".into()),
           diff: None,

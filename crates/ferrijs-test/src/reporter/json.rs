@@ -402,6 +402,10 @@ fn visible_steps(steps: &[TestStep]) -> Vec<JsonStep> {
 
 #[async_trait::async_trait]
 impl Reporter for JsonReporter {
+  fn reads_preamble(&self) -> bool {
+    false
+  }
+
   fn follows_steps(&self) -> bool {
     false
   }

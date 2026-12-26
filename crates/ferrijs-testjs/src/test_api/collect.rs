@@ -1,12 +1,14 @@
 #[cfg(test)]
 use super::builders::{ParsedFixture, append_fixture, interpolate_title};
+#[cfg(test)]
+use super::fixtures::fixture_step_title;
+use super::fixtures::fixture_table;
+use super::interrupt::Interrupt;
 use super::registry::{CollectedAnnotation, CollectedSuiteMode, with_test_registry};
 #[cfg(test)]
 use super::registry::{FixtureBox, FixtureReg, TestRegistry, parse_destructured_keys};
-#[cfg(test)]
-use super::runner::fixture_step_title;
-use super::runner::fixture_table;
 use super::{Arc, FixtureScope, FixtureSlot, ScriptError};
+use ferrijs_test::config::Retries;
 
 // ── Collection ───────────────────────────────────────────────────────
 
@@ -16,7 +18,7 @@ pub struct CollectedTest {
   pub suite: Option<usize>,
   pub annotations: Vec<CollectedAnnotation>,
   pub timeout_ms: Option<u64>,
-  pub retries: Option<u32>,
+  pub retries: Option<Retries>,
   pub requested: Option<Vec<String>>,
   pub fixture_set: usize,
   pub has_each_arg: bool,
@@ -30,11 +32,11 @@ pub struct CollectedTest {
 pub struct CollectedSuite {
   pub name: String,
   pub parent: Option<usize>,
-  /// `serial` | `parallel`
+  /// `serial` | `parallel` | `default`
   pub mode: Option<String>,
   pub annotations: Vec<CollectedAnnotation>,
   pub use_options: Option<serde_json::Value>,
-  pub retries: Option<u32>,
+  pub retries: Option<Retries>,
   pub timeout_ms: Option<u64>,
   pub file: String,
   pub line: u32,
@@ -96,9 +98,9 @@ pub struct CollectedFileUse {
 
 #[derive(Debug, Clone)]
 pub struct CollectedFileConfigure {
-  /// `serial` | `parallel`
+  /// `serial` | `parallel` | `default`
   pub mode: Option<String>,
-  pub retries: Option<u32>,
+  pub retries: Option<Retries>,
   pub timeout_ms: Option<u64>,
   pub file: String,
   pub line: u32,
@@ -153,6 +155,7 @@ fn mode_str(mode: Option<CollectedSuiteMode>) -> Option<String> {
     match m {
       CollectedSuiteMode::Serial => "serial",
       CollectedSuiteMode::Parallel => "parallel",
+      CollectedSuiteMode::Default => "default",
     }
     .to_string()
   })
@@ -163,9 +166,16 @@ fn mode_str(mode: Option<CollectedSuiteMode>) -> Option<String> {
 /// # Errors
 ///
 /// When the VM has shut down or the test registry is not installed in it.
-pub(crate) async fn follow_plan(vm: &ferrijs::VmHandle, planned: Arc<CollectedTests>) -> Result<(), ScriptError> {
+pub(crate) async fn follow_plan(
+  vm: &ferrijs::VmHandle,
+  planned: Arc<CollectedTests>,
+  interrupt: Interrupt,
+) -> Result<(), ScriptError> {
   ferrijs::vm_with!(vm => |ctx| {
-    with_test_registry(&ctx, |r| r.planned = Some(planned))
+    with_test_registry(&ctx, |r| {
+      r.planned = Some(planned);
+      r.interrupt = interrupt;
+    })
   })
   .await?
 }
@@ -198,7 +208,7 @@ pub async fn collect_tests(vm: &ferrijs::VmHandle) -> Result<CollectedTests, Scr
           suite: t.suite,
           annotations: t.annotations.clone(),
           timeout_ms: t.timeout_ms,
-          retries: t.retries,
+          retries: t.retries.clone(),
           requested: t.requested.clone(),
           fixture_set: t.fixture_set,
           has_each_arg: t.each_arg.is_some(),
@@ -216,7 +226,7 @@ pub async fn collect_tests(vm: &ferrijs::VmHandle) -> Result<CollectedTests, Scr
           mode: mode_str(s.mode),
           annotations: s.annotations.clone(),
           use_options: s.use_options.clone(),
-          retries: s.retries,
+          retries: s.retries.clone(),
           timeout_ms: s.timeout_ms,
           file: s.file.clone(),
           line: s.line,
@@ -275,7 +285,7 @@ pub async fn collect_tests(vm: &ferrijs::VmHandle) -> Result<CollectedTests, Scr
         .iter()
         .map(|c| CollectedFileConfigure {
           mode: mode_str(c.mode),
-          retries: c.retries,
+          retries: c.retries.clone(),
           timeout_ms: c.timeout_ms,
           file: c.file.clone(),
           line: c.line,

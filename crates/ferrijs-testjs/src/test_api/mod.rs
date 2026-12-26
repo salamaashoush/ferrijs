@@ -25,12 +25,11 @@ use rustc_hash::FxHashMap;
 
 use ferrijs_test::fixture::FixtureScope;
 use ferrijs_test::fixture_graph::{self, FixtureSlot};
-use ferrijs_test::host::{RunTestSpec, TestHostBridge, TestInfoData, TestWorldData};
+use ferrijs_test::host::{TestHostBridge, TestInfoData, TestWorldData};
 use ferrijs_test::model::StepLocation;
 use ferrijs_test::step::{StepBodyError, StepExpectation, StepFrame, StepOptions, StepSpec};
 
 use crate::call_site;
-use crate::caught_to_script_error;
 use crate::convert::throw_named;
 use crate::convert::{as_function, serde_from_js, throw_script_error};
 use ferrijs::ScriptError;
@@ -42,8 +41,13 @@ pub const TEST_SKIP_SENTINEL: &str = ferrijs_test::worker::RUNTIME_SKIP_MARKER;
 
 mod builders;
 mod collect;
+mod fixtures;
+mod interrupt;
+mod phases;
 mod registry;
-mod runner;
+mod step;
+mod test_info;
+mod thrown;
 
 pub(crate) use builders::optional_bridge;
 pub use builders::{base_is_sealed, install_test, namespace, seal_base_fixtures};
@@ -54,4 +58,8 @@ pub use collect::{
 pub(crate) use collect::{count_registered, follow_plan};
 pub use registry::{CollectedAnnotation, CollectedSuiteMode};
 
-pub use runner::{run_script_test, run_standalone_hook, run_test, teardown_worker_fixtures};
+pub(crate) use fixtures::{Automatic, teardown_worker_fixtures};
+pub(crate) use interrupt::Interrupt;
+pub use phases::run_script_test;
+pub(crate) use phases::{Budget, Opening, Phase, PhaseProgress, TestSpec, close_test, run_phase, run_suite_hook};
+pub(crate) use thrown::Thrown;

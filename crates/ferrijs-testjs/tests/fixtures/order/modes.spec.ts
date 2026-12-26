@@ -1,0 +1,10 @@
+import { test } from "playwright/test";
+import { appendFileSync } from "node:fs";
+const say = (s: string) => appendFileSync(process.env.ORDER_LOG!, s + "\n");
+test.describe(() => { test("in untitled", ({}, i) => say("untitled " + JSON.stringify(i.titlePath.slice(1)))); });
+test.describe("cond", () => { test.skip(({ }) => true, "why"); test.beforeEach(() => say("NEVER beforeEach")); test("skipped", () => say("NEVER")); });
+test("skips itself", ({}, i) => { test.skip(true, "now") });
+test("expected to fail", () => { test.fail(); throw new Error("x") });
+test("unexpectedly passes", () => { test.fail() });
+test.describe("numbers", () => { for (const n of [3, 1, 2]) test("n" + n, () => say("n" + n)); });
+test.describe("retries", () => { test.describe.configure({ retries: 2 }); test("third time", ({}, i) => { say("try " + i.retry + " worker " + i.workerIndex); if (i.retry < 2) throw new Error("again") }) });

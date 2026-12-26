@@ -15,7 +15,7 @@ use ferrijs_test::discovery::FileMatcher;
 use ferrijs_test::model::{TestInfo, TestPlan};
 use tokio::sync::OnceCell;
 
-use crate::test_api::{CollectedTests, collect_tests, count_registered, follow_plan};
+use crate::test_api::{CollectedTests, Interrupt, collect_tests, count_registered, follow_plan};
 use crate::translate::translate_tests;
 
 /// Module label every test bundle is compiled under: it appears in stack
@@ -130,19 +130,6 @@ impl ConsoleSink for TestConsole {
   }
 }
 
-/// Holds a realm's console on one test's output; unbinds on drop, so a
-/// body that panics or times out cannot leave the next test's lines going
-/// to a finished test.
-pub(crate) struct ConsoleBinding<'a> {
-  console: &'a TestConsole,
-}
-
-impl Drop for ConsoleBinding<'_> {
-  fn drop(&mut self) {
-    self.console.unbind();
-  }
-}
-
 /// What a module registered, compared between the collection pass and
 /// every worker. The fixture-set count matters as much as the test count:
 /// a body resolves its fixtures by set index, so a chain built under a
@@ -167,8 +154,18 @@ impl Registrations {
 async fn build_realm(
   realm: &dyn RealmFactory,
   console: Option<Arc<TestConsole>>,
+  interrupt: Interrupt,
 ) -> Result<ferrijs::Runtime, ScriptError> {
-  let mut builder = realm.builder().extension(TestExtension);
+  let builder = realm.builder().extension(TestExtension);
+  let of_host = builder.uncaught_hook();
+  let mut builder = builder.fail_on_unhandled_rejection(true).on_uncaught(move |error| {
+    let Err(error) = interrupt.raise(error) else { return };
+    if let Some(hears) = &of_host {
+      hears(error);
+    } else {
+      tracing::warn!(target: "ferrijs_testjs", "uncaught between tests: {}", error.message);
+    }
+  });
   if let Some(console) = console {
     builder = builder.console(ConsoleOptions {
       sink: Some(console as Arc<dyn ConsoleSink>),
@@ -200,6 +197,8 @@ async fn eval_bundle(vm: &ferrijs::VmHandle, bundle: &CompiledModule) -> Result<
 pub struct JsTestSession {
   runtime: ferrijs::Runtime,
   console: Arc<TestConsole>,
+  /// The `use` block of the worker's config, which most tests add nothing to.
+  config_use: std::sync::OnceLock<Arc<serde_json::Value>>,
 }
 
 impl JsTestSession {
@@ -213,11 +212,12 @@ impl JsTestSession {
     planned: &Arc<CollectedTests>,
   ) -> anyhow::Result<Self> {
     let console = Arc::new(TestConsole::default());
-    let runtime = build_realm(realm, Some(Arc::clone(&console)))
+    let interrupt = Interrupt::default();
+    let runtime = build_realm(realm, Some(Arc::clone(&console)), interrupt.clone())
       .await
       .map_err(|e| anyhow::anyhow!("build the worker realm: {}", e.message))?;
     let vm = runtime.handle();
-    follow_plan(&vm, Arc::clone(planned))
+    follow_plan(&vm, Arc::clone(planned), interrupt)
       .await
       .map_err(|e| anyhow::anyhow!("prepare the worker realm: {}", e.message))?;
     eval_bundle(&vm, bundle).await.map_err(|e| {
@@ -242,13 +242,32 @@ impl JsTestSession {
         registered.fixture_sets
       );
     }
-    Ok(Self { runtime, console })
+    Ok(Self {
+      runtime,
+      console,
+      config_use: std::sync::OnceLock::new(),
+    })
   }
 
-  /// Send this realm's `console.*` to `test_info` for one test.
-  pub(crate) fn capture_console(&self, test_info: Arc<TestInfo>) -> ConsoleBinding<'_> {
+  /// Send this realm's `console.*` to `test_info`, until it is released.
+  pub(crate) fn capture_console(&self, test_info: Arc<TestInfo>) {
     self.console.bind(test_info);
-    ConsoleBinding { console: &self.console }
+  }
+
+  pub(crate) fn release_console(&self) {
+    self.console.unbind();
+  }
+
+  /// The options of the worker's config, with `own` on top.
+  pub(crate) fn use_options(&self, info: &TestInfo, own: Option<&serde_json::Value>) -> Arc<serde_json::Value> {
+    let of_config = self.config_use.get_or_init(|| {
+      let options = info.config_snapshot.as_ref().map(|config| config.use_options.clone());
+      Arc::new(serde_json::Value::Object(options.unwrap_or_default()))
+    });
+    match own {
+      Some(own) => Arc::new(ferrijs_test::host::merge_use_options(Some(of_config), Some(own))),
+      None => Arc::clone(of_config),
+    }
   }
 
   #[must_use]
@@ -322,8 +341,12 @@ impl SessionPool {
           Arc::new(move |_| {
             let sessions = Arc::clone(&sessions);
             Box::pin(async move {
-              sessions.teardown_worker(worker_index).await;
-              Ok(())
+              let failures = sessions.teardown_worker(worker_index).await;
+              if failures.is_empty() {
+                Ok(())
+              } else {
+                Err(ferrijs_test::model::TestFailure::msg(failures.join("\n")))
+              }
             })
           }),
         );
@@ -333,39 +356,29 @@ impl SessionPool {
       .cloned()
   }
 
-  /// Drop a worker's realm so the next test rebuilds it.
-  ///
-  /// A force-halt (a timeout interrupt) stops the interpreter wherever it
-  /// was, so everything the realm holds is suspect even though it looks
-  /// intact. The next `get` re-evaluates the bundle and re-verifies the
-  /// registrations before any test runs in it.
-  pub fn poison(&self, worker_index: u32) {
-    if self.slots.remove(&worker_index).is_some() {
-      tracing::warn!(
-        target: "ferrijs_testjs",
-        worker = worker_index,
-        "worker realm was force-halted; rebuilding it before the next test",
-      );
-    }
-  }
-
   /// Resume every suspended worker-scoped fixture and drop the realms.
   /// Call once after the run returns.
   pub async fn teardown(&self) {
     let workers: Vec<u32> = self.slots.iter().map(|entry| *entry.key()).collect();
     for worker in workers {
-      self.teardown_worker(worker).await;
+      for error in self.teardown_worker(worker).await {
+        tracing::warn!(target: "ferrijs_testjs", worker, "worker fixture teardown failed: {error}");
+      }
     }
   }
 
-  async fn teardown_worker(&self, worker: u32) {
+  /// Answers what failed.
+  async fn teardown_worker(&self, worker: u32) -> Vec<String> {
     let Some((_, cell)) = self.slots.remove(&worker) else {
-      return;
+      return Vec::new();
     };
-    if let Some(session) = cell.get()
-      && let Err(e) = crate::test_api::teardown_worker_fixtures(&session.vm_handle()).await
-    {
-      tracing::warn!(target: "ferrijs_testjs", worker, error = %e.message, "worker fixture teardown failed");
+    // Nothing runs any more in a realm that was halted.
+    let Some(session) = cell.get().filter(|session| !session.deadline().force_halted()) else {
+      return Vec::new();
+    };
+    match crate::test_api::teardown_worker_fixtures(&session.vm_handle()).await {
+      Ok(failures) => failures.into_iter().map(|failure| failure.error.message).collect(),
+      Err(error) => vec![error.message],
     }
   }
 }
@@ -444,7 +457,7 @@ impl JsFrontend {
     }
     // The collection realm is built exactly as a worker's is: a realm that
     // differs is how the two come to disagree about what was registered.
-    let collection = build_realm(self.realm.as_ref(), None)
+    let collection = build_realm(self.realm.as_ref(), None, Interrupt::default())
       .await
       .map_err(|e| anyhow::anyhow!("build the collection realm: {}", e.message))?;
     let mut options = self.bundler.clone();

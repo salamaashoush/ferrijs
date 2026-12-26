@@ -322,3 +322,22 @@ cloned into each realm, with its index keys shared rather than copied.
 Rebuilding it cost every realm about 37,000 instructions, and each new
 module about 2,700 more. A default realm now builds in 2,048,218
 instructions against 2,085,720, with the run path unchanged.
+
+## The test runner, 2026-12-26
+
+Measured on an Apple Silicon Mac with 18 workers or one, release build, best of three
+to five runs. A time is the difference between two sizes of a suite divided by the
+difference in tests, so that starting up is no part of it. "Before" is `5b6b475`.
+`crates/ferrijs-testjs/examples/bench.rs` has the workloads.
+
+| Time per test | Before | After |
+| --- | ---: | ---: |
+| Empty tests of one file, 1 worker | 15.2 us | 12.7 us |
+| Empty tests of one file, 18 workers | 5.1 us | 3.8 us |
+| Tests with a fixture, 18 workers | 6.3 us | 5.2 us |
+| Ten tests a file, with hooks and a helper, 18 workers | 11.1 us | 6.5 us |
+
+A test without hooks is one job of its realm's loop. `testInfo` has its methods from one
+prototype. Workers take from the queue without a lock: they spun on it for a sixth of
+their time. Ids are hashed where the tests run, and not by the one task that collects
+their results. The tree of tests is made only for a reporter that reads it.

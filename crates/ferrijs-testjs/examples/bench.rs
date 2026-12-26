@@ -123,6 +123,7 @@ async fn main() {
     workers: Some(workers),
     reporter: Vec::new(),
     timeout: 600_000,
+    fully_parallel: true,
     ..TestConfig::default()
   };
   let started = std::time::Instant::now();

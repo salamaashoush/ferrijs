@@ -157,6 +157,10 @@ fn write_steps(out: &mut String, screen: Screen, steps: &[&TestStep], indent: us
 
 #[async_trait::async_trait]
 impl Reporter for TerminalReporter {
+  fn reads_preamble(&self) -> bool {
+    false
+  }
+
   fn follows_steps(&self) -> bool {
     false
   }
@@ -324,6 +328,7 @@ mod tests {
 
   fn failing(name: &str, message: &str) -> Arc<TestOutcome> {
     let failure = TestFailure {
+      name: None,
       message: message.into(),
       stack: Some("    at check (tests/cart.spec.ts:19:5)".into()),
       diff: None,
@@ -478,6 +483,7 @@ mod tests {
   async fn a_run_error_is_printed_and_counted() {
     let text = run(vec![ReporterEvent::RunError {
       error: Box::new(TestFailure {
+        name: None,
         message: "global setup failed: boom".into(),
         stack: None,
         diff: None,

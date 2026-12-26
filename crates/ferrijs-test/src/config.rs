@@ -52,8 +52,8 @@ fn apply_run_overrides(config: &mut TestConfig, overrides: &CliOverrides) {
   if let Some(t) = overrides.timeout {
     config.timeout = t;
   }
-  if let Some(r) = overrides.retries {
-    config.retries = r;
+  if let Some(retries) = &overrides.retries {
+    config.retries.clone_from(retries);
   }
   if let Some(dir) = &overrides.output_dir {
     config.output_dir = PathBuf::from(dir);

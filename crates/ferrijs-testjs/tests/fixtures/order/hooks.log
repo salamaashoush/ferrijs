@@ -1,0 +1,44 @@
+auto up
+beforeEach
+late up
+shared up
+body 12
+afterEach
+late down
+auto down
+auto up
+bad beforeEach
+second beforeEach
+afterEach failed 1 Error: no
+auto down
+shared down
+auto up
+bad beforeEach
+second beforeEach
+afterEach failed 1 Error: no
+auto down
+bad beforeAll
+afterAll of failing beforeAll
+bad beforeAll
+afterAll of failing beforeAll
+auto up
+sleeping
+auto down
+auto up
+sleeping
+auto down
+auto up
+info passed 0  1 string true function 3
+auto down
+auto up
+info failed 3 AggregateError: both 0 string true function 3
+auto down
+auto up
+info failed 3 AggregateError: both 0 string true function 3
+auto down
+auto up
+info failed 2 Error: expect(received).toBe(expected) // Object.is equality 0 string true function 3
+auto down
+auto up
+info failed 2 Error: expect(received).toBe(expected) // Object.is equality 0 string true function 3
+auto down

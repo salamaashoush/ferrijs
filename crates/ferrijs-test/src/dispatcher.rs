@@ -1,175 +1,159 @@
-//! Test dispatcher: MPMC work queue supporting parallel and serial suites.
+//! A queue of test groups that workers take from.
 //!
-//! Parallel tests go to a shared channel (natural load balancing).
-//! Serial suites go as batches — one worker picks up the entire suite.
+//! A group is the tests one worker runs in order: a file, a serial or ordered scope, a share
+//! of the tests around one `beforeAll`, or a single test ([`crate::scope::SuiteScope::grouping`]).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::model::{Hooks, SuiteMode, TestCase};
+use crate::model::TestCase;
+use crate::scope::SuiteScope;
 
 /// A single test assigned to a worker.
+#[derive(Clone)]
 pub struct TestAssignment {
-  pub test: TestCase,
-  pub attempt: u32,
-  /// Suite key for hook tracking (e.g. `"file.rs::suite_name"`).
-  pub suite_key: String,
-  /// Shared hooks for this test's suite.
-  pub hooks: Arc<Hooks>,
-  /// Suite execution mode.
-  pub suite_mode: SuiteMode,
-}
-
-/// A batch of serial tests — all run on one worker, in order.
-pub struct SerialBatch {
-  pub suite_key: String,
-  pub assignments: Vec<TestAssignment>,
-  pub hooks: Arc<Hooks>,
-}
-
-/// One more attempt of a test that failed.
-pub struct Retry {
   /// The case exactly as it was first scheduled.
   pub test: TestCase,
   pub attempt: u32,
-  pub suite_key: String,
-  pub hooks: Arc<Hooks>,
-  pub suite_mode: SuiteMode,
-  /// The rest of the serial group, which resumes after the retry.
-  pub serial_tail: Vec<TestAssignment>,
+  /// What the test is declared in: its hooks, and its serial group.
+  pub scope: Arc<SuiteScope>,
 }
 
-/// Work item pulled by a worker.
-pub enum WorkItem {
-  /// Single parallel test.
-  Single(Box<TestAssignment>),
-  /// Batch of serial tests (one worker runs all, in order).
-  Serial(SerialBatch),
+/// Tests one worker runs, in order.
+#[derive(Clone, Default)]
+pub struct TestGroup {
+  pub assignments: Vec<TestAssignment>,
 }
 
-impl WorkItem {
-  /// Every lock the item's tests declared: the whole item holds them, as
-  /// a serial suite runs on one worker from first test to last.
-  pub(crate) fn lock_names(&self) -> Vec<String> {
-    self
-      .tests()
-      .flat_map(|test| crate::locks::names(&test.annotations))
-      .map(str::to_string)
-      .collect()
-  }
-
-  /// The tests the item runs, in order.
-  pub(crate) fn tests(&self) -> impl Iterator<Item = &TestCase> {
-    let assignments = match self {
-      Self::Single(assignment) => std::slice::from_ref(&**assignment),
-      Self::Serial(batch) => batch.assignments.as_slice(),
-    };
-    assignments.iter().map(|assignment| &assignment.test)
-  }
-
-  pub(crate) fn repeat_each_index(&self) -> u32 {
-    match self {
-      Self::Single(assignment) => assignment.test.id.repeat_each_index,
-      Self::Serial(batch) => batch
-        .assignments
-        .first()
-        .map_or(0, |assignment| assignment.test.id.repeat_each_index),
+impl From<TestAssignment> for TestGroup {
+  fn from(assignment: TestAssignment) -> Self {
+    Self {
+      assignments: vec![assignment],
     }
   }
 }
 
-/// Dispatch strategy: parallel tests via shared MPMC channel,
-/// serial suites as batches on the same channel.
+impl TestGroup {
+  /// The tests of the group, in order.
+  pub fn tests(&self) -> impl Iterator<Item = &TestCase> {
+    self.assignments.iter().map(|assignment| &assignment.test)
+  }
+
+  /// Every lock the group's tests declared: all of it holds them, as it runs on one worker
+  /// from first test to last.
+  pub(crate) fn lock_names(&self) -> impl Iterator<Item = &str> {
+    self.tests().flat_map(|test| crate::locks::names(&test.annotations))
+  }
+
+  /// The options, among `keys`, that its tests need a worker of their own for.
+  pub(crate) fn worker_options(&self, keys: &[&str]) -> Option<serde_json::Value> {
+    if keys.is_empty() {
+      return None;
+    }
+    self.tests().find_map(|test| test.worker_options(keys))
+  }
+
+  pub(crate) fn repeat_each_index(&self) -> u32 {
+    self.tests().next().map_or(0, |test| test.id.repeat_each_index)
+  }
+}
+
+/// Work waiting for a worker, in the order it is to run. Every worker comes here after each
+/// test, so taking from it is without a lock that they would all wait for.
+#[derive(Clone)]
+pub struct WorkQueue(Arc<QueuedWork>);
+
+struct QueuedWork {
+  items: concurrent_queue::ConcurrentQueue<TestGroup>,
+}
+
+impl Default for WorkQueue {
+  fn default() -> Self {
+    Self(Arc::new(QueuedWork {
+      items: concurrent_queue::ConcurrentQueue::unbounded(),
+    }))
+  }
+}
+
+impl WorkQueue {
+  /// Does nothing once it is closed.
+  fn add(&self, group: TestGroup) {
+    let _ = self.0.items.push(group);
+  }
+
+  fn take(&self) -> Option<TestGroup> {
+    self.0.items.pop().ok()
+  }
+
+  #[must_use]
+  pub fn len(&self) -> usize {
+    self.0.items.len()
+  }
+
+  #[must_use]
+  pub fn is_empty(&self) -> bool {
+    self.0.items.is_empty()
+  }
+}
+
+/// Queues a run's work.
 pub struct Dispatcher {
-  tx: async_channel::Sender<WorkItem>,
-  rx: async_channel::Receiver<WorkItem>,
-  /// Hard-stop signal. When set, workers must drop their current `recv()`
-  /// outcome rather than processing it — `close()` alone keeps already-buffered
-  /// items in the queue, which means `--max-failures N` and `-x` would still
-  /// run every test that was enqueued before the threshold tripped.
-  stopped: Arc<std::sync::atomic::AtomicBool>,
+  queue: WorkQueue,
+  /// Workers drop what they take from here on: to close the queue alone would have them run
+  /// everything that was in it when `maxFailures` was reached.
+  is_stopped: AtomicBool,
+  /// `maxFailures`: how many failures stop the run. 0 for none.
+  max_failures: usize,
+  failures: AtomicUsize,
 }
 
 impl Dispatcher {
   #[must_use]
-  pub fn new() -> Self {
-    let (tx, rx) = async_channel::unbounded();
+  pub fn new(max_failures: usize) -> Self {
     Self {
-      tx,
-      rx,
-      stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+      queue: WorkQueue::default(),
+      is_stopped: AtomicBool::new(false),
+      max_failures,
+      failures: AtomicUsize::new(0),
     }
   }
 
-  /// Enqueue a single parallel test.
-  pub fn enqueue_single(&self, assignment: TestAssignment) {
-    let _ = self.tx.try_send(WorkItem::Single(Box::new(assignment)));
+  /// A test has failed for good. The worker it failed on says so before it takes another:
+  /// whoever reads the results may be behind.
+  pub(crate) fn failed(&self) {
+    let failures = 1 + self.failures.fetch_add(1, Ordering::SeqCst);
+    if failures == self.max_failures {
+      tracing::info!(target: "ferrijs_test::runner", failures, "max failures reached, stopping");
+      self.stop();
+    }
   }
 
-  /// Enqueue an entire serial suite as a batch.
-  pub fn enqueue_serial(&self, batch: SerialBatch) {
-    let _ = self.tx.try_send(WorkItem::Serial(batch));
+  /// Queue `group` after what is queued already.
+  pub fn enqueue(&self, group: TestGroup) {
+    self.queue.add(group);
   }
 
-  /// Re-enqueue a failed test for another attempt with every setting it
-  /// was scheduled with. A serial test goes back as a batch together with
-  /// the rest of its group, so the group still runs in order on one worker.
-  pub fn retry_shared(&self, retry: Retry) {
-    let assignment = TestAssignment {
-      test: retry.test,
-      attempt: retry.attempt,
-      suite_key: retry.suite_key.clone(),
-      hooks: Arc::clone(&retry.hooks),
-      suite_mode: retry.suite_mode,
-    };
-    let item = if retry.suite_mode == SuiteMode::Parallel {
-      WorkItem::Single(Box::new(assignment))
-    } else {
-      let mut assignments = Vec::with_capacity(retry.serial_tail.len() + 1);
-      assignments.push(assignment);
-      assignments.extend(retry.serial_tail);
-      WorkItem::Serial(SerialBatch {
-        suite_key: retry.suite_key,
-        assignments,
-        hooks: retry.hooks,
-      })
-    };
-    let _ = self.tx.try_send(item);
-  }
-
-  /// Get a receiver clone for a worker.
+  /// The queue, for a worker to take from.
   #[must_use]
-  pub fn receiver(&self) -> async_channel::Receiver<WorkItem> {
-    self.rx.clone()
+  pub fn queue(&self) -> WorkQueue {
+    self.queue.clone()
   }
 
   /// Signal no more work will be enqueued.
   pub fn close(&self) {
-    self.tx.close();
+    self.queue.0.items.close();
   }
 
-  /// Trip the hard-stop signal so workers drop any remaining queued items
-  /// instead of processing them. Used by `--max-failures` / `-x`.
+  /// Have workers drop what is queued instead of running it.
   pub fn stop(&self) {
-    self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
-    self.tx.close();
+    self.is_stopped.store(true, Ordering::SeqCst);
+    self.close();
   }
 
-  /// Worker-side check: should the next item be processed or dropped?
+  /// Whether a worker is to run nothing more.
   #[must_use]
   pub fn is_stopped(&self) -> bool {
-    self.stopped.load(std::sync::atomic::Ordering::SeqCst)
-  }
-
-  /// Worker-side handle to the same atomic flag (cheap clone of the Arc).
-  #[must_use]
-  pub fn stop_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
-    Arc::clone(&self.stopped)
-  }
-}
-
-impl Default for Dispatcher {
-  fn default() -> Self {
-    Self::new()
+    self.is_stopped.load(Ordering::SeqCst)
   }
 }
 
@@ -220,6 +204,10 @@ pub(crate) struct PendingGrant {
 }
 
 impl PendingGrant {
+  fn is_active(&self) -> bool {
+    self.active.load(Ordering::SeqCst)
+  }
+
   fn resolve_under_lock(&self, state: &mut RosterState) {
     if self.active.swap(false, std::sync::atomic::Ordering::SeqCst) {
       state.pending_grants = state.pending_grants.saturating_sub(1);
@@ -362,11 +350,15 @@ impl Drop for SlotLease {
 /// a worker finding the queue empty and leaving it, and the estimates
 /// stay in step with the queue.
 pub struct WorkerRoster {
-  /// Held for a moment by every worker for every test. One that has to wait tries again
-  /// before it sleeps, which the system's own lock does not.
+  /// One that has to wait tries again before it sleeps, which the system's own lock does
+  /// not.
   state: parking_lot::Mutex<RosterState>,
+  /// How many of `queued` workers have taken.
+  taken: AtomicUsize,
   /// `live` has come up to `cap`: nobody can be enlisted, which is asked after each result.
   is_full: std::sync::atomic::AtomicBool,
+  /// `live` is none, which is asked after each result too.
+  has_left: AtomicBool,
   /// Slots in the run: a project allowed fewer runs its queue partly in
   /// series.
   run_slots: usize,
@@ -374,6 +366,8 @@ pub struct WorkerRoster {
   /// the longest chain of projects that depend on it.
   after: u64,
   emptied: tokio::sync::Notify,
+  /// Nobody is owed a retry any more.
+  settled: tokio::sync::Notify,
 }
 
 struct RosterState {
@@ -382,8 +376,11 @@ struct RosterState {
   /// Slots granted to waiters of this roster that have not yet popped their
   /// first item from `queued`.
   pending_grants: usize,
-  /// Expected milliseconds of each queued item, in queue order.
-  queued: std::collections::VecDeque<u64>,
+  /// Expected milliseconds of each item there was, in queue order. The first
+  /// [`WorkerRoster::taken`] of them are gone.
+  queued: Vec<u64>,
+  /// Tests reported for another try that the runner has yet to deal with.
+  owed: usize,
 }
 
 /// One worker's place on the roster, given up when dropped unless the
@@ -408,15 +405,19 @@ impl WorkerRoster {
     planned.sort_unstable_by(|a, b| b.cmp(a));
     Arc::new(Self {
       is_full: std::sync::atomic::AtomicBool::new(false),
+      has_left: AtomicBool::new(true),
       state: parking_lot::Mutex::new(RosterState {
         live: 0,
         cap: cap.max(1),
         pending_grants: 0,
-        queued: planned.into(),
+        queued: planned,
+        owed: 0,
       }),
+      taken: AtomicUsize::new(0),
       run_slots: run_slots.max(1),
       after,
       emptied: tokio::sync::Notify::new(),
+      settled: tokio::sync::Notify::new(),
     })
   }
 
@@ -434,6 +435,7 @@ impl WorkerRoster {
     let mut state = self.lock();
     state.cap = cap.max(1);
     state.queued.clear();
+    self.taken.store(0, Ordering::SeqCst);
     self.note(&state);
   }
 
@@ -441,8 +443,17 @@ impl WorkerRoster {
   /// it on the dispatcher's queue.
   pub(crate) fn enqueue(&self, estimate: u64, send: impl FnOnce()) {
     let mut state = self.lock();
-    state.queued.push_back(estimate);
+    state.queued.push(estimate);
     send();
+  }
+
+  /// The runner has queued a test that is to be tried again, or put it off.
+  pub(crate) fn retry_settled(&self) {
+    let mut state = self.lock();
+    state.owed = state.owed.saturating_sub(1);
+    if state.owed == 0 {
+      self.settled.notify_waiters();
+    }
   }
 
   /// How long the run has to go at the least once this project's next
@@ -452,12 +463,16 @@ impl WorkerRoster {
   pub(crate) fn priority(&self) -> u64 {
     let state = self.lock();
     let offset = state.pending_grants;
-    let Some(&head) = state.queued.get(offset) else {
+    let queued = state
+      .queued
+      .get(self.taken.load(Ordering::SeqCst)..)
+      .unwrap_or_default();
+    let Some(&head) = queued.get(offset) else {
       return if offset == 0 { self.after } else { 0 };
     };
     let mut path = head.saturating_add(self.after);
     if state.cap < self.run_slots {
-      let rest: u64 = state.queued.iter().skip(offset + 1).sum();
+      let rest: u64 = queued.iter().skip(offset + 1).sum();
       path = path.saturating_add(rest / state.cap as u64);
     }
     path
@@ -481,14 +496,14 @@ impl WorkerRoster {
   /// Places for as many new workers as the queued work can use, within
   /// the project's cap. Every live worker is busy (an idle one leaves),
   /// so each queued item past them wants a worker of its own.
-  pub(crate) fn enlist(self: &Arc<Self>, rx: &async_channel::Receiver<WorkItem>) -> Vec<RosterPlace> {
+  pub(crate) fn enlist(self: &Arc<Self>, queue: &WorkQueue) -> Vec<RosterPlace> {
     // A worker leaves only where it found the queue empty, so whatever is queued now was
     // queued after that, by whoever asks: it sees that there is a place.
-    if rx.is_empty() || self.is_full.load(std::sync::atomic::Ordering::Acquire) {
+    if queue.is_empty() || self.is_full.load(std::sync::atomic::Ordering::Acquire) {
       return Vec::new();
     }
     let mut state = self.lock();
-    let wanted = state.cap.saturating_sub(state.live).min(rx.len());
+    let wanted = state.cap.saturating_sub(state.live).min(queue.len());
     state.live += wanted;
     self.note(&state);
     drop(state);
@@ -503,7 +518,7 @@ impl WorkerRoster {
 
   /// Whether no worker is left.
   pub(crate) fn is_empty(&self) -> bool {
-    self.lock().live == 0
+    self.has_left.load(Ordering::SeqCst)
   }
 
   /// Resolve once no worker is left.
@@ -526,6 +541,7 @@ impl WorkerRoster {
   }
 
   fn note(&self, state: &RosterState) {
+    self.has_left.store(state.live == 0, Ordering::SeqCst);
     let is_full = state.live >= state.cap;
     self.is_full.store(is_full, std::sync::atomic::Ordering::Release);
   }
@@ -542,22 +558,67 @@ impl RosterPlace {
     }
   }
 
-  /// The next queued item, or `None` once the queue is empty or closed,
-  /// in which case the worker has left the roster.
-  pub fn next_or_leave(&self, rx: &async_channel::Receiver<WorkItem>) -> Option<WorkItem> {
+  /// A test is reported for another try, which is to find this worker's slot still here.
+  pub(crate) fn owed_a_retry(&self) {
+    self.roster.lock().owed += 1;
+  }
+
+  /// The next group, or `None` once the queue is empty and no retry is on its way there, in
+  /// which case the worker has left the roster.
+  pub async fn next_or_leave(&self, queue: &WorkQueue) -> Option<TestGroup> {
+    loop {
+      match self.next(queue) {
+        Next::Group(group) => return Some(group),
+        Next::Left => return None,
+        Next::Owed => {},
+      }
+      let settled = self.roster.settled.notified();
+      tokio::pin!(settled);
+      // Registered before the state is read again, which may have been settled meanwhile.
+      settled.as_mut().enable();
+      match self.next(queue) {
+        Next::Group(group) => return Some(group),
+        Next::Left => return None,
+        Next::Owed => settled.await,
+      }
+    }
+  }
+
+  fn take(&self, queue: &WorkQueue) -> Option<Next> {
+    let group = queue.take()?;
+    self.roster.taken.fetch_add(1, Ordering::SeqCst);
+    Some(Next::Group(group))
+  }
+
+  fn next(&self, queue: &WorkQueue) -> Next {
+    let grant = self.pending_grant.get().filter(|grant| grant.is_active());
+    if grant.is_none()
+      && let Some(next) = self.take(queue)
+    {
+      return next;
+    }
     let mut state = self.roster.lock();
-    if let Some(grant) = self.pending_grant.get() {
+    if let Some(grant) = grant {
       grant.resolve_under_lock(&mut state);
     }
-    if let Ok(item) = rx.try_recv() {
-      state.queued.pop_front();
-      return Some(item);
+    // Again, where nothing can be queued before this worker has left.
+    if let Some(next) = self.take(queue) {
+      return next;
     }
-    if self.present.swap(false, std::sync::atomic::Ordering::SeqCst) {
+    if state.owed > 0 {
+      return Next::Owed;
+    }
+    if self.present.swap(false, Ordering::SeqCst) {
       self.roster.leave(&mut state);
     }
-    None
+    Next::Left
   }
+}
+
+enum Next {
+  Group(TestGroup),
+  Owed,
+  Left,
 }
 
 impl Drop for RosterPlace {
@@ -573,110 +634,75 @@ mod tests {
   use std::time::Duration;
 
   use super::*;
-  use crate::model::{ExpectedStatus, TestAnnotation, TestId};
+  use crate::model::TestId;
 
-  fn case(name: &str) -> TestCase {
-    TestCase {
-      id: TestId {
-        file: "a.spec.ts".into(),
-        name: name.into(),
-        ..TestId::default()
-      },
-      test_fn: Arc::new(|_| Box::pin(async { Ok(()) })),
-      fixture_requests: vec!["page".into()],
-      annotations: vec![
-        TestAnnotation::Slow {
-          reason: None,
-          condition: None,
+  fn group(name: &str) -> TestGroup {
+    TestGroup::from(TestAssignment {
+      test: TestCase::new(
+        TestId {
+          file: "a.spec.ts".into(),
+          name: name.into(),
+          ..TestId::default()
         },
-        TestAnnotation::Lock("db".into()),
-      ],
-      timeout: Some(Duration::from_millis(400)),
-      retries: Some(3),
-      expected_status: ExpectedStatus::Fail,
-      use_options: Some(serde_json::json!({ "locale": "de-DE" })),
-      metadata: Some(serde_json::json!({ "keyword": "Scenario" })),
-    }
-  }
-
-  fn assignment(name: &str, mode: SuiteMode) -> TestAssignment {
-    TestAssignment {
-      test: case(name),
+        |_| async { Ok(()) },
+      ),
       attempt: 1,
-      suite_key: "a.spec.ts::group".into(),
-      hooks: Arc::new(Hooks::default()),
-      suite_mode: mode,
-    }
+      scope: Arc::default(),
+    })
   }
 
   #[test]
-  fn a_retry_keeps_every_setting_the_test_was_scheduled_with() {
-    let dispatcher = Dispatcher::new();
-    dispatcher.retry_shared(Retry {
-      test: case("flaky"),
-      attempt: 2,
-      suite_key: "a.spec.ts::group".into(),
-      hooks: Arc::new(Hooks::default()),
-      suite_mode: SuiteMode::Parallel,
-      serial_tail: Vec::new(),
-    });
-    let Ok(WorkItem::Single(retried)) = dispatcher.receiver().try_recv() else {
-      panic!("a parallel retry goes back alone");
-    };
-    assert_eq!(retried.attempt, 2);
-    assert_eq!(retried.test.timeout, Some(Duration::from_millis(400)));
-    assert_eq!(retried.test.retries, Some(3));
-    assert_eq!(retried.test.expected_status, ExpectedStatus::Fail);
-    assert_eq!(retried.test.use_options, Some(serde_json::json!({ "locale": "de-DE" })));
-    assert_eq!(retried.test.annotations.len(), 2);
-    assert_eq!(retried.test.fixture_requests, ["page"]);
+  fn the_failure_that_max_failures_allows_no_more_of_stops_the_queue() {
+    let dispatcher = Dispatcher::new(2);
+    dispatcher.failed();
+    assert!(!dispatcher.is_stopped());
+    dispatcher.failed();
+    assert!(dispatcher.is_stopped());
   }
 
-  #[test]
-  fn a_serial_retry_takes_the_rest_of_its_group_with_it() {
-    let dispatcher = Dispatcher::new();
-    dispatcher.retry_shared(Retry {
-      test: case("two"),
-      attempt: 2,
-      suite_key: "a.spec.ts::group".into(),
-      hooks: Arc::new(Hooks::default()),
-      suite_mode: SuiteMode::Serial,
-      serial_tail: vec![assignment("three", SuiteMode::Serial)],
-    });
-    let Ok(WorkItem::Serial(batch)) = dispatcher.receiver().try_recv() else {
-      panic!("a serial retry goes back as a batch");
-    };
-    let order: Vec<(&str, u32)> = batch
-      .assignments
-      .iter()
-      .map(|a| (a.test.id.name.as_str(), a.attempt))
-      .collect();
-    assert_eq!(order, [("two", 2), ("three", 1)]);
-    assert_eq!(batch.assignments[0].suite_mode, SuiteMode::Serial);
+  #[tokio::test]
+  async fn a_worker_that_is_owed_a_retry_waits_for_it() {
+    let dispatcher = Dispatcher::new(0);
+    let queue = dispatcher.queue();
+    let roster = WorkerRoster::new(1, 1);
+    let place = roster.join();
+    place.owed_a_retry();
+    let mut next = Box::pin(place.next_or_leave(&queue));
+    assert!(futures_util::poll!(&mut next).is_pending());
+    roster.enqueue(1, || dispatcher.enqueue(group("again")));
+    roster.retry_settled();
+    assert!(next.await.is_some());
+
+    place.owed_a_retry();
+    let mut next = Box::pin(place.next_or_leave(&queue));
+    assert!(futures_util::poll!(&mut next).is_pending());
+    roster.retry_settled();
+    assert!(next.await.is_none(), "one that is put off is not waited for");
+    assert!(roster.is_empty());
   }
 
   #[tokio::test]
   async fn a_worker_leaves_an_empty_queue_and_later_work_enlists_another() {
-    let dispatcher = Dispatcher::new();
-    let rx = dispatcher.receiver();
+    let dispatcher = Dispatcher::new(0);
+    let queue = dispatcher.queue();
     let roster = WorkerRoster::new(2, 2);
-    dispatcher.enqueue_single(assignment("first", SuiteMode::Parallel));
-    let places = roster.enlist(&rx);
+    dispatcher.enqueue(group("first"));
+    let places = roster.enlist(&queue);
     assert_eq!(places.len(), 1, "one queued test wants one worker");
     let place = places.into_iter().next().expect("a place");
-    assert!(place.next_or_leave(&rx).is_some());
+    assert!(place.next_or_leave(&queue).await.is_some());
     assert!(
-      place.next_or_leave(&rx).is_none(),
+      place.next_or_leave(&queue).await.is_none(),
       "an empty queue sends the worker away"
     );
     tokio::time::timeout(Duration::from_millis(50), roster.emptied())
       .await
       .expect("the roster empties when its last worker leaves");
 
-    dispatcher.enqueue_single(assignment("retry", SuiteMode::Parallel));
-    dispatcher.enqueue_single(assignment("other", SuiteMode::Parallel));
-    dispatcher.enqueue_single(assignment("third", SuiteMode::Parallel));
-    assert_eq!(roster.enlist(&rx).len(), 2, "no more workers than the project's cap");
+    for name in ["retry", "other", "third"] {
+      dispatcher.enqueue(group(name));
+    }
+    assert_eq!(roster.enlist(&queue).len(), 2, "no more workers than the project's cap");
   }
 
   #[tokio::test]

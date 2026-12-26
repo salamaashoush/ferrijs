@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::dispatcher::WorkItem;
+use crate::dispatcher::TestGroup;
 
 const FILE: &str = "test-timings.json";
 const VERSION: u32 = 1;
@@ -54,13 +54,16 @@ impl Timings {
 
   /// What `test` took when it last ran under `project`.
   pub(crate) fn last(&self, test: &crate::model::TestCase, project: &str) -> Option<u64> {
+    if self.lock().is_empty() {
+      return None;
+    }
     self.lock().get(&test.id.stable_id(project)).copied()
   }
 
-  /// What `item` is expected to take: the sum of its tests' last
+  /// What `group` is expected to take: the sum of its tests' last
   /// durations, or `None` while any of them has never run.
-  pub(crate) fn estimate(&self, item: &WorkItem, project: &str) -> Option<u64> {
-    item.tests().try_fold(0u64, |total, test| {
+  pub(crate) fn estimate(&self, group: &TestGroup, project: &str) -> Option<u64> {
+    group.tests().try_fold(0u64, |total, test| {
       Some(total.saturating_add(self.last(test, project)?))
     })
   }
@@ -68,10 +71,13 @@ impl Timings {
   /// What `tests` are expected to take, counting a test that never ran
   /// as a typical one.
   pub(crate) fn expected<'a>(&self, tests: impl IntoIterator<Item = &'a crate::model::TestCase>, project: &str) -> u64 {
-    let typical = self.typical();
+    let mut typical = None;
     tests
       .into_iter()
-      .map(|test| self.last(test, project).unwrap_or(typical))
+      .map(|test| {
+        let last = self.last(test, project);
+        last.unwrap_or_else(|| *typical.get_or_insert_with(|| self.typical()))
+      })
       .fold(0, u64::saturating_add)
   }
 

@@ -191,8 +191,13 @@ struct FixturePoolInner {
   /// Teardown stack: LIFO order for cleanup. `std::sync::Mutex` — only locked briefly.
   teardown_stack: std::sync::Mutex<Vec<Arc<Teardown>>>,
   teardown_lock: tokio::sync::Mutex<()>,
+  /// What failed of the teardowns so far, for the call that ends them.
+  teardown_errors: std::sync::Mutex<Vec<String>>,
   /// Parent pool (for cross-scope access).
   parent: Option<FixturePool>,
+  /// The names defined here, in a pool that leaves all else of its own scope to its parent,
+  /// which then has it once for every such child.
+  overlaid: Option<rustc_hash::FxHashSet<String>>,
   /// This pool's scope.
   scope: FixtureScope,
 }
@@ -209,7 +214,9 @@ impl FixturePool {
         slots,
         teardown_stack: std::sync::Mutex::new(Vec::new()),
         teardown_lock: tokio::sync::Mutex::new(()),
+        teardown_errors: std::sync::Mutex::default(),
         parent: None,
+        overlaid: None,
         scope,
       }),
     }
@@ -225,7 +232,9 @@ impl FixturePool {
         slots: Arc::clone(&self.inner.slots),
         teardown_stack: std::sync::Mutex::new(Vec::new()),
         teardown_lock: tokio::sync::Mutex::new(()),
+        teardown_errors: std::sync::Mutex::default(),
         parent: Some(self.clone()),
+        overlaid: None,
         scope,
       }),
     }
@@ -256,6 +265,9 @@ impl FixturePool {
   /// specialized for a single test execution without mutating shared state.
   #[must_use]
   pub fn child_with_defs(&self, defs: FxHashMap<String, FixtureDef>, scope: FixtureScope) -> Self {
+    if defs.is_empty() {
+      return self.child(scope);
+    }
     let mut merged = (*self.inner.defs).clone();
     merged.extend(defs);
     let slots: Arc<[_]> = slots_of(&merged).into();
@@ -266,10 +278,30 @@ impl FixturePool {
         slots,
         teardown_stack: std::sync::Mutex::new(Vec::new()),
         teardown_lock: tokio::sync::Mutex::new(()),
+        teardown_errors: std::sync::Mutex::default(),
         parent: Some(self.clone()),
+        overlaid: None,
         scope,
       }),
     }
+  }
+
+  /// A child that has `defs` for itself, and shares whatever else is of its scope with this
+  /// pool: the fixtures of a worker, for the hooks of one of its scopes.
+  pub(crate) fn child_overlay(&self, defs: FxHashMap<String, FixtureDef>, scope: FixtureScope) -> Self {
+    let names = defs.keys().cloned().collect();
+    let mut child = self.child_with_defs(defs, scope);
+    if let Some(inner) = Arc::get_mut(&mut child.inner) {
+      inner.overlaid = Some(names);
+    }
+    child
+  }
+
+  /// The pool above that `name`, a fixture of `scope`, belongs to rather than to this one.
+  fn owner_above(&self, name: &str, scope: FixtureScope) -> Option<&Self> {
+    let parent = self.inner.parent.as_ref()?;
+    let is_shared = scope == self.inner.scope && self.inner.overlaid.as_ref().is_some_and(|own| !own.contains(name));
+    (scope.rank() > self.inner.scope.rank() || is_shared).then_some(parent)
   }
 
   #[must_use]
@@ -356,6 +388,9 @@ impl FixturePool {
   }
 
   pub(crate) async fn resolve_worker_dependencies(&self, names: &[String]) -> crate::Result<()> {
+    if self.inner.slots.is_empty() {
+      return Ok(());
+    }
     let order = crate::fixture_graph::dependency_order(&self.inner.slots, names, &|name| self.is_provided(name))
       .map_err(TestFailure::msg)?;
     for pos in order {
@@ -388,12 +423,12 @@ impl FixturePool {
     names
   }
 
-  /// Tear down all fixtures in this pool (reverse order).
+  /// Tear down all fixtures in this pool (reverse order), whatever becomes of each. A call
+  /// that is dropped midway leaves the rest to the next.
   ///
   /// # Errors
   ///
-  /// Returns the first teardown failure; the fixtures still on the stack
-  /// stay there for a later call.
+  /// Returns what every teardown that failed had to say.
   pub async fn teardown_all(&self) -> crate::Result<()> {
     let _cleanup = self.inner.teardown_lock.lock().await;
     loop {
@@ -404,13 +439,17 @@ impl FixturePool {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .last()
         .cloned();
-      let Some(item) = item else { return Ok(()) };
+      let Some(item) = item else { break };
       let mut pending = item.pending.lock().await;
       tracing::debug!(target: "ferrijs_test::fixture", fixture = item.name, "tearing down fixture");
       let future = pending.get_or_insert_with(|| teardown_future(Arc::clone(&item.callback), Arc::clone(&item.value)));
       let result = future.await;
       pending.take();
-      result.map_err(|error| TestFailure::msg(format!("fixture '{}' teardown failed: {error}", item.name)))?;
+      if let Err(error) = result {
+        self
+          .teardown_errors()
+          .push(format!("fixture '{}' teardown failed: {error}", item.name));
+      }
       self
         .inner
         .values
@@ -422,6 +461,61 @@ impl FixturePool {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|entry| !Arc::ptr_eq(entry, &item));
     }
+    let errors = std::mem::take(&mut *self.teardown_errors());
+    if errors.is_empty() {
+      Ok(())
+    } else {
+      Err(TestFailure::msg(errors.join("; ")))
+    }
+  }
+
+  fn teardown_errors(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+    let errors = self.inner.teardown_errors.lock();
+    errors.unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+
+  /// [`Self::teardown_all`], giving up on a fixture that takes longer than `limit` (zero for
+  /// none) and going on with those under it.
+  pub(crate) async fn teardown_within(&self, limit: Duration) -> Vec<String> {
+    let mut errors = Vec::new();
+    loop {
+      if self.has_no_teardown() {
+        return errors;
+      }
+      let ended = if limit.is_zero() {
+        Ok(self.teardown_all().await)
+      } else {
+        crate::budget::run_within(limit, self.teardown_all()).await
+      };
+      if let Ok(ended) = ended {
+        errors.extend(ended.err().map(|error| error.message));
+        return errors;
+      }
+      let stuck = self.abandon_teardown().unwrap_or_default();
+      errors.push(format!(
+        "Tearing down fixture '{stuck}' exceeded the timeout of {}ms.",
+        limit.as_millis()
+      ));
+    }
+  }
+
+  /// Give up on the fixture that a dropped [`Self::teardown_all`] was at, for the next call
+  /// to go on with those under it. Answers its name.
+  pub(crate) fn abandon_teardown(&self) -> Option<String> {
+    let mut stack = self
+      .inner
+      .teardown_stack
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Teardown { name, .. } = &*stack.pop()?;
+    tracing::warn!(target: "ferrijs_test::fixture", fixture = name, "gave up tearing down the fixture");
+    Some(name.clone())
+  }
+
+  /// Whether nothing was set up here that has to be torn down.
+  pub(crate) fn has_no_teardown(&self) -> bool {
+    let stack = self.inner.teardown_stack.lock();
+    stack.unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
   }
 }
 
@@ -462,9 +556,7 @@ fn ensure_resolved(pool: &FixturePool, name: &str) -> Pin<Box<dyn Future<Output 
         None => Err(TestFailure::msg(format!("fixture '{name}' not defined"))),
       };
     };
-    if def.scope.rank() > pool.inner.scope.rank()
-      && let Some(parent) = &pool.inner.parent
-    {
+    if let Some(parent) = pool.owner_above(&name, def.scope) {
       return ensure_resolved(parent, &name).await;
     }
 
@@ -476,9 +568,7 @@ fn ensure_resolved(pool: &FixturePool, name: &str) -> Pin<Box<dyn Future<Output 
       if pool.cached_value(&slot.name).is_some() {
         continue;
       }
-      if slot.scope.rank() > pool.inner.scope.rank()
-        && let Some(parent) = &pool.inner.parent
-      {
+      if let Some(parent) = pool.owner_above(&slot.name, slot.scope) {
         ensure_resolved(parent, &slot.name).await?;
         continue;
       }

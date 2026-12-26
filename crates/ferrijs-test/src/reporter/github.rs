@@ -182,6 +182,10 @@ impl GithubReporter {
 
 #[async_trait]
 impl Reporter for GithubReporter {
+  fn reads_preamble(&self) -> bool {
+    false
+  }
+
   fn follows_steps(&self) -> bool {
     self.delegate.follows_steps()
   }
@@ -248,6 +252,7 @@ mod tests {
 
   fn failing() -> Arc<TestOutcome> {
     let failure = TestFailure {
+      name: None,
       message: "Error: expect(received).toBe(expected)\n100% off".into(),
       stack: Some("    at check (tests/pay.spec.ts:88:13)".into()),
       diff: None,

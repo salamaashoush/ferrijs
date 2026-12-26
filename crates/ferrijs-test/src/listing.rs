@@ -107,7 +107,7 @@ pub struct ListedTest {
 pub fn list_plan(plan: &TestPlan, project: &str, config: &TestConfig) -> Vec<ListedTest> {
   let mut listed = Vec::with_capacity(plan.total_tests);
   for suite in &plan.suites {
-    let group_key = suite.group_key(project);
+    let group_key = suite.group_key(project, config.fully_parallel);
     for test in &suite.tests {
       let mut title_path = test.id.title_path();
       if let Some(first) = title_path.first_mut() {
@@ -143,7 +143,7 @@ pub fn list_plan(plan: &TestPlan, project: &str, config: &TestConfig) -> Vec<Lis
           title_path,
           tags,
           annotations,
-          retries: test.retries.unwrap_or(config.retries),
+          retries: test.retries.as_ref().unwrap_or(&config.retries).most(),
           timeout,
           group_key: group_key.clone(),
           repeat_each_index: test.id.repeat_each_index,
@@ -238,27 +238,24 @@ pub fn print(listed: &[ListedTest], errors: &[ListError], json: bool) -> std::io
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::model::{Hooks, SuiteMode, TestCase, TestSuite};
+  use crate::model::{SuiteMode, TestCase, TestSuite};
+  use crate::scope::SuiteScope;
 
   fn case(name: &str, line: usize, annotations: Vec<TestAnnotation>) -> TestCase {
+    let id = TestId {
+      file: "tests/cart.spec.ts".into(),
+      suite: Some("tests/cart.spec.ts::checkout".into()),
+      name: name.into(),
+      line: Some(line),
+      column: Some(3),
+      root_path: Some("tests/cart.spec.ts".into()),
+      ..TestId::default()
+    };
     TestCase {
-      id: TestId {
-        file: "tests/cart.spec.ts".into(),
-        suite: Some("tests/cart.spec.ts::checkout".into()),
-        name: name.into(),
-        line: Some(line),
-        column: Some(3),
-        root_path: Some("tests/cart.spec.ts".into()),
-        ..TestId::default()
-      },
-      test_fn: std::sync::Arc::new(|_| Box::pin(async { Ok(()) })),
-      fixture_requests: Vec::new(),
       annotations,
-      timeout: None,
-      retries: Some(2),
+      retries: Some(2.into()),
       expected_status: ExpectedStatus::Fail,
-      use_options: None,
-      metadata: None,
+      ..TestCase::new(id, |_| async { Ok(()) })
     }
   }
 
@@ -283,15 +280,21 @@ mod tests {
             },
           ],
         )],
-        hooks: Hooks::default(),
         annotations: Vec::new(),
-        mode: SuiteMode::Serial,
-        serial_scope: None,
+        scope: std::sync::Arc::new(SuiteScope {
+          key: "tests/cart.spec.ts::checkout".into(),
+          label: "checkout".into(),
+          mode: Some(SuiteMode::Serial),
+          ..SuiteScope::default()
+        }),
       }],
       total_tests: 1,
       ..TestPlan::default()
     };
-    let config = TestConfig::default();
+    let config = TestConfig {
+      fully_parallel: true,
+      ..TestConfig::default()
+    };
     let listed = list_plan(&plan, "chromium", &config);
     assert_eq!(listed.len(), 1);
     let record = &listed[0].record;

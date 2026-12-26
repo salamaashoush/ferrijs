@@ -156,27 +156,18 @@ mod tests {
       suites: vec![TestSuite {
         name: "suite".into(),
         file: file.into(),
-        tests: vec![crate::model::TestCase {
-          id: TestId {
+        tests: vec![crate::model::TestCase::new(
+          TestId {
             file: file.into(),
             suite: Some(format!("{file}::suite")),
             name: "works".into(),
             line: Some(3),
             ..TestId::default()
           },
-          test_fn: std::sync::Arc::new(|_| Box::pin(async { Ok(()) })),
-          fixture_requests: Vec::new(),
-          annotations: Vec::new(),
-          timeout: None,
-          retries: None,
-          expected_status: crate::model::ExpectedStatus::Pass,
-          use_options: None,
-          metadata: None,
-        }],
-        hooks: crate::model::Hooks::default(),
+          |_| async { Ok(()) },
+        )],
         annotations: Vec::new(),
-        mode: crate::model::SuiteMode::Parallel,
-        serial_scope: None,
+        scope: std::sync::Arc::default(),
       }],
       total_tests: 1,
       ..TestPlan::default()

@@ -237,46 +237,34 @@ pub fn filter_by_tag(plan: &mut TestPlan, tag: &str) {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::model::{ExpectedStatus, Hooks, TestCase, TestId, TestPlan, TestSuite};
+  use crate::model::{TestCase, TestId, TestPlan, TestSuite};
   use std::sync::Arc;
 
   fn dummy_test(name: &str, annotations: Vec<TestAnnotation>) -> TestCase {
+    let id = TestId {
+      file: "test.rs".into(),
+      suite: Some("suite".into()),
+      name: name.into(),
+      ..TestId::default()
+    };
     TestCase {
-      metadata: None,
-      id: TestId {
-        root_path: None,
-        repeat_each_index: 0,
-        file: "test.rs".into(),
-        suite: Some("suite".into()),
-        name: name.into(),
-        line: None,
-        column: None,
-      },
-      test_fn: Arc::new(|_| Box::pin(async { Ok(()) })),
-      fixture_requests: vec![],
       annotations,
-      timeout: None,
-      retries: None,
-      expected_status: ExpectedStatus::Pass,
-      use_options: None,
+      ..TestCase::new(id, |_| async { Ok(()) })
     }
   }
 
   fn make_plan(tests: Vec<TestCase>, suite_annotations: Vec<TestAnnotation>) -> TestPlan {
     let total = tests.len();
     TestPlan {
-      repetitions_expanded: false,
       suites: vec![TestSuite {
-        serial_scope: None,
         name: "suite".into(),
         file: "test.rs".into(),
         tests,
-        hooks: Hooks::default(),
         annotations: suite_annotations,
-        mode: crate::model::SuiteMode::default(),
+        scope: Arc::default(),
       }],
       total_tests: total,
-      shard: None,
+      ..TestPlan::default()
     }
   }
 

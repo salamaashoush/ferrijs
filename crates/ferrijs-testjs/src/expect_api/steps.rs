@@ -225,7 +225,7 @@ fn begin_matcher_step<'js>(
   if step.is_soft
     && let Some(baselines) = ctx.userdata::<SoftBaselines>()
   {
-    baselines.0.borrow_mut().insert(step_id.clone(), host.errors().len());
+    baselines.0.borrow_mut().insert(step_id.clone(), host.count_errors());
   }
   Some(step_id)
 }
@@ -238,9 +238,8 @@ fn end_matcher_step(ctx: &Ctx<'_>, step_id: &str, error: Option<String>) {
     .userdata::<SoftBaselines>()
     .and_then(|baselines| baselines.0.borrow_mut().remove(step_id));
   let error = error.or_else(|| {
-    let errors = host.errors();
-    baseline.filter(|before| errors.len() > *before)?;
-    errors.last().cloned()
+    baseline.filter(|before| host.count_errors() > *before)?;
+    host.last_error()
   });
   let status = if error.is_some() {
     ferrijs_test::model::StepStatus::Failed

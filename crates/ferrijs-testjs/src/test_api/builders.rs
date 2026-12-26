@@ -3,18 +3,20 @@ use super::registry::{
   ModifierReg, SuiteReg, TestHookReg, TestReg, TestRegistry, TestRegistryUserData, capture_location, destructured_keys,
   requests, with_test_registry,
 };
-use super::runner::make_step_fn;
+use super::step::make_step_fn;
 use super::{
   Arc, Ctx, FixtureScope, Function, Object, Persistent, RefCell, Rest, ScriptError, TEST_SKIP_SENTINEL, TestHostBridge,
   Value, as_function, serde_from_js, throw_named, throw_script_error,
 };
+use ferrijs_test::config::{RegExpPattern, Retries, RetryRule};
+use rquickjs::function::Opt;
 
 // ── Registration parsing ─────────────────────────────────────────────
 
 struct ParsedDetails {
   annotations: Vec<CollectedAnnotation>,
   timeout_ms: Option<u64>,
-  retries: Option<u32>,
+  retries: Option<Retries>,
 }
 
 /// Parse a Playwright `TestDetails` bag: `{ tag?, annotation?, timeout?,
@@ -72,10 +74,40 @@ fn parse_details<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> Result<ParsedDetails, r
   if let Ok(t) = o.get::<_, f64>("timeout") {
     out.timeout_ms = Some(crate::convert::f64_to_u64(t));
   }
-  if let Ok(r) = o.get::<_, f64>("retries") {
-    out.retries = Some(crate::convert::f64_to_u32(r));
-  }
+  out.retries = parse_retries(ctx, o)?;
   Ok(out)
+}
+
+/// `retries: number | { count, condition? }[]`, whose conditions are regular expressions.
+fn parse_retries<'js>(ctx: &Ctx<'js>, bag: &Object<'js>) -> rquickjs::Result<Option<Retries>> {
+  let value: Value<'js> = bag.get("retries")?;
+  if let Some(count) = value.as_number() {
+    return Ok(Some(Retries::Count(crate::convert::f64_to_u32(count))));
+  }
+  if value.is_undefined() || value.is_null() {
+    return Ok(None);
+  }
+  let refused = |message: String| throw_script_error(ctx, &ScriptError::internal(message));
+  let rules = value
+    .as_array()
+    .ok_or_else(|| refused("retries must be a number or a list of { count, condition } rules".to_owned()))?;
+  let rules = rules.iter::<Object<'js>>().map(|rule| {
+    let rule = rule?;
+    let condition = match rule.get::<_, Option<Object<'js>>>("condition")? {
+      Some(condition) => Some(RegExpPattern {
+        source: condition.get("source")?,
+        flags: condition.get("flags")?,
+      }),
+      None => None,
+    };
+    Ok(RetryRule {
+      count: crate::convert::f64_to_u32(rule.get("count")?),
+      condition,
+    })
+  });
+  let retries = Retries::Rules(rules.collect::<rquickjs::Result<_>>()?);
+  retries.check().map_err(refused)?;
+  Ok(Some(retries))
 }
 
 /// The `lock: string | string[]` of a details or `describe.configure`
@@ -230,7 +262,8 @@ fn modifier_call<'js>(
         )),
       ));
     }
-    return runtime_modifier(ctx, kind, args);
+    let bridge = current_bridge(ctx, &format!("test.{kind}()"))?;
+    return runtime_modifier(ctx, bridge.as_ref(), kind, args);
   }
 
   let reason = modifier_description(args);
@@ -327,8 +360,12 @@ pub(crate) fn current_bridge(ctx: &Ctx<'_>, what: &str) -> rquickjs::Result<Arc<
 /// `()` unconditional, `(condition[, reason])` conditional. `skip` and
 /// `fixme` abort the body by throwing the worker-recognized sentinel;
 /// `fail` flips the expected outcome; `slow` triples the timeout.
-pub(super) fn runtime_modifier(ctx: &Ctx<'_>, kind: &str, args: &[Value<'_>]) -> rquickjs::Result<()> {
-  let bridge = current_bridge(ctx, &format!("test.{kind}()"))?;
+pub(super) fn runtime_modifier(
+  ctx: &Ctx<'_>,
+  bridge: &dyn TestHostBridge,
+  kind: &str,
+  args: &[Value<'_>],
+) -> rquickjs::Result<()> {
   // No argument at all is unconditional; otherwise JS falsiness decides,
   // so `test.skip(0)` is a no-op rather than an unconditional skip.
   let condition = args.first().is_none_or(truthy);
@@ -340,6 +377,7 @@ pub(super) fn runtime_modifier(ctx: &Ctx<'_>, kind: &str, args: &[Value<'_>]) ->
   match kind {
     "skip" | "fixme" => {
       bridge.set_skip(reason.clone());
+      super::test_info::expect_status(ctx, "skipped")?;
       Err(throw_named(
         ctx,
         "Error",
@@ -348,11 +386,11 @@ pub(super) fn runtime_modifier(ctx: &Ctx<'_>, kind: &str, args: &[Value<'_>]) ->
     },
     "fail" => {
       bridge.set_expected_failure();
-      Ok(())
+      super::test_info::expect_status(ctx, "failed")
     },
     "slow" => {
       bridge.set_slow();
-      Ok(())
+      super::test_info::show_timeout(ctx, bridge)
     },
     other => Err(throw_script_error(
       ctx,
@@ -748,12 +786,14 @@ fn make_test_object<'js>(ctx: &Ctx<'js>, fixture_set: usize) -> rquickjs::Result
   obj.set("use", make_use_fn(ctx)?)?;
 
   let set_timeout = Function::new(ctx.clone(), |ctx: Ctx<'js>, ms: f64| -> rquickjs::Result<()> {
-    current_bridge(&ctx, "test.setTimeout()")?.set_timeout_override(crate::convert::f64_to_u64(ms));
-    Ok(())
+    let bridge = current_bridge(&ctx, "test.setTimeout()")?;
+    bridge.set_timeout_override(crate::convert::f64_to_u64(ms));
+    super::test_info::show_timeout(&ctx, bridge.as_ref())
   })?;
   obj.set("setTimeout", set_timeout)?;
 
   obj.set("info", make_info_fn(ctx)?)?;
+  obj.set("abort", make_abort_fn(ctx)?)?;
 
   obj.set("step", make_step_fn(ctx)?)?;
 
@@ -857,6 +897,45 @@ fn make_use_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
     })
     .map_err(|e| throw_script_error(&ctx, &e))
   })
+}
+
+/// `test.abort(message?)`: end the running test with an error, from wherever it is called:
+/// a listener or a timer, too.
+fn make_abort_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+  Function::new(
+    ctx.clone(),
+    |ctx: Ctx<'js>, message: Opt<Value<'js>>| -> rquickjs::Result<()> {
+      let message = match message
+        .0
+        .filter(|message| !message.is_undefined() && !message.is_null())
+      {
+        Some(message) => message.get::<rquickjs::Coerced<String>>()?.0,
+        None => String::new(),
+      };
+      let description = (!message.is_empty()).then(|| message.clone());
+      let message = match &description {
+        Some(description) => format!("Test aborted: {description}"),
+        None => "Test aborted".to_owned(),
+      };
+      let error = ScriptError {
+        name: Some("Error".to_owned()),
+        ..ScriptError::internal(message.clone())
+      };
+      let raised = with_test_registry(&ctx, |r| r.interrupt.clone())
+        .map_err(|e| throw_script_error(&ctx, &e))?
+        .raise(error);
+      Err(match raised {
+        Ok(()) => {
+          current_bridge(&ctx, "test.abort()")?.annotate("abort".to_owned(), description);
+          throw_named(&ctx, "Error", message)
+        },
+        Err(_) => throw_script_error(
+          &ctx,
+          &ScriptError::internal("test.abort() can only be called while a test is running"),
+        ),
+      })
+    },
+  )
 }
 
 /// `test.info()`.
@@ -969,17 +1048,12 @@ fn describe_call<'js>(
   mode: Option<CollectedSuiteMode>,
   annotations: Vec<CollectedAnnotation>,
 ) -> rquickjs::Result<()> {
-  let name = args
-    .first()
-    .and_then(Value::as_string)
-    .ok_or_else(|| {
-      throw_script_error(
-        ctx,
-        &ScriptError::internal("describe title must be a string".to_string()),
-      )
-    })?
-    .to_string()?;
-  let body = args.iter().skip(1).find_map(as_function).ok_or_else(|| {
+  // `describe(callback)` groups without a title.
+  let name = match args.first().and_then(Value::as_string) {
+    Some(name) => name.to_string()?,
+    None => String::new(),
+  };
+  let body = args.iter().find_map(as_function).ok_or_else(|| {
     throw_script_error(
       ctx,
       &ScriptError::internal(format!("describe `{name}` has no function body")),
@@ -1092,7 +1166,7 @@ fn make_describe_configure_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<
         Ok(m) => Some(match m.as_str() {
           "serial" => CollectedSuiteMode::Serial,
           "parallel" => CollectedSuiteMode::Parallel,
-          "default" => return Ok(()),
+          "default" => CollectedSuiteMode::Default,
           other => {
             return Err(throw_script_error(
               &ctx,
@@ -1102,7 +1176,7 @@ fn make_describe_configure_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<
         }),
         Err(_) => None,
       };
-      let retries = opts.get::<_, f64>("retries").ok().map(crate::convert::f64_to_u32);
+      let retries = parse_retries(&ctx, &opts)?;
       let timeout_ms = opts.get::<_, f64>("timeout").ok().map(crate::convert::f64_to_u64);
       let locks = lock_annotations(&ctx, &opts)?;
       let (file, line, col) = capture_location(&ctx);

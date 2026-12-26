@@ -254,6 +254,12 @@ pub trait Reporter: Send + Sync {
   fn follows_steps(&self) -> bool {
     true
   }
+
+  /// Whether it looks at the [`api::RunPreamble`]. In a run where nobody does, the tree of
+  /// its tests is not made, and it is empty.
+  fn reads_preamble(&self) -> bool {
+    true
+  }
 }
 
 // ── Reporter Set (multiplexer) ──
@@ -289,6 +295,12 @@ impl ReporterSet {
   #[must_use]
   pub fn follows_steps(&self) -> bool {
     self.reporters.iter().any(|reporter| reporter.follows_steps())
+  }
+
+  /// Whether a reporter in the set looks at the run's preamble.
+  #[must_use]
+  pub fn reads_preamble(&self) -> bool {
+    self.reporters.iter().any(|reporter| reporter.reads_preamble())
   }
 
   pub async fn emit(&mut self, event: &ReporterEvent) {
@@ -349,6 +361,7 @@ pub struct EventBusBuilder {
 struct Subscriber {
   sender: mpsc::UnboundedSender<ReporterEvent>,
   follows_steps: bool,
+  reads_preamble: bool,
 }
 
 impl Default for EventBusBuilder {
@@ -368,18 +381,22 @@ impl EventBusBuilder {
   /// Register a subscriber. Returns a `Subscription` (the receiving end).
   /// Must be called before `build()`.
   pub fn subscribe(&mut self) -> Subscription {
-    self.subscribe_to(true)
+    self.subscribe_to(true, true)
   }
 
   /// [`Self::subscribe`] for the reporters of a set, which get the events of steps only
   /// if one of them follows those.
   pub fn subscribe_reporters(&mut self, reporters: &ReporterSet) -> Subscription {
-    self.subscribe_to(reporters.follows_steps())
+    self.subscribe_to(reporters.follows_steps(), reporters.reads_preamble())
   }
 
-  fn subscribe_to(&mut self, follows_steps: bool) -> Subscription {
+  fn subscribe_to(&mut self, follows_steps: bool, reads_preamble: bool) -> Subscription {
     let (sender, rx) = mpsc::unbounded_channel();
-    self.subscribers.push(Subscriber { sender, follows_steps });
+    self.subscribers.push(Subscriber {
+      sender,
+      follows_steps,
+      reads_preamble,
+    });
     Subscription { rx }
   }
 
@@ -391,6 +408,7 @@ impl EventBusBuilder {
       inner: Arc::new(EventBusInner {
         has_subscribers,
         follows_steps: self.subscribers.iter().any(|subscriber| subscriber.follows_steps),
+        reads_preamble: self.subscribers.iter().any(|subscriber| subscriber.reads_preamble),
         subscribers: std::sync::RwLock::new(self.subscribers),
       }),
     }
@@ -414,6 +432,7 @@ pub struct EventBus {
 struct EventBusInner {
   has_subscribers: bool,
   follows_steps: bool,
+  reads_preamble: bool,
   /// Subscriber channels — frozen after build. Read-only during emit (no lock needed).
   /// `close()` swaps to empty Vec via `std::sync::RwLock` (write only on shutdown).
   subscribers: std::sync::RwLock<Vec<Subscriber>>,
@@ -430,6 +449,15 @@ impl EventBus {
   #[must_use]
   pub fn follows_steps(&self) -> bool {
     self.inner.follows_steps
+  }
+
+  /// The preamble that `make` makes, or an empty one where nobody looks at it.
+  pub(crate) fn preamble(&self, make: impl FnOnce() -> api::RunPreamble) -> Arc<api::RunPreamble> {
+    Arc::new(if self.inner.reads_preamble {
+      make()
+    } else {
+      api::RunPreamble::empty()
+    })
   }
 
   /// Emit an event to all subscribers. Lock-free read path — `RwLock::read()` never
