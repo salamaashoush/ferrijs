@@ -162,7 +162,7 @@ impl FileResolver {
   pub fn new(policy: ModulePolicy) -> Self {
     let canonical_root = policy
       .jail
-      .then(|| std::fs::canonicalize(&policy.root).unwrap_or_else(|_| policy.root.clone()));
+      .then(|| ferrijs_std::node::require_resolve::real_path(&policy.root));
     Self { policy, canonical_root }
   }
 
@@ -207,11 +207,11 @@ impl Resolver for FileResolver {
     }
 
     let joined = self.join_relative(base, name);
-    let resolved = std::fs::canonicalize(&joined)
+    let resolved = dunce::canonicalize(&joined)
       .map_err(|e| Error::new_loading_message(name, format!("cannot resolve {}: {e}", joined.display())))?;
 
     if let Some(root) = &self.canonical_root
-      && !resolved.starts_with(root)
+      && !ferrijs_std::node::require_resolve::is_below(&resolved, root)
     {
       return Err(Error::new_loading_message(
         name,

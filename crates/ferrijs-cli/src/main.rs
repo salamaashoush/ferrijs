@@ -321,7 +321,7 @@ async fn run_file(file: PathBuf, args: Vec<String>, realm: Realm) -> Result<Fini
 }
 
 async fn run_file_with(file: PathBuf, args: Vec<String>, realm: &Realm, stream: bool) -> Result<Finished, String> {
-  let file = std::fs::canonicalize(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+  let file = dunce::canonicalize(&file).map_err(|e| format!("{}: {e}", file.display()))?;
   let root = file.parent().map_or_default(PathBuf::from);
   let command_line = std::iter::once(file.to_string_lossy().into_owned())
     .chain(args.iter().cloned())
@@ -507,7 +507,7 @@ fn before_script(argv: &[String]) -> Vec<String> {
     return Vec::new();
   };
   let is_script =
-    |arg: &String| arg == script || std::fs::canonicalize(arg).is_ok_and(|path| path == std::path::Path::new(script));
+    |arg: &String| arg == script || dunce::canonicalize(arg).is_ok_and(|path| path == std::path::Path::new(script));
   let all: Vec<String> = std::env::args().skip(1).collect();
   match all.iter().position(is_script) {
     Some(at) => all[..at].to_vec(),

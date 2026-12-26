@@ -895,6 +895,7 @@ name = "ferrijs-cli"
 version = "0.14.0"
 dependencies = [
  "clap",
+ "dunce",
  "ferrijs",
  "ferrijs-bundle",
  "ferrijs-test",
@@ -1038,6 +1039,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "dashmap",
+ "dunce",
  "ferrijs",
  "ferrijs-bundle",
  "ferrijs-expect",

@@ -293,7 +293,7 @@ fn name(ctx: &rquickjs::Ctx<'_>, file: &Path) -> Result<(), ScriptError> {
 }
 
 async fn run_file(realm: &Runtime, file: PathBuf, loader: Option<Loader>) -> Result<(), ScriptError> {
-  let file = std::fs::canonicalize(&file).unwrap_or(file);
+  let file = ferrijs_std::node::require_resolve::real_path(&file);
   let asked = file.clone();
   // The loader reads with the authority of the process, so the policy is asked first.
   let admitted = realm.with_sync(move |ctx| {

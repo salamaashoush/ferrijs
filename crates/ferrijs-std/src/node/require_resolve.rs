@@ -408,8 +408,26 @@ fn split_package(specifier: &str) -> (String, Option<&str>) {
   (name, rest)
 }
 
+/// Where `path` really is, as Node names it. On Windows the system answers with
+/// `\\?\C:\a`, which a script is not to see; only a name too long for the other form stays so.
+#[must_use]
+pub fn real_path(path: &Path) -> PathBuf {
+  dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn canonical(path: &Path) -> Option<PathBuf> {
-  Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+  Some(real_path(path))
+}
+
+/// Whether `path` is `root` or below it, both as [`real_path`] has them, whichever form
+/// that is for each.
+#[must_use]
+pub fn is_below(path: &Path, root: &Path) -> bool {
+  fn plain(path: &Path) -> &Path {
+    let text = path.to_str().and_then(|text| text.strip_prefix(r"\\?\"));
+    text.filter(|text| !text.starts_with("UNC\\")).map_or(path, Path::new)
+  }
+  plain(path).starts_with(plain(root))
 }
 
 fn not_found(specifier: &str, base_dir: &Path) -> String {
@@ -430,6 +448,17 @@ mod tests {
     std::fs::create_dir_all(root.join("nested/deep")).expect("mkdir");
     std::fs::write(root.join("nested/deep/leaf.ts"), b"").expect("write");
     tmp
+  }
+
+  #[test]
+  fn a_long_name_is_below_a_root_with_a_short_one() {
+    let below = |path: &str, root: &str| is_below(Path::new(path), Path::new(root));
+    assert!(below("/a/b/c", "/a/b") && below("/a/b", "/a/b") && !below("/a/bc", "/a/b"));
+    #[cfg(windows)]
+    {
+      assert!(below(r"\\?\C:\a\b", r"C:\a") && below(r"C:\a\b", r"\\?\C:\a"));
+      assert!(!below(r"\\?\C:\ab", r"C:\a") && !below(r"\\?\UNC\C:\a\b", r"C:\a"));
+    }
   }
 
   #[test]

@@ -22,6 +22,7 @@ default = ["intl"]
 intl = ["ferrijs/intl"]
 
 [dependencies]
+dunce = "1"
 ferrijs = { workspace = true }
 ferrijs-bundle = { workspace = true }
 ferrijs-test-runner = { workspace = true, features = ["reports", "shards"] }

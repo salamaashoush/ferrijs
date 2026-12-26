@@ -353,7 +353,7 @@ pub(crate) fn require_cache_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Obje
 
 fn check_jail(ctx: &Ctx<'_>, state: &RequireState, canonical: &Path) -> rquickjs::Result<()> {
   if let Some(root) = &state.canonical_root
-    && !canonical.starts_with(root)
+    && !ferrijs_std::node::require_resolve::is_below(canonical, root)
   {
     return Err(Exception::throw_message(
       ctx,
@@ -787,7 +787,7 @@ pub(crate) fn install_with_policy(
 ) -> rquickjs::Result<()> {
   let canonical_root = policy
     .jail
-    .then(|| std::fs::canonicalize(&policy.root).unwrap_or_else(|_| policy.root.clone()));
+    .then(|| ferrijs_std::node::require_resolve::real_path(&policy.root));
   let state = RequireState {
     registry,
     hooks: Arc::new(hooks),
