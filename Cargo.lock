@@ -897,6 +897,8 @@ dependencies = [
  "clap",
  "ferrijs",
  "ferrijs-bundle",
+ "ferrijs-test",
+ "ferrijs-testjs",
  "serde_json",
  "tempfile",
  "tokio",

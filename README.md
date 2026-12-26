@@ -94,6 +94,9 @@ Java's stack-inspection model was removed) are in
 | `ferrijs-testjs`      | its TypeScript and JavaScript frontend                             |
 | `ferrijs-expect`      | the matchers of its `expect`                                       |
 
+`ferrijs test` runs tests written against Playwright's `test` and `expect`,
+imported from `ferrijs/test`, with the same `--allow-*` flags.
+
 For many scripts, `ferrijs batch a.js b.ts ...` runs each file in a realm
 of its own inside one process, as many at once as there are cores (or
 `--jobs`), and prints a JSON line per file in the order given. A process

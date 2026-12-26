@@ -1,6 +1,8 @@
-//! `ferrijs run <file>`, `ferrijs batch <files>` and `ferrijs eval
-//! <source>`: a realm from the command line, granting exactly what the
+//! `ferrijs run <file>`, `ferrijs batch <files>`, `ferrijs eval <source>` and
+//! `ferrijs test`: realms from the command line, granting exactly what the
 //! flags say.
+
+mod test_command;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -37,7 +39,7 @@ enum Command {
     /// and taken as strings otherwise.
     args: Vec<String>,
     #[command(flatten)]
-    grants: Grants,
+    realm: Realm,
   },
   /// Run many files in one process, each in a realm of its own, several
   /// at once. Prints one JSON line per file, in the order given, with its
@@ -49,14 +51,17 @@ enum Command {
     #[arg(long, short = 'j')]
     jobs: Option<usize>,
     #[command(flatten)]
-    grants: Grants,
+    realm: Realm,
   },
+  /// Run tests written against Playwright's `test` and `expect`, imported from
+  /// `ferrijs/test` or `@playwright/test`.
+  Test(test_command::TestArgs),
   /// Evaluate source from the command line, printing the `return` value
   /// as JSON.
   Eval {
     source: String,
     #[command(flatten)]
-    grants: Grants,
+    realm: Realm,
   },
 }
 
@@ -65,7 +70,7 @@ enum Command {
 // only move the booleans around.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Args, Clone)]
-struct Grants {
+struct Realm {
   /// Grant every kind.
   #[arg(long, short = 'A')]
   allow_all: bool,
@@ -139,7 +144,7 @@ struct Grants {
   json: bool,
 }
 
-impl Grants {
+impl Realm {
   fn permissions(&self) -> Result<Permissions, String> {
     if self.allow_all {
       return Ok(Permissions::all());
@@ -194,6 +199,31 @@ impl Grants {
     Ok(p)
   }
 
+  /// `builder` with the limits and the policy of the flags.
+  fn apply(&self, builder: ferrijs::Builder, permissions: Permissions, root: PathBuf) -> ferrijs::Builder {
+    let builder = builder.limits(Limits {
+      timeout: Some(Duration::from_secs(self.timeout)),
+      cpu: self.cpu.map(Duration::from_secs),
+      memory: self.memory_mb * 1024 * 1024,
+      ..Limits::default()
+    });
+    if self.strict {
+      let mut realm = RealmOptions::strict();
+      realm.clock_resolution = self.clock_ms.map(Duration::from_millis).or(realm.clock_resolution);
+      return builder.strict().realm(realm);
+    }
+    let mut modules = ModulePolicy::new(root);
+    if self.no_builtins {
+      modules = modules.no_builtins();
+    }
+    builder.permissions(permissions).modules(modules).realm(RealmOptions {
+      eval: !self.no_eval,
+      freeze_intrinsics: self.freeze_intrinsics,
+      clock_resolution: self.clock_ms.map(Duration::from_millis),
+      ..RealmOptions::default()
+    })
+  }
+
   async fn runtime(&self, root: PathBuf) -> Result<Runtime, String> {
     self.runtime_with(root, Vec::new(), true).await
   }
@@ -201,38 +231,14 @@ impl Grants {
   /// A realm whose console streams to the terminal, or, for a batch whose
   /// files would interleave their output, keeps it with the run.
   async fn runtime_with(&self, root: PathBuf, argv: Vec<String>, stream: bool) -> Result<Runtime, String> {
-    let mut modules = ModulePolicy::new(root);
-    if self.no_builtins {
-      modules = modules.no_builtins();
-    }
     let mut builder = Runtime::builder().fail_on_unhandled_rejection(true);
     if stream {
       // One program and the process it runs as, so ending it is the script's
       // call to make. A batch is several.
       builder = builder.on_exit(|code| std::process::exit(code));
     }
-    builder = if self.strict {
-      let mut realm = RealmOptions::strict();
-      realm.clock_resolution = self.clock_ms.map(Duration::from_millis).or(realm.clock_resolution);
-      builder.strict().realm(realm)
-    } else {
-      builder
-        .permissions(self.permissions()?)
-        .modules(modules)
-        .realm(RealmOptions {
-          eval: !self.no_eval,
-          freeze_intrinsics: self.freeze_intrinsics,
-          clock_resolution: self.clock_ms.map(Duration::from_millis),
-          ..RealmOptions::default()
-        })
-    };
-    let rt = builder
-      .limits(Limits {
-        timeout: Some(Duration::from_secs(self.timeout)),
-        cpu: self.cpu.map(Duration::from_secs),
-        memory: self.memory_mb * 1024 * 1024,
-        ..Limits::default()
-      })
+    let rt = self
+      .apply(builder, self.permissions()?, root)
       .process(ferrijs::ProcessOptions {
         exec_path: std::env::current_exe()
           .ok()
@@ -334,17 +340,17 @@ fn name_script(ctx: &ferrijs::js::Ctx<'_>, file: &std::path::Path) -> ferrijs::j
   globals.set("__dirname", &*dir)
 }
 
-async fn run_file(file: PathBuf, args: Vec<String>, grants: Grants) -> Result<Finished, String> {
-  run_file_with(file, args, &grants, true).await
+async fn run_file(file: PathBuf, args: Vec<String>, realm: Realm) -> Result<Finished, String> {
+  run_file_with(file, args, &realm, true).await
 }
 
-async fn run_file_with(file: PathBuf, args: Vec<String>, grants: &Grants, stream: bool) -> Result<Finished, String> {
+async fn run_file_with(file: PathBuf, args: Vec<String>, realm: &Realm, stream: bool) -> Result<Finished, String> {
   let file = std::fs::canonicalize(&file).map_err(|e| format!("{}: {e}", file.display()))?;
   let root = file.parent().map_or_default(PathBuf::from);
   let command_line = std::iter::once(file.to_string_lossy().into_owned())
     .chain(args.iter().cloned())
     .collect();
-  let rt = grants.runtime_with(root.clone(), command_line, stream).await?;
+  let rt = realm.runtime_with(root.clone(), command_line, stream).await?;
   let source = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
   let args = parse_args(&args);
   let needs_bundle = ferrijs_bundle::is_typescript_path(&file) || ferrijs_bundle::source_is_es_module(&source);
@@ -364,7 +370,7 @@ async fn run_file_with(file: PathBuf, args: Vec<String>, grants: &Grants, stream
     // The bundler reads files with this process's authority, so what it found beside the
     // script is no more served than a file at run time.
     let found = module.graph.as_ref().and_then(|graph| graph.modules.first());
-    if let Some(other) = found.filter(|_| grants.strict) {
+    if let Some(other) = found.filter(|_| realm.strict) {
       return Err(format!(
         "{}: `--strict` serves no other file: {}",
         file.display(),
@@ -373,7 +379,7 @@ async fn run_file_with(file: PathBuf, args: Vec<String>, grants: &Grants, stream
     }
     rt.eval_module(&module, &args, RunOptions::default().until_idle()).await
   } else {
-    if !grants.strict {
+    if !realm.strict {
       rt.with_sync(move |ctx| name_script(ctx, &file))
         .await
         .map_err(|e| e.to_string())?
@@ -467,20 +473,20 @@ fn exit_if_heard(ctx: &Ctx<'_>) -> js::Result<()> {
 
 /// Every file in a realm of its own, at most `jobs` at a time, reported
 /// in the order given once all have finished.
-async fn batch(files: Vec<PathBuf>, jobs: Option<usize>, grants: Grants) -> ExitCode {
+async fn batch(files: Vec<PathBuf>, jobs: Option<usize>, realm: Realm) -> ExitCode {
   let jobs = jobs
     .or_else(|| std::thread::available_parallelism().ok().map(std::num::NonZero::get))
     .unwrap_or(1)
     .max(1);
-  let grants = Arc::new(grants);
+  let realm = Arc::new(realm);
   let slots = Arc::new(tokio::sync::Semaphore::new(jobs));
   let mut running = tokio::task::JoinSet::new();
   for (index, file) in files.iter().cloned().enumerate() {
-    let grants = Arc::clone(&grants);
+    let realm = Arc::clone(&realm);
     let slots = Arc::clone(&slots);
     running.spawn(async move {
       let _slot = slots.acquire_owned().await;
-      let finished = run_file_with(file, Vec::new(), &grants, false).await;
+      let finished = run_file_with(file, Vec::new(), &realm, false).await;
       (index, finished.map(|(_, run)| run))
     });
   }
@@ -598,7 +604,7 @@ fn main() -> ExitCode {
   // run anything in, and reporting it as a script failure would be a
   // lie about whose fault it was.
   #[allow(clippy::expect_used)]
-  let rt = if matches!(cli.command, Command::Batch { .. }) {
+  let rt = if matches!(cli.command, Command::Batch { .. } | Command::Test(_)) {
     tokio::runtime::Runtime::new()
   } else {
     // One realm runs on one thread. Were another to watch its sockets and timers, each
@@ -626,9 +632,10 @@ async fn async_main(cli: Cli, stamp: &dyn Fn(&str)) -> ExitCode {
     .init();
   stamp("tracing installed");
   let outcome = match cli.command {
-    Command::Batch { files, jobs, grants } => return batch(files, jobs, grants).await,
-    Command::Run { file, args, grants } => run_file(file, args, grants).await,
-    Command::Eval { source, grants } => match grants.runtime(std::env::current_dir().unwrap_or_default()).await {
+    Command::Test(args) => return test_command::test(args).await,
+    Command::Batch { files, jobs, realm } => return batch(files, jobs, realm).await,
+    Command::Run { file, args, realm } => run_file(file, args, realm).await,
+    Command::Eval { source, realm } => match realm.runtime(std::env::current_dir().unwrap_or_default()).await {
       Ok(rt) => {
         stamp("realm built");
         let r = rt.eval_script(&source, &[], RunOptions::default().until_idle()).await;
