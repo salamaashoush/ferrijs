@@ -13,7 +13,7 @@ use serde::{
   forward_to_deserialize_any,
 };
 
-use crate::err::{Error, Result};
+use crate::err::{Error, Result, Step, one_of};
 use crate::utils::{as_key, string_lossy};
 use crate::{MAX_SAFE_INTEGER, MIN_SAFE_INTEGER};
 
@@ -393,7 +393,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     visitor.visit_newtype_struct(self)
   }
 
-  fn deserialize_enum<V>(self, _name: &'static str, _variants: &'static [&'static str], visitor: V) -> Result<V::Value>
+  fn deserialize_enum<V>(self, _name: &'static str, variants: &'static [&'static str], visitor: V) -> Result<V::Value>
   where
     V: de::Visitor<'de>,
   {
@@ -408,7 +408,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
       let (variant, value): (String, Value<'de>) = obj
         .props::<String, Value<'_>>()
         .next()
-        .ok_or_else(|| Error::new("expected enum object with one key"))?
+        .ok_or_else(|| one_of(variants))?
         .map_err(Error::new)?;
 
       visitor.visit_enum(EnumAccessImpl {
@@ -424,7 +424,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         value: None,
       })
     } else {
-      Err(Error::new("expected a string or object for enum"))
+      Err(one_of(variants))
     }
   }
 
@@ -487,17 +487,34 @@ struct MapAccess<'a, 'de> {
   properties: ObjectIter<'de, Value<'de>, Value<'de>>,
   /// The current object.
   obj: Object<'de>,
+  /// How many of its properties have been handed out.
+  seen: usize,
 }
 
 impl<'a, 'de> MapAccess<'a, 'de> {
   fn new(de: &'a mut Deserializer<'de>, obj: Object<'de>) -> Result<Self> {
-    let filter = Filter::new().enum_only().string();
-    let properties: ObjectIter<'_, _, Value<'_>> = obj.own_props::<Value<'_>, Value<'_>>(filter);
+    let properties: ObjectIter<'_, _, Value<'_>> = obj.own_props::<Value<'_>, Value<'_>>(own_members());
 
     let val = obj.clone().into_value();
     de.stack.push(val.clone());
 
-    Ok(Self { de, properties, obj })
+    Ok(Self {
+      de,
+      properties,
+      obj,
+      seen: 0,
+    })
+  }
+
+  /// The step to the member that was handed out last. Its name was given away with it, and is
+  /// looked up again, since only an error asks for it.
+  #[cold]
+  fn step(&self) -> Step {
+    let mut names = self.obj.own_keys::<String>(own_members());
+    let name = names
+      .nth(self.seen.saturating_sub(1))
+      .and_then(core::result::Result::ok);
+    Step::Key(name.unwrap_or_default())
   }
 
   /// Pops the top level value representing this sequence.
@@ -524,6 +541,7 @@ impl<'de> de::MapAccess<'de> for MapAccess<'_, 'de> {
     loop {
       if let Some(kv) = self.properties.next() {
         let (k, v) = kv.map_err(Error::new)?;
+        self.seen += 1;
 
         let to_json = get_to_json(&v);
         let v = if let Some(f) = to_json {
@@ -578,8 +596,15 @@ impl<'de> de::MapAccess<'de> for MapAccess<'_, 'de> {
       .ok_or_else(|| Error::new("next_value_seed called without a pending value"))?;
     self.de.value = value;
     self.de.check_cycles()?;
-    seed.deserialize(&mut *self.de)
+    seed
+      .deserialize(&mut *self.de)
+      .map_err(|error| error.within(self.step()))
   }
+}
+
+/// The members of an object that a map or a struct is read from.
+fn own_members() -> Filter {
+  Filter::new().enum_only().string()
 }
 
 /// A helper struct for deserializing sequences.
@@ -659,7 +684,11 @@ impl<'de> de::SeqAccess<'de> for SeqAccess<'_, 'de> {
       // Check cycles right before starting the deserialization for the
       // sequence elements.
       self.de.check_cycles()?;
-      seed.deserialize(&mut *self.de).map(Some)
+      let index = self.index - 1;
+      seed
+        .deserialize(&mut *self.de)
+        .map(Some)
+        .map_err(|error| error.within(Step::Index(index)))
     } else {
       // Pop the sequence when there are no more elements.
       self.pop()?;

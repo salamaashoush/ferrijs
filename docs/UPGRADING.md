@@ -35,6 +35,9 @@
   `TypeError: value: expected string, got number`, where it said "Error converting from js
   'int' into type 'string'". The name is the parameter's in `camelCase`, or what
   `#[js(name = "...")]` on it says.
+- **So is a member of its options.** `ferrijs-serde` says `proxy.server: expected string, got
+  number` and `waitUntil: expected one of (load|commit)`, where it had serde's wording and no
+  place. `Error::path` answers with the place alone.
 - **What a script leaves out is `undefined`.** An `Option` or a `Value` is then given, where
   the call was refused for having too few arguments.
 - **An `async` method always answers with a promise.** It is rejected when an argument does
