@@ -157,6 +157,11 @@
 - **`ReporterFactory::create`** is told the `ReporterMode`.
 - **`Fixture::on_teardown_result`** may fail. `FixturePool::requests_any` tells whether a
   test takes a fixture, and `WarmWorker::with_expected_tests` lets its host work ahead.
+- **`ArcValue`** keeps the name of its type, which the error for a wrong request gives.
+  `Arc::new(value) as ArcValue` makes one as before; take the value out with
+  `fixture::downcast`.
+- **`--grep`** also matches a test's tags, its titles joined with spaces, and the names of the
+  terse listing, so nextest can start what it was told of.
 - **A listing** has the tests in the order they are declared, by file. `print_terse` writes
   one name a line, for a tool that runs them one by one.
 

@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::Path;
 
 use crate::config::FilePattern;
-use crate::model::{TestAnnotation, TestPlan};
+use crate::model::{TestAnnotation, TestCase, TestPlan};
 
 // ── Discovery ──
 
@@ -46,14 +46,42 @@ pub fn find_test_files(root: &str, patterns: &[String], ignore: &[String]) -> Re
   Ok(files)
 }
 
-/// Filter a test plan by grep pattern.
+/// Keep the tests that `pattern` matches, or with `invert` the others.
+///
+/// A test goes by its full name, with its tags after it or without, and by its titles and tags
+/// joined with spaces, which is what Playwright matches. It also goes by the names that the
+/// terse listing gives it, since nextest asks for a test by that: `suite::name`, or
+/// `suite (serial)` for every test of a serial suite. The bare name does as well.
 pub fn filter_by_grep(plan: &mut TestPlan, pattern: &str, invert: bool) {
   let is_match = grep_matcher(pattern);
   for suite in &mut plan.suites {
-    suite.tests.retain(|test| is_match(&test.id.full_name()) != invert);
+    let group = suite.tests.first();
+    let group = group.and_then(|test| crate::listing::serial_group_name(suite, &test.id));
+    let in_group = group.is_some_and(|name| is_match(&name));
+    suite
+      .tests
+      .retain(|test| (in_group || is_named(test, &is_match)) != invert);
   }
   plan.suites.retain(|s| !s.tests.is_empty());
   plan.total_tests = plan.suites.iter().map(|s| s.tests.len()).sum();
+}
+
+fn is_named(test: &TestCase, is_match: impl Fn(&str) -> bool) -> bool {
+  let with_tags = |mut name: String| {
+    for annotation in &test.annotations {
+      if let TestAnnotation::Tag(tag) = annotation {
+        name.push(' ');
+        name.push_str(tag);
+      }
+    }
+    name
+  };
+  let full = test.id.full_name();
+  is_match(&full)
+    || is_match(&test.id.name)
+    || is_match(&crate::listing::terse_name(&test.id))
+    || is_match(&with_tags(full))
+    || is_match(&with_tags(test.id.title_path().join(" ")))
 }
 
 /// Keep only the tests that a run under `config` would skip.
@@ -65,7 +93,7 @@ pub fn filter_by_ignored(plan: &mut TestPlan, config: &crate::config::TestConfig
   plan.total_tests = plan.suites.iter().map(|s| s.tests.len()).sum();
 }
 
-/// The grep predicate [`filter_by_grep`] applies to a test's full name:
+/// The grep predicate [`filter_by_grep`] applies to each name of a test:
 /// case-insensitive regex, falling back to case-insensitive literal
 /// substring match when the pattern has invalid regex syntax. Exposed
 /// so out-of-process planners (the `test --ui` bridge counting how many
@@ -259,7 +287,7 @@ pub fn filter_by_tag(plan: &mut TestPlan, tag: &str) {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::model::{TestCase, TestId, TestPlan, TestSuite};
+  use crate::model::{TestId, TestSuite};
   use std::sync::Arc;
 
   fn dummy_test(name: &str, annotations: Vec<TestAnnotation>) -> TestCase {
@@ -288,6 +316,50 @@ mod tests {
       total_tests: total,
       ..TestPlan::default()
     }
+  }
+
+  #[test]
+  fn grep_finds_a_test_by_any_of_its_names() {
+    let tag = |name: &str| TestAnnotation::Tag(name.into());
+    let plan = make_plan(
+      vec![
+        dummy_test("login", vec![tag("@smoke"), tag("@fast")]),
+        dummy_test("login_2", vec![]),
+      ],
+      vec![],
+    );
+    let kept = |pattern: &str, invert| {
+      let mut plan = plan.clone();
+      filter_by_grep(&mut plan, pattern, invert);
+      let tests = plan.suites.iter().flat_map(|suite| &suite.tests);
+      tests.map(|test| test.id.name.clone()).collect::<Vec<_>>()
+    };
+    for pattern in [
+      "@smoke",
+      "login @smoke @fast$",
+      "^test.rs > suite > login$",
+      "^test.rs suite login @smoke",
+      "^(?:suite::login)$",
+      "^login$",
+    ] {
+      assert_eq!(kept(pattern, false), ["login"], "{pattern}");
+      assert_eq!(kept(pattern, true), ["login_2"], "not {pattern}");
+    }
+    assert_eq!(kept("logout", false), [""; 0]);
+  }
+
+  #[test]
+  fn a_serial_suites_name_selects_all_of_its_tests() {
+    let mut plan = make_plan(vec![dummy_test("adds", vec![]), dummy_test("pays", vec![])], vec![]);
+    let mut parallel = plan.clone();
+    plan.suites[0].scope = Arc::new(crate::scope::SuiteScope {
+      mode: Some(crate::model::SuiteMode::Serial),
+      ..Default::default()
+    });
+    filter_by_grep(&mut plan, r"^(?:suite \(serial\))$", false);
+    assert_eq!(plan.total_tests, 2);
+    filter_by_grep(&mut parallel, r"^(?:suite \(serial\))$", false);
+    assert_eq!(parallel.total_tests, 0);
   }
 
   #[test]
