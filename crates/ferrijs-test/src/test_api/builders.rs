@@ -9,7 +9,10 @@ use super::{
   Value, as_function, serde_from_js, throw_named, throw_script_error,
 };
 use ferrijs_test_runner::config::{RegExpPattern, Retries, RetryRule};
+use rquickjs::JsLifetime;
 use rquickjs::function::Opt;
+
+use crate::RealmFactory;
 
 // ── Registration parsing ─────────────────────────────────────────────
 
@@ -21,7 +24,7 @@ struct ParsedDetails {
 
 /// Parse a Playwright `TestDetails` bag: `{ tag?, annotation?, timeout?,
 /// retries? }` where `tag` is `string | string[]` and `annotation` is
-/// `{type, description?} | Array<...>`.
+/// `{type, description?} | Array<...>`, and the details of the host.
 fn parse_details<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> Result<ParsedDetails, rquickjs::Error> {
   let mut out = ParsedDetails {
     annotations: Vec::new(),
@@ -71,6 +74,7 @@ fn parse_details<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> Result<ParsedDetails, r
     }
   }
   out.annotations.extend(lock_annotations(ctx, o)?);
+  out.annotations.extend(host_annotations(ctx, o)?);
   if let Ok(t) = o.get::<_, f64>("timeout") {
     out.timeout_ms = Some(crate::convert::f64_to_u64(t));
   }
@@ -135,6 +139,33 @@ fn lock_annotations<'js>(ctx: &Ctx<'js>, bag: &Object<'js>) -> Result<Vec<Collec
       })
       .collect(),
   )
+}
+
+/// Who reads the details that are the host's own.
+#[derive(JsLifetime)]
+pub(crate) struct DetailsHost(pub(crate) Arc<dyn RealmFactory>);
+
+/// What the host makes of its own details among those of `bag`.
+fn host_annotations<'js>(ctx: &Ctx<'js>, bag: &Object<'js>) -> rquickjs::Result<Vec<CollectedAnnotation>> {
+  let Some(host) = ctx.userdata::<DetailsHost>().map(|host| Arc::clone(&host.0)) else {
+    return Ok(Vec::new());
+  };
+  let mut annotations = Vec::new();
+  for name in host.details() {
+    let given: Value<'js> = bag.get(*name)?;
+    if given.is_undefined() || given.is_null() {
+      continue;
+    }
+    let refused = |message: String| throw_script_error(ctx, &ScriptError::internal(format!("`{name}`: {message}")));
+    let given = serde_from_js(ctx, given).map_err(|error| refused(error.to_string()))?;
+    let read = host.read_detail(name, given).map_err(refused)?;
+    annotations.extend(read.into_iter().map(|description| CollectedAnnotation {
+      kind: "info".to_owned(),
+      value: Some((*name).to_owned()),
+      description: Some(description),
+    }));
+  }
+  Ok(annotations)
 }
 
 struct Registration<'js> {
@@ -1241,12 +1272,13 @@ fn make_describe_configure_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<
       };
       let retries = parse_retries(&ctx, &opts)?;
       let timeout_ms = opts.get::<_, f64>("timeout").ok().map(crate::convert::f64_to_u64);
-      let locks = lock_annotations(&ctx, &opts)?;
+      let mut annotations = lock_annotations(&ctx, &opts)?;
+      annotations.extend(host_annotations(&ctx, &opts)?);
       let (file, line, col) = capture_location(&ctx);
       with_test_registry(&ctx, |r| {
         if let Some(idx) = r.describe_stack.last().copied() {
           let s = &mut r.suites[idx];
-          s.annotations.extend(locks);
+          s.annotations.extend(annotations);
           if mode.is_some() {
             s.mode = mode;
           }
@@ -1266,7 +1298,7 @@ fn make_describe_configure_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<
             col,
           });
           r.file_annotations
-            .extend(locks.into_iter().map(|annotation| FileAnnotationReg {
+            .extend(annotations.into_iter().map(|annotation| FileAnnotationReg {
               annotation,
               file: file.clone(),
               line,

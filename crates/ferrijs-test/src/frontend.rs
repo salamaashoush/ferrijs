@@ -67,6 +67,25 @@ pub trait RealmFactory: Send + Sync + 'static {
   /// each test, hook and script that has options of its own.
   fn complete_use(&self, _options: &mut serde_json::Map<String, serde_json::Value>) {}
 
+  /// The names of the details that are the host's own, of `test()`, of `describe()` and of
+  /// `describe.configure()`, which has those of a file. [`Self::read_detail`] reads them.
+  fn details(&self) -> &'static [&'static str] {
+    &[]
+  }
+
+  /// What the detail `name` comes to when a test file gives it `value`: the descriptions of
+  /// annotations, whose type is that name. A test has those of its file and of the blocks
+  /// around it as well as its own. [`TestHost::unable`] may go by them.
+  ///
+  /// # Errors
+  ///
+  /// Returns what is wrong with the value, which fails the test file where it is written.
+  ///
+  /// [`TestHost::unable`]: ferrijs_test_runner::host::TestHost::unable
+  fn read_detail(&self, _name: &str, _value: serde_json::Value) -> Result<Vec<String>, String> {
+    Ok(Vec::new())
+  }
+
   /// Whether the realm that the tests were collected in may be that of the first worker,
   /// which then need not evaluate every test file again. It was built before the run began,
   /// so say no where a realm built now would be another, as after a global setup that
@@ -297,6 +316,7 @@ impl Extension for TestExtension {
     );
     crate::expect_api::install_expect(ctx)?;
     let _ = ctx.store_userdata(HostExports(self.host.test_exports()));
+    let _ = ctx.store_userdata(crate::test_api::DetailsHost(Arc::clone(&self.host)));
     let api = TestApi {
       ctx,
       test: TestModule::members(ctx)?,

@@ -12,7 +12,7 @@ use ferrijs_test_runner::config::{CliOverrides, IgnoredTests, ReporterConfig, Te
 use ferrijs_test_runner::exit;
 use ferrijs_test_runner::fixture::{ArcValue, FixtureDef, FixtureScope};
 use ferrijs_test_runner::host::{FixtureDefs, TestHost, WorkerHost, WorkerStart};
-use ferrijs_test_runner::model::{TestFailure, TestOutcome, TestStatus};
+use ferrijs_test_runner::model::{ExpectedStatus, TestAnnotation, TestCase, TestFailure, TestOutcome, TestStatus};
 use ferrijs_test_runner::reporter::{Reporter, ReporterEvent};
 use ferrijs_test_runner::runner::TestRunner;
 
@@ -202,4 +202,137 @@ async fn ignored_tests_run_alone_or_with_the_others_when_asked() {
   let (_, ended, _) = Box::pin(run(dir.path(), ignored(IgnoredTests::Include))).await;
   assert_eq!(ended.len(), 5);
   assert!(ended.iter().all(|(_, status)| *status != TestStatus::Skipped));
+}
+
+/// Has a hammer and nothing else, and knows of a saw.
+struct Workshop;
+
+impl RealmFactory for Workshop {
+  fn builder(&self) -> ferrijs::Builder {
+    ferrijs::Runtime::builder()
+  }
+
+  fn details(&self) -> &'static [&'static str] {
+    &["tools"]
+  }
+
+  fn read_detail(&self, name: &str, value: serde_json::Value) -> Result<Vec<String>, String> {
+    assert_eq!(name, "tools");
+    let tools: Vec<String> = serde_json::from_value(value).map_err(|error| error.to_string())?;
+    match tools.iter().find(|tool| !["hammer", "saw"].contains(&tool.as_str())) {
+      Some(unknown) => Err(format!("nobody knows a {unknown}")),
+      None => Ok(tools),
+    }
+  }
+}
+
+fn tools(annotations: &[TestAnnotation]) -> Vec<&str> {
+  let tools = annotations.iter().filter_map(|annotation| match annotation {
+    TestAnnotation::Info { type_name, description } if type_name == "tools" => Some(description.as_str()),
+    _ => None,
+  });
+  tools.collect()
+}
+
+impl TestHost for Workshop {
+  fn unable(&self, test: &TestCase, _: &TestConfig) -> Vec<String> {
+    let lacking = tools(&test.annotations).into_iter().filter(|tool| *tool != "hammer");
+    lacking.map(|tool| format!("there is no {tool}")).collect()
+  }
+
+  fn start_worker(&self, _: &WorkerStart) -> Result<Arc<dyn WorkerHost>, TestFailure> {
+    Ok(Arc::new(Engines::default()))
+  }
+}
+
+async fn run_in_workshop(spec: &str, overrides: CliOverrides) -> Result<(i32, Vec<Arc<TestOutcome>>), String> {
+  let dir = tempfile::tempdir().unwrap();
+  std::fs::write(dir.path().join("a.test.ts"), spec).unwrap();
+  let config = TestConfig {
+    test_dir: Some(dir.path().display().to_string()),
+    config_dir: Some(dir.path().to_path_buf()),
+    output_dir: dir.path().join("test-results"),
+    workers: Some(1),
+    reporter: vec![ReporterConfig::named("empty")],
+    ..TestConfig::default()
+  };
+  let config = ferrijs_test_runner::config::resolve_config_from(config, &overrides);
+  let frontend = JsFrontend::new(Arc::new(Workshop), "ferrijs-test-host");
+  let files = vec![dir.path().join("a.test.ts")];
+  let planned = frontend.plan_files(files, &config, dir.path()).await;
+  let (plan, sessions) = planned.map_err(|error| error.to_string())?.unwrap();
+  let outcomes = Outcomes::default();
+  let mut runner = TestRunner::new(config, overrides).with_host(Arc::new(Workshop));
+  runner.add_reporter(Box::new(outcomes.clone()));
+  let code = Box::pin(runner.run(plan)).await;
+  sessions.teardown().await;
+  let outcomes = outcomes.0.lock().unwrap().clone();
+  Ok((code, outcomes))
+}
+
+const TOOLS: &str = r#"
+import { test, expect } from "ferrijs/test";
+test.describe.configure({ tools: ["hammer"] });
+test("of the file", () => {});
+test.describe("sawing", { tools: ["saw"], tag: "@slow" }, () => {
+  test.beforeAll(() => { throw new Error("not to be reached") });
+  test("of the block", { tools: ["hammer"], tag: "@own", annotation: { type: "issue", description: "7" } }, () => {
+    throw new Error("nor this");
+  });
+});
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_reads_details_of_its_own_and_says_which_tests_it_cannot_run() {
+  let (code, outcomes) = Box::pin(run_in_workshop(TOOLS, CliOverrides::default())).await.unwrap();
+  assert_eq!(code, exit::PASSED);
+  let of = |name: &str| outcomes.iter().find(|outcome| outcome.test_id.name == name).unwrap();
+  let runs = of("of the file");
+  assert_eq!(
+    (runs.status, tools(&runs.annotations)),
+    (TestStatus::Passed, vec!["hammer"])
+  );
+  let skipped = of("of the block");
+  assert_eq!(
+    (skipped.status, skipped.expected_status),
+    (TestStatus::Skipped, ExpectedStatus::Skip)
+  );
+  assert_eq!(tools(&skipped.annotations), ["hammer", "saw", "hammer"]);
+  for kept in [
+    TestAnnotation::Tag("@slow".into()),
+    TestAnnotation::Tag("@own".into()),
+    TestAnnotation::Info {
+      type_name: "issue".into(),
+      description: "7".into(),
+    },
+    TestAnnotation::Skip {
+      reason: Some("there is no saw".into()),
+      condition: None,
+    },
+  ] {
+    assert!(skipped.annotations.contains(&kept), "{kept:?}");
+  }
+  let overrides = CliOverrides {
+    ignored: IgnoredTests::Only,
+    ..CliOverrides::default()
+  };
+  let (_, outcomes) = Box::pin(run_in_workshop(TOOLS, overrides)).await.unwrap();
+  let ran: Vec<&str> = outcomes.iter().map(|outcome| outcome.test_id.name.as_str()).collect();
+  assert_eq!(ran, ["of the block"]);
+  assert_eq!(outcomes[0].status, TestStatus::Failed, "asked for, it is tried");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_detail_that_the_host_refuses_fails_the_file_at_its_line() {
+  for declared in [
+    "test('a', { tools: ['lathe'] }, () => {});",
+    "test.describe('a', { tools: ['lathe'] }, () => {});",
+    "test.describe.configure({ tools: ['lathe'] });",
+  ] {
+    let spec = format!("import {{ test }} from 'ferrijs/test';\n\n{declared}");
+    let error = Box::pin(run_in_workshop(&spec, CliOverrides::default())).await;
+    let error = error.expect_err(declared);
+    assert!(error.contains("`tools`: nobody knows a lathe"), "{error}");
+    assert!(error.contains("a.test.ts:3"), "{error}");
+  }
 }

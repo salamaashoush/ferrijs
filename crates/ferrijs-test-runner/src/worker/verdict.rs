@@ -120,14 +120,21 @@ pub(super) fn should_skip(test: &TestCase, config: &TestConfig) -> bool {
   config.ignored == IgnoredTests::Skip && is_ignored(test, config)
 }
 
-/// Whether a `skip` or `fixme` annotation applies to this run.
+/// Whether a `skip` or `fixme` annotation applies to this run, or its host cannot run the test.
 pub(crate) fn is_ignored(test: &TestCase, config: &TestConfig) -> bool {
-  test.annotations.iter().any(|annotation| match annotation {
+  let is_left_out = test.annotations.iter().any(|annotation| match annotation {
     TestAnnotation::Skip { condition, .. } | TestAnnotation::Fixme { condition, .. } => condition
       .as_ref()
       .is_none_or(|condition| evaluate_condition(condition, config)),
     _ => false,
-  })
+  });
+  is_left_out || !unable(test, config).is_empty()
+}
+
+/// Why the host cannot run `test`.
+pub(super) fn unable(test: &TestCase, config: &TestConfig) -> Vec<String> {
+  let host = config.host.host();
+  host.map_or_default(|host| host.unable(test, config))
 }
 
 /// Whether a `fail` annotation applies to this run.

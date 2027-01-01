@@ -21,7 +21,7 @@ use crate::config::{RetryStrategy, TestConfig};
 use crate::dispatcher::{Dispatcher, RosterPlace, TestAssignment, TestGroup, WorkQueue};
 use crate::fixture::{FixturePool, FixtureScope};
 use crate::host::WorkerHost;
-use crate::model::{ExpectedStatus, TestCase, TestFailure, TestOutcome, TestStatus};
+use crate::model::{ExpectedStatus, TestAnnotation, TestCase, TestFailure, TestOutcome, TestStatus};
 use crate::reporter::{EventBus, ReporterEvent};
 use crate::runner::RunStop;
 use crate::scope::{ScopeLifetime, SuiteScope};
@@ -516,15 +516,17 @@ impl Worker {
 
   /// The outcome of a test that another kept from running.
   fn skipped(&self, assignment: &TestAssignment) -> Arc<TestOutcome> {
-    let outcome = Arc::new(TestOutcome {
-      status: TestStatus::Skipped,
-      expected_status: if verdict::should_skip(&assignment.test, self.config()) {
-        ExpectedStatus::Skip
-      } else {
-        assignment.test.expected_status
-      },
-      ..self.outcome_of(assignment, SystemTime::now())
-    });
+    let mut outcome = self.outcome_of(assignment, SystemTime::now());
+    outcome.status = TestStatus::Skipped;
+    if verdict::should_skip(&assignment.test, self.config()) {
+      outcome.expected_status = ExpectedStatus::Skip;
+      let reasons = verdict::unable(&assignment.test, self.config()).into_iter();
+      outcome.annotations.extend(reasons.map(|reason| TestAnnotation::Skip {
+        reason: Some(reason),
+        condition: None,
+      }));
+    }
+    let outcome = Arc::new(outcome);
     self.emit(|| ReporterEvent::TestFinished {
       outcome: Arc::clone(&outcome),
     });

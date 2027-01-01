@@ -1,5 +1,17 @@
 # Upgrading
 
+## 0.16 to 0.17
+
+### Tests
+
+- **A host has details of its own** for `test()`, `describe()` and, for a file,
+  `describe.configure()`. `RealmFactory::details` names them and `read_detail` makes
+  annotations of what a test file gives, or refuses it, and the error then names the line.
+  A test has those of its file and of the blocks around it, and its own.
+- **`TestHost::unable`** says why a host cannot run a test, such as one that needs what its
+  browser has not got. The test is skipped before any hook or fixture of it, its result has
+  the reasons, and `--ignored` counts it with the others that are skipped.
+
 ## 0.15 to 0.16
 
 - **The Node modules are a feature, `node`**, which is on by default, and `net`, `tls` and

@@ -52,6 +52,16 @@ pub trait TestHost: Send + Sync {
     None
   }
 
+  /// Why `test` cannot run under `config`, for each reason there is: its annotations ask for
+  /// what this host has not got, say. It is skipped then, before any hook or fixture of it,
+  /// and its result has the reasons. None at all is a test that can run.
+  ///
+  /// It is asked where the tests are selected and where one is about to run, so it should go
+  /// by what is known without starting anything.
+  fn unable(&self, _test: &TestCase, _config: &TestConfig) -> Vec<String> {
+    Vec::new()
+  }
+
   /// Add to what reporters and `testInfo.config` show of `config`, or change it: the
   /// document has the members of Playwright's `FullConfig`, or those of its `FullProject`
   /// where [`config.project`](TestConfig::project) is there.
