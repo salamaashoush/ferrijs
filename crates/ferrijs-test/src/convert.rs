@@ -2,7 +2,6 @@
 
 use rquickjs::object::Property;
 use rquickjs::{Ctx, Function, Object, Value};
-use serde::de::DeserializeOwned;
 
 /// Throw a real JS `Error` with `name` set explicitly, so a binding-level
 /// failure (a deadline, an assertion) satisfies `e.name === 'TimeoutError'`
@@ -11,6 +10,8 @@ use serde::de::DeserializeOwned;
 /// as a `TypeError` with a mangled "Error converting from js ..."
 /// message and a fixed name.
 pub use ferrijs::std::node::throw_named;
+/// A script's value as one of Rust's.
+pub use ferrijs::value::{serde_from_js, serde_from_js_as};
 
 /// Throw a real `TypeError` carrying the whole message: the error for an
 /// argument a binding cannot use.
@@ -119,20 +120,6 @@ pub fn duration_ms_to_f64(d: std::time::Duration) -> f64 {
 #[must_use]
 pub fn duration_ms_to_u64(d: std::time::Duration) -> u64 {
   u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
-}
-
-/// Inverse of [`serde_to_js`] — deserialize a JS value into a Rust type
-/// via `ferrijs-serde` (direct `Value` -> `T`). Integral-float ->
-/// integer coercion, `undefined`/function-property drop, Proxy and
-/// cycle handling all hold (covered by the ferrijs-serde test suite),
-/// so the option-bag call sites keep their prior semantics without our
-/// own hand-rolled walker.
-///
-/// # Errors
-///
-/// A `TypeError` (`invalid argument: ...`) when `value` does not have the shape of `T`.
-pub fn serde_from_js<'js, T: DeserializeOwned>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<T> {
-  ferrijs_serde::from_value(value).map_err(|e| type_error(ctx, format!("invalid argument: {e}")))
 }
 
 /// Define `key` as an own data property (writable/enumerable/

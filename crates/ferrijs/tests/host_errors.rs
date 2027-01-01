@@ -3,9 +3,9 @@
 //! rquickjs as a `ScriptError`, a promise from script awaited, and an
 //! error thrown into script whole and of the right class.
 
-use ferrijs::js::{Ctx, Function, Value};
-use ferrijs::value::{range_error, serde_from_js, settle, type_error};
-use ferrijs::{FnExtension, JsResultExt, RunOptions, Runtime, ScriptErrorKind, vm_try};
+use ferrijs::js::{Async, Ctx, Function, Value};
+use ferrijs::value::{range_error, serde_from_js, serde_to_js, settle, type_error};
+use ferrijs::{FnExtension, JsResultExt, Limits, RunOptions, Runtime, ScriptErrorKind, vm_try};
 
 // A native function rquickjs calls receives its context by value.
 #[allow(clippy::needless_pass_by_value)]
@@ -17,8 +17,23 @@ fn needs_bag<'js>(ctx: Ctx<'js>, bag: Value<'js>) -> ferrijs::js::Result<u32> {
   Ok(serde_from_js::<Bag>(&ctx, bag)?.count)
 }
 
+#[allow(clippy::needless_pass_by_value)]
+fn too_much(ctx: Ctx<'_>) -> ferrijs::js::Result<Value<'_>> {
+  serde_to_js(&ctx, &vec!["x".repeat(1000); 100_000])
+}
+
+async fn too_much_later(ctx: Ctx<'_>) -> ferrijs::js::Result<Value<'_>> {
+  tokio::task::yield_now().await;
+  too_much(ctx)
+}
+
 async fn realm() -> Runtime {
+  realm_within(Limits::default()).await
+}
+
+async fn realm_within(limits: Limits) -> Runtime {
   Runtime::builder()
+    .limits(limits)
     .extension(FnExtension::new("errors", |ctx: &Ctx<'_>| {
       let globals = ctx.globals();
       globals.set(
@@ -34,6 +49,8 @@ async fn realm() -> Runtime {
         })?,
       )?;
       globals.set("needsBag", Function::new(ctx.clone(), needs_bag)?)?;
+      globals.set("tooMuch", Function::new(ctx.clone(), too_much)?)?;
+      globals.set("tooMuchLater", Function::new(ctx.clone(), Async(too_much_later))?)?;
       Ok(())
     }))
     .build()
@@ -60,6 +77,57 @@ async fn a_thrown_error_reaches_script_whole_and_of_its_class() {
   assert_eq!(seen[1], serde_json::json!(["RangeError", true, 7, "too far"]));
   assert_eq!(seen[2][0], "TypeError");
   assert_eq!(seen[2][3], "invalid argument");
+}
+
+#[tokio::test]
+async fn what_is_thrown_while_a_value_is_converted_stays_what_it_is() {
+  let realm = realm().await;
+  let run = realm
+    .eval_script(
+      "const mine = new RangeError('mine');
+       const seen = [];
+       for (const thrown of [mine, 'text', null]) {
+         const bag = { get count() { throw thrown; } };
+         try { needsBag(bag); } catch (e) { seen.push(e === thrown); }
+         try { needsBag(new Proxy({ count: 1 }, { get() { throw thrown; } })); } catch (e) { seen.push(e === thrown); }
+       }
+       return seen;",
+      &[],
+      RunOptions::default(),
+    )
+    .await;
+  assert_eq!(run.result.unwrap(), serde_json::json!(vec![true; 6]));
+}
+
+#[tokio::test]
+async fn a_value_too_large_for_the_realm_is_told_as_that() {
+  let small = Limits {
+    memory: 8 * 1024 * 1024,
+    ..Limits::default()
+  };
+  let run = realm_within(small)
+    .await
+    .eval_script(
+      "const seen = [];
+       for (const convert of [tooMuch, tooMuchLater]) {
+         try { await convert(); } catch (e) { seen.push([e.name, e.message]); }
+       }
+       return seen;",
+      &[],
+      RunOptions::default(),
+    )
+    .await;
+  let told = serde_json::json!(["InternalError", "out of memory"]);
+  assert_eq!(run.result.unwrap(), serde_json::json!([told, told]));
+
+  let args = vec![serde_json::json!("x".repeat(1000)); 100_000];
+  let run = realm_within(small)
+    .await
+    .eval_script("return 1", &args, RunOptions::default())
+    .await;
+  let error = run.result.unwrap_err();
+  assert_eq!(error.kind, ScriptErrorKind::MemoryLimit, "{error}");
+  assert!(error.message.starts_with("args: out of memory"), "{error}");
 }
 
 #[tokio::test]

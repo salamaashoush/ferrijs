@@ -31,7 +31,7 @@ use ferrijs_test_runner::step::{StepBodyError, StepExpectation, StepFrame, StepO
 
 use crate::call_site;
 use crate::convert::throw_named;
-use crate::convert::{as_function, serde_from_js, throw_script_error};
+use crate::convert::{as_function, serde_from_js_as, throw_script_error};
 use ferrijs::ScriptError;
 
 /// Prefix of the sentinel error a runtime `test.skip()` throws to abort

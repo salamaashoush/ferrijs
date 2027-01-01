@@ -1100,7 +1100,6 @@ dependencies = [
  "ferrijs-bundle",
  "ferrijs-engine",
  "ferrijs-expect",
- "ferrijs-serde",
  "ferrijs-std",
  "ferrijs-test-runner",
  "regex",

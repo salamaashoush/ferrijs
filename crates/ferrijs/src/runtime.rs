@@ -2267,7 +2267,11 @@ pub fn install_args(ctx: &Ctx<'_>, args: &[serde_json::Value]) -> Result<(), Scr
   #[allow(unsafe_code)]
   unsafe {
     let raw_ctx = ctx.as_raw().as_ptr();
-    let arr = crate::from_json::convert_slice(ctx, args).map_err(|e| ScriptError::internal(format!("args: {e}")))?;
+    let arr = crate::from_json::convert_slice(ctx, args).map_err(|error| {
+      let mut error = ScriptError::from_caught(ctx, rquickjs::CaughtError::from_error(ctx, error), "");
+      error.message = format!("args: {}", error.message);
+      error
+    })?;
     let global = rquickjs::qjs::JS_GetGlobalObject(raw_ctx);
     let rc = if let Some(ud) = ctx.userdata::<ArgsAtomUd>() {
       rquickjs::qjs::JS_SetProperty(raw_ctx, global, ud.atom, arr)

@@ -17,7 +17,6 @@ workspace = true
 [dependencies]
 ferrijs = { workspace = true }
 ferrijs-bundle = { workspace = true }
-ferrijs-serde = { workspace = true }
 ferrijs-std = { workspace = true }
 ferrijs-expect = { workspace = true }
 ferrijs-test-runner = { workspace = true }

@@ -6,7 +6,7 @@ use super::registry::{
 use super::step::make_step_fn;
 use super::{
   Arc, Ctx, FixtureScope, Function, Object, Persistent, RefCell, Rest, ScriptError, TEST_SKIP_SENTINEL, TestHostBridge,
-  Value, as_function, serde_from_js, throw_named, throw_script_error,
+  Value, as_function, serde_from_js_as, throw_named, throw_script_error,
 };
 use ferrijs_test_runner::config::{RegExpPattern, Retries, RetryRule};
 use rquickjs::JsLifetime;
@@ -41,8 +41,7 @@ fn parse_details<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> Result<ParsedDetails, r
     let tags: Vec<String> = if let Some(s) = t.as_string() {
       vec![s.to_string()?]
     } else {
-      serde_from_js(ctx, t)
-        .map_err(|e| throw_script_error(ctx, &ScriptError::internal(format!("test details `tag`: {e}"))))?
+      serde_from_js_as(ctx, t, "test details `tag`")?
     };
     for tag in tags {
       out.annotations.push(CollectedAnnotation {
@@ -57,13 +56,9 @@ fn parse_details<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> Result<ParsedDetails, r
     && !a.is_null()
   {
     let list: Vec<serde_json::Value> = if a.is_array() {
-      serde_from_js(ctx, a)
-        .map_err(|e| throw_script_error(ctx, &ScriptError::internal(format!("test details `annotation`: {e}"))))?
+      serde_from_js_as(ctx, a, "test details `annotation`")?
     } else {
-      vec![
-        serde_from_js(ctx, a)
-          .map_err(|e| throw_script_error(ctx, &ScriptError::internal(format!("test details `annotation`: {e}"))))?,
-      ]
+      vec![serde_from_js_as(ctx, a, "test details `annotation`")?]
     };
     for ann in list {
       out.annotations.push(CollectedAnnotation {
@@ -126,8 +121,7 @@ fn lock_annotations<'js>(ctx: &Ctx<'js>, bag: &Object<'js>) -> Result<Vec<Collec
   let names: Vec<String> = if let Some(name) = lock.as_string() {
     vec![name.to_string()?]
   } else {
-    serde_from_js(ctx, lock)
-      .map_err(|e| throw_script_error(ctx, &ScriptError::internal(format!("test details `lock`: {e}"))))?
+    serde_from_js_as(ctx, lock, "test details `lock`")?
   };
   Ok(
     names
@@ -157,7 +151,7 @@ fn host_annotations<'js>(ctx: &Ctx<'js>, bag: &Object<'js>) -> rquickjs::Result<
       continue;
     }
     let refused = |message: String| throw_script_error(ctx, &ScriptError::internal(format!("`{name}`: {message}")));
-    let given = serde_from_js(ctx, given).map_err(|error| refused(error.to_string()))?;
+    let given = serde_from_js_as(ctx, given, &format!("`{name}`"))?;
     let read = host.read_detail(name, given).map_err(refused)?;
     annotations.extend(read.into_iter().map(|description| CollectedAnnotation {
       kind: "info".to_owned(),
@@ -908,12 +902,7 @@ fn make_each_fn<'js>(ctx: &Ctx<'js>, set: usize) -> rquickjs::Result<Function<'j
   Function::new(
     ctx.clone(),
     move |ctx: Ctx<'js>, rows: Value<'js>| -> rquickjs::Result<Function<'js>> {
-      let rows: Vec<serde_json::Value> = serde_from_js(&ctx, rows).map_err(|e| {
-        throw_script_error(
-          &ctx,
-          &ScriptError::internal(format!("test.each rows must be an array: {e}")),
-        )
-      })?;
+      let rows: Vec<serde_json::Value> = serde_from_js_as(&ctx, rows, "test.each rows must be an array")?;
       Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
@@ -966,12 +955,7 @@ fn make_hook_fn<'js>(ctx: &Ctx<'js>, kind: &'static str, fixture_set: usize) -> 
 fn make_use_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
   Function::new(ctx.clone(), |ctx: Ctx<'js>, bag: Value<'js>| -> rquickjs::Result<()> {
     may_declare(&ctx, || "test.use()".to_owned())?;
-    let options: serde_json::Value = serde_from_js(&ctx, bag).map_err(|e| {
-      throw_script_error(
-        &ctx,
-        &ScriptError::internal(format!("test.use options must be a plain object: {e}")),
-      )
-    })?;
+    let options: serde_json::Value = serde_from_js_as(&ctx, bag, "test.use options must be a plain object")?;
     if !options.is_object() {
       return Err(throw_script_error(
         &ctx,
@@ -1210,12 +1194,7 @@ fn make_describe_each_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>>
   Function::new(
     ctx.clone(),
     |ctx: Ctx<'js>, rows: Value<'js>| -> rquickjs::Result<Function<'js>> {
-      let rows: Vec<serde_json::Value> = serde_from_js(&ctx, rows).map_err(|e| {
-        throw_script_error(
-          &ctx,
-          &ScriptError::internal(format!("describe.each rows must be an array: {e}")),
-        )
-      })?;
+      let rows: Vec<serde_json::Value> = serde_from_js_as(&ctx, rows, "describe.each rows must be an array")?;
       Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {

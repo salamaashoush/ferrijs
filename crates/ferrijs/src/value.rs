@@ -346,8 +346,27 @@ pub fn parse_timeout_number_or_bag<'js>(
 ///
 /// An integer past `Number.MAX_SAFE_INTEGER` lands as a `BigInt` and
 /// bytes as a `Uint8Array`; see [`ferrijs_serde::to_value`].
+///
+/// # Errors
+///
+/// A `TypeError` (`cannot convert the value: ...`) when `value` does not serialize, and an
+/// `InternalError` (`out of memory`) when it does not fit into the realm's memory.
 pub fn serde_to_js<'js, T: Serialize>(ctx: &Ctx<'js>, value: &T) -> rquickjs::Result<Value<'js>> {
-  ferrijs_serde::to_value(ctx.clone(), value).map_err(|e| type_error(ctx, format!("cannot convert the value: {e}")))
+  ferrijs_serde::to_value(ctx.clone(), value).map_err(|error| {
+    let error = not_converted(ctx, "cannot convert the value", error);
+    if !error.is_exception() {
+      return error;
+    }
+    let thrown = ctx.catch();
+    let message = thrown.as_exception().and_then(rquickjs::Exception::message);
+    // No script runs in this, so a bare `null` is the engine without the memory for an error.
+    // An `InternalError` of its own cannot be caught, since it can come from the middle of
+    // anything. Here all that was made is let go of again, and the script may go on.
+    if thrown.is_null() || message.as_deref() == Some("out of memory") {
+      return throw_named(ctx, "InternalError", "out of memory");
+    }
+    ctx.throw(thrown)
+  })
 }
 
 /// Build a JS `Array<{ name, value }>` straight from name/value pairs
@@ -376,8 +395,38 @@ pub fn name_value_array_to_js<'js, S: AsRef<str>>(ctx: &Ctx<'js>, pairs: &[(S, S
 /// cycle handling all hold (covered by the ferrijs-serde test suite),
 /// so the option-bag call sites keep their prior semantics without our
 /// own hand-rolled walker.
+///
+/// # Errors
+///
+/// A `TypeError` (`invalid argument: ...`) when `value` does not have the shape of `T`. What a
+/// getter or a proxy of the script threw goes on as it was thrown.
 pub fn serde_from_js<'js, T: DeserializeOwned>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<T> {
-  ferrijs_serde::from_value(value).map_err(|e| type_error(ctx, format!("invalid argument: {e}")))
+  serde_from_js_as(ctx, value, "invalid argument")
+}
+
+/// [`serde_from_js`] whose `TypeError` begins with `what` was read: `the option \`retries\``.
+///
+/// # Errors
+///
+/// As [`serde_from_js`].
+pub fn serde_from_js_as<'js, T: DeserializeOwned>(
+  ctx: &Ctx<'js>,
+  value: Value<'js>,
+  what: &str,
+) -> rquickjs::Result<T> {
+  ferrijs_serde::from_value(value).map_err(|error| not_converted(ctx, what, error))
+}
+
+/// What a conversion failed with, thrown. An exception of the engine or of the script stays
+/// the one it is: the error of the conversion says only that there is one.
+fn not_converted(ctx: &Ctx<'_>, what: &str, error: ferrijs_serde::Error) -> rquickjs::Error {
+  use ferrijs_serde::err::CaughtError;
+  match error.catch(ctx) {
+    CaughtError::Exception(thrown) => ctx.throw(thrown.into_value()),
+    CaughtError::Value(thrown) => ctx.throw(thrown),
+    CaughtError::Message(message) => type_error(ctx, format!("{what}: {message}")),
+    CaughtError::Error(error) => type_error(ctx, format!("{what}: {error}")),
+  }
 }
 
 /// Deserialize an optional JS option bag straight into an options

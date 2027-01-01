@@ -336,3 +336,18 @@ async fn a_detail_that_the_host_refuses_fails_the_file_at_its_line() {
     assert!(error.contains("a.test.ts:3"), "{error}");
   }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_detail_that_cannot_be_read_says_why() {
+  for (details, why) in [
+    ("{ tag: 7 }", "test details `tag`: expected array, got number"),
+    ("{ lock: [7] }", "test details `lock`: [0]: expected string, got number"),
+    ("{ tools: { get saw() { throw new RangeError('mine') } } }", "mine"),
+  ] {
+    let spec = format!("import {{ test }} from 'ferrijs/test';\ntest('a', {details}, () => {{}});");
+    let error = Box::pin(run_in_workshop(&spec, CliOverrides::default()))
+      .await
+      .unwrap_err();
+    assert!(error.contains(why), "{details}: {error}");
+  }
+}

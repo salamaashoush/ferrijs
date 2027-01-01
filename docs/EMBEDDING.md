@@ -359,7 +359,10 @@ let total = vm_try!(vm => |ctx| {
   it, so no value is rounded; a `BigInt` converts back into any integer
   type that holds it. Bytes (`serialize_bytes`, as `serde_bytes` writes
   them) are a `Uint8Array`, and a `Uint8Array`, `Buffer` or
-  `ArrayBuffer` reads back as bytes.
+  `ArrayBuffer` reads back as bytes. What a getter of the script threw
+  goes on as it was thrown, and a value that does not fit into the realm
+  is `InternalError: out of memory`; `value::serde_from_js_as` names what
+  was read in the error of a wrong type.
 - `value::json_to_js` and `value::value_to_json` convert
   `serde_json::Value`, and stay correct when a dependency turns on
   `serde_json/arbitrary_precision`.
