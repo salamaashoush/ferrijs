@@ -827,6 +827,7 @@ version = "5.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
 dependencies = [
+ "parking",
  "pin-project-lite",
 ]
 
@@ -915,8 +916,6 @@ dependencies = [
 [[package]]
 name = "ferrijs-engine"
 version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a92840fb2049208fa5903ce7b3094b74648f4f29c35519d2dcb7ad836905b6e"
 dependencies = [
  "either",
  "ferrijs-engine-core",
@@ -926,8 +925,6 @@ dependencies = [
 [[package]]
 name = "ferrijs-engine-core"
 version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f5c1615677a35139bd1b292e72d95af3a55ed12ec9fdf2f9d6a1f2e676ed38b"
 dependencies = [
  "async-lock",
  "bytes",
@@ -941,8 +938,6 @@ dependencies = [
 [[package]]
 name = "ferrijs-engine-macro"
 version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb56d19de8a5d8dbe4b3e671385dbfd22bc6d321b9ddd73b965d1ab05f747ff3"
 dependencies = [
  "convert_case",
  "ferrijs-engine-core",
@@ -956,8 +951,6 @@ dependencies = [
 [[package]]
 name = "ferrijs-engine-sys"
 version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f73e4b36b708757837ec0c372ec348923b9833486307439f50b38eab0eebf0f9"
 dependencies = [
  "cc",
 ]
@@ -2921,6 +2914,12 @@ dependencies = [
  "libc",
  "winapi",
 ]
+
+[[package]]
+name = "parking"
+version = "2.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
 
 [[package]]
 name = "parking_lot"
