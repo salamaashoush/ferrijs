@@ -3,8 +3,8 @@ use std::cell::OnceCell;
 use std::ops::Deref;
 
 use rquickjs::{
-  Ctx, Exception, FromJs, Function, JsLifetime, Object, Result, Value, atom::PredefinedAtom, function::Constructor,
-  runtime::UserDataGuard,
+  Ctx, Exception, FromJs, Function, JsLifetime, Object, Result, UserDataGuard, Value, atom::PredefinedAtom,
+  function::Constructor,
 };
 
 #[derive(JsLifetime)]

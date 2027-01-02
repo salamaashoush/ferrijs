@@ -144,7 +144,7 @@ impl State {
   }
 }
 
-pub(crate) fn state<'a>(ctx: &'a Ctx<'_>) -> Result<rquickjs::runtime::UserDataGuard<'a, State>> {
+pub(crate) fn state<'a>(ctx: &'a Ctx<'_>) -> Result<rquickjs::UserDataGuard<'a, State>> {
   ctx
     .userdata::<State>()
     .ok_or_else(|| Exception::throw_internal(ctx, "Intl is not installed on this realm"))

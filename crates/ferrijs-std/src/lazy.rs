@@ -272,7 +272,7 @@ pub fn ensure_all(ctx: &Ctx<'_>) -> Result<()> {
   Ok(())
 }
 
-fn lazy<'a>(ctx: &'a Ctx<'_>) -> Result<rquickjs::runtime::UserDataGuard<'a, Lazy>> {
+fn lazy<'a>(ctx: &'a Ctx<'_>) -> Result<rquickjs::UserDataGuard<'a, Lazy>> {
   ctx
     .userdata::<Lazy>()
     .ok_or_else(|| rquickjs::Exception::throw_internal(ctx, "lazy globals are not set up on this realm"))

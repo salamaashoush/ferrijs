@@ -17,7 +17,7 @@ use ferrijs_expect::{
 };
 use ferrijs_std::utils::raw::{Id, Name};
 use ferrijs_std::utils::userdata::keep;
-use rquickjs::runtime::UserDataGuard;
+use rquickjs::UserDataGuard;
 use rquickjs::{
   Array, Class, Ctx, Function, IntoJs, JsLifetime, Object, Persistent, Value, class::Trace, function::Opt,
 };
