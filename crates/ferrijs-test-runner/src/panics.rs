@@ -4,6 +4,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -83,6 +84,7 @@ fn install_hook() {
       let mut stack = info.location().map_or_default(|at| format!("at {at}"));
       let frames = own_frames(
         &std::backtrace::Backtrace::force_capture().to_string(),
+        &std::env::current_dir().unwrap_or_default(),
         crate::model::is_library_source,
       );
       if !frames.is_empty() {
@@ -96,8 +98,9 @@ fn install_hook() {
 
 /// The frames of `backtrace` that are the suite's: not those of the runner, of a dependency
 /// or of the standard library, which are the same for every panic and bury the one that
-/// matters.
-fn own_frames(backtrace: &str, is_library: impl Fn(&str) -> bool) -> String {
+/// matters. A frame that has lost the name of its crate, such as `{async_fn#0}`, goes by its
+/// file, which is told from `cwd` where it lies below.
+fn own_frames(backtrace: &str, cwd: &Path, is_library: impl Fn(&str) -> bool) -> String {
   const CODE: [&str; 6] = ["std::", "core::", "alloc::", "tokio::", "futures", "ferrijs_"];
   const FILES: [&str; 4] = ["/rustc/", "/.cargo/registry/", "/.cargo/git/", "/library/"];
   let mut own = String::new();
@@ -109,6 +112,10 @@ fn own_frames(backtrace: &str, is_library: impl Fn(&str) -> bool) -> String {
     let symbol = line.split_once(": ").map_or(line, |(_, symbol)| symbol);
     let code = symbol.trim_start_matches(['<', '&']);
     let path = place.trim_start().trim_start_matches("at ").replace('\\', "/");
+    let path = match path.strip_prefix("./") {
+      Some(below) => format!("{}/{below}", cwd.display()).replace('\\', "/"),
+      None => path,
+    };
     let is_foreign = CODE.iter().any(|root| code.starts_with(root))
       || FILES.iter().any(|root| path.contains(root))
       || is_library(&path)
@@ -151,9 +158,22 @@ mod tests {
    8: shop_tests::main
              at ./tests/cart.rs:1:1";
     assert_eq!(
-      own_frames(backtrace, |path| path.contains("acme-driver/")),
+      own_frames(backtrace, Path::new("/work"), |path| path.contains("acme-driver/")),
       "  shop::cart::total\n             at ./src/cart.rs:12:3\n  shop_tests::adds::{{closure}}\n             at ./tests/cart.rs:40:5"
     );
+  }
+
+  #[test]
+  fn a_frame_without_its_crate_goes_by_its_file() {
+    let backtrace = "\
+   0: {async_block#0}
+             at ./tests/cart.rs:40:5
+   1: {async_fn#0}<tokio::task::JoinHandle<()>>
+             at ./src/budget.rs:118:5";
+    let frames = |cwd: &str| own_frames(backtrace, Path::new(cwd), crate::model::is_library_source);
+    let suite = "  {async_block#0}\n             at ./tests/cart.rs:40:5";
+    assert_eq!(frames("/work/crates/ferrijs-test-runner"), suite);
+    assert!(frames("/work/shop").contains("./src/budget.rs"));
   }
 
   #[tokio::test]
