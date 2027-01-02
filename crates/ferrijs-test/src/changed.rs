@@ -1,12 +1,12 @@
 //! Which test files a change reaches, for `--only-changed`.
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ferrijs::modules::CJS_PREFIX;
 use ferrijs_bundle::CompiledModule;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
+
+use crate::imports::ImportGraph;
 
 /// The files that git says differ from `base` in the working copy that `within` is in, those
 /// it does not know yet among them. What is ignored is left out.
@@ -59,44 +59,18 @@ pub(crate) fn real_path(file: &Path) -> PathBuf {
 /// Those of `tests` that `changed` reaches: a file that changed itself, or that imports one,
 /// however far away. `bundle` is what all of them were compiled to.
 pub(crate) fn reached(tests: &[PathBuf], changed: &[PathBuf], bundle: &CompiledModule) -> Vec<PathBuf> {
-  let file_of = |id: &str| PathBuf::from(id.strip_prefix(CJS_PREFIX).unwrap_or(id));
-  let named: Vec<(&PathBuf, PathBuf)> = tests.iter().map(|test| (test, real_path(test))).collect();
-  // One entry is compiled under the name of the bundle.
-  let only = match named.as_slice() {
-    [(_, only)] => Some(only.clone()),
-    _ => None,
-  };
-  let mut importers: FxHashMap<PathBuf, Vec<PathBuf>> = FxHashMap::default();
-  let mut known: FxHashSet<PathBuf> = named.iter().map(|(_, real)| real.clone()).collect();
-  if let Some(graph) = &bundle.graph {
-    for (base, _, target) in graph.iter_edges() {
-      let importer = match &only {
-        Some(only) if base == bundle.module_name => only.clone(),
-        _ => file_of(base),
-      };
-      let target = file_of(target);
-      known.insert(target.clone());
-      importers.entry(target).or_default().push(importer);
-    }
-  }
+  let graph = ImportGraph::of(tests, bundle);
+  let importers = graph.importers();
+  let changed: Vec<&str> = changed.iter().filter_map(|file| file.to_str()).collect();
+  let is_known = |file: &str| importers.contains_key(file) || graph.entries.iter().any(|entry| entry == file);
 
   // An input that nothing imports, such as a `tsconfig.json`, is one of every file.
-  let inputs: FxHashSet<&PathBuf> = bundle.inputs.iter().map(|(file, _)| file).collect();
-  if changed
-    .iter()
-    .any(|file| inputs.contains(file) && !known.contains(file))
-  {
+  let inputs: FxHashSet<&str> = bundle.inputs.iter().filter_map(|(file, _)| file.to_str()).collect();
+  if changed.iter().any(|file| inputs.contains(file) && !is_known(file)) {
     return tests.to_vec();
   }
-  let mut reached: FxHashSet<PathBuf> = changed.iter().filter(|file| known.contains(*file)).cloned().collect();
-  let mut next: VecDeque<PathBuf> = reached.iter().cloned().collect();
-  while let Some(file) = next.pop_front() {
-    for importer in importers.get(&file).into_iter().flatten() {
-      if reached.insert(importer.clone()) {
-        next.push_back(importer.clone());
-      }
-    }
-  }
-  let is_reached = named.into_iter().filter(|(_, real)| reached.contains(real));
+  let reached = graph.reaching(changed);
+  let tests = tests.iter().zip(&graph.entries);
+  let is_reached = tests.filter(|(_, entry)| reached.contains(entry.as_str()));
   is_reached.map(|(test, _)| test.clone()).collect()
 }

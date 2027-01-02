@@ -131,6 +131,14 @@ fn run<'js>(ctx: &Ctx<'js>, id: &str, main: bool) -> rquickjs::Result<Value<'js>
   module.get("exports")
 }
 
+/// Whether the script `id` has begun to run and is not done.
+#[must_use]
+pub fn is_script_running(ctx: &Ctx<'_>, id: &str) -> bool {
+  let module = require::require_cache_object(ctx).and_then(|cache| cache.get::<_, Option<Object<'_>>>(script_path(id)));
+  let loaded = module.map(|module| module.map(|module| module.get::<_, bool>("loaded")));
+  matches!(loaded, Ok(Some(Ok(false))))
+}
+
 /// The `require` of the script `id`.
 fn require_for<'js>(ctx: &Ctx<'js>, id: &str, main: Option<&Object<'js>>) -> rquickjs::Result<Function<'js>> {
   let from = id.to_owned();

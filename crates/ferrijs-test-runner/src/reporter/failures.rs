@@ -102,6 +102,7 @@ mod tests {
   fn id(name: &str) -> TestId {
     TestId {
       root_path: None,
+      origin: None,
       repeat_each_index: 0,
       file: "tests/auth.spec.ts".into(),
       suite: None,

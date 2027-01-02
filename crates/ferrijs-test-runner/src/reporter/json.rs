@@ -371,7 +371,7 @@ fn json_error(failure: &crate::model::TestFailure, test_id: Option<&crate::model
     .and_then(base::parse_error_location)
     .or_else(|| {
       test_id.map(|id| base::ErrorLocation {
-        file: id.file.clone(),
+        file: id.source_file().to_owned(),
         line: id.line.unwrap_or(0),
         column: id.column.unwrap_or(0),
       })

@@ -113,7 +113,7 @@ impl PerfettoReporter {
     if let Some(line) = id.line {
       args.insert(
         "location".into(),
-        self.location(&id.file, line, id.column.unwrap_or(0)).into(),
+        self.location(id.source_file(), line, id.column.unwrap_or(0)).into(),
       );
     }
     // The file leads the title path; what follows is the describes and
@@ -540,6 +540,7 @@ mod tests {
     TestOutcome {
       test_id: TestId {
         root_path: None,
+        origin: None,
         repeat_each_index: 0,
         file: "tests/a.test.ts".into(),
         suite: None,

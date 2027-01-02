@@ -4,12 +4,12 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ferrijs::modules::{CJS_PREFIX, ModuleTime};
+use ferrijs::modules::ModuleTime;
 use ferrijs_bundle::{CompiledModule, GraphCompileStats};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 
-use crate::changed::real_path;
+use crate::imports::ImportGraph;
 
 /// How many modules and packages of a file are named.
 const SLOWEST: usize = 20;
@@ -122,26 +122,6 @@ fn slowest_first<T>(items: &mut [T], of: impl Fn(&T) -> (f64, &str)) {
   });
 }
 
-struct Graph {
-  imports: FxHashMap<String, Vec<String>>,
-}
-
-impl Graph {
-  /// `entry` and all that it leads to.
-  fn reach<'a>(&'a self, entry: &'a str) -> FxHashSet<&'a str> {
-    let mut reached = FxHashSet::from_iter([entry]);
-    let mut next = vec![entry];
-    while let Some(id) = next.pop() {
-      for target in self.imports.get(id).into_iter().flatten() {
-        if reached.insert(target) {
-          next.push(target);
-        }
-      }
-    }
-    reached
-  }
-}
-
 /// Put together what the bundler and the engine say of `tests`, which `bundle` was made of.
 pub(crate) fn report(
   tests: &[PathBuf],
@@ -150,30 +130,8 @@ pub(crate) fn report(
   stats: &GraphCompileStats,
   times: &[ModuleTime],
 ) -> LoadReport {
-  let entries: Vec<String> = tests
-    .iter()
-    .map(|test| real_path(test).to_string_lossy().into_owned())
-    .collect();
-  // One entry is compiled under the name of the bundle. Of more, that is a list of them.
-  let own_name = |id: &str| {
-    let id = id.strip_prefix(CJS_PREFIX).unwrap_or(id);
-    match entries.as_slice() {
-      [only] if id == bundle.module_name => only.clone(),
-      _ => id.to_owned(),
-    }
-  };
-  let mut graph = Graph {
-    imports: FxHashMap::default(),
-  };
-  if let Some(edges) = &bundle.graph {
-    for (base, _, target) in edges.iter_edges() {
-      let (base, target) = (own_name(base), own_name(target));
-      // A script is reached through the module that stands for it.
-      if base != target {
-        graph.imports.entry(base).or_default().push(target);
-      }
-    }
-  }
+  let graph = ImportGraph::of(tests, bundle);
+  let own_name = |id: &str| graph.name(id).to_owned();
 
   let mut modules: FxHashMap<String, ModuleLoad> = FxHashMap::default();
   let mut module = |id: &str| -> String {
@@ -222,7 +180,7 @@ pub(crate) fn report(
   // The list of the entries is nobody's.
   modules.remove(&bundle.module_name);
 
-  let files = tests.iter().zip(&entries);
+  let files = tests.iter().zip(&graph.entries);
   let files = files
     .map(|(file, entry)| file_load(file, &graph.reach(entry), &modules))
     .collect();

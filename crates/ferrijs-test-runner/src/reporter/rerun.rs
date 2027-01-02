@@ -41,7 +41,14 @@ impl Reporter for RerunReporter {
     if let ReporterEvent::TestFinished { outcome } = event
       && crate::model::outcome_kind(&[outcome.status], outcome.expected_status) == TestOutcomeKind::Unexpected
     {
-      self.failed.push(outcome.test_id.file_location());
+      let id = &outcome.test_id;
+      // At the place of one from a module there is a test of each file that has it.
+      let named = if id.origin.is_some() {
+        id.full_name()
+      } else {
+        id.file_location()
+      };
+      self.failed.push(named);
     }
   }
 
@@ -96,6 +103,7 @@ mod tests {
     Arc::new(TestOutcome {
       test_id: TestId {
         root_path: None,
+        origin: None,
         repeat_each_index: 0,
         file: "tests/a.spec.ts".into(),
         suite: None,

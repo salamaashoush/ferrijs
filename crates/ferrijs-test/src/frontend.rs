@@ -13,7 +13,7 @@ use ferrijs::js::{Ctx, Object, Value};
 use ferrijs::modules::{ModuleRegistry, NativeModule};
 use ferrijs::{ConsoleEntry, ConsoleLevel, ConsoleOptions, ConsoleSink, Extension, ScriptError};
 use ferrijs_bundle::{Bundler, BundlerOptions, BytecodeCache, CompileJob, CompiledModule};
-use ferrijs_test_runner::config::{ProjectConfig, TestConfig};
+use ferrijs_test_runner::config::{ProjectConfig, TestConfig, TestLocation};
 use ferrijs_test_runner::discovery::{FileFilter, FileMatcher};
 use ferrijs_test_runner::git_ignore::GitIgnore;
 use ferrijs_test_runner::model::{TestInfo, TestPlan};
@@ -875,7 +875,14 @@ impl JsFrontend {
     }
     if !overrides.test_files.is_empty() {
       let named = FileFilter::new(&overrides.test_files, cwd);
-      files.retain(|file| named.matches(file));
+      // A line of no test file may be one of a module, which any of them may import.
+      let is_of_a_test_file = |location: &TestLocation| {
+        let file = FileFilter::new(std::slice::from_ref(&location.file), cwd);
+        files.iter().any(|test| file.matches(test))
+      };
+      if overrides.locations.iter().all(is_of_a_test_file) {
+        files.retain(|file| named.matches(file));
+      }
     }
     if let Some(affected) = &overrides.affected_files {
       files.retain(|file| affected.contains(&ferrijs_test_runner::identity::comparable_path(file)));

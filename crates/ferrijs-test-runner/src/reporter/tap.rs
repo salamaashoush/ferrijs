@@ -201,6 +201,7 @@ mod tests {
       outcome: Arc::new(TestOutcome {
         test_id: TestId {
           root_path: None,
+          origin: None,
           repeat_each_index: 0,
           file: "spec.ts".into(),
           suite: None,

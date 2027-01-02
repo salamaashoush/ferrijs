@@ -49,6 +49,7 @@ pub(crate) struct TestReg {
   pub(crate) file: String,
   pub(crate) line: u32,
   pub(crate) col: u32,
+  pub(crate) called_at: Option<(String, u32, u32)>,
 }
 
 pub(crate) struct SuiteReg {
@@ -373,6 +374,8 @@ pub(crate) fn with_test_registry<R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut TestRegis
 
 // ── Location capture ─────────────────────────────────────────────────
 
+type Position = (String, u32, u32);
+
 /// Bundled-output `(file, line, col)` of the innermost JS frame in a fresh
 /// stack trace — the user's registration call site. The glue remaps the
 /// position to the original `.ts`/`.js` via the bundle's source map (or staged
@@ -382,6 +385,32 @@ pub(super) fn capture_location(ctx: &Ctx<'_>) -> (String, u32, u32) {
     return (String::new(), 0, 0);
   }
   super::call_site::capture_frame(ctx).unwrap_or_else(|| (String::new(), 0, 0))
+}
+
+/// The position of the calling code, and where in the module that is being loaded it was
+/// called from, if that is another.
+pub(super) fn capture_call(ctx: &Ctx<'_>) -> (Position, Option<Position>) {
+  if is_planned(ctx) {
+    return (Position::default(), None);
+  }
+  let mut frames = super::call_site::capture_frames(ctx);
+  // A module runs on a stack of its own, but a script on that of who requires it.
+  let script = frames
+    .iter()
+    .position(|(file, ..)| ferrijs::modules::is_script_running(ctx, file));
+  frames.truncate(script.map_or(frames.len(), |script| script + 1));
+  let module = frames.last().map_or_default(|(file, ..)| file.clone());
+  let mut frames = frames.into_iter();
+  let position = frames.next().unwrap_or_default();
+  let called_at = (position.0 != module).then(|| frames.find(|(file, ..)| *file == module));
+  (position, called_at.flatten())
+}
+
+/// The position in the module whose loading the calling code is part of: where that module
+/// declares something itself, or calls a function of another that does.
+pub(super) fn capture_module(ctx: &Ctx<'_>) -> Position {
+  let (position, called_at) = capture_call(ctx);
+  called_at.unwrap_or(position)
 }
 
 // ── Fixture inference ────────────────────────────────────────────────

@@ -17,6 +17,17 @@ pub use crate::scope::{EachHook, Grouping, Hooks, ScopeLifetime, SuiteScope};
 
 // ── Test Identity ──
 
+/// Where a test stands that a test file has from a module it imports.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct Origin {
+  /// The module. [`TestId::line`] and [`TestId::column`] are in it.
+  pub file: String,
+  /// The line and the column where the test file calls the function that declares the test.
+  /// `None` for a test at the top of the module.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub called_at: Option<(usize, usize)>,
+}
+
 /// Globally unique test identifier.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct TestId {
@@ -34,9 +45,17 @@ pub struct TestId {
   /// and invocations, so identity ([`Self::stable_id`]) hashes this
   /// instead. `None` until [`TestPlan::anchor`] has run.
   pub root_path: Option<String>,
+  /// Where it stands, if not in `file`.
+  pub origin: Option<Arc<Origin>>,
 }
 
 impl TestId {
+  /// The file that [`Self::line`] is in. [`Self::file`] is the one the test belongs to.
+  #[must_use]
+  pub fn source_file(&self) -> &str {
+    self.origin.as_ref().map_or(&self.file, |origin| &origin.file)
+  }
+
   /// Stable full name for display.
   ///
   /// Rendered from [`Self::title_path`], so what a reporter prints and
@@ -69,8 +88,8 @@ impl TestId {
   #[must_use]
   pub fn file_location(&self) -> String {
     match self.line {
-      Some(line) => format!("{}:{}", self.file, line),
-      None => self.file.clone(),
+      Some(line) => format!("{}:{}", self.source_file(), line),
+      None => self.source_file().to_owned(),
     }
   }
 
@@ -806,6 +825,7 @@ impl TestInfo {
     Self {
       test_id: TestId {
         root_path: None,
+        origin: None,
         repeat_each_index: 0,
         file: String::new(),
         suite: None,

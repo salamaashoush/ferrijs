@@ -43,7 +43,7 @@ impl Style {
   }
 
   /// `[project] › file:line:column › suite › name @tag`, Playwright's
-  /// `formatTestTitle`.
+  /// `formatTestTitle`. A test from another module has the place in that after its file.
   #[must_use]
   pub fn title(&self, outcome: &TestOutcome) -> String {
     let tags = api::tags(&outcome.annotations);
@@ -58,6 +58,10 @@ impl Style {
       let _ = write!(title, "[{project}] › ");
     }
     title += &id.file;
+    if let Some(origin) = &id.origin {
+      title += " › ";
+      title += &origin.file;
+    }
     if let Some(line) = id.line {
       let _ = write!(title, ":{line}");
       // Gherkin names no columns.

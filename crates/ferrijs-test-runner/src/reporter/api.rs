@@ -714,7 +714,7 @@ fn identified(root: &Path, project_name: &str, id: &TestId, noted: &[TestAnnotat
       .chain(titles.iter().cloned())
       .collect(),
     location: Location {
-      file: relative(root, &id.file),
+      file: relative(root, id.source_file()),
       line: id.line.unwrap_or(0),
       column: id.column.unwrap_or(0),
     },
@@ -820,7 +820,7 @@ pub fn error(failure: &TestFailure, test_id: Option<&TestId>) -> ReportedError {
     .and_then(base::parse_error_location)
     .or_else(|| {
       test_id.map(|id| base::ErrorLocation {
-        file: id.file.clone(),
+        file: id.source_file().to_owned(),
         line: id.line.unwrap_or(0),
         column: id.column.unwrap_or(0),
       })
@@ -938,6 +938,7 @@ mod tests {
       prepare: None,
       id: TestId {
         root_path: None,
+        origin: None,
         repeat_each_index: 0,
         file: file.into(),
         suite: suite.map(str::to_string),

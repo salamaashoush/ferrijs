@@ -1,7 +1,7 @@
 use super::registry::{
   CollectedAnnotation, CollectedSuiteMode, FileAnnotationReg, FileConfigureReg, FileUseReg, FixtureBox, FixtureReg,
-  ModifierReg, SuiteReg, TestHookReg, TestReg, TestRegistry, TestRegistryUserData, capture_location, destructured_keys,
-  requests, with_test_registry,
+  ModifierReg, SuiteReg, TestHookReg, TestReg, TestRegistry, TestRegistryUserData, capture_call, capture_location,
+  capture_module, destructured_keys, requests, with_test_registry,
 };
 use super::step::make_step_fn;
 use super::{
@@ -193,16 +193,19 @@ fn parse_registration<'js>(ctx: &Ctx<'js>, args: &[Value<'js>]) -> Result<Regist
   Ok(Registration { title, details, body })
 }
 
-/// Refuse `what` in a realm that runs no tests, as Playwright does outside of a test file:
-/// it would be declared, and never heard of again.
+/// Refuse `what` in a realm that runs no tests, as Playwright does outside of a test file, and
+/// while a test runs: it would be declared, and never heard of again.
 fn may_declare(ctx: &Ctx<'_>, what: impl FnOnce() -> String) -> rquickjs::Result<()> {
-  if !with_test_registry(ctx, |r| r.runs_no_tests).map_err(|e| throw_script_error(ctx, &e))? {
+  let (runs_no_tests, in_a_test) =
+    with_test_registry(ctx, |r| (r.runs_no_tests, r.current.is_some())).map_err(|e| throw_script_error(ctx, &e))?;
+  let why = if runs_no_tests {
+    "where no tests are run; it belongs in a test file"
+  } else if in_a_test {
+    "while a test is running; it belongs at the top level of a test file, or of a module that one imports"
+  } else {
     return Ok(());
-  }
-  let message = format!(
-    "{} was called where no tests are run; it belongs in a test file",
-    what()
-  );
+  };
+  let message = format!("{} was called {why}", what());
   Err(throw_script_error(ctx, &ScriptError::internal(message)))
 }
 
@@ -225,7 +228,7 @@ fn push_test<'js>(
     ));
   }
   may_declare(ctx, || format!("test(\"{}\")", reg.title))?;
-  let (file, line, col) = capture_location(ctx);
+  let ((file, line, col), called_at) = capture_call(ctx);
   let requested = requests(ctx, &reg.body);
   let saved = Persistent::save(ctx, reg.body);
   let mut annotations = extra.to_vec();
@@ -247,6 +250,7 @@ fn push_test<'js>(
       file,
       line,
       col,
+      called_at,
     });
   })
   .map_err(|e| throw_script_error(ctx, &e))
@@ -309,7 +313,7 @@ fn modifier_call<'js>(
   let reason = modifier_description(args);
 
   if let Some(func) = callback {
-    let (file, line, col) = capture_location(ctx);
+    let (file, line, col) = capture_module(ctx);
     let requested = requests(ctx, &func);
     let saved = Persistent::save(ctx, func);
     return with_test_registry(ctx, |r| {
@@ -334,7 +338,7 @@ fn modifier_call<'js>(
     return Ok(());
   }
   let annotation = modifier_annotation(kind, reason);
-  let (file, line, col) = capture_location(ctx);
+  let (file, line, col) = capture_module(ctx);
   with_test_registry(ctx, |r| match r.describe_stack.last().copied() {
     Some(idx) => r.suites[idx].annotations.push(annotation),
     None => r.file_annotations.push(FileAnnotationReg {
@@ -931,7 +935,7 @@ fn make_hook_fn<'js>(ctx: &Ctx<'js>, kind: &'static str, fixture_set: usize) -> 
           &ScriptError::internal(format!("test.{kind} has no function body")),
         )
       })?;
-      let (file, line, col) = capture_location(&ctx);
+      let (file, line, col) = capture_module(&ctx);
       let requested = requests(&ctx, &func);
       let saved = Persistent::save(&ctx, func);
       with_test_registry(&ctx, |r| {
@@ -962,7 +966,7 @@ fn make_use_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
         &ScriptError::internal("test.use options must be a plain object".to_string()),
       ));
     }
-    let (file, line, col) = capture_location(&ctx);
+    let (file, line, col) = capture_module(&ctx);
     with_test_registry(&ctx, |r| match r.describe_stack.last().copied() {
       Some(idx) => merge_use(&mut r.suites[idx].use_options, &options),
       None => r.file_use.push(FileUseReg {
@@ -1235,6 +1239,7 @@ fn make_describe_configure_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<
   Function::new(
     ctx.clone(),
     |ctx: Ctx<'js>, opts: Object<'js>| -> rquickjs::Result<()> {
+      may_declare(&ctx, || "test.describe.configure()".to_owned())?;
       let mode = match opts.get::<_, String>("mode") {
         Ok(m) => Some(match m.as_str() {
           "serial" => CollectedSuiteMode::Serial,
@@ -1253,7 +1258,7 @@ fn make_describe_configure_fn<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<
       let timeout_ms = opts.get::<_, f64>("timeout").ok().map(crate::convert::f64_to_u64);
       let mut annotations = lock_annotations(&ctx, &opts)?;
       annotations.extend(host_annotations(&ctx, &opts)?);
-      let (file, line, col) = capture_location(&ctx);
+      let (file, line, col) = capture_module(&ctx);
       with_test_registry(&ctx, |r| {
         if let Some(idx) = r.describe_stack.last().copied() {
           let s = &mut r.suites[idx];

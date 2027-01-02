@@ -584,6 +584,7 @@ mod tests {
     Arc::new(TestOutcome {
       test_id: TestId {
         root_path: None,
+        origin: None,
         repeat_each_index: 0,
         file: "tests/checkout.spec.ts".into(),
         suite: Some("Checkout".into()),

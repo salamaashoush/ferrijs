@@ -222,7 +222,7 @@ pub fn filter_by_test_ids(plan: &mut TestPlan, project: &str, ids: &[String]) {
 }
 
 /// Keep only the tests declared at one of `locations` (`file:line`
-/// arguments). The file is compared as a resolved path, so `./a.spec.ts`
+/// arguments), or by a function of another module that is called there. The file is compared as a resolved path, so `./a.spec.ts`
 /// and `a.spec.ts` name the same file; a column, when both sides have one,
 /// must match too.
 pub fn filter_by_locations(plan: &mut TestPlan, locations: &[crate::config::TestLocation]) {
@@ -236,22 +236,24 @@ pub fn filter_by_locations(plan: &mut TestPlan, locations: &[crate::config::Test
       )
     })
     .collect();
+  let mut paths = crate::identity::ComparablePaths::default();
+  let mut is_wanted = |file: &str, at: (Option<usize>, Option<usize>)| {
+    let file = paths.of(Path::new(file));
+    wanted.iter().any(|(path, line, column)| {
+      *path == file
+        && at.0 == Some(*line)
+        && match (column, at.1) {
+          (Some(want), Some(have)) => *want == have,
+          _ => true,
+        }
+    })
+  };
   for suite in &mut plan.suites {
-    let file = crate::identity::comparable_path(Path::new(&suite.file));
     suite.tests.retain(|test| {
-      let test_file = if test.id.file == suite.file {
-        file.clone()
-      } else {
-        crate::identity::comparable_path(Path::new(&test.id.file))
-      };
-      wanted.iter().any(|(path, line, column)| {
-        *path == test_file
-          && test.id.line == Some(*line)
-          && match (column, test.id.column) {
-            (Some(want), Some(have)) => *want == have,
-            _ => true,
-          }
-      })
+      let id = &test.id;
+      let called_at = id.origin.as_ref().and_then(|origin| origin.called_at);
+      is_wanted(id.source_file(), (id.line, id.column))
+        || called_at.is_some_and(|(line, column)| is_wanted(&id.file, (Some(line), Some(column))))
     });
   }
   plan.suites.retain(|s| !s.tests.is_empty());
@@ -666,6 +668,26 @@ impl FileFilter {
       },
     })
   }
+}
+
+/// Keep only the suites whose file `files` names, and the tests from a module that one of
+/// `locations` does.
+pub fn filter_by_named_files(plan: &mut TestPlan, files: &FileFilter, locations: &[crate::config::TestLocation]) {
+  let mut paths = crate::identity::ComparablePaths::default();
+  let modules: Vec<std::path::PathBuf> = locations
+    .iter()
+    .map(|location| crate::identity::comparable_path(Path::new(&location.file)))
+    .collect();
+  plan.suites.retain_mut(|suite| {
+    if !files.matches(&paths.of(Path::new(&suite.file))) {
+      suite.tests.retain(|test| {
+        let origin = test.id.origin.as_ref();
+        origin.is_some_and(|origin| modules.contains(&paths.of(Path::new(&origin.file))))
+      });
+    }
+    !suite.tests.is_empty()
+  });
+  plan.total_tests = plan.suites.iter().map(|s| s.tests.len()).sum();
 }
 
 /// Keep only the suites whose file `keep` accepts.

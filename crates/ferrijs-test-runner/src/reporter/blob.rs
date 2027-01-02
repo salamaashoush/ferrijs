@@ -171,6 +171,8 @@ pub struct WireTestId {
   /// from. Absent in a blob written by an older build.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub root_path: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub origin: Option<crate::model::Origin>,
 }
 
 /// Every field of a [`TestOutcome`]. A merged report is rebuilt from
@@ -327,6 +329,7 @@ impl From<&TestId> for WireTestId {
       column: id.column,
       repeat_each_index: id.repeat_each_index,
       root_path: id.root_path.clone(),
+      origin: id.origin.as_deref().cloned(),
     }
   }
 }
@@ -341,6 +344,7 @@ impl From<WireTestId> for TestId {
       column: w.column,
       repeat_each_index: w.repeat_each_index,
       root_path: w.root_path,
+      origin: w.origin.map(Arc::new),
     }
   }
 }
@@ -1289,6 +1293,7 @@ mod tests {
     TestOutcome {
       test_id: TestId {
         root_path: None,
+        origin: None,
         repeat_each_index: 0,
         file: "a.spec.ts".into(),
         suite: Some("a.spec.ts::group".into()),

@@ -302,9 +302,9 @@ impl JUnitReporter {
           kind: "FAILURE".to_string(),
           message: format!(
             "{}:{}:{} {}",
-            std::path::Path::new(&id.file)
+            std::path::Path::new(id.source_file())
               .file_name()
-              .map_or_else(|| id.file.clone(), |n| n.to_string_lossy().into_owned()),
+              .map_or_else(|| id.source_file().to_owned(), |n| n.to_string_lossy().into_owned()),
             id.line.unwrap_or(0),
             id.column.unwrap_or(0),
             id.name

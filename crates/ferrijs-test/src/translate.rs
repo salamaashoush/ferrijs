@@ -18,11 +18,12 @@ use crate::test_api::{
 };
 use ferrijs_test_runner::config::{Retries, TestConfig};
 use ferrijs_test_runner::model::{
-  ExpectedStatus, HookDef, HookFn, HookKind, Prepare, SuiteDef, SuiteHookFn, SuiteMode, TestAnnotation, TestCase,
-  TestFailure, TestFn, TestId, TestInfo, TestModifiers, TestPlan, TestPlanBuilder,
+  ExpectedStatus, HookDef, HookFn, HookKind, Origin, Prepare, SuiteDef, SuiteHookFn, SuiteMode, TestAnnotation,
+  TestCase, TestFailure, TestFn, TestId, TestInfo, TestModifiers, TestPlan, TestPlanBuilder,
 };
 
 use crate::frontend::{ScriptSource, TsTestSource};
+use crate::imports::ImportGraph;
 use ferrijs_test_runner::host::{InfoBridge, TestWorldData, static_annotation_pairs};
 
 /// The files that positions in a bundle are of, by the paths reports name them with.
@@ -66,12 +67,96 @@ impl<'a> Sources<'a> {
   }
 }
 
-/// Where something that applies to tests was declared. At the top of a file it is for the
-/// tests of that file alone, though one bundle holds many.
-#[derive(PartialEq, Eq, Hash)]
+/// Where something that applies to tests was declared. At the top of a test file it is for the
+/// tests of that file alone, though one bundle holds many, and at the top of another module for
+/// those of each test file that imports it.
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Declared {
   In(String),
   Suite(usize),
+}
+
+/// The test files that what is declared while a module is loaded is for.
+struct Importers<'a> {
+  sources: &'a Sources<'a>,
+  graph: ImportGraph<'a>,
+  /// The test files as [`Sources`] names them, and the place of each among them.
+  shown: FxHashMap<String, (usize, String)>,
+  known: RefCell<FxHashMap<String, Rc<[String]>>>,
+}
+
+impl<'a> Importers<'a> {
+  fn of(source: &'a TsTestSource, sources: &'a Sources<'a>) -> Self {
+    let graph = ImportGraph::of(&source.files, &source.bundle);
+    let mut shown: FxHashMap<String, (usize, String)> = FxHashMap::default();
+    for test in &source.collected.tests {
+      let (file, line, col) = declared_at(test);
+      let name = graph.name(file);
+      if !shown.contains_key(name)
+        && let Some(file) = sources.file(file, line, col)
+      {
+        shown.insert(name.to_owned(), (0, file));
+      }
+    }
+    let shown = graph.entries.iter().enumerate().map(|(place, entry)| {
+      // Of one that declares no test itself, no position tells the name.
+      let file = shown.remove(entry).map(|(_, file)| file);
+      let file = file.unwrap_or_else(|| sources.shown(Path::new(entry)));
+      (entry.clone(), (place, file))
+    });
+    Self {
+      sources,
+      shown: shown.collect(),
+      graph,
+      known: RefCell::default(),
+    }
+  }
+
+  /// In the order of the test files. The module itself, if none of them is known to lead to it.
+  fn files(&self, file: &str, line: u32, col: u32) -> Rc<[String]> {
+    let module = self.graph.name(file);
+    if let Some(known) = self.known.borrow().get(module) {
+      return Rc::clone(known);
+    }
+    let mut files: Vec<&(usize, String)> = if let Some(entry) = self.shown.get(module) {
+      vec![entry]
+    } else {
+      let reaching = self.graph.reaching([module]);
+      reaching.into_iter().filter_map(|id| self.shown.get(id)).collect()
+    };
+    files.sort();
+    let mut files: Vec<String> = files.into_iter().map(|(_, file)| file.clone()).collect();
+    if files.is_empty() {
+      files.extend(self.sources.file(file, line, col));
+    }
+    let files: Rc<[String]> = files.into();
+    self.known.borrow_mut().insert(module.to_owned(), Rc::clone(&files));
+    files
+  }
+
+  /// Every test, once for each file that it is for, by the order of the files.
+  fn tests(&self, collected: &CollectedTests) -> Vec<(usize, String)> {
+    let places: FxHashMap<&str, usize> = self
+      .shown
+      .values()
+      .map(|(place, file)| (file.as_str(), *place))
+      .collect();
+    let mut tests: Vec<(usize, String)> = Vec::with_capacity(collected.tests.len());
+    for (index, test) in collected.tests.iter().enumerate() {
+      let (file, line, col) = declared_at(test);
+      tests.extend(self.files(file, line, col).iter().map(|file| (index, file.clone())));
+    }
+    tests.sort_by_key(|(_, file)| places.get(file.as_str()).copied().unwrap_or(usize::MAX));
+    tests
+  }
+}
+
+/// The position of a test in the module that was being loaded.
+fn declared_at(test: &CollectedTest) -> (&str, u32, u32) {
+  match &test.called_at {
+    Some((file, line, col)) => (file, *line, *col),
+    None => (&test.file, test.line, test.col),
+  }
 }
 
 /// What applies to the tests of a bundle, by where it was declared, so that a test finds
@@ -85,24 +170,29 @@ struct Scopes {
 }
 
 impl Scopes {
-  fn of(collected: &CollectedTests, sources: &Sources<'_>) -> Self {
+  fn of(collected: &CollectedTests, importers: &Importers<'_>) -> Self {
     let declared = |suite: Option<usize>, at: (&str, u32, u32)| match suite {
-      Some(suite) => Some(Declared::Suite(suite)),
-      None => sources.file(at.0, at.1, at.2).map(Declared::In),
+      Some(suite) => vec![Declared::Suite(suite)],
+      None => importers
+        .files(at.0, at.1, at.2)
+        .iter()
+        .cloned()
+        .map(Declared::In)
+        .collect(),
     };
     let mut scopes = Self {
       hooks: FxHashMap::default(),
       modifiers: FxHashMap::default(),
-      files: file_scopes(collected, sources),
+      files: file_scopes(collected, importers),
       plain: FileScope::default(),
     };
     for (index, hook) in collected.hooks.iter().enumerate() {
-      if let Some(declared) = declared(hook.suite, (&hook.file, hook.line, hook.col)) {
+      for declared in declared(hook.suite, (&hook.file, hook.line, hook.col)) {
         scopes.hooks.entry(declared).or_default().push(index);
       }
     }
     for (index, modifier) in collected.modifiers.iter().enumerate() {
-      if let Some(declared) = declared(modifier.suite, (&modifier.file, modifier.line, modifier.col)) {
+      for declared in declared(modifier.suite, (&modifier.file, modifier.line, modifier.col)) {
         scopes.modifiers.entry(declared).or_default().push(index);
       }
     }
@@ -178,28 +268,31 @@ struct FileScope {
   annotations: Vec<CollectedAnnotation>,
 }
 
-fn file_scopes(collected: &CollectedTests, sources: &Sources<'_>) -> FxHashMap<String, FileScope> {
+fn file_scopes(collected: &CollectedTests, importers: &Importers<'_>) -> FxHashMap<String, FileScope> {
   let mut scopes: FxHashMap<String, FileScope> = FxHashMap::default();
   for a in &collected.file_annotations {
-    if let Some(file) = sources.file(&a.file, a.line, a.col) {
-      scopes.entry(file).or_default().annotations.push(a.annotation.clone());
+    for file in importers.files(&a.file, a.line, a.col).iter() {
+      scopes
+        .entry(file.clone())
+        .or_default()
+        .annotations
+        .push(a.annotation.clone());
     }
   }
   for u in &collected.file_use {
-    if let Some(file) = sources.file(&u.file, u.line, u.col) {
-      merge_bag(&mut scopes.entry(file).or_default().use_options, &u.options);
+    for file in importers.files(&u.file, u.line, u.col).iter() {
+      merge_bag(&mut scopes.entry(file.clone()).or_default().use_options, &u.options);
     }
   }
   for c in &collected.file_configure {
-    let Some(file) = sources.file(&c.file, c.line, c.col) else {
-      continue;
-    };
-    let scope = scopes.entry(file).or_default();
-    if let Some(mode) = &c.mode {
-      scope.mode = Some(lower_mode(mode));
+    for file in importers.files(&c.file, c.line, c.col).iter() {
+      let scope = scopes.entry(file.clone()).or_default();
+      if let Some(mode) = &c.mode {
+        scope.mode = Some(lower_mode(mode));
+      }
+      scope.retries = c.retries.clone().or_else(|| scope.retries.take());
+      scope.timeout_ms = c.timeout_ms.or(scope.timeout_ms);
     }
-    scope.retries = c.retries.clone().or_else(|| scope.retries.take());
-    scope.timeout_ms = c.timeout_ms.or(scope.timeout_ms);
   }
   scopes
 }
@@ -453,7 +546,7 @@ fn world_of(
     test_info: info,
     title: &id.name,
     title_path: &info.title_path,
-    file: &id.file,
+    file: id.source_file(),
     line: u32::try_from(id.line.unwrap_or(0)).unwrap_or(0),
     tags,
     expected_status,
@@ -650,7 +743,8 @@ struct Lowering<'a> {
   realm: Arc<Realm>,
   script_globals: &'static [&'static str],
   builder: TestPlanBuilder,
-  suites: FxHashMap<usize, Rc<Scope>>,
+  /// Of a module that two files have, one for each.
+  suites: FxHashMap<usize, Vec<Rc<Scope>>>,
   files: FxHashMap<String, Rc<Scope>>,
 }
 
@@ -700,16 +794,15 @@ impl<'a> Lowering<'a> {
     scope
   }
 
-  fn suite(&mut self, index: usize) -> Rc<Scope> {
-    if let Some(known) = self.suites.get(&index) {
+  fn suite(&mut self, index: usize, file: &str) -> Rc<Scope> {
+    let mut known = self.suites.get(&index).into_iter().flatten();
+    if let Some(known) = known.find(|scope| scope.file == file) {
       return Rc::clone(known);
     }
     let suite = &self.collected.suites[index];
-    let around = if let Some(parent) = suite.parent {
-      self.suite(parent)
-    } else {
-      let file = self.sources.file(&suite.file, suite.line, suite.col);
-      self.file(&file.unwrap_or_default())
+    let around = match suite.parent {
+      Some(parent) => self.suite(parent, file),
+      None => self.file(file),
     };
     let at = Declared::Suite(index);
     let mut path = around.path.clone();
@@ -744,37 +837,46 @@ impl<'a> Lowering<'a> {
       has_before_each: around.has_before_each || self.declares(&at, "beforeEach"),
       has_after_each: around.has_after_each || self.declares(&at, "afterEach"),
     });
-    self.suites.insert(index, Rc::clone(&scope));
+    self.suites.entry(index).or_default().push(Rc::clone(&scope));
     scope
   }
 
   fn hooks(&mut self) {
-    for (index, hook) in self.collected.hooks.iter().enumerate() {
-      let scope = match hook.suite {
-        Some(suite) => self.suite(suite),
-        None => match self.sources.file(&hook.file, hook.line, hook.col) {
-          Some(file) => self.file(&file),
-          None => continue,
-        },
-      };
-      let of_scope = || {
-        suite_hook(
-          Arc::clone(&self.realm),
-          index,
-          scope.file.clone(),
-          scope.settled_use.clone(),
-        )
-      };
-      self.builder.add_hook(HookDef {
-        suite_id: scope.id.clone(),
-        kind: match hook.kind.as_str() {
-          "beforeAll" => HookKind::BeforeAll(of_scope()),
-          "afterAll" => HookKind::AfterAll(of_scope()),
-          "beforeEach" => HookKind::BeforeEach(each_hook(index)),
-          _ => HookKind::AfterEach(each_hook(index)),
-        },
-      });
+    let mut declared: Vec<(usize, Declared)> = Vec::new();
+    for (at, hooks) in std::mem::take(&mut self.declared.hooks) {
+      declared.extend(hooks.iter().map(|hook| (*hook, at.clone())));
     }
+    declared.sort_by_key(|(hook, _)| *hook);
+    for (index, at) in declared {
+      // A scope without tests has none of its hooks either.
+      let scopes = match at {
+        Declared::Suite(suite) => self.suites.get(&suite).cloned().unwrap_or_default(),
+        Declared::In(file) => self.files.get(&file).cloned().into_iter().collect(),
+      };
+      for scope in scopes {
+        self.hook(index, &scope);
+      }
+    }
+  }
+
+  fn hook(&mut self, index: usize, scope: &Scope) {
+    let of_scope = || {
+      suite_hook(
+        Arc::clone(&self.realm),
+        index,
+        scope.file.clone(),
+        scope.settled_use.clone(),
+      )
+    };
+    self.builder.add_hook(HookDef {
+      suite_id: scope.id.clone(),
+      kind: match self.collected.hooks[index].kind.as_str() {
+        "beforeAll" => HookKind::BeforeAll(of_scope()),
+        "afterAll" => HookKind::AfterAll(of_scope()),
+        "beforeEach" => HookKind::BeforeEach(each_hook(index)),
+        _ => HookKind::AfterEach(each_hook(index)),
+      },
+    });
   }
 
   /// Why a test cannot run: it, or something that runs with it, asks for a fixture nobody
@@ -830,16 +932,25 @@ impl<'a> Lowering<'a> {
     needs
   }
 
-  fn test(&mut self, index: usize) -> anyhow::Result<()> {
+  /// Lower a test for `file`, which it belongs to.
+  fn test(&mut self, index: usize, file: String) -> anyhow::Result<()> {
     let test = &self.collected.tests[index];
-    let (file, line, column) = self
+    let (source, line, column) = self
       .sources
       .place(&test.file, test.line, test.col)
       .ok_or_else(|| anyhow::anyhow!("test `{}` has no source-mapped location", test.title))?;
     let scope = match test.suite {
-      Some(suite) => self.suite(suite),
+      Some(suite) => self.suite(suite, &file),
       None => self.file(&file),
     };
+    let origin = (source != file).then(|| {
+      let called = test.called_at.as_ref();
+      let called = called.and_then(|(file, line, col)| self.sources.place(file, *line, *col));
+      Arc::new(Origin {
+        file: source,
+        called_at: called.map(|(_, line, col)| (line as usize, col as usize)),
+      })
+    });
     let meta = resolve_meta(&scope, test);
     // The titles joined with `::`, the separator `TestId::title_path` splits on, so that a
     // nested `describe` stays its own segment for every consumer of the path.
@@ -854,6 +965,7 @@ impl<'a> Lowering<'a> {
       name: test.title.clone(),
       line: Some(line as usize),
       column: Some(column as usize),
+      origin,
       ..TestId::default()
     };
     let tags = meta.annotations.iter().filter_map(|annotation| match annotation {
@@ -990,11 +1102,15 @@ pub fn translate_tests(
   let collected = &*source.collected;
   validate_use_keys(config, collected)?;
   let sources = Sources::new(&source.bundle, cwd);
+  let importers = Importers::of(source, &sources);
+  let declared = Scopes::of(collected, &importers);
+  let tests = importers.tests(collected);
+  drop(importers);
   let cwd: Arc<Path> = Arc::from(cwd);
   let mut lowering = Lowering {
     collected,
     needs: FxHashMap::default(),
-    declared: Scopes::of(collected, &sources),
+    declared,
     sources,
     names: Names {
       collected,
@@ -1006,8 +1122,8 @@ pub fn translate_tests(
     suites: FxHashMap::default(),
     files: FxHashMap::default(),
   };
-  for index in 0..collected.tests.len() {
-    lowering.test(index)?;
+  for (index, file) in tests {
+    lowering.test(index, file)?;
   }
   lowering.hooks();
   for script in &source.scripts {

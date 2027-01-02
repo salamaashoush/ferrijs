@@ -29,6 +29,9 @@ pub struct ListRecord {
   pub file: String,
   pub line: Option<usize>,
   pub column: Option<usize>,
+  /// The module that `line` is in, if not `file`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub source_file: Option<String>,
   /// The file, each enclosing `describe` (or feature, rule and outline),
   /// then the test's own title.
   pub title_path: Vec<String>,
@@ -145,6 +148,7 @@ pub fn list_plan(plan: &TestPlan, project: &str, config: &TestConfig) -> Vec<Lis
           file: test.id.anchored_file().to_string(),
           line: test.id.line,
           column: test.id.column,
+          source_file: test.id.origin.as_ref().map(|origin| origin.file.clone()),
           title_path,
           tags,
           annotations,
@@ -409,6 +413,7 @@ mod tests {
         file: String::new(),
         line: None,
         column: None,
+        source_file: None,
         title_path: Vec::new(),
         tags: Vec::new(),
         annotations: Vec::new(),

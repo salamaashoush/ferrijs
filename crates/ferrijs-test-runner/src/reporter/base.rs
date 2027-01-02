@@ -267,7 +267,7 @@ pub fn failure_location(failure: &TestFailure, test_id: &TestId) -> ErrorLocatio
     .as_deref()
     .and_then(parse_error_location)
     .unwrap_or_else(|| ErrorLocation {
-      file: test_id.file.clone(),
+      file: test_id.source_file().to_owned(),
       line: test_id.line.unwrap_or(0),
       column: test_id.column.unwrap_or(0),
     })
@@ -817,6 +817,7 @@ mod tests {
     Arc::new(TestOutcome {
       test_id: TestId {
         root_path: None,
+        origin: None,
         repeat_each_index: 0,
         file: "spec.ts".into(),
         suite: None,

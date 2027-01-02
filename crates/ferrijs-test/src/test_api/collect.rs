@@ -25,6 +25,9 @@ pub struct CollectedTest {
   pub file: String,
   pub line: u32,
   pub col: u32,
+  /// Where the module that was being loaded called the function that declared it, if `file`
+  /// is of another.
+  pub called_at: Option<(String, u32, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +213,23 @@ pub(crate) async fn count_registered(vm: &ferrijs::VmHandle) -> Result<(usize, u
   .await?
 }
 
+fn collected_test(t: &super::registry::TestReg) -> CollectedTest {
+  CollectedTest {
+    title: t.title.clone(),
+    suite: t.suite,
+    annotations: t.annotations.clone(),
+    timeout_ms: t.timeout_ms,
+    retries: t.retries.clone(),
+    requested: t.requested.clone(),
+    fixture_set: t.fixture_set,
+    has_each_arg: t.each_arg.is_some(),
+    file: t.file.clone(),
+    line: t.line,
+    col: t.col,
+    called_at: t.called_at.clone(),
+  }
+}
+
 /// Snapshot the registry after the bundled test module evaluated.
 ///
 /// # Errors
@@ -218,23 +238,7 @@ pub(crate) async fn count_registered(vm: &ferrijs::VmHandle) -> Result<(usize, u
 pub async fn collect_tests(vm: &ferrijs::VmHandle) -> Result<CollectedTests, ScriptError> {
   ferrijs::vm_with!(vm => |ctx| {
     with_test_registry(&ctx, |r| CollectedTests {
-      tests: r
-        .tests
-        .iter()
-        .map(|t| CollectedTest {
-          title: t.title.clone(),
-          suite: t.suite,
-          annotations: t.annotations.clone(),
-          timeout_ms: t.timeout_ms,
-          retries: t.retries.clone(),
-          requested: t.requested.clone(),
-          fixture_set: t.fixture_set,
-          has_each_arg: t.each_arg.is_some(),
-          file: t.file.clone(),
-          line: t.line,
-          col: t.col,
-        })
-        .collect(),
+      tests: r.tests.iter().map(collected_test).collect(),
       suites: r
         .suites
         .iter()

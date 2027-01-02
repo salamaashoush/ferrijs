@@ -1448,7 +1448,7 @@ impl TestRunner {
     if !self.overrides.test_files.is_empty() {
       let cwd = std::env::current_dir().unwrap_or_default();
       let files = crate::discovery::FileFilter::new(&self.overrides.test_files, &cwd);
-      crate::discovery::filter_by_file(plan, |file| files.matches(file));
+      crate::discovery::filter_by_named_files(plan, &files, &self.overrides.locations);
     }
     if let Some(affected) = &self.overrides.affected_files {
       crate::discovery::filter_by_file(plan, |file| affected.contains(file));

@@ -14,7 +14,7 @@ pub mod require;
 pub mod staged;
 mod times;
 
-pub use cjs::{CJS_PREFIX, RUNTIME as CJS_RUNTIME};
+pub use cjs::{CJS_PREFIX, RUNTIME as CJS_RUNTIME, is_script_running};
 pub(crate) use esm::run_file;
 #[doc(hidden)]
 pub use ferrijs_std::lowered::SPECIFIER as LOWERED;

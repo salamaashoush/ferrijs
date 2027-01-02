@@ -21,6 +21,22 @@
 - **`TestHost::unable`** says why a host cannot run a test, such as one that needs what its
   browser has not got. The test is skipped before any hook or fixture of it, its result has
   the reasons, and `--ignored` counts it with the others that are skipped.
+- **What a module declares is for each test file that imports it.** Hooks, `test.use()`,
+  `describe.configure()` and modifiers such as `test.skip()` at the top of a helper ran for no
+  test at all, and nothing said so. They come in the order the modules are evaluated, so before
+  those of the file, and `beforeAll` and `afterAll` run once for each file. A test at the top of
+  a helper is one test of each of them.
+- **What a function of a helper declares is for the file that calls it.** Such a suite belonged
+  to the helper: without the hooks of the file, and not found under its name. Its tests have
+  other ids, and their snapshots are in the folder of the calling file, so move those. After an
+  `await` in the function nobody knows the caller, and what comes then is for each file that
+  imports the helper. Declare before the first `await`.
+- **`TestId::origin`** is where a test stands that its file has from another module, and where
+  the file calls for it. `TestId::file` is the file it belongs to, and `TestId::source_file`
+  the one that `line` and `column` are in. `file:line` selects by either place.
+  `CollectedTest::called_at` and `ListRecord::source_file` are new with it.
+- **Nothing can be declared while a test runs**, as by a module that the test loads with
+  `import()`. It throws, where the declaration was lost.
 - **A detail that cannot be read says what is wrong with it**, as in "test details `tag`:
   expected array, got number", in a `TypeError`. So do the rows of `each` and `test.use()`.
 
