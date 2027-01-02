@@ -11,6 +11,12 @@
   Arguments of a run that do not fit fail it with `ScriptErrorKind::MemoryLimit`.
 - **`value::serde_from_js_as`** names what was read in its error, in place of "invalid
   argument".
+- **The engine is ferrijs-engine 0.17.** Bytecode of 0.16 is not read; `BytecodeCache` compiles
+  again by itself. `Ctx::userdata` and its companions are of the context, and the one store of a
+  runtime is `Ctx::runtime_userdata`. `UserDataGuard` and `UserDataError` are at the root of the
+  crate. An interrupt and running out of memory stop a script wherever they occur, where the
+  constructor of a promise, an async generator or a disposer could turn one into a value.
+  Once a host has dealt with such an error, `Ctx::reset_uncatchable_error` lets it call again.
 
 ### Tests
 

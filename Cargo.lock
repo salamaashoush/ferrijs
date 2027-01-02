@@ -849,7 +849,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "ferrijs"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "criterion",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-bundle"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "dunce",
  "ferrijs",
@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-cli"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "clap",
  "dunce",
@@ -915,7 +915,9 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-engine"
-version = "0.16.0"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c9b058c7610edfad6947db66a144529544fc826317d0340607c951361d28f41"
 dependencies = [
  "either",
  "ferrijs-engine-core",
@@ -924,7 +926,9 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-engine-core"
-version = "0.16.0"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0ace4b87f2271dd8daad293dab8b17f53d7bdcfde9a9eb03e24d31f11f79a0b"
 dependencies = [
  "async-lock",
  "bytes",
@@ -937,7 +941,9 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-engine-macro"
-version = "0.16.0"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52e2d2764997b0ddf94a5d4f0afc3fee4dc0d30b34a65bef36432382ba437444"
 dependencies = [
  "convert_case",
  "ferrijs-engine-core",
@@ -950,14 +956,16 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-engine-sys"
-version = "0.16.0"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e83324852b2d11a1a1483457276d2b6020edf8c5b7e97582fc09046274292b13"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "ferrijs-expect"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "pretty_assertions",
  "regex",
@@ -969,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-fetch"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "bytes",
  "ferrijs-permissions",
@@ -988,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-intl"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "ferrijs-engine",
  "ferrijs-std",
@@ -1002,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-macros"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "convert_case",
  "proc-macro2",
@@ -1012,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-napi"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "ferrijs-engine",
  "ferrijs-std",
@@ -1025,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-permissions"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1034,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-serde"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "ferrijs-engine",
  "quickcheck",
@@ -1043,7 +1051,7 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-std"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "aws-lc-rs",
  "base64-simd",
@@ -1083,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-test"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1106,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "ferrijs-test-runner"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "async-trait",
  "base64",

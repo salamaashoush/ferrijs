@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 # The floor the workspace is actually verified on, which is also the
 # channel `rust-toolchain.toml` pins and the number `clippy.toml` reads.
@@ -34,18 +34,18 @@ todo = "warn"
 dbg_macro = "warn"
 
 [workspace.dependencies]
-ferrijs = { path = "crates/ferrijs", version = "0.16.0" }
-ferrijs-macros = { path = "crates/ferrijs-macros", version = "0.16.0" }
-ferrijs-std = { path = "crates/ferrijs-std", version = "0.16.0", default-features = false }
-ferrijs-fetch = { path = "crates/ferrijs-fetch", version = "0.16.0", default-features = false }
-ferrijs-permissions = { path = "crates/ferrijs-permissions", version = "0.16.0" }
-ferrijs-bundle = { path = "crates/ferrijs-bundle", version = "0.16.0" }
-ferrijs-serde = { path = "crates/ferrijs-serde", version = "0.16.0" }
-ferrijs-intl = { path = "crates/ferrijs-intl", version = "0.16.0" }
-ferrijs-napi = { path = "crates/ferrijs-napi", version = "0.16.0" }
-ferrijs-expect = { path = "crates/ferrijs-expect", version = "0.16.0" }
-ferrijs-test-runner = { path = "crates/ferrijs-test-runner", version = "0.16.0" }
-ferrijs-test = { path = "crates/ferrijs-test", version = "0.16.0" }
+ferrijs = { path = "crates/ferrijs", version = "0.17.0" }
+ferrijs-macros = { path = "crates/ferrijs-macros", version = "0.17.0" }
+ferrijs-std = { path = "crates/ferrijs-std", version = "0.17.0", default-features = false }
+ferrijs-fetch = { path = "crates/ferrijs-fetch", version = "0.17.0", default-features = false }
+ferrijs-permissions = { path = "crates/ferrijs-permissions", version = "0.17.0" }
+ferrijs-bundle = { path = "crates/ferrijs-bundle", version = "0.17.0" }
+ferrijs-serde = { path = "crates/ferrijs-serde", version = "0.17.0" }
+ferrijs-intl = { path = "crates/ferrijs-intl", version = "0.17.0" }
+ferrijs-napi = { path = "crates/ferrijs-napi", version = "0.17.0" }
+ferrijs-expect = { path = "crates/ferrijs-expect", version = "0.17.0" }
+ferrijs-test-runner = { path = "crates/ferrijs-test-runner", version = "0.17.0" }
+ferrijs-test = { path = "crates/ferrijs-test", version = "0.17.0" }
 # `full-async` does NOT imply `parallel`; without it the AsyncRuntime is
 # !Send/!Sync and every cross-task dispatch closure (which must be
 # `Arc<dyn Fn + Send + Sync>`) fails to compile. `half` backs
@@ -54,7 +54,7 @@ ferrijs-test = { path = "crates/ferrijs-test", version = "0.16.0" }
 # `NDEBUG` for the vendored quickjs-ng build: without it every
 # `assert()` in the interpreter's hot paths is live in a release
 # artifact, which is not how upstream ships it.
-rquickjs = { package = "ferrijs-engine", version = "0.16", features = [
+rquickjs = { package = "ferrijs-engine", version = "0.17", features = [
   "std",
   "futures",
   "parallel",
@@ -104,10 +104,3 @@ debug = false
 
 [profile.dev.package."*"]
 opt-level = 1
-
-# Until the version of the engine is published that this is written for.
-[patch.crates-io]
-ferrijs-engine = { path = "../rquickjs" }
-ferrijs-engine-core = { path = "../rquickjs/core" }
-ferrijs-engine-macro = { path = "../rquickjs/macro" }
-ferrijs-engine-sys = { path = "../rquickjs/sys" }
