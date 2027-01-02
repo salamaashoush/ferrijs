@@ -363,6 +363,7 @@ pub fn serde_to_js<'js, T: Serialize>(ctx: &Ctx<'js>, value: &T) -> rquickjs::Re
     // An `InternalError` of its own cannot be caught, since it can come from the middle of
     // anything. Here all that was made is let go of again, and the script may go on.
     if thrown.is_null() || message.as_deref() == Some("out of memory") {
+      ctx.reset_uncatchable_error();
       return throw_named(ctx, "InternalError", "out of memory");
     }
     ctx.throw(thrown)
